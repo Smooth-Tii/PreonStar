@@ -49,6 +49,7 @@ VULKAN_SHADERS := \
 	vulkan/matmul_f32_fast.spv \
 	vulkan/matmul_f32_fast_t8.spv \
 	vulkan/matmul_f32_fast_w256.spv \
+	vulkan/matmul_bf16_t8.spv \
 	vulkan/add.spv \
 	vulkan/hadamard_prepare.spv \
 	vulkan/directional_steering.spv \
@@ -1116,6 +1117,9 @@ vulkan/matmul_f32_fast.spv: vulkan/matmul_f32_fast.comp
 
 vulkan/matmul_f32_fast_t8.spv: vulkan/matmul_f32_fast.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MFF_TOK=8 -o $@ $<
+
+vulkan/matmul_bf16_t8.spv: vulkan/matmul_bf16.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_BF16_TOK=8 -o $@ $<
 
 # Wide variant: faster but not bit-exact (router gate). Opt-in at runtime.
 vulkan/matmul_f32_fast_w256.spv: vulkan/matmul_f32_fast.comp

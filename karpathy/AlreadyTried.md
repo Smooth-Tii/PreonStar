@@ -4938,3 +4938,35 @@ Profile 0->4k vs 0->32k (MiniPlus-R2): everything except `inkling2_attn_prefill_
 * **Rejected: router f32 matvec + router_topk fused (last-WG ticket)** (bit-identical, passed once marginally, repeat 78.86
   between ctl 79.05/78.68). Per-dispatch profile us overstates small kernels: independent small dispatches overlap, so
   decode "small-kernel 2.4 ms" is not recoverable by fusion.
+
+## 2026-11-30 Inkling-2 bf16 prefill matmul: 8 tokens per workgroup — ACCEPTED +6.49% GSQ prefill, bit-identical
+
+`matmul_bf16` was one 256-thread workgroup per (row, token) with an 8-step
+barrier reduction, so a 2304-wide row left each lane ~9 MACs between two
+reductions: latency bound, 37 GB/s of L2-resident traffic. GSQ-RCO-IQ3_S keeps
+`attn_rel` (2304x384) and `attn_sink_proj` (2304x24) in BF16, 48 of each per
+layer, so it fired 393k workgroups per 1024 prefill tokens and measured 9.4% of
+GSQ prefill; MiniPlus-R2 keeps `attn_rel` in Q6_K and never calls it.
+
+* **Change.** `P36_BF16_TOK` build `matmul_bf16_t8.spv` (`-DP36_BF16_TOK=8`),
+  selected for `n_tok >= 8` in `p36_vk_matmul_dense` behind `P36_VK_BF16_T8`
+  (default on). Weight word loaded once per eight tokens, grid /8; per-token
+  arithmetic order and the same 256-way tree, so outputs are bit-identical.
+* **Kernel.** `matmul_bf16` 272.3 -> 115.9 ms (as `matmul_bf16_t8`), total GPU
+  kernel time 2897.0 -> 2705.7 ms (-6.60%) at ctx 2048.
+* **A/B.** C-K-C x3, ctx 2048, tg128: GSQ prefill 681.43 -> **725.65 t/s
+  (+6.49%)**, min candidate 713.41 > max control 682.19 (clean separation);
+  decode 79.11 -> 79.36 (path not reached at n_tok == 1). R2 null control:
+  prefill 742.18 -> 739.83 (-0.33%), decode unchanged. Prefill-only ladder
+  16384->32768: GSQ 381.29 -> 390.23 (+2.34%), R2 394.69 -> 395.36 (+0.17%).
+* **Parity.** Frontier logits md5-identical at 2048/4096/8192 on both models
+  (list in `evidence/raw/ink-bf16-t8-20261130/RESULTS.md`).
+* **Also measured (not this change).** Context decay is attention, not GEMM:
+  per-chunk GEMM time is context-invariant (1.43 ms/token), while attention
+  grows until it is 26.0% of a 0->32768 prefill and 76% of the 2k->32k per-chunk
+  growth. Full-attention layers run ~4.1 TFLOPS versus ~6.5 for the GEMMs.
+  Baseline for both targets: GSQ 697 -> 383 t/s over 2k->32k with tg 78.2 -> 68.4
+  (ctx 2048 -> 32768); R2 751 -> 419 t/s with tg 76.3 -> 67.5.
+* reconsider_if: the BF16 tensors move to another quant; or a kernel that keeps
+  the row in registers for 4 rows x 8 tokens is wanted (x traffic then stops
+  dominating, ~1.4x further on this kernel alone).

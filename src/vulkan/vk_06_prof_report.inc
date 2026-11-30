@@ -325,6 +325,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.matmul_f32_fast_w256);
     p36_vk_kernel_destroy(&p36_vk.matmul_f16);
     p36_vk_kernel_destroy(&p36_vk.matmul_bf16);
+    p36_vk_kernel_destroy(&p36_vk.matmul_bf16_t8);
     p36_vk_kernel_destroy(&p36_vk.vision_matmul_f16);
     p36_vk_kernel_destroy(&p36_vk.vision_attention);
     p36_vk_kernel_destroy(&p36_vk.vision_attention_hd64);

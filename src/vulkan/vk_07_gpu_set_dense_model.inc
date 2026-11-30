@@ -294,7 +294,8 @@ static int p36_vk_matmul_dense(p36_vk_kernel *kernel,
      * legacy f16/f32 shaders index rows by global id, so their trailing
      * groups simply exit. */
     const char *op = "dense_f16";
-    if (kernel != &p36_vk.matmul_f16 && kernel != &p36_vk.matmul_bf16) {
+    if (kernel != &p36_vk.matmul_f16 && kernel != &p36_vk.matmul_bf16 &&
+        kernel != &p36_vk.matmul_bf16_t8) {
         op = p36_vk.prof_ops
                  ? p36_vk_f32_op_name(in_dim, out_dim, n_tok,
                                       kernel == &p36_vk.matmul_f32_fast ||
@@ -308,6 +309,17 @@ static int p36_vk_matmul_dense(p36_vk_kernel *kernel,
     if (kernel == &p36_vk.matmul_f32_fast && n_tok >= 8u &&
         p36_vk_env_default_on("P36_VK_F32_FAST_T8")) {
         kernel = &p36_vk.matmul_f32_fast_t8;
+        grid_y = ((uint32_t)n_tok + 7u) / 8u;
+    }
+    /* Same 8-token build for bf16 rows.  The one-token build leaves each lane
+     * ~9 MACs between two 8-step barrier reductions, so a row costs a
+     * workgroup even when it is 2304 wide; Inkling's bf16 attn_rel (2304x384)
+     * and attn_sink_proj fire 48 times per prefill chunk and measured 9.4% of
+     * GSQ prefill.  Per-token arithmetic and the reduction tree are unchanged,
+     * so outputs are bit-identical to the one-token build. */
+    if (kernel == &p36_vk.matmul_bf16 && n_tok >= 8u &&
+        p36_vk_env_default_on("P36_VK_BF16_T8")) {
+        kernel = &p36_vk.matmul_bf16_t8;
         grid_y = ((uint32_t)n_tok + 7u) / 8u;
     }
     int ok = p36_vk_run_unlocked(op, kernel, bindings, &push, sizeof(push),

@@ -155,6 +155,7 @@ typedef struct {
 
     p36_vk_kernel matmul_f16;
     p36_vk_kernel matmul_bf16;
+    p36_vk_kernel matmul_bf16_t8;
     p36_vk_kernel vision_matmul_f16;
     p36_vk_kernel vision_attention;
     p36_vk_kernel vision_attention_hd64;
