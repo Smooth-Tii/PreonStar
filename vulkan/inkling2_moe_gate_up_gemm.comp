@@ -48,6 +48,10 @@ const uint TAB_IQ2S = 544u;
 const uint TAB_IQ3S_GRID = 2592u;
 const uint TAB_IQ3XXS_GRID = 3104u;
 const uint TAB_IQ2XS = 7456u;
+#ifdef P36_MOE_IQ1S
+const uint IQ1S_BYTES = 50u;
+const uint TAB_IQ1S = 3360u;
+#endif
 
 const uint SLOT_TILE = 64u;
 const uint TILE_WORDS = 1u + SLOT_TILE;
@@ -59,6 +63,14 @@ const uint KK = 8u;
 #ifndef P36_MOE_Q4K
 uint w_u8(uint off) {
     return (uint(w[off >> 1u]) >> (8u * (off & 1u))) & 255u;
+}
+#endif
+
+#ifdef P36_MOE_IQ1S
+/* IQ1_S grid entries are 8 signed int8 (-1/0/1) packed in two words. */
+vec4 unpack_i8(uint v) {
+    return vec4(float(bitfieldExtract(int(v), 0, 8)), float(bitfieldExtract(int(v), 8, 8)),
+                float(bitfieldExtract(int(v), 16, 8)), float(bitfieldExtract(int(v), 24, 8)));
 }
 #endif
 
@@ -148,6 +160,8 @@ void main(void) {
 #endif
 #elif defined(P36_MOE_IQ3S)
     uint wbase = w_row * pc.blocks * IQ3S_BYTES;
+#elif defined(P36_MOE_IQ1S)
+    uint wbase = w_row * pc.blocks * IQ1S_BYTES;
 #elif defined(P36_MOE_Q4K)
 #ifdef P36_GU_STEPMAJOR
     uint wbase = (exp_row0 * pc.blocks + (w_row - exp_row0)) * Q4K_WORDS;
@@ -291,6 +305,19 @@ void main(void) {
                 uint scb = w_u8(wbb + 106u + (ib32 >> 1u));
                 uint nib = (ib32 & 1u) != 0u ? (scb >> 4u) : (scb & 15u);
                 d_val = unpackHalf2x16(uint(w[wbb >> 1u])).x * float(2u * nib + 1u);
+                write_d = true;
+            }
+        }
+#elif defined(P36_MOE_IQ1S)
+        {
+            uint wbb = wbase + sb * IQ1S_BYTES;
+            uint qh = uint(w[(wbb + 34u + 2u * ib32) >> 1u]);
+            uint entry = w_u8(wbb + 2u + 4u * ib32 + sub) | (((qh >> (3u * sub)) & 7u) << 8u);
+            vec4 delta = vec4((qh & 0x8000u) != 0u ? -0.125 : 0.125);
+            v0 = f16vec4(unpack_i8(tables[TAB_IQ1S + 2u * entry]) + delta);
+            v1 = f16vec4(unpack_i8(tables[TAB_IQ1S + 2u * entry + 1u]) + delta);
+            if (sub == 0u) {
+                d_val = unpackHalf2x16(uint(w[wbb >> 1u])).x * float(2u * ((qh >> 12u) & 7u) + 1u);
                 write_d = true;
             }
         }

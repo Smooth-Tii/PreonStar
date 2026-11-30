@@ -4930,3 +4930,11 @@ Profile 0->4k vs 0->32k (MiniPlus-R2): everything except `inkling2_attn_prefill_
   16k->32k: 532.0 / **542.0** / 528.1 (+1.9%); 0->16k +1.4%.
 * **Parity.** Full logits dumped at an 8k frontier (`p36-bench --dump-frontier-logits-dir`) md5-identical to HEAD for
   int8 KV (9a9677979a7de5cb) and P36_INK_KV_F16=1 (39bc6455214c37dd). parity.sh alone does not reach far tiles.
+
+## 2026-11-26 Inkling-2 GSQ-RCO-IQ3_S decode (BC-250, ctx 2048, tg128, C-K-C x3, logs/fuse/ab-*.txt)
+* **Kept: IQ1_S gate_up decode grid in LDS + Q2_0 down decode dword loads.** Bit-identical (--dump-logprobs greedy 48 tok,
+  1.2k and 7.3k prompts). tg 78.8 -> 79.7 (+1.1%), pp unchanged. Other inkling2_moe_*.spv byte-identical.
+* **Rejected: BF16 attn_rel+attn_sink_proj pair in one dispatch** (bit-identical, tg 78.70 vs ctl 78.62/78.73: noise).
+* **Rejected: router f32 matvec + router_topk fused (last-WG ticket)** (bit-identical, passed once marginally, repeat 78.86
+  between ctl 79.05/78.68). Per-dispatch profile us overstates small kernels: independent small dispatches overlap, so
+  decode "small-kernel 2.4 ms" is not recoverable by fusion.

@@ -51,6 +51,11 @@ const float IQ4NL_INIT[16] = float[16](
 shared float sh_lut[16];
 #elif defined(P36_MOE_Q5_0)
 const uint BLOCK_U16 = 11u;
+#elif defined(P36_MOE_Q2_0)
+/* Q2_0: 18 B per 64 weights (f16 d + 2-bit codes, value = (q-1)*d), so one
+ * kernel block (32 weights) is half a Q2_0 block; in_dim must be a multiple of 64. */
+const uint BLOCK_U16 = 9u;
+uint w16(uint i) { return (w[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu; }
 #elif defined(P36_MOE_NVFP4)
 const uint BLOCK_U32 = 9u; /* 36 bytes per 64 weights */
 const float NVFP4_INIT[16] = float[16](
@@ -60,7 +65,7 @@ const float NVFP4_INIT[16] = float[16](
 shared float sh_lut[16];
 shared float sh_ue4m3[256];
 #else
-#error "Define P36_MOE_IQ4NL, P36_MOE_Q5_0, or P36_MOE_NVFP4"
+#error "Define P36_MOE_IQ4NL, P36_MOE_Q5_0, P36_MOE_Q2_0, or P36_MOE_NVFP4"
 #endif
 
 void main(void) {
@@ -100,6 +105,9 @@ void main(void) {
 #ifdef P36_MOE_NVFP4
     uint row_u32 = (pc.blocks >> 1u) * BLOCK_U32;
     uint row_off = (expert * pc.out_dim + row) * row_u32;
+#elif defined(P36_MOE_Q2_0)
+    uint row_u16 = (pc.blocks >> 1u) * BLOCK_U16;
+    uint row_off = (expert * pc.out_dim + row) * row_u16;
 #else
     uint row_u16 = pc.blocks * BLOCK_U16;
     uint row_off = (expert * pc.out_dim + row) * row_u16;
@@ -151,6 +159,31 @@ void main(void) {
                  + dot(vec4(sh_lut[(q3 >>  4u) & 15u], sh_lut[(q3 >> 12u) & 15u],
                             sh_lut[(q3 >> 20u) & 15u], sh_lut[(q3 >> 28u) & 15u]), a7);
         acc = fma(d0, s0, fma(d1, s1, acc));
+#elif defined(P36_MOE_Q2_0)
+        uint qi = row_off + (b >> 1u) * BLOCK_U16;
+        float d = unpackHalf2x16(w16(qi)).x;
+        uint qc = qi + 1u + (b & 1u) * 4u;
+        /* 32-bit codes starting at u16 offset qc (+0 and +2): three dword loads shared by both,
+         * instead of eight u16 extractions; same bits as w16(qc) | (w16(qc + 1u) << 16u) etc. */
+        uint qk = qc >> 1u;
+        uint qsh = (qc & 1u) * 16u;
+        uint x0 = w[qk];
+        uint x1 = w[qk + 1u];
+        uint x2 = (qsh != 0u) ? w[qk + 2u] : 0u;
+        uint c0 = (x0 >> qsh) | ((x1 << 16u) << (16u - qsh));
+        uint c1 = (x1 >> qsh) | ((x2 << 16u) << (16u - qsh));
+        float s = 0.0;
+#define Q2V(c, k) vec4(float(int(((c) >> (8u * (k))) & 3u) - 1), float(int(((c) >> (8u * (k) + 2u)) & 3u) - 1), \
+                       float(int(((c) >> (8u * (k) + 4u)) & 3u) - 1), float(int(((c) >> (8u * (k) + 6u)) & 3u) - 1))
+        s += dot(Q2V(c0, 0u), a0);
+        s += dot(Q2V(c0, 1u), a1);
+        s += dot(Q2V(c0, 2u), a2);
+        s += dot(Q2V(c0, 3u), a3);
+        s += dot(Q2V(c1, 0u), a4);
+        s += dot(Q2V(c1, 1u), a5);
+        s += dot(Q2V(c1, 2u), a6);
+        s += dot(Q2V(c1, 3u), a7);
+        acc = fma(d, s, acc);
 #else
         uint wi = (row_off + b * BLOCK_U16) >> 1u;
         float d;

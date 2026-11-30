@@ -1,0 +1,11 @@
+p36: timestamps period_ns=10.000000 computeAndGraphics=1 valid_bits=64 queue_family=0 (graphics fallback) ace=0
+p36: Vulkan device AMD BC-250 (RADV GFX1013), 15.34 GiB UMA
+p36: Vulkan generic backend, BC-250 fast path, subgroup 64
+p36: Vulkan queue family 0: graphics fallback (1 queue exposed)
+p36: Inkling IQ4_NL down experts in split layout: 20 of 20 tensors
+p36: Inkling gate_up experts step-major: 4 of 4 Q4_K/IQ3_XXS tensors
+p36: memory: KV 0.22 GiB (raw 0.06 + compressed 0.16) + buffers 0.23 GiB = 0.45 GiB context
+p36: memory detail: ctx=2048 prefill_cap=1024 raw_kv_rows=2048 compressed_kv_rows=0 backend=vulkan
+processing 31 input tokens: 31/31 (100.0%)
+<|message_model|><|content_thinking|>The user wants one short sentence about the sea. Need answer concise. Need ensure final only one short sentence. Could say: "The sea 
+p36: prefill: 83.15 t/s, generation: 86.55 t/s

@@ -1,0 +1,14 @@
+p36: timestamps period_ns=10.000000 computeAndGraphics=1 valid_bits=64 queue_family=0 (graphics fallback) ace=0
+p36: Vulkan device AMD BC-250 (RADV GFX1013), 15.34 GiB UMA
+p36: Vulkan generic backend, BC-250 fast path, subgroup 64
+p36: Vulkan queue family 0: graphics fallback (1 queue exposed)
+p36: Inkling IQ4_NL down experts in split layout: 21 of 21 tensors
+p36: Inkling gate_up experts step-major: 6 of 6 Q4_K/IQ3_XXS tensors
+1126 19:52:26 p36-server: context buffers 654.80 MiB (ctx=8192, backend=vulkan, prefill_chunk=1024, raw_kv_rows=8192, compressed_kv_rows=0)
+1126 19:52:26 p36-server: listening on http://127.0.0.1:8011
+1126 19:52:28 p36-server: chat ctx=0..21:21 prompt start
+1126 19:52:28 p36-server: chat ctx=0..21:21 prefill chunk 21/21 (100.0%) chunk=0.00 t/s avg=65.95 t/s 0.318s
+1126 19:52:28 p36-server: chat ctx=0..21:21 prompt done 0.319s
+1126 19:52:29 p36-server: chat ctx=0..21:21 gen=43 decoding chunk=81.29 t/s avg=81.29 t/s 0.529s
+1126 19:52:29 p36-server: chat ctx=0..21:21 gen=43 finish=stop 0.848s
+1126 19:52:29 p36-server: shutdown requested, cancelling in-flight requests and stopping workers
