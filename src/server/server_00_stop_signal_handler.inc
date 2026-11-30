@@ -39,7 +39,7 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop_requested = 0;
-static volatile sig_atomic_t g_listen_fd = -1;
+static volatile sig_atomic_t g_stop_pipe_wr = -1;
 static bool g_enable_cors = false;
 
 #define P36_SERVER_IO_TIMEOUT_SEC 10
@@ -53,13 +53,15 @@ static bool g_enable_cors = false;
 #define P36_PARAM_END "</parameter>"
 
 static void stop_signal_handler(int sig) {
-    (void)sig;
-    if (g_stop_requested) _exit(130);
+    if (g_stop_requested) _exit(128 + sig);
     g_stop_requested = 1;
-    if (g_listen_fd >= 0) {
-        int fd = (int)g_listen_fd;
-        g_listen_fd = -1;
-        close(fd);
+    /* Wake the accept poll() via a self-pipe rather than closing the listen
+     * socket from the signal handler, which avoids an async close/reuse race. */
+    int fd = (int)g_stop_pipe_wr;
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t r = write(fd, &b, 1);
+        (void)r;
     }
 }
 
@@ -119,8 +121,9 @@ static void responses_random_id(char *dst, size_t dstlen, const char *prefix) {
     static uint64_t fallback_ctr;
     if (pos >= dstlen) return;
     if (!random_bytes(bytes, sizeof(bytes))) {
+        uint64_t seq = __atomic_add_fetch(&fallback_ctr, 1u, __ATOMIC_RELAXED);
         uint64_t a = ((uint64_t)time(NULL) << 32) ^ (uint64_t)getpid();
-        uint32_t b = (uint32_t)(++fallback_ctr ^ (uint64_t)(uintptr_t)dst);
+        uint32_t b = (uint32_t)(seq ^ (uint64_t)(uintptr_t)dst);
         memcpy(bytes, &a, sizeof(a));
         memcpy(bytes + sizeof(a), &b, sizeof(b));
     }
@@ -258,6 +261,7 @@ static bool json_string(const char **p, char **out) {
             buf_putc(&b, (char)c);
             continue;
         }
+        if (!**p) goto fail;
         c = (unsigned char)*(*p)++;
         switch (c) {
         case '"': buf_putc(&b, '"'); break;
@@ -485,22 +489,50 @@ static int base64_value(unsigned char c) {
 }
 
 static bool server_decode_base64(const char *src, uint8_t **out, size_t *out_len) {
-    const size_t n = src ? strlen(src) : 0;
-    if (n == 0 || (n & 3u) != 0 || n > 64u * 1024u * 1024u)
+    if (!src) return false;
+    size_t raw_len = strlen(src);
+    if (raw_len == 0 || raw_len > 64u * 1024u * 1024u) return false;
+    char *clean = NULL;
+    const char *in = src;
+    size_t n = raw_len;
+    bool has_ws = false;
+    for (size_t i = 0; i < raw_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            has_ws = true;
+            break;
+        }
+    }
+    if (has_ws) {
+        clean = xmalloc(raw_len + 1);
+        size_t j = 0;
+        for (size_t i = 0; i < raw_len; i++) {
+            unsigned char c = (unsigned char)src[i];
+            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+            clean[j++] = (char)c;
+        }
+        clean[j] = '\0';
+        in = clean;
+        n = j;
+    }
+    if (n == 0 || (n & 3u) != 0) {
+        free(clean);
         return false;
+    }
     size_t cap = (n / 4u) * 3u;
     uint8_t *decoded = xmalloc(cap ? cap : 1);
     size_t used = 0;
     for (size_t i = 0; i < n; i += 4) {
-        int a = base64_value((unsigned char)src[i]);
-        int b = base64_value((unsigned char)src[i + 1]);
-        bool pad2 = src[i + 2] == '=';
-        bool pad3 = src[i + 3] == '=';
-        int c = pad2 ? 0 : base64_value((unsigned char)src[i + 2]);
-        int d = pad3 ? 0 : base64_value((unsigned char)src[i + 3]);
+        int a = base64_value((unsigned char)in[i]);
+        int b = base64_value((unsigned char)in[i + 1]);
+        bool pad2 = in[i + 2] == '=';
+        bool pad3 = in[i + 3] == '=';
+        int c = pad2 ? 0 : base64_value((unsigned char)in[i + 2]);
+        int d = pad3 ? 0 : base64_value((unsigned char)in[i + 3]);
         if (a < 0 || b < 0 || c < 0 || d < 0 ||
             (pad2 && !pad3) || ((pad2 || pad3) && i + 4 != n)) {
             free(decoded);
+            free(clean);
             return false;
         }
         uint32_t bits = ((uint32_t)a << 18) | ((uint32_t)b << 12) |
@@ -509,6 +541,7 @@ static bool server_decode_base64(const char *src, uint8_t **out, size_t *out_len
         if (!pad2) decoded[used++] = (uint8_t)(bits >> 8);
         if (!pad3) decoded[used++] = (uint8_t)bits;
     }
+    free(clean);
     *out = decoded;
     *out_len = used;
     return true;
@@ -525,17 +558,20 @@ static bool server_image_inputs_push_base64(server_image_inputs *images,
                                             const char *media_type,
                                             const char *base64,
                                             char marker[SERVER_IMAGE_MARKER_BYTES]) {
+    static uint64_t fallback_ctr;
     if (!images || images->len >= 16 || !server_image_media_type(media_type)) return false;
     server_image_input image = {0};
     if (!server_decode_base64(base64, &image.encoded, &image.encoded_len))
         return false;
     unsigned char nonce[12];
     if (!random_bytes(nonce, sizeof(nonce))) {
-        uint64_t fallback = (uint64_t)time(NULL) ^
-                            ((uint64_t)getpid() << 32) ^
-                            (uint64_t)(uintptr_t)images;
-        memcpy(nonce, &fallback, sizeof(fallback));
-        memset(nonce + sizeof(fallback), 0, sizeof(nonce) - sizeof(fallback));
+        uint64_t seq = __atomic_add_fetch(&fallback_ctr, 1u, __ATOMIC_RELAXED);
+        uint64_t a = (uint64_t)time(NULL) ^
+                     ((uint64_t)getpid() << 32) ^
+                     (uint64_t)(uintptr_t)images;
+        uint32_t b = (uint32_t)seq;
+        memcpy(nonce, &a, sizeof(a));
+        memcpy(nonce + sizeof(a), &b, sizeof(b));
     }
     static const char hex[] = "0123456789abcdef";
     size_t pos = (size_t)snprintf(image.marker, sizeof(image.marker),
@@ -563,13 +599,13 @@ static bool server_image_inputs_push_data_uri(
     static const char jpeg[] = "data:image/jpeg;base64,";
     static const char jpg[] = "data:image/jpg;base64,";
     if (!uri) return false;
-    if (!strncmp(uri, png, sizeof(png) - 1))
+    if (!strncasecmp(uri, png, sizeof(png) - 1))
         return server_image_inputs_push_base64(
             images, "image/png", uri + sizeof(png) - 1, marker);
-    if (!strncmp(uri, jpeg, sizeof(jpeg) - 1))
+    if (!strncasecmp(uri, jpeg, sizeof(jpeg) - 1))
         return server_image_inputs_push_base64(
             images, "image/jpeg", uri + sizeof(jpeg) - 1, marker);
-    if (!strncmp(uri, jpg, sizeof(jpg) - 1))
+    if (!strncasecmp(uri, jpg, sizeof(jpg) - 1))
         return server_image_inputs_push_base64(
             images, "image/jpg", uri + sizeof(jpg) - 1, marker);
     return false;
@@ -695,8 +731,9 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
     if (pos >= dstlen) return;
 
     if (!random_bytes(bytes, sizeof(bytes))) {
+        uint64_t seq = __atomic_add_fetch(&fallback_ctr, 1u, __ATOMIC_RELAXED);
         uint64_t a = ((uint64_t)time(NULL) << 32) ^ (uint64_t)getpid();
-        uint64_t b = ++fallback_ctr ^ (uint64_t)(uintptr_t)dst;
+        uint64_t b = seq ^ (uint64_t)(uintptr_t)dst;
         memcpy(bytes, &a, sizeof(a));
         memcpy(bytes + sizeof(a), &b, sizeof(b));
     }
@@ -747,6 +784,7 @@ typedef struct {
 typedef struct {
     char *name;
     char **prop;
+    bool *is_string;
     int len;
     int cap;
 } tool_schema_order;
@@ -764,7 +802,9 @@ typedef struct {
     char *reasoning;
     char *tool_call_id;
     char **result_ids;
+    char **result_texts;  /* raw unescaped per-tool_result content (with image markers) */
     size_t result_count;
+    char *other_text;     /* non-tool_result content in an Anthropic user message */
     bool other_content;
     tool_calls calls;
 } chat_msg;
@@ -790,7 +830,13 @@ typedef struct {
 } jinja_conv;
 
 static void jinja_conv_free(jinja_conv *c) {
-    for (size_t i = 0; i < c->len; i++) free((void *)c->v[i].tool_calls);
+    for (size_t i = 0; i < c->len; i++) {
+        for (size_t j = 0; j < c->v[i].tool_call_count; j++) {
+            free((void *)c->v[i].tool_calls[j].name);
+            free((void *)c->v[i].tool_calls[j].arguments_json);
+        }
+        free((void *)c->v[i].tool_calls);
+    }
     free(c->v);
     for (size_t i = 0; i < c->n_owned; i++) free(c->owned[i]);
     free(c->owned);
@@ -837,6 +883,7 @@ typedef struct {
     int *bias_ids;               /* logit_bias: server --ban-text defaults, then client entries */
     float *bias_vals;
     int n_bias;
+    int bias_cap;
     bool temperature_set;
     bool top_p_set;
     bool min_p_set;
@@ -897,8 +944,13 @@ static void chat_msg_free(chat_msg *m) {
     free(m->content);
     free(m->reasoning);
     free(m->tool_call_id);
-    for (size_t i = 0; i < m->result_count; i++) free(m->result_ids[i]);
+    for (size_t i = 0; i < m->result_count; i++) {
+        free(m->result_ids[i]);
+        if (m->result_texts) free(m->result_texts[i]);
+    }
     free(m->result_ids);
+    free(m->result_texts);
+    free(m->other_text);
     tool_calls_free(&m->calls);
     memset(m, 0, sizeof(*m));
 }
@@ -921,6 +973,7 @@ static void tool_schema_order_free(tool_schema_order *o) {
     free(o->name);
     for (int i = 0; i < o->len; i++) free(o->prop[i]);
     free(o->prop);
+    free(o->is_string);
     memset(o, 0, sizeof(*o));
 }
 
@@ -930,12 +983,15 @@ static void tool_schema_orders_free(tool_schema_orders *orders) {
     memset(orders, 0, sizeof(*orders));
 }
 
-static void tool_schema_order_prop_push(tool_schema_order *o, char *prop) {
+static void tool_schema_order_prop_push(tool_schema_order *o, char *prop, bool is_string) {
     if (o->len == o->cap) {
         o->cap = o->cap ? o->cap * 2 : 8;
         o->prop = xrealloc(o->prop, (size_t)o->cap * sizeof(o->prop[0]));
+        o->is_string = xrealloc(o->is_string, (size_t)o->cap * sizeof(o->is_string[0]));
     }
-    o->prop[o->len++] = prop;
+    o->prop[o->len] = prop;
+    o->is_string[o->len] = is_string;
+    o->len++;
 }
 
 static int tool_schema_orders_find_index(const tool_schema_orders *orders, const char *name) {
@@ -963,6 +1019,21 @@ static void tool_schema_orders_push(tool_schema_orders *orders, tool_schema_orde
 static const tool_schema_order *tool_schema_orders_find(const tool_schema_orders *orders, const char *name) {
     int idx = tool_schema_orders_find_index(orders, name);
     return idx >= 0 ? &orders->v[idx] : NULL;
+}
+
+/* True when the tool schema explicitly declares param_name as "type": "string",
+ * so XML parameter parsing keeps values like "true", "123", or "{\"a\":1}" as strings. */
+static bool tool_schema_param_is_string(const tool_schema_orders *orders,
+                                        const char *fn_name,
+                                        const char *param_name) {
+    if (!orders || !fn_name || !param_name) return false;
+    const tool_schema_order *order = tool_schema_orders_find(orders, fn_name);
+    if (!order || !order->is_string) return false;
+    for (int i = 0; i < order->len; i++) {
+        if (order->prop[i] && !strcmp(order->prop[i], param_name))
+            return order->is_string[i];
+    }
+    return false;
 }
 
 static void request_init(request *r, req_kind kind, int max_tokens) {
@@ -1014,14 +1085,63 @@ static bool json_repeat_penalty(const char **p, float *out) {
     return true;
 }
 
+/* Parse a finite float within [minv, maxv] so values > FLT_MAX never become INF. */
+static bool json_float_range(const char **p, float minv, float maxv, float *out) {
+    double v = 0.0;
+    if (!json_number(p, &v)) return false;
+    float f = (float)v;
+    if (!isfinite(f) || f < minv || f > maxv) return false;
+    *out = f;
+    return true;
+}
+
+/* Parse an integer seed without double-to-uint64 UB or 2^53 precision loss. */
+static bool json_seed(const char **p, uint64_t *out) {
+    json_ws(p);
+    if (json_lit(p, "null")) {
+        *out = 0;
+        return true;
+    }
+    const char *s = *p;
+    if (*s == '-') {
+        double v = 0.0;
+        if (!json_number(p, &v)) return false;
+        *out = 0;
+        return true;
+    }
+    if (*s < '0' || *s > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == s || errno == ERANGE) return false;
+    if (*end == '.' || *end == 'e' || *end == 'E') {
+        double dv = 0.0;
+        if (!json_number(p, &dv)) return false;
+        if (dv <= 0.0) *out = 0;
+        else if (dv >= (double)UINT64_MAX) *out = UINT64_MAX;
+        else *out = (uint64_t)dv;
+        return true;
+    }
+    *p = end;
+    *out = (uint64_t)v;
+    return true;
+}
+
 /* Set (or replace) one logit_bias entry; a client entry overrides a server ban. */
-static void request_set_bias(request *r, int id, float v) {
+static bool request_set_bias(request *r, int id, float v) {
     for (int i = 0; i < r->n_bias; i++)
-        if (r->bias_ids[i] == id) { r->bias_vals[i] = v; return; }
-    r->bias_ids = xrealloc(r->bias_ids, (size_t)(r->n_bias + 1) * sizeof(*r->bias_ids));
-    r->bias_vals = xrealloc(r->bias_vals, (size_t)(r->n_bias + 1) * sizeof(*r->bias_vals));
+        if (r->bias_ids[i] == id) { r->bias_vals[i] = v; return true; }
+    if (r->n_bias >= 1024) return false;
+    if (r->n_bias == r->bias_cap) {
+        int cap = r->bias_cap ? r->bias_cap * 2 : 16;
+        if (cap > 1024) cap = 1024;
+        r->bias_ids = xrealloc(r->bias_ids, (size_t)cap * sizeof(*r->bias_ids));
+        r->bias_vals = xrealloc(r->bias_vals, (size_t)cap * sizeof(*r->bias_vals));
+        r->bias_cap = cap;
+    }
     r->bias_ids[r->n_bias] = id;
     r->bias_vals[r->n_bias++] = v;
+    return true;
 }
 
 /* OpenAI logit_bias: {"<token_id>": -100..100}; null is accepted as absent. */
@@ -1041,7 +1161,8 @@ static bool json_logit_bias(const char **p, request *r) {
         const bool ok = json_number(p, &v) && *key && !*end && id >= 0 && id < INT_MAX;
         free(key);
         if (!ok) return false;
-        request_set_bias(r, (int)id, (float)(v < -100.0 ? -100.0 : v > 100.0 ? 100.0 : v));
+        if (!request_set_bias(r, (int)id, (float)(v < -100.0 ? -100.0 : v > 100.0 ? 100.0 : v)))
+            return false;
         json_ws(p);
         if (**p == ',') { (*p)++; json_ws(p); }
     }
@@ -1073,7 +1194,7 @@ static bool server_client_gone(int fd) {
     if (pfd.revents & POLLIN) {
         char c;
         ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-        return n == 0;
+        return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
     }
     return false;
 }

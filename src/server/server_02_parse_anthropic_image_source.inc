@@ -128,13 +128,16 @@ static bool parse_anthropic_content_block(const char **p, chat_msg *msg, bool al
         tool_calls_push(&msg->calls, tc);
     } else if (type && !strcmp(type, "tool_result")) {
         if (!id || !id[0]) msg->other_content = true;
-        else {
-            msg->result_ids = xrealloc(msg->result_ids,
-                                      (msg->result_count + 1) * sizeof(char *));
-            msg->result_ids[msg->result_count++] = xstrdup(id);
-        }
         const char *nested = tool_result ? tool_result : "\"\"";
         if (!parse_anthropic_content_mode(&nested, &result, false)) goto bad;
+        if (msg->images.len + result.images.len > 16) goto bad;
+        msg->result_ids = xrealloc(msg->result_ids,
+                                   (msg->result_count + 1) * sizeof(char *));
+        msg->result_texts = xrealloc(msg->result_texts,
+                                     (msg->result_count + 1) * sizeof(char *));
+        msg->result_ids[msg->result_count] = xstrdup(id ? id : "");
+        msg->result_texts[msg->result_count] = xstrdup(result.content ? result.content : "");
+        msg->result_count++;
         buf b = {0};
         buf_puts(&b, msg->content ? msg->content : "");
         buf_puts(&b, "<tool_response>\n");
@@ -155,6 +158,7 @@ static bool parse_anthropic_content_block(const char **p, chat_msg *msg, bool al
         if (!source_type || strcmp(source_type, "base64") ||
             !server_image_inputs_push_base64(&msg->images, media_type, image_data, marker)) goto bad;
         append_owned_text(&msg->content, marker);
+        append_owned_text(&msg->other_text, marker);
     } else {
         if (text) {
             buf b = {0};
@@ -162,6 +166,11 @@ static bool parse_anthropic_content_block(const char **p, chat_msg *msg, bool al
             append_anthropic_block_content(&b, text);
             free(msg->content);
             msg->content = buf_take(&b);
+            buf ob = {0};
+            buf_puts(&ob, msg->other_text ? msg->other_text : "");
+            append_anthropic_block_content(&ob, text);
+            free(msg->other_text);
+            msg->other_text = buf_take(&ob);
         }
         if (thinking) {
             buf b = {0};
@@ -279,13 +288,22 @@ static bool parse_anthropic_messages(const char **p, chat_msgs *msgs) {
                 free(msg.reasoning);
                 tool_calls_free(&msg.calls);
                 server_image_inputs_free(&msg.images);
-                for (size_t i = 0; i < msg.result_count; i++) free(msg.result_ids[i]);
+                for (size_t i = 0; i < msg.result_count; i++) {
+                    free(msg.result_ids[i]);
+                    if (msg.result_texts) free(msg.result_texts[i]);
+                }
                 free(msg.result_ids);
+                free(msg.result_texts);
+                free(msg.other_text);
                 msg.result_ids = parsed.result_ids;
+                msg.result_texts = parsed.result_texts;
                 msg.result_count = parsed.result_count;
+                msg.other_text = parsed.other_text;
                 msg.other_content = parsed.other_content;
                 parsed.result_ids = NULL;
+                parsed.result_texts = NULL;
                 parsed.result_count = 0;
+                parsed.other_text = NULL;
                 msg.images = parsed.images;
                 memset(&parsed.images, 0, sizeof(parsed.images));
                 msg.content = parsed.content;
@@ -326,7 +344,7 @@ fail:
 }
 
 static bool anthropic_system_part_is_private(const char *s) {
-    return s && !strncmp(s, "x-anthropic-", 12);
+    return s && !strncmp(s, "x-anthropic-billing-header", 26);
 }
 
 static void append_anthropic_system_part(buf *b, const char *s) {
@@ -630,28 +648,38 @@ static bool text_has_trimmed_content(const char *s) {
 static char *chat_content_text(const char *s, bool controls, bool *thinking) {
     static const char think_off[] = "<|think_off|>";
     static const char think_on[] = "<|think_on|>";
-    const char *remove = NULL;
-    size_t remove_len = 0;
 
     s = s ? s : "";
-    if (controls && strstr(s, think_off)) {
-        *thinking = false;
-        remove = think_off;
-        remove_len = sizeof(think_off) - 1;
-    } else if (controls && strstr(s, think_on)) {
-        *thinking = true;
-        remove = think_on;
-        remove_len = sizeof(think_on) - 1;
+    bool has_off = controls && strstr(s, think_off) != NULL;
+    bool has_on = controls && strstr(s, think_on) != NULL;
+    if (controls && thinking) {
+        if (has_off) *thinking = false;
+        else if (has_on && !g_force_nothink) *thinking = true;
     }
 
     buf out = {0};
-    while (remove) {
-        const char *p = strstr(s, remove);
-        if (!p) break;
-        buf_append(&out, s, (size_t)(p - s));
-        s = p + remove_len;
+    if (!has_off && !has_on) {
+        buf_puts(&out, s);
+    } else {
+        const char *p = s;
+        while (*p) {
+            const char *p_off = has_off ? strstr(p, think_off) : NULL;
+            const char *p_on = has_on ? strstr(p, think_on) : NULL;
+            const char *hit = NULL;
+            size_t hit_len = 0;
+            if (p_off && (!p_on || p_off < p_on)) {
+                hit = p_off;
+                hit_len = sizeof(think_off) - 1;
+            } else if (p_on) {
+                hit = p_on;
+                hit_len = sizeof(think_on) - 1;
+            }
+            if (!hit) break;
+            buf_append(&out, p, (size_t)(hit - p));
+            p = hit + hit_len;
+        }
+        buf_puts(&out, p);
     }
-    buf_puts(&out, s);
 
     char *raw = buf_take(&out);
     const char *start = raw;

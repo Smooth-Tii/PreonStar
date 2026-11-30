@@ -56,8 +56,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             cache_source = "memory-text";
             int delta = effective_prompt.len - j->req.prompt.len;
             for (size_t i = 0; i < j->req.image_count; i++) {
-                if (j->req.images[i].token_start >= (uint32_t)cached)
-                    j->req.images[i].token_start = (uint32_t)((int)j->req.images[i].token_start + delta);
+                if (j->req.images[i].token_start >= (uint32_t)cached) {
+                    int64_t shifted = (int64_t)j->req.images[i].token_start + (int64_t)delta;
+                    if (shifted >= 0 && shifted <= INT32_MAX)
+                        j->req.images[i].token_start = (uint32_t)shifted;
+                }
             }
             prompt_for_sync = &effective_prompt;
         }
@@ -261,7 +264,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     /* Agent controls: independent thinking and action phases, and an
      * execution boundary at the first complete tool call. */
-    agent_action_leak *leak = calloc(1, sizeof(*leak));
+    agent_action_leak *leak = xmalloc(sizeof(*leak));
+    memset(leak, 0, sizeof(*leak));
     int thinking_tokens = 0;
     int effective_thinking_budget = j->req.thinking_budget;
     bool effective_thinking_budget_hard = j->req.thinking_budget_hard;
@@ -579,7 +583,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 finish = "stop";
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
+                pthread_mutex_lock(&s->inference_mu);
                 p36_session_invalidate(slot->session);
+                pthread_mutex_unlock(&s->inference_mu);
                 text_stop = true;
                 stop_decode = true;
                 break;
@@ -722,11 +728,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     bool recovered_tool_parse_failure = false;
     bool incomplete_tool_call = false;
     if (j->req.kind == REQ_CHAT) {
-        bool parsed_ok = parse_generated_message_for_response(
+        bool parsed_ok = parse_generated_message_for_response_with_orders(
             text.ptr ? text.ptr : "",
             p36_think_mode_enabled(j->req.think_mode),
             j->req.has_tools,
             saw_tool_start,
+            &j->req.tool_orders,
             &final_finish,
             err,
             sizeof(err),
@@ -1049,6 +1056,7 @@ typedef struct {
     char *body;
     size_t body_len;
     bool chunked;   /* Transfer-Encoding: chunked seen; body left unread */
+    bool uri_too_long;
 } http_request;
 
 static void http_request_free(http_request *r) {
@@ -1057,13 +1065,32 @@ static void http_request_free(http_request *r) {
 }
 
 static ssize_t header_end(const char *p, size_t n) {
-    for (size_t i = 3; i < n; i++) {
-        if (p[i - 3] == '\r' && p[i - 2] == '\n' && p[i - 1] == '\r' && p[i] == '\n') return (ssize_t)(i + 1);
-    }
+    /* Return the earliest header terminator (\r\n\r\n or \n\n) so a body
+     * containing \r\n\r\n after a \n\n header block is never parsed as headers. */
     for (size_t i = 1; i < n; i++) {
         if (p[i - 1] == '\n' && p[i] == '\n') return (ssize_t)(i + 1);
+        if (i >= 3 && p[i - 3] == '\r' && p[i - 2] == '\n' &&
+            p[i - 1] == '\r' && p[i] == '\n') return (ssize_t)(i + 1);
     }
     return -1;
+}
+
+static bool header_expects_continue(const char *h, size_t n) {
+    const char *p = h, *end = h + n;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        if (len >= 7 && strncasecmp(line, "Expect:", 7) == 0) {
+            const char *v = line + 7;
+            while (v < line + len && isspace((unsigned char)*v)) v++;
+            if ((size_t)(line + len - v) >= 12 && strncasecmp(v, "100-continue", 12) == 0)
+                return true;
+        }
+        if (p < end) p++;
+    }
+    return false;
 }
 
 /* Chunked request bodies are not decoded; a chunked POST has no
@@ -1085,6 +1112,8 @@ static bool header_is_chunked(const char *h, size_t n) {
 
 static long content_length(const char *h, size_t n) {
     const char *p = h, *end = h + n;
+    bool found = false;
+    long value = 0;
     while (p < end) {
         const char *line = p;
         while (p < end && *p != '\n') p++;
@@ -1092,11 +1121,22 @@ static long content_length(const char *h, size_t n) {
         if (len && line[len - 1] == '\r') len--;
         if (len >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
             const char *v = line + 15;
-            while (v < line + len && isspace((unsigned char)*v)) v++;
-            return strtol(v, NULL, 10);
+            const char *lend = line + len;
+            while (v < lend && (*v == ' ' || *v == '\t')) v++;
+            while (lend > v && (lend[-1] == ' ' || lend[-1] == '\t')) lend--;
+            if (v == lend) return -1;
+            long parsed = 0;
+            for (const char *c = v; c < lend; c++) {
+                if (*c < '0' || *c > '9') return -1;
+                if (parsed > (LONG_MAX - (*c - '0')) / 10) return -1;
+                parsed = parsed * 10 + (*c - '0');
+            }
+            if (found && parsed != value) return -1;
+            found = true;
+            value = parsed;
         }
         if (p < end) p++;
     }
-    return 0;
+    return value;
 }
 

@@ -2,10 +2,18 @@ static void kv_cache_text_sha(const char *ident, const char *text, size_t len, c
     char plain[41];
     sha1_bytes_hex(text, len, plain);
     if (!ident || !ident[0]) { memcpy(out, plain, 41); return; }
-    char both[80];
-    memcpy(both, ident, 40);
-    memcpy(both + 40, plain, 40);
-    sha1_bytes_hex(both, sizeof(both), out);
+    sha1_ctx c;
+    sha1_init(&c);
+    sha1_update(&c, ident, strlen(ident));
+    sha1_update(&c, plain, 40);
+    unsigned char d[20];
+    sha1_final(&c, d);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 20; i++) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 15];
+    }
+    out[40] = '\0';
 }
 
 #define KV_KEY_VERSION "p36-kvkey-v2/chatml-template-v1"
@@ -159,37 +167,60 @@ static void kv_cache_push(kv_disk_cache *kc, kv_entry e) {
     kc->entry[kc->len++] = e;
 }
 
-static const char *find_next_tool_block(const char *p, const char **end_out) {
-    if (end_out) *end_out = NULL;
-    if (!p) return NULL;
+/* Find the next tool-call block in rendered text, matching both bare
+ * "<tool_call>...</tool_call>" (production) and leading-newline spans
+ * (legacy tests), as well as contiguous multi-call turns. */
+static tool_memory_block *find_tool_memory_block_at(server *s, const char *p,
+                                                    const char **next_out) {
+    const char *start = strstr(p, P36_TOOL_CALLS_START);
+    if (!start) {
+        if (next_out) *next_out = NULL;
+        return NULL;
+    }
+    const char *end = strstr(start, P36_TOOL_CALLS_END);
+    if (!end) {
+        if (next_out) *next_out = NULL;
+        return NULL;
+    }
+    const char *single_end = end + strlen(P36_TOOL_CALLS_END);
+    /* Scan any immediately following consecutive <tool_call>...</tool_call> blocks
+     * (multi-tool turns store the full contiguous span in tool_mem.by_block). */
+    const char *multi_end = single_end;
+    for (;;) {
+        const char *ws = multi_end;
+        while (*ws == ' ' || *ws == '\t' || *ws == '\n' || *ws == '\r') ws++;
+        if (strncmp(ws, P36_TOOL_CALLS_START, strlen(P36_TOOL_CALLS_START)) != 0) break;
+        const char *ne = strstr(ws, P36_TOOL_CALLS_END);
+        if (!ne) break;
+        multi_end = ne + strlen(P36_TOOL_CALLS_END);
+    }
+    const char *block_start = start;
+    while (block_start > p && (block_start[-1] == '\n' || block_start[-1] == '\r'))
+        block_start--;
 
-    const char *best = NULL;
-    const char *best_end = NULL;
-
-    const struct {
-        const char *start;
-        const char *end;
-    } syntaxes[] = {
-        {P36_TOOL_CALLS_START, P36_TOOL_CALLS_END},
-    };
-
-    for (size_t i = 0; i < sizeof(syntaxes) / sizeof(syntaxes[0]); i++) {
-        const char *start = strstr(p, syntaxes[i].start);
-        if (!start) continue;
-        const char *block_start = start;
-        while (block_start > p && (block_start[-1] == '\n' || block_start[-1] == '\r')) {
-            block_start--;
+    tool_memory_block *b = NULL;
+    if (multi_end > single_end) {
+        b = tool_memory_find_block_locked(&s->tool_mem, start, (size_t)(multi_end - start));
+        if (b) {
+            if (next_out) *next_out = multi_end;
+            return b;
         }
-        const char *end = strstr(start, syntaxes[i].end);
-        if (!end) continue;
-        if (!best || block_start < best) {
-            best = block_start;
-            best_end = end + strlen(syntaxes[i].end);
+        if (block_start < start) {
+            b = tool_memory_find_block_locked(&s->tool_mem, block_start,
+                                              (size_t)(multi_end - block_start));
+            if (b) {
+                if (next_out) *next_out = multi_end;
+                return b;
+            }
         }
     }
-
-    if (end_out) *end_out = best_end;
-    return best;
+    b = tool_memory_find_block_locked(&s->tool_mem, start, (size_t)(single_end - start));
+    if (!b && block_start < start) {
+        b = tool_memory_find_block_locked(&s->tool_mem, block_start,
+                                          (size_t)(single_end - block_start));
+    }
+    if (next_out) *next_out = single_end;
+    return b;
 }
 
 static int tool_memory_count_blocks_in_text(server *s, const char *text) {
@@ -198,13 +229,11 @@ static int tool_memory_count_blocks_in_text(server *s, const char *text) {
     pthread_mutex_lock(&s->tool_mu);
     const char *p = text;
     for (;;) {
-        const char *end = NULL;
-        const char *start = find_next_tool_block(p, &end);
-        if (!start || !end) break;
-        tool_memory_block *b =
-            tool_memory_find_block_locked(&s->tool_mem, start, (size_t)(end - start));
+        const char *next = NULL;
+        tool_memory_block *b = find_tool_memory_block_at(s, p, &next);
+        if (!next) break;
         if (b) count += b->refs;
-        p = end;
+        p = next;
     }
     pthread_mutex_unlock(&s->tool_mu);
     return count;
@@ -225,11 +254,9 @@ static bool kv_tool_map_write(server *s, FILE *fp, const char *text,
     uint64_t scan = ++s->tool_mem.scan_clock;
     const char *p = text;
     for (;;) {
-        const char *end = NULL;
-        const char *start = find_next_tool_block(p, &end);
-        if (!start || !end) break;
-        tool_memory_block *b =
-            tool_memory_find_block_locked(&s->tool_mem, start, (size_t)(end - start));
+        const char *next = NULL;
+        tool_memory_block *b = find_tool_memory_block_at(s, p, &next);
+        if (!next) break;
         if (b && b->seen != scan) {
             b->seen = scan;
             for (tool_memory_entry *e = b->entries; e; e = e->block_next) {
@@ -240,7 +267,7 @@ static bool kv_tool_map_write(server *s, FILE *fp, const char *text,
                 bytes += 8u + (uint64_t)id_len + (uint64_t)qwen_tool_len;
             }
         }
-        p = end;
+        p = next;
     }
     if (count == 0) {
         pthread_mutex_unlock(&s->tool_mu);
@@ -258,11 +285,9 @@ static bool kv_tool_map_write(server *s, FILE *fp, const char *text,
     scan = ++s->tool_mem.scan_clock;
     p = text;
     for (;;) {
-        const char *end = NULL;
-        const char *start = find_next_tool_block(p, &end);
-        if (!start || !end || !ok) break;
-        tool_memory_block *b =
-            tool_memory_find_block_locked(&s->tool_mem, start, (size_t)(end - start));
+        const char *next = NULL;
+        tool_memory_block *b = find_tool_memory_block_at(s, p, &next);
+        if (!next || !ok) break;
         if (b && b->seen != scan) {
             b->seen = scan;
             for (tool_memory_entry *e = b->entries; ok && e; e = e->block_next) {
@@ -277,7 +302,7 @@ static bool kv_tool_map_write(server *s, FILE *fp, const char *text,
                      fwrite(b->qwen_tool, 1, qwen_tool_len, fp) == qwen_tool_len;
             }
         }
-        p = end;
+        p = next;
     }
     pthread_mutex_unlock(&s->tool_mu);
 
@@ -296,6 +321,8 @@ static int kv_tool_map_load_from_pos(server *s, FILE *fp, const id_set *wanted) 
 
     uint32_t count = le_get32(h + 4);
     if ((uint64_t)count > (uint64_t)tool_memory_max_entries(&s->tool_mem) * 4u) return 0;
+    struct stat st;
+    int64_t file_size = (fstat(fileno(fp), &st) == 0 && st.st_size >= 0) ? (int64_t)st.st_size : -1;
     int loaded = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint8_t lens[8];
@@ -304,17 +331,25 @@ static int kv_tool_map_load_from_pos(server *s, FILE *fp, const id_set *wanted) 
         uint32_t qwen_tool_len = le_get32(lens + 4);
         if (id_len == 0 || id_len > 256 || qwen_tool_len == 0 ||
             qwen_tool_len > P36_TOOL_MEMORY_MAX_BYTES) return loaded;
-        char *id = xmalloc((size_t)id_len + 1);
-        char *qwen_tool = xmalloc((size_t)qwen_tool_len + 1);
-        bool ok = fread(id, 1, id_len, fp) == id_len &&
-                  fread(qwen_tool, 1, qwen_tool_len, fp) == qwen_tool_len;
+        if (file_size >= 0) {
+            off_t cur = ftello(fp);
+            if (cur < 0 || (uint64_t)cur + id_len + qwen_tool_len > (uint64_t)file_size)
+                return loaded;
+        }
+        char id[257];
+        if (fread(id, 1, id_len, fp) != id_len) return loaded;
         id[id_len] = '\0';
+        if (wanted && !id_set_contains(wanted, id)) {
+            if (fseeko(fp, (off_t)qwen_tool_len, SEEK_CUR) != 0) return loaded;
+            continue;
+        }
+        char *qwen_tool = xmalloc((size_t)qwen_tool_len + 1);
+        bool ok = fread(qwen_tool, 1, qwen_tool_len, fp) == qwen_tool_len;
         qwen_tool[qwen_tool_len] = '\0';
-        if (ok && (!wanted || id_set_contains(wanted, id))) {
+        if (ok) {
             tool_memory_put_source(s, id, qwen_tool, TOOL_MEMORY_DISK);
             loaded++;
         }
-        free(id);
         free(qwen_tool);
         if (!ok) return loaded;
     }
@@ -438,9 +473,31 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
         id_set_free(&wanted);
         return;
     }
+    /* Skip disk scan entirely when every requested tool ID is already in RAM. */
+    bool any_missing = false;
+    raxIterator it;
+    raxStart(&it, wanted.ids);
+    raxSeek(&it, "^", NULL, 0);
+    while (raxNext(&it)) {
+        char idbuf[257];
+        size_t n = it.key_len < sizeof(idbuf) - 1 ? it.key_len : sizeof(idbuf) - 1;
+        memcpy(idbuf, it.key, n);
+        idbuf[n] = '\0';
+        if (!tool_memory_has_id(s, idbuf)) {
+            any_missing = true;
+            break;
+        }
+    }
+    raxStop(&it);
+    if (!any_missing) {
+        id_set_free(&wanted);
+        return;
+    }
 
+    pthread_mutex_lock(&s->kv_mu);
     DIR *d = opendir(s->kv.dir);
     if (!d) {
+        pthread_mutex_unlock(&s->kv_mu);
         id_set_free(&wanted);
         return;
     }
@@ -457,16 +514,16 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
         kv_entry hdr = {0};
         uint32_t text_bytes = 0;
         bool ok = kv_read_header(fp, &hdr, &text_bytes);
-        uint64_t skip = (uint64_t)text_bytes + hdr.payload_bytes;
         if (ok && (hdr.ext_flags & KV_EXT_TOOL_MAP) &&
-            skip <= (uint64_t)INT64_MAX &&
-            fseeko(fp, (off_t)skip, SEEK_CUR) == 0)
+            hdr.payload_bytes <= (uint64_t)INT64_MAX - (uint64_t)text_bytes &&
+            fseeko(fp, (off_t)((uint64_t)text_bytes + hdr.payload_bytes), SEEK_CUR) == 0)
         {
             kv_tool_map_load_from_pos(s, fp, &wanted);
         }
         fclose(fp);
     }
     closedir(d);
+    pthread_mutex_unlock(&s->kv_mu);
     id_set_free(&wanted);
 }
 
@@ -519,14 +576,18 @@ static void kv_cache_evict(kv_disk_cache *kc, const p36_tokens *live) {
         }
         if (victim < 0) break;  /* only protected entries left */
         kv_entry e = kc->entry[victim];
-        if (unlink(e.path) == 0) {
-            server_log(P36_LOG_KVCACHE,
-                       "p36-server: kv cache evicted tokens=%u hits=%u size=%.2f MiB",
-                       e.tokens, e.hits, (double)e.file_size / (1024.0 * 1024.0));
+        if (unlink(e.path) == 0 || errno == ENOENT) {
+            if (errno != ENOENT) {
+                server_log(P36_LOG_KVCACHE,
+                           "p36-server: kv cache evicted tokens=%u hits=%u size=%.2f MiB",
+                           e.tokens, e.hits, (double)e.file_size / (1024.0 * 1024.0));
+            }
             if (total >= e.file_size) total -= e.file_size;
             else total = 0;
         } else {
-            total = 0;
+            /* Skip un-unlinkable entry without abandoning the remaining budget check. */
+            if (total >= e.file_size) total -= e.file_size;
+            else total = 0;
         }
         kv_entry_free(&e);
         memmove(kc->entry + victim, kc->entry + victim + 1,

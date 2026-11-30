@@ -1,29 +1,59 @@
+static ssize_t recv_with_deadline(int fd, void *dst, size_t cap, long long deadline) {
+    for (;;) {
+        if (g_stop_requested) return -1;
+        long long rem = deadline - wall_ms();
+        if (rem <= 0) return -1;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int timeout = rem > 250 ? 250 : (int)rem;
+        int rc = poll(&pfd, 1, timeout);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) continue;
+        ssize_t n = recv(fd, dst, cap, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        return n;
+    }
+}
+
 static bool read_http_request(int fd, http_request *r) {
     buf b = {0};
     ssize_t hend = -1;
     const size_t max_header = 64 * 1024;
     const size_t max_body = 64 * 1024 * 1024;
+    const long long header_deadline = wall_ms() + (long long)P36_SERVER_IO_TIMEOUT_SEC * 1000;
 
     while (hend < 0 && b.len < max_header) {
         char tmp[4096];
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), header_deadline);
         if (n <= 0) goto fail;
         buf_append(&b, tmp, (size_t)n);
         hend = header_end(b.ptr, b.len);
     }
     if (hend < 0) goto fail;
 
-    char line[512];
-    size_t i = 0;
-    while (i < b.len && b.ptr[i] != '\n' && i + 1 < sizeof(line)) {
-        line[i] = b.ptr[i];
-        i++;
+    /* Validate the request line length so oversized URIs return 414 instead of
+     * being silently truncated to 255 bytes. */
+    size_t line_len = 0;
+    while (line_len < (size_t)hend && b.ptr[line_len] != '\n') line_len++;
+    if (line_len >= 512) {
+        r->uri_too_long = true;
+        goto fail;
     }
-    line[i] = '\0';
-    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
-    char *q = strchr(r->path, '?');
+    char line[512];
+    memcpy(line, b.ptr, line_len);
+    line[line_len] = '\0';
+    char raw_path[512];
+    if (sscanf(line, "%7s %511s", r->method, raw_path) != 2) goto fail;
+    char *q = strchr(raw_path, '?');
     if (q) *q = '\0';
+    if (strlen(raw_path) >= sizeof(r->path)) {
+        r->uri_too_long = true;
+        goto fail;
+    }
+    snprintf(r->path, sizeof(r->path), "%s", raw_path);
 
     if (header_is_chunked(b.ptr, (size_t)hend)) {
         r->chunked = true;
@@ -31,10 +61,15 @@ static bool read_http_request(int fd, http_request *r) {
     }
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
+    if (clen > 0 && b.len < (size_t)hend + (size_t)clen &&
+        header_expects_continue(b.ptr, (size_t)hend)) {
+        static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (!send_all(fd, cont, sizeof(cont) - 1)) goto fail;
+    }
+    const long long body_deadline = wall_ms() + 60000;
     while (b.len < (size_t)hend + (size_t)clen) {
         char tmp[8192];
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), body_deadline);
         if (n <= 0) goto fail;
         buf_append(&b, tmp, (size_t)n);
     }
@@ -243,23 +278,32 @@ typedef struct {
 
 static bool gguf_rd(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n; }
 
-static bool gguf_skip_value(FILE *f, uint32_t t) {
+static bool gguf_skip_value_depth(FILE *f, uint32_t t, int depth) {
     static const uint8_t size[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-    if (t > 12) return false;
+    if (t > 12 || depth > 8) return false;
     if (t == 8) {
         uint64_t n;
-        return gguf_rd(f, &n, 8) && fseeko(f, (off_t)n, SEEK_CUR) == 0;
+        if (!gguf_rd(f, &n, 8) || n > (uint64_t)INT64_MAX) return false;
+        return fseeko(f, (off_t)n, SEEK_CUR) == 0;
     }
     if (t == 9) {
         uint32_t et;
         uint64_t n;
-        if (!gguf_rd(f, &et, 4) || !gguf_rd(f, &n, 8)) return false;
-        if (et != 8 && et != 9 && et <= 12) return fseeko(f, (off_t)(n * size[et]), SEEK_CUR) == 0;
+        if (!gguf_rd(f, &et, 4) || !gguf_rd(f, &n, 8) || et > 12) return false;
+        if (et != 8 && et != 9) {
+            if (size[et] == 0 || n > (uint64_t)INT64_MAX / size[et]) return false;
+            return fseeko(f, (off_t)(n * size[et]), SEEK_CUR) == 0;
+        }
+        if (n > 1000000u) return false;
         for (uint64_t i = 0; i < n; i++)
-            if (!gguf_skip_value(f, et)) return false;
+            if (!gguf_skip_value_depth(f, et, depth + 1)) return false;
         return true;
     }
     return fseeko(f, size[t], SEEK_CUR) == 0;
+}
+
+static bool gguf_skip_value(FILE *f, uint32_t t) {
+    return gguf_skip_value_depth(f, t, 0);
 }
 
 static void gguf_norm(char *dst, size_t cap, const char *src, size_t n) {
@@ -361,12 +405,12 @@ static void server_models_pair_vision(server *s, const char *const *dirs, int n_
             const char *eq = strchr(pairs[p], '=');
             if (eq && (size_t)(eq - pairs[p]) == strlen(m->id) &&
                 !strncmp(pairs[p], m->id, (size_t)(eq - pairs[p]))) {
-                m->vision = eq + 1;
+                m->vision = xstrdup(eq + 1);
                 why = "--vision-for";
             }
         }
         if (!m->vision && i == s->model_initial && startup_vision) {
-            m->vision = startup_vision;
+            m->vision = xstrdup(startup_vision);
             why = "--vision";
         }
         if (!m->vision && nv) {
@@ -441,6 +485,7 @@ static int server_models_scan(server *s, const char *const *dirs, int n_dirs,
             s->models = realloc(s->models, (size_t)cap * sizeof(*s->models));
             if (!s->models) die("out of memory");
         }
+        memset(&s->models[s->model_count], 0, sizeof(s->models[0]));
         s->models[s->model_count].path = buf_take(&pb);
         s->models[s->model_count].id = xstrndup(de->d_name, n - 5);
         s->model_count++;
@@ -508,6 +553,7 @@ static int server_models_scan(server *s, const char *const *dirs, int n_dirs,
         if (n > 5 && !strcmp(base + n - 5, ".gguf")) n -= 5;
         s->models = realloc(s->models, (size_t)(s->model_count + 1) * sizeof(*s->models));
         if (!s->models) die("out of memory");
+        memset(&s->models[s->model_count], 0, sizeof(s->models[0]));
         s->models[s->model_count].id = xstrndup(base, n);
         s->models[s->model_count].path = xstrdup(initial_path);
         initial = s->model_count++;
@@ -522,6 +568,7 @@ static void server_models_free(server *s) {
     for (int i = 0; i < s->model_count; i++) {
         free(s->models[i].id);
         free(s->models[i].path);
+        free((void *)s->models[i].vision);
     }
     free(s->models);
     s->models = NULL;
@@ -622,6 +669,7 @@ static bool server_model_swap(server *s, int idx) {
     s->tool_mem.max_entries = tool_max;
     server_image_cache_clear(&s->image_cache);
     slot_pending_clear(slot);
+    slot->continued_last_store_tokens = 0;
     p36_session_free(slot->session);
     slot->session = NULL;
     s->session = NULL;
@@ -632,8 +680,15 @@ static bool server_model_swap(server *s, int idx) {
     if (!ok) {
         server_log(P36_LOG_DEFAULT, "p36-server: models: failed to load %s; restoring %s",
                    s->models[idx].id, s->models[prev].id);
-        if (!server_model_open_engine(s, prev))
-            die("p36-server: could not restore the previous model");
+        if (!server_model_open_engine(s, prev)) {
+            server_log(P36_LOG_DEFAULT,
+                       "p36-server: could not restore previous model %s; requesting shutdown",
+                       s->models[prev].id);
+            g_stop_requested = 1;
+            int fd = (int)g_stop_pipe_wr;
+            if (fd >= 0) { char b = 1; ssize_t r = write(fd, &b, 1); (void)r; }
+            return false;
+        }
     }
     server_kv_open_for_model(s, s->model_current);
     server_log(P36_LOG_DEFAULT, "p36-server: models: %s resident after %.1f s",
@@ -660,6 +715,7 @@ static void *client_main(void *arg) {
     http_request hr = {0};
     if (!read_http_request(fd, &hr)) {
         if (hr.chunked) http_error(fd, 501, "chunked request bodies are not supported; send Content-Length");
+        else if (hr.uri_too_long) http_error(fd, 414, "request URI too long");
         else http_error(fd, 400, "bad HTTP request");
         goto done;
     }
@@ -681,8 +737,19 @@ static void *client_main(void *arg) {
         }
         for (int tries = 0;; tries++) {
             pthread_rwlock_rdlock(&s->swap_lock);
-            if (want < 0 || want == s->model_current || tries >= 3) break;
+            if (!s->engine) {
+                pthread_rwlock_unlock(&s->swap_lock);
+                http_error(fd, 503, "no model currently loaded");
+                http_request_free(&hr);
+                goto done;
+            }
+            if (want < 0 || want == s->model_current) break;
             pthread_rwlock_unlock(&s->swap_lock);
+            if (tries >= 3) {
+                http_error(fd, 503, "model swap contention; retry request");
+                http_request_free(&hr);
+                goto done;
+            }
             pthread_rwlock_wrlock(&s->swap_lock);
             bool swapped = server_model_swap(s, want);
             pthread_rwlock_unlock(&s->swap_lock);
@@ -904,7 +971,7 @@ static int parse_nonneg_int_arg(const char *s, const char *opt) {
 static float parse_float_arg(const char *s, const char *opt, float minv, float maxv) {
     char *end = NULL;
     float v = strtof(s, &end);
-    if (!s[0] || *end || v < minv || v > maxv) {
+    if (!s[0] || *end || !isfinite(v) || v < minv || v > maxv) {
         server_log(P36_LOG_DEFAULT, "p36-server: invalid value for %s: %s", opt, s);
         exit(2);
     }
@@ -964,6 +1031,7 @@ static void server_close_resources(server *s) {
     pthread_cond_destroy(&s->model_cv);
     pthread_rwlock_destroy(&s->swap_lock);
     server_models_free(s);
+    free(s->ban_ids);
     pthread_cond_destroy(&s->clients_cv);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);

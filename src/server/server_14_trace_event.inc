@@ -325,10 +325,12 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
                                           const p36_vision_span *images, size_t count,
                                           char *err, size_t errlen) {
     if (!count) return server_session_sync(s, slot, prompt, err, errlen);
+    pthread_mutex_lock(&s->inference_mu);
     int live = p36_session_pos(slot->session);
     int common = p36_session_common_prefix(slot->session, prompt);
     int done = common == live && prompt->len >= live &&
                p36_session_vision_prefix_matches(slot->session, images, count) ? live : 0;
+    pthread_mutex_unlock(&s->inference_mu);
     /* Recurrent state cannot rewind: this replays the whole context.  Say so,
      * or a long rebuild after a tool call looks like a frozen server. */
     if (live > 0 && done == 0)
@@ -402,7 +404,7 @@ static int server_eval_token(server *s, server_slot *slot, int token,
     slot->decode_pending = true;
     s->decode_pending++;
     pthread_cond_broadcast(&s->model_cv);
-    while (!slot->decode_done && !g_stop_requested) {
+    while ((!slot->decode_done && !g_stop_requested) || slot->decode_in_flight) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }
     if (!slot->decode_done && slot->decode_pending) {
@@ -959,6 +961,7 @@ static bool request_continue_vision(server *s, server_slot *slot, request *r) {
     const char *suffix = strstr(r->prompt_text, "<|im_start|>user\n<tool_response>\n");
     if (!suffix) return false;
     const p36_tokens *live = p36_session_tokens(slot->session);
+    if (!live) return false;
     p36_tokens next = {0};
     p36_tokens_copy(&next, live);
     p36_tokenize_rendered_chat(s->engine, suffix, &next);
@@ -967,8 +970,14 @@ static bool request_continue_vision(server *s, server_slot *slot, request *r) {
     p36_vision_span *images = xmalloc(count * sizeof(*images));
     memcpy(images, old, old_count * sizeof(*images));
     for (size_t i = 0; i < r->image_count; i++) {
+        int64_t shifted = (int64_t)r->images[i].token_start + (int64_t)delta;
+        if (shifted < 0 || shifted > INT32_MAX) {
+            free(images);
+            p36_tokens_free(&next);
+            return false;
+        }
         images[old_count + i] = r->images[i];
-        images[old_count + i].token_start = (uint32_t)((int)r->images[i].token_start + delta);
+        images[old_count + i].token_start = (uint32_t)shifted;
     }
     if (!p36_session_vision_prefix_matches(slot->session, images, count)) {
         free(images);
@@ -1006,6 +1015,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
                                            r->image_count, err, sizeof(err));
     p36_tokens_free(&closed);
     if (rc) return;
+    slot_pending_clear(slot);
     slot->pending_ids = xmalloc((size_t)calls->len * sizeof(char *));
     for (int i = 0; i < calls->len; i++)
         slot->pending_ids[slot->pending_count++] = xstrdup(calls->v[i].id);

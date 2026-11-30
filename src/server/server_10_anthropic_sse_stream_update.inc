@@ -20,7 +20,7 @@ static bool anthropic_sse_stream_update(int fd, const request *r, const char *id
         const char *close = strstr(raw + st->emit_pos, "</think>");
         const char *tool = r->has_tools ?
             find_any_tool_start(raw + st->emit_pos) : NULL;
-        const bool tool_before_close = tool && (!close || tool < close);
+        const bool tool_before_close = tool && !close;
         const bool complete_tool =
             tool_before_close && complete_tool_text(tool);
         size_t limit;
@@ -32,7 +32,11 @@ static bool anthropic_sse_stream_update(int fd, const request *r, const char *id
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            size_t hold = strlen("</think>") - 1;
+            if (r->has_tools) {
+                size_t thold = strlen(P36_TOOL_CALLS_START) - 1;
+                if (thold > hold) hold = thold;
+            }
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -161,7 +165,7 @@ static bool anthropic_sse_finish_live(int fd, const request *r, const char *id,
                                       const char *finish, int completion_tokens) {
     if (!anthropic_sse_stream_update(fd, r, id, st, raw, raw_len, true)) return false;
 
-    if (st->sent_thinking && !st->sent_text && (!calls || calls->len == 0)) {
+    if (!st->sent_text && (!calls || calls->len == 0)) {
         if (!anthropic_sse_open_block(fd, st, ANTH_BLOCK_TEXT)) return false;
         if (!anthropic_sse_close_block_live(fd, id, st)) return false;
     }
@@ -190,6 +194,7 @@ static void server_log(p36_log_type type, const char *fmt, ...) {
     int n = vsnprintf(NULL, 0, fmt, copy);
     va_end(copy);
 
+    flockfile(stderr);
     fprintf(stderr, "%s ", ts);
     if (n < 0) {
         p36_log(stderr, type, "%s", fmt);
@@ -201,6 +206,7 @@ static void server_log(p36_log_type type, const char *fmt, ...) {
     }
     va_end(ap);
     fputc('\n', stderr);
+    funlockfile(stderr);
 }
 
 typedef struct job job;

@@ -45,6 +45,7 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
+            tool_schema_orders_free(&r->tool_orders);
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
@@ -106,40 +107,32 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
                 goto bad;
             }
         } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 100.0f, &r->temperature)) {
                 free(key);
                 goto bad;
             }
-            r->temperature = (float)v;
             r->temperature_set = true;
         } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 1.0f, &r->top_p)) {
                 free(key);
                 goto bad;
             }
-            r->top_p = (float)v;
             r->top_p_set = true;
         } else if (!strcmp(key, "presence_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->presence_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->presence_penalty = (float)v;
         } else if (!strcmp(key, "repeat_penalty") || !strcmp(key, "repetition_penalty")) {
             if (!json_repeat_penalty(&p, &r->repeat_penalty)) {
                 free(key);
                 goto bad;
             }
         } else if (!strcmp(key, "frequency_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->frequency_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->frequency_penalty = (float)v;
         } else if (!strcmp(key, "top_k")) {
             if (!json_int(&p, &r->top_k)) {
                 free(key);
@@ -168,12 +161,11 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
             }
             got_thinking = true;
         } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled,
+            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking,
                                               &r->thinking_budget)) {
                 free(key);
                 goto bad;
             }
-            got_thinking = true;
         } else if (!strcmp(key, "chat_template_kwargs")) {
             if (!parse_chat_template_kwargs_ex(&p, &thinking_enabled, &got_thinking,
                                                 &r->preserve_thinking, &reasoning_effort, r)) {
@@ -278,18 +270,30 @@ static bool parse_prompt(const char **p, char **out) {
         if (!json_string(p, out)) return false;
     } else {
         *out = xstrdup("");
-        if (**p && **p != ']' && !json_skip_value(p)) return false;
+        if (**p && **p != ']' && !json_skip_value(p)) {
+            free(*out);
+            *out = NULL;
+            return false;
+        }
     }
     while (**p && **p != ']') {
         json_ws(p);
         if (**p == ',') {
             (*p)++;
-            if (!json_skip_value(p)) return false;
+            if (!json_skip_value(p)) {
+                free(*out);
+                *out = NULL;
+                return false;
+            }
         } else {
             break;
         }
     }
-    if (**p != ']') return false;
+    if (**p != ']') {
+        free(*out);
+        *out = NULL;
+        return false;
+    }
     (*p)++;
     return true;
 }
@@ -337,48 +341,38 @@ static bool parse_completion_request(p36_engine *e, server *s, const char *body,
                 goto bad;
             }
         } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 100.0f, &r->temperature)) {
                 free(key);
                 goto bad;
             }
-            r->temperature = (float)v;
             r->temperature_set = true;
         } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 1.0f, &r->top_p)) {
                 free(key);
                 goto bad;
             }
-            r->top_p = (float)v;
             r->top_p_set = true;
         } else if (!strcmp(key, "min_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 1.0f, &r->min_p)) {
                 free(key);
                 goto bad;
             }
-            r->min_p = (float)v;
             r->min_p_set = true;
         } else if (!strcmp(key, "presence_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->presence_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->presence_penalty = (float)v;
         } else if (!strcmp(key, "repeat_penalty") || !strcmp(key, "repetition_penalty")) {
             if (!json_repeat_penalty(&p, &r->repeat_penalty)) {
                 free(key);
                 goto bad;
             }
         } else if (!strcmp(key, "frequency_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->frequency_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->frequency_penalty = (float)v;
         } else if (!strcmp(key, "top_k")) {
             if (!json_int(&p, &r->top_k)) {
                 free(key);
@@ -386,12 +380,10 @@ static bool parse_completion_request(p36_engine *e, server *s, const char *body,
             }
             r->top_k_set = true;
         } else if (!strcmp(key, "seed")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_seed(&p, &r->seed)) {
                 free(key);
                 goto bad;
             }
-            r->seed = v > 0.0 ? (uint64_t)v : 0;
         } else if (!strcmp(key, "ignore_eos")) {
             if (!json_bool(&p, &r->ignore_eos)) {
                 free(key);
@@ -414,12 +406,11 @@ static bool parse_completion_request(p36_engine *e, server *s, const char *body,
                 goto bad;
             }
         } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled,
+            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking,
                                               &r->thinking_budget)) {
                 free(key);
                 goto bad;
             }
-            got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
@@ -456,30 +447,16 @@ static bool parse_completion_request(p36_engine *e, server *s, const char *body,
         request_free(r);
         return false;
     }
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-
-    chat_msgs msgs = {0};
-    chat_msg system = {
-        .role = xstrdup("system"),
-        .content = xstrdup("You are a helpful assistant"),
-    };
-    chat_msg user = {.role = xstrdup("user"), .content = prompt};
+    /* /v1/completions is a raw text-completion endpoint: tokenize the caller's
+     * prompt verbatim without wrapping it in a synthetic chat template. */
+    (void)ctx_size;
+    (void)got_thinking;
+    (void)thinking_enabled;
+    (void)reasoning_effort;
+    r->think_mode = P36_THINK_NONE;
+    r->prompt_text = prompt;
     prompt = NULL;
-    chat_msgs_push(&msgs, system);
-    chat_msgs_push(&msgs, user);
-    apply_chat_thinking_controls(&msgs, &thinking_enabled);
-    r->think_mode = p36_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled,
-            think_mode_from_budget(r, reasoning_effort)), ctx_size);
-    r->prompt_text = render_request_chat_prompt_text(r, &msgs, NULL, err, errlen);
-    if (!r->prompt_text) {
-        chat_msgs_free(&msgs);
-        request_free(r);
-        return false;
-    }
     p36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
-    chat_msgs_free(&msgs);
     return true;
 bad:
     free(prompt);
@@ -489,9 +466,9 @@ bad:
 }
 
 static long long wall_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static bool send_all(int fd, const void *p, size_t n) {

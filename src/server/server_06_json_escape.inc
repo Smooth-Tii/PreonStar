@@ -20,10 +20,12 @@ static void json_escape(buf *b, const char *s) {
     buf_putc(b, '"');
 }
 
+static void json_escape_fragment_n(buf *b, const char *s, size_t n);
+
 static void json_escape_n(buf *b, const char *s, size_t n) {
-    char *tmp = xstrndup(s ? s : "", n);
-    json_escape(b, tmp);
-    free(tmp);
+    buf_putc(b, '"');
+    if (s && n) json_escape_fragment_n(b, s, n);
+    buf_putc(b, '"');
 }
 
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
@@ -150,7 +152,12 @@ static const char *find_tool_structural_text(const char *s, const char *needle,
         if (!strncmp(s, P36_PARAM_START, strlen(P36_PARAM_START))) {
             const char *tag = strchr(s, '>');
             const char *end = tag ? strstr(tag + 1, P36_PARAM_END) : NULL;
-            if (!end) return found;
+            if (!end) {
+                /* Unclosed <parameter=...> (e.g. mentioned in prose/thinking):
+                 * do not abort the search for structural markers like </think>. */
+                s++;
+                continue;
+            }
             s = end + strlen(P36_PARAM_END);
         } else if (!strncmp(s, P36_TOOL_CALLS_START, strlen(P36_TOOL_CALLS_START))) {
             const char *p = s + strlen(P36_TOOL_CALLS_START);
@@ -176,7 +183,8 @@ static bool qwen_tool_read_tag(const char *raw, size_t raw_len, size_t pos,
     return true;
 }
 
-static void qwen_tool_append_json_value(buf *out, const char *value, size_t len) {
+static void qwen_tool_append_json_value(buf *out, const char *value, size_t len,
+                                        bool force_string) {
     if (len && value[0] == '\n') {
         value++;
         len--;
@@ -184,7 +192,7 @@ static void qwen_tool_append_json_value(buf *out, const char *value, size_t len)
     if (len && value[len - 1] == '\n') len--;
     char *raw = xstrndup(value, len);
     p36_tool_text_unescape(raw, P36_PARAM_END);
-    if (json_raw_value_is_complete(raw)) {
+    if (!force_string && json_raw_value_is_complete(raw)) {
         char *minified = json_minify_raw_value(raw);
         buf_puts(out, minified);
         free(minified);
@@ -214,9 +222,11 @@ static bool parse_json_tool_call(const char **p, tool_call *tc) {
     return true;
 }
 
-static bool parse_generated_message_ex(const char *text, bool thinking,
-                                       char **content_out,
-                                       char **reasoning_out, tool_calls *calls) {
+static bool parse_generated_message_with_orders(const char *text, bool thinking,
+                                                const tool_schema_orders *orders,
+                                                char **content_out,
+                                                char **reasoning_out,
+                                                tool_calls *calls) {
     text = text ? text : "";
     size_t raw_len = strlen(text);
     const char *tool_search = text;
@@ -295,7 +305,8 @@ static bool parse_generated_message_ex(const char *text, bool thinking,
             json_escape(&args, name);
             buf_putc(&args, ':');
             qwen_tool_append_json_value(&args, text + after,
-                                        (size_t)(end - (text + after)));
+                                        (size_t)(end - (text + after)),
+                                        tool_schema_param_is_string(orders, tc.name, name));
             free(name);
             wrote = true;
             pos = (size_t)(end - text) + strlen(P36_PARAM_END);
@@ -329,6 +340,13 @@ bad_call:
     return true;
 }
 
+static bool parse_generated_message_ex(const char *text, bool thinking,
+                                       char **content_out,
+                                       char **reasoning_out, tool_calls *calls) {
+    return parse_generated_message_with_orders(text, thinking, NULL,
+                                               content_out, reasoning_out, calls);
+}
+
 static bool parse_generated_message(const char *text, char **content_out,
                                     char **reasoning_out, tool_calls *calls) {
     return parse_generated_message_ex(text, false, content_out, reasoning_out, calls);
@@ -345,8 +363,9 @@ static const char *tool_parse_failure_recovery_finish(const char *finish) {
 
 /* Drop a trailing partial delimiter ("</thi", "<tool_ca") left by a cut-off. */
 static void strip_partial_suffix(char *s, const char *marker) {
-    if (!s) return;
+    if (!s || !marker) return;
     size_t n = strlen(s), m = strlen(marker);
+    if (m < 2) return;
     for (size_t k = m - 1; k >= 2; k--) {
         if (n >= k && !strncmp(s + n - k, marker, k)) { s[n - k] = '\0'; return; }
     }
@@ -363,9 +382,10 @@ static void blank_if_whitespace(char *s) {
  * and split the text before the first call into reasoning and content.  Returns
  * false when this is not a truncation (no tool start, or a closed but malformed
  * call, which the caller returns as text for the model to see). */
-static bool recover_truncated_tool(const char *text, bool thinking,
-                                   char **content_out, char **reasoning_out,
-                                   tool_calls *calls, bool *tail_was_partial) {
+static bool recover_truncated_tool_with_orders(const char *text, bool thinking,
+                                               const tool_schema_orders *orders,
+                                               char **content_out, char **reasoning_out,
+                                               tool_calls *calls, bool *tail_was_partial) {
     const char *think_end = thinking ? find_tool_structural_text(text, "</think>", true) : NULL;
     if (thinking && !think_end) return false;
     const char *first = find_any_tool_start(think_end ? think_end + 8 : text);
@@ -377,7 +397,7 @@ static bool recover_truncated_tool(const char *text, bool thinking,
         char *sub = xstrndup(first, end - (size_t)(first - text));
         tool_calls tmp = {0};
         char *c = NULL, *r = NULL;
-        bool ok = parse_generated_message_ex(sub, false, &c, &r, &tmp) && tmp.len > 0;
+        bool ok = parse_generated_message_with_orders(sub, false, orders, &c, &r, &tmp) && tmp.len > 0;
         free(sub); free(c); free(r);
         if (ok) { best_end = end; tool_calls_free(calls); *calls = tmp; }
         else tool_calls_free(&tmp);
@@ -395,32 +415,33 @@ static bool recover_truncated_tool(const char *text, bool thinking,
     return true;
 }
 
-static bool parse_generated_message_for_response(const char *text,
-                                                 bool thinking,
-                                                 bool has_tools,
-                                                 bool saw_tool_start,
-                                                 const char **finish_io,
-                                                 char *err,
-                                                 size_t errlen,
-                                                 char **content_out,
-                                                 char **reasoning_out,
-                                                 tool_calls *calls,
-                                                 bool *recovered_out,
-                                                 bool *incomplete_tool_out) {
+static bool parse_generated_message_for_response_with_orders(const char *text,
+                                                             bool thinking,
+                                                             bool has_tools,
+                                                             bool saw_tool_start,
+                                                             const tool_schema_orders *orders,
+                                                             const char **finish_io,
+                                                             char *err,
+                                                             size_t errlen,
+                                                             char **content_out,
+                                                             char **reasoning_out,
+                                                             tool_calls *calls,
+                                                             bool *recovered_out,
+                                                             bool *incomplete_tool_out) {
     if (recovered_out) *recovered_out = false;
     if (incomplete_tool_out) *incomplete_tool_out = false;
     const char *fin = finish_io && *finish_io ? *finish_io : "stop";
     const bool cut = !strcmp(fin, "length") || !strcmp(fin, "action_budget");
 
-    bool parsed_ok = parse_generated_message_ex(text ? text : "", thinking,
-                                                content_out, reasoning_out, calls);
+    bool parsed_ok = parse_generated_message_with_orders(text ? text : "", thinking, orders,
+                                                         content_out, reasoning_out, calls);
     if (!parsed_ok && has_tools && strcmp(fin, "error") != 0) {
         free(*content_out); free(*reasoning_out);
         *content_out = NULL; *reasoning_out = NULL;
         tool_calls_free(calls);
         bool partial = false;
-        if (recover_truncated_tool(text ? text : "", thinking, content_out, reasoning_out,
-                                   calls, &partial)) {
+        if (recover_truncated_tool_with_orders(text ? text : "", thinking, orders,
+                                               content_out, reasoning_out, calls, &partial)) {
             if (incomplete_tool_out) *incomplete_tool_out = partial;
             parsed_ok = true;
         } else {
@@ -455,6 +476,25 @@ static bool parse_generated_message_for_response(const char *text,
     }
     return false;
 }
+
+#ifdef P36_SERVER_TEST
+static bool parse_generated_message_for_response(const char *text,
+                                                 bool thinking,
+                                                 bool has_tools,
+                                                 bool saw_tool_start,
+                                                 const char **finish_io,
+                                                 char *err,
+                                                 size_t errlen,
+                                                 char **content_out,
+                                                 char **reasoning_out,
+                                                 tool_calls *calls,
+                                                 bool *recovered_out,
+                                                 bool *incomplete_tool_out) {
+    return parse_generated_message_for_response_with_orders(
+        text, thinking, has_tools, saw_tool_start, NULL, finish_io, err, errlen,
+        content_out, reasoning_out, calls, recovered_out, incomplete_tool_out);
+}
+#endif
 
 static void append_json_object_string(buf *b, const char *json) {
     buf tmp = {0};
@@ -509,8 +549,11 @@ static bool http_response(int fd, int code, const char *type, const char *body) 
     const char *reason = code == 200 ? "OK" :
                          code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" :
+                         code == 413 ? "Payload Too Large" :
+                         code == 414 ? "URI Too Long" :
                          code == 500 ? "Internal Server Error" :
-                         code == 501 ? "Not Implemented" : "Error";
+                         code == 501 ? "Not Implemented" :
+                         code == 503 ? "Service Unavailable" : "Error";
     buf h = {0};
     buf_printf(&h,
         "HTTP/1.1 %d %s\r\n"
@@ -530,10 +573,14 @@ static bool http_response(int fd, int code, const char *type, const char *body) 
 }
 
 static bool http_error(int fd, int code, const char *msg) {
+    const char *err_type = code == 404 ? "not_found_error" :
+                           code >= 500 ? "server_error" : "invalid_request_error";
     buf b = {0};
     buf_puts(&b, "{\"error\":{\"message\":");
     json_escape(&b, msg);
-    buf_puts(&b, ",\"type\":\"invalid_request_error\"}}\n");
+    buf_puts(&b, ",\"type\":");
+    json_escape(&b, err_type);
+    buf_puts(&b, "}}\n");
     bool ok = http_response(fd, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;

@@ -89,7 +89,10 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--f32-fast-wide")) {
             p36_set_gpu_fast_path_env("P36_VK_F32_FAST_WIDE", "1");
         } else if (!strcmp(arg, "--attn-span")) {
-            p36_set_gpu_fast_path_env("P36_VK_ATTN_SPAN", need_arg(&i, argc, argv, arg));
+            int span = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            char span_buf[32];
+            snprintf(span_buf, sizeof(span_buf), "%d", span);
+            p36_set_gpu_fast_path_env("P36_VK_ATTN_SPAN", span_buf);
         } else if (!strcmp(arg, "--prefill-chunk")) {
             c.engine.prefill_chunk = (uint32_t)parse_int_arg(
                     need_arg(&i, argc, argv, arg), arg);
@@ -97,6 +100,10 @@ static server_config parse_options(int argc, char **argv) {
             c.host = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--port")) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            if (c.port > 65535) {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid value for --port: %d (must be 1..65535)", c.port);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
@@ -430,15 +437,39 @@ int main(int argc, char **argv) {
         server_close_resources(&s);
         return 1;
     }
-    g_listen_fd = lfd;
+    int stop_pipe[2] = {-1, -1};
+    if (pipe(stop_pipe) == 0) {
+        for (int pi = 0; pi < 2; pi++) {
+            int fl = fcntl(stop_pipe[pi], F_GETFL, 0);
+            if (fl >= 0) fcntl(stop_pipe[pi], F_SETFL, fl | O_NONBLOCK);
+            fcntl(stop_pipe[pi], F_SETFD, FD_CLOEXEC);
+        }
+        g_stop_pipe_wr = stop_pipe[1];
+    }
+    const int max_clients = 64;
     server_log(P36_LOG_DEFAULT, "p36-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
+        if (stop_pipe[0] >= 0) {
+            struct pollfd pfds[2] = {
+                {.fd = lfd, .events = POLLIN},
+                {.fd = stop_pipe[0], .events = POLLIN},
+            };
+            int prc = poll(pfds, 2, 1000);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (prc == 0) continue;
+            if (pfds[1].revents & POLLIN) break;
+            if (!(pfds[0].revents & POLLIN)) continue;
+        }
         int fd = accept(lfd, NULL, NULL);
         if (fd < 0) {
             if (g_stop_requested) break;
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             server_log(P36_LOG_DEFAULT, "p36-server: accept failed: %s", strerror(errno));
+            if (errno == EMFILE || errno == ENFILE) usleep(50000);
             continue;
         }
         if (g_stop_requested) {
@@ -447,12 +478,18 @@ int main(int argc, char **argv) {
         }
 
         configure_client_socket(fd);
+        pthread_mutex_lock(&s.mu);
+        bool full = s.clients >= max_clients;
+        if (!full) s.clients++;
+        pthread_mutex_unlock(&s.mu);
+        if (full) {
+            http_error(fd, 503, "server busy: too many concurrent connections");
+            close(fd);
+            continue;
+        }
         client_arg *ca = xmalloc(sizeof(*ca));
         ca->srv = &s;
         ca->fd = fd;
-        pthread_mutex_lock(&s.mu);
-        s.clients++;
-        pthread_mutex_unlock(&s.mu);
         pthread_t th;
         if (pthread_create(&th, NULL, client_main, ca) != 0) {
             pthread_mutex_lock(&s.mu);
@@ -465,10 +502,10 @@ int main(int argc, char **argv) {
         }
         pthread_detach(th);
     }
-    if (g_listen_fd >= 0) {
-        close(lfd);
-        g_listen_fd = -1;
-    }
+    g_stop_pipe_wr = -1;
+    if (stop_pipe[0] >= 0) close(stop_pipe[0]);
+    if (stop_pipe[1] >= 0) close(stop_pipe[1]);
+    close(lfd);
 
     server_log(P36_LOG_DEFAULT, "p36-server: shutdown requested, cancelling in-flight requests and stopping workers");
     pthread_mutex_lock(&s.mu);
@@ -1505,18 +1542,25 @@ static void test_reasoning_effort_mapping(void) {
 
 static void test_api_thinking_controls_parse(void) {
     bool enabled = true;
+    bool got = false;
     int budget = 0;
     const char *thinking = "{\"type\":\"disabled\",\"budget_tokens\":1024}";
-    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &budget));
+    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &got, &budget));
+    TEST_ASSERT(got);
     TEST_ASSERT(!enabled);
     TEST_ASSERT(budget == 1024);
+    got = false;
+    thinking = "null";
+    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &got, &budget));
+    TEST_ASSERT(!got);
     thinking = "true";
-    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &budget));
+    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &got, &budget));
+    TEST_ASSERT(got);
     TEST_ASSERT(enabled);
     thinking = "{\"budget_tokens\":8000.5}";
-    TEST_ASSERT(!parse_thinking_control_value(&thinking, &enabled, &budget));
+    TEST_ASSERT(!parse_thinking_control_value(&thinking, &enabled, &got, &budget));
     thinking = "{\"budget_tokens\":-1}";
-    TEST_ASSERT(!parse_thinking_control_value(&thinking, &enabled, &budget));
+    TEST_ASSERT(!parse_thinking_control_value(&thinking, &enabled, &got, &budget));
 
     p36_think_mode mode = P36_THINK_HIGH;
     const char *anth_effort = "{\"effort\":\"max\",\"other\":true}";
@@ -4865,6 +4909,106 @@ static void test_inkling2_prompt_and_tool_round(void) {
     request_free(&r2);
 }
 
+static void test_server_audit_regressions(void) {
+    /* 1. --nothink cannot be bypassed by in-band <|think_on|>, and both tags are stripped. */
+    g_force_nothink = true;
+    bool thinking = false;
+    char *clean = chat_content_text("hi <|think_on|> there <|think_off|>", true, &thinking);
+    TEST_ASSERT(!thinking);
+    TEST_ASSERT(strstr(clean, "<|think_on|>") == NULL);
+    TEST_ASSERT(strstr(clean, "<|think_off|>") == NULL);
+    free(clean);
+    g_force_nothink = false;
+
+    /* 2. json_string rejects trailing backslash without advancing past NUL. */
+    const char *bad_esc = "\"abc\\";
+    char *out_str = NULL;
+    TEST_ASSERT(!json_string(&bad_esc, &out_str));
+    TEST_ASSERT(out_str == NULL);
+
+    /* 3. HTTP header_end picks earliest terminator; content_length rejects bad/conflicting values. */
+    const char *lf_hdr = "POST /v1/chat/completions HTTP/1.1\nContent-Length: 10\n\nbody\r\n\r\n";
+    TEST_ASSERT(header_end(lf_hdr, strlen(lf_hdr)) == 55);
+    const char *bad_cl = "Content-Length: abc\r\n";
+    TEST_ASSERT(content_length(bad_cl, strlen(bad_cl)) < 0);
+    const char *dup_cl = "Content-Length: 5\r\nContent-Length: 9\r\n";
+    TEST_ASSERT(content_length(dup_cl, strlen(dup_cl)) < 0);
+    const char *same_cl = "Content-Length: 42\r\nContent-Length: 42\r\n";
+    TEST_ASSERT(content_length(same_cl, strlen(same_cl)) == 42);
+
+    /* 4. Decode tracker enters structural mode on even-numbered (2nd) tool call. */
+    qwen_tool_decode_tracker dt;
+    qwen_tool_decode_tracker_init(&dt);
+    const char *two_calls =
+        "<tool_call>\n<function=a>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=b>\n<parameter=x>\nval";
+    qwen_tool_decode_tracker_update(&dt, two_calls, strlen(two_calls));
+    TEST_ASSERT(dt.decode == QWEN_TOOL_DECODE_PAYLOAD);
+
+    /* 5. find_tool_structural_text does not abort on unclosed <parameter=...> before </think>. */
+    const char *unclosed_param = "discussing <parameter=foo> in thinking</think>answer";
+    const char *end_think = find_tool_structural_text(unclosed_param, "</think>", false);
+    TEST_ASSERT(end_think != NULL && !strncmp(end_think, "</think>", 8));
+
+    /* 6. Base64 decoder accepts MIME-style whitespace-wrapped payloads. */
+    uint8_t *decoded = NULL;
+    size_t decoded_len = 0;
+    TEST_ASSERT(server_decode_base64("SGVs\nbG8=\r\n", &decoded, &decoded_len));
+    TEST_ASSERT(decoded_len == 5 && memcmp(decoded, "Hello", 5) == 0);
+    free(decoded);
+
+    /* 7. json_seed preserves 64-bit seeds beyond 2^53. */
+    const char *big_seed = "9007199254740993";
+    uint64_t seed_v = 0;
+    TEST_ASSERT(json_seed(&big_seed, &seed_v));
+    TEST_ASSERT(seed_v == 9007199254740993ULL);
+
+    /* 8. Schema-aware XML tool parameter coercion preserves "type":"string" values. */
+    tool_schema_orders orders = {0};
+    tool_schema_orders_add_json(&orders,
+        "{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"content\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}}}}");
+    TEST_ASSERT(tool_schema_param_is_string(&orders, "write_file", "content"));
+    TEST_ASSERT(!tool_schema_param_is_string(&orders, "write_file", "count"));
+    const char *xml_call =
+        "<tool_call>\n<function=write_file>\n"
+        "<parameter=content>\n{\"a\":1}\n</parameter>\n"
+        "<parameter=count>\n42\n</parameter>\n"
+        "</function>\n</tool_call>";
+    char *pc = NULL, *pr = NULL;
+    tool_calls tcs = {0};
+    TEST_ASSERT(parse_generated_message_with_orders(xml_call, false, &orders, &pc, &pr, &tcs));
+    TEST_ASSERT(tcs.len == 1);
+    TEST_ASSERT(strcmp(tcs.v[0].arguments, "{\"content\":\"{\\\"a\\\":1}\",\"count\":42}") == 0);
+    free(pc);
+    free(pr);
+    tool_calls_free(&tcs);
+    tool_schema_orders_free(&orders);
+
+    /* 9. Inkling-2 Anthropic tool_result: unescaped content, image marker split, and mixed user text. */
+    const char *anth_msgs_json =
+        "[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\","
+        "\"name\":\"snap\",\"input\":{}}]},"
+        "{\"role\":\"user\",\"content\":["
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"a < b & c\"},"
+        "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0K\"}}]},"
+        "{\"type\":\"text\",\"text\":\"follow up\"}]}]";
+    chat_msgs amsgs = {0};
+    TEST_ASSERT(parse_anthropic_messages(&anth_msgs_json, &amsgs));
+    TEST_ASSERT(amsgs.len == 2);
+    TEST_ASSERT(amsgs.v[1].result_count == 1);
+    TEST_ASSERT(amsgs.v[1].images.len == 1);
+    char *ink_prompt = render_inkling2_chat_prompt_text(&amsgs, NULL, P36_THINK_NONE, true);
+    TEST_ASSERT(ink_prompt != NULL);
+    TEST_ASSERT(strstr(ink_prompt, "<|message_tool|>snap<|content_text|>a < b & c<|end_message|>") != NULL);
+    TEST_ASSERT(strstr(ink_prompt, "&lt;") == NULL);
+    TEST_ASSERT(strstr(ink_prompt, "<|message_tool|>snap\036P36_IMAGE_") != NULL);
+    TEST_ASSERT(strstr(ink_prompt, "<|message_user|><|content_text|>follow up<|end_message|>") != NULL);
+    free(ink_prompt);
+    chat_msgs_free(&amsgs);
+}
+
 static void p36_server_unit_tests_run(void) {
     test_inkling2_prompt_and_tool_round();
     test_anthropic_live_stream_normal_golden();
@@ -4984,6 +5128,7 @@ static void p36_server_unit_tests_run(void) {
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
     test_kv_cache_eviction_keeps_newest_continued_frontier();
+    test_server_audit_regressions();
 }
 
 #ifndef P36_SERVER_TEST_NO_MAIN

@@ -35,6 +35,7 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
+            tool_schema_orders_free(&r->tool_orders);
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
@@ -80,36 +81,28 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
                 goto bad;
             }
         } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 100.0f, &r->temperature)) {
                 free(key);
                 goto bad;
             }
-            r->temperature = (float)v;
             r->temperature_set = true;
         } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 1.0f, &r->top_p)) {
                 free(key);
                 goto bad;
             }
-            r->top_p = (float)v;
             r->top_p_set = true;
         } else if (!strcmp(key, "min_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 1.0f, &r->min_p)) {
                 free(key);
                 goto bad;
             }
-            r->min_p = (float)v;
             r->min_p_set = true;
         } else if (!strcmp(key, "presence_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->presence_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->presence_penalty = (float)v;
         } else if (!strcmp(key, "repeat_penalty") || !strcmp(key, "repetition_penalty")) {
             if (!json_repeat_penalty(&p, &r->repeat_penalty)) {
                 free(key);
@@ -121,12 +114,10 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
                 goto bad;
             }
         } else if (!strcmp(key, "frequency_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->frequency_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->frequency_penalty = (float)v;
         } else if (!strcmp(key, "top_k")) {
             if (!json_int(&p, &r->top_k)) {
                 free(key);
@@ -134,12 +125,10 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
             }
             r->top_k_set = true;
         } else if (!strcmp(key, "seed")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
+            if (!json_seed(&p, &r->seed)) {
                 free(key);
                 goto bad;
             }
-            r->seed = v > 0.0 ? (uint64_t)v : 0;
         } else if (!strcmp(key, "ignore_eos")) {
             if (!json_bool(&p, &r->ignore_eos)) {
                 free(key);
@@ -169,12 +158,11 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
                 goto bad;
             }
         } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled,
+            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking,
                                               &r->thinking_budget)) {
                 free(key);
                 goto bad;
             }
-            got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
@@ -486,6 +474,7 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
+            tool_schema_orders_free(&r->tool_orders);
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
@@ -515,40 +504,32 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
                 goto bad;
             }
         } else if (!strcmp(key, "temperature")) {
-            double v;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 100.0f, &r->temperature)) {
                 free(key);
                 goto bad;
             }
-            r->temperature = (float)v;
             r->temperature_set = true;
         } else if (!strcmp(key, "top_p")) {
-            double v;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, 0.0f, 1.0f, &r->top_p)) {
                 free(key);
                 goto bad;
             }
-            r->top_p = (float)v;
             r->top_p_set = true;
         } else if (!strcmp(key, "presence_penalty")) {
-            double v;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->presence_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->presence_penalty = (float)v;
         } else if (!strcmp(key, "repeat_penalty") || !strcmp(key, "repetition_penalty")) {
             if (!json_repeat_penalty(&p, &r->repeat_penalty)) {
                 free(key);
                 goto bad;
             }
         } else if (!strcmp(key, "frequency_penalty")) {
-            double v;
-            if (!json_number(&p, &v)) {
+            if (!json_float_range(&p, -100.0f, 100.0f, &r->frequency_penalty)) {
                 free(key);
                 goto bad;
             }
-            r->frequency_penalty = (float)v;
         } else if (!strcmp(key, "ignore_eos")) {
             if (!json_bool(&p, &r->ignore_eos)) {
                 free(key);

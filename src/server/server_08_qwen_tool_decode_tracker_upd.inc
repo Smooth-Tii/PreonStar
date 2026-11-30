@@ -7,8 +7,12 @@ static void qwen_tool_decode_tracker_update(qwen_tool_decode_tracker *dt,
             size_t next = 0;
             const qwen_tool_syntax *syn = NULL;
             if (!qwen_tool_find_tool_start_from(raw, raw_len, dt->pos, &next, &syn)) return;
+            /* qwen_tool_find_tool_start_from already advanced next past the
+             * opening <tool_call> tag, so enter STRUCTURAL directly. */
+            dt->syn = syn;
             dt->pos = next;
-            dt->mode = QWEN_TOOL_TRACK_SEARCH;
+            dt->mode = QWEN_TOOL_TRACK_STRUCTURAL;
+            dt->decode = QWEN_TOOL_DECODE_STRUCTURAL;
             continue;
         }
 
@@ -58,7 +62,8 @@ structural:
                 dt->mode = QWEN_TOOL_TRACK_DONE;
                 dt->pos += strlen(dt->syn->tool_calls_end);
                 dt->decode = QWEN_TOOL_DECODE_OUTSIDE;
-                return;
+                if (dt->pos >= raw_len) return;
+                break;
             }
             if (raw[dt->pos] == '{') {
                 const char *end = find_lit_bounded(raw + dt->pos, raw_len - dt->pos,
@@ -225,8 +230,12 @@ static bool openai_tool_start_invoke(int fd, server *s, const request *r, const 
     const char *tool_id = openai_tool_stream_id(s, ts, ts->index);
     bool ok = sse_chat_tool_call_start_delta(fd, r, id, ts->index, tool_id, name) &&
               openai_tool_emit_args_fragment(fd, r, id, ts, "{", 1);
-    free(name);
-    if (!ok) return false;
+    if (!ok) {
+        free(name);
+        return false;
+    }
+    free(ts->fn_name);
+    ts->fn_name = name;
 
     ts->emitted_any = true;
     ts->args_open = true;
@@ -270,7 +279,8 @@ static bool openai_tool_finish_param(int fd, const request *r, const char *id,
     if (len && value[len - 1] == '\n') len--;
     char *plain = xstrndup(value, len);
     p36_tool_text_unescape(plain, P36_PARAM_END);
-    bool json_value = json_raw_value_is_complete(plain);
+    bool force_string = tool_schema_param_is_string(&r->tool_orders, ts->fn_name, ts->param_name);
+    bool json_value = !force_string && json_raw_value_is_complete(plain);
     if (!openai_tool_emit_param_prefix(fd, r, id, ts, ts->param_name,
                                        !json_value)) {
         free(plain);
@@ -423,7 +433,10 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         const char *close = strstr(raw + st->emit_pos, "</think>");
         const char *tool = r->has_tools ?
             find_any_tool_start(raw + st->emit_pos) : NULL;
-        const bool tool_before_close = tool && (!close || tool < close);
+        /* Only treat <tool_call> inside thinking as an unclosed-thinking tool
+         * call when no </think> has closed the thinking block. If </think> is
+         * present, reasoning ends at </think> and normal text/tool handling runs. */
+        const bool tool_before_close = tool && !close;
         const bool complete_tool =
             tool_before_close && complete_tool_text(tool);
         size_t limit;
@@ -435,7 +448,11 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            size_t hold = strlen("</think>") - 1;
+            if (r->has_tools) {
+                size_t thold = strlen(P36_TOOL_CALLS_START) - 1;
+                if (thold > hold) hold = thold;
+            }
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }

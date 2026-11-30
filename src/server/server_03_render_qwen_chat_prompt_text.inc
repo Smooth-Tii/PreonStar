@@ -191,9 +191,12 @@ static void jinja_conv_build(jinja_conv *c, const chat_msgs *msgs,
                 p36_jinja_tool_call *tcs = calloc((size_t)m->calls.len, sizeof(*tcs));
                 if (!tcs) die("out of memory");
                 for (int tc_i = 0; tc_i < m->calls.len; tc_i++) {
-                    tcs[tc_i].name = m->calls.v[tc_i].name ? m->calls.v[tc_i].name : "";
-                    tcs[tc_i].arguments_json = m->calls.v[tc_i].arguments && m->calls.v[tc_i].arguments[0]
-                        ? m->calls.v[tc_i].arguments : "{}";
+                    /* Own copies because parse_* frees msgs right after rendering,
+                     * while r->tmpl_conv lives until render_template_tool_turn(). */
+                    tcs[tc_i].name = xstrdup(m->calls.v[tc_i].name ? m->calls.v[tc_i].name : "");
+                    tcs[tc_i].arguments_json = xstrdup(
+                        m->calls.v[tc_i].arguments && m->calls.v[tc_i].arguments[0]
+                            ? m->calls.v[tc_i].arguments : "{}");
                 }
                 jm->tool_calls = tcs;
                 jm->tool_call_count = (size_t)m->calls.len;
@@ -409,6 +412,54 @@ static const char *find_inkling2_tool_name_by_id(const chat_msgs *msgs, int upto
     return "unknown";
 }
 
+/* Emit an Inkling-2 message (either "<|message_user|>" or "<|message_tool|>{fn}"),
+ * splitting around any embedded image markers so each image gets its own
+ * "<prefix><|content_image|>...<|end_message|>" block. */
+static void append_inkling2_multimodal_msg(buf *out, const char *prefix,
+                                           const char *text,
+                                           const server_image_inputs *images,
+                                           int failures) {
+    text = text ? text : "";
+    if (!images || images->len == 0) {
+        buf_puts(out, prefix);
+        buf_puts(out, "<|content_text|>");
+        buf_puts(out, text);
+        if (failures > 0) append_tool_error_warning(out, failures);
+        buf_puts(out, "<|end_message|>");
+        return;
+    }
+    const char *cur = text;
+    bool emitted_any = false;
+    for (size_t img_i = 0; img_i < images->len; img_i++) {
+        const char *mk = strstr(cur, images->v[img_i].marker);
+        if (!mk) continue;
+        size_t pre_len = (size_t)(mk - cur);
+        if (pre_len > 0) {
+            buf_puts(out, prefix);
+            buf_puts(out, "<|content_text|>");
+            buf_append(out, cur, pre_len);
+            buf_puts(out, "<|end_message|>");
+            emitted_any = true;
+        }
+        buf_puts(out, prefix);
+        buf_puts(out, images->v[img_i].marker);
+        emitted_any = true;
+        cur = mk + strlen(images->v[img_i].marker);
+    }
+    if (*cur || !emitted_any) {
+        buf_puts(out, prefix);
+        buf_puts(out, "<|content_text|>");
+        buf_puts(out, cur);
+        if (failures > 0) append_tool_error_warning(out, failures);
+        buf_puts(out, "<|end_message|>");
+    } else if (failures > 0) {
+        buf_puts(out, prefix);
+        buf_puts(out, "<|content_text|>");
+        append_tool_error_warning(out, failures);
+        buf_puts(out, "<|end_message|>");
+    }
+}
+
 static char *render_inkling2_chat_prompt_text(const chat_msgs *msgs,
                                               const char *tool_schemas,
                                               p36_think_mode think_mode,
@@ -444,105 +495,39 @@ static char *render_inkling2_chat_prompt_text(const chat_msgs *msgs,
             effort_emitted = true;
         }
         if (!strcmp(m->role, "user")) {
-            if (m->result_count > 0 && !m->other_content) {
-                const char *cursor = m->content ? m->content : "";
+            if (m->result_count > 0) {
                 for (size_t k = 0; k < m->result_count; k++) {
-                    const char *open = strstr(cursor, "<tool_response>\n");
-                    const char *close = open ? strstr(open + 16, "\n</tool_response>") : NULL;
-                    char *raw = (open && close)
-                        ? xstrndup(open + 16, (size_t)(close - (open + 16)))
-                        : chat_content_text(cursor, false, NULL);
-                    if (open && close) cursor = close + 17;
+                    const char *raw = (m->result_texts && m->result_texts[k])
+                        ? m->result_texts[k] : "";
                     failures = tool_response_is_error(raw) ? failures + 1 : 0;
                     const char *fn_name = find_inkling2_tool_name_by_id(msgs, i, m->result_ids[k]);
-                    buf_puts(&out, "<|message_tool|>");
-                    buf_puts(&out, fn_name);
-                    buf_puts(&out, "<|content_text|>");
-                    buf_puts(&out, raw);
-                    append_tool_error_warning(&out, failures);
-                    buf_puts(&out, "<|end_message|>");
-                    free(raw);
+                    buf pfx = {0};
+                    buf_printf(&pfx, "<|message_tool|>%s", fn_name);
+                    append_inkling2_multimodal_msg(&out, pfx.ptr, raw, &m->images, failures);
+                    buf_free(&pfx);
+                }
+                if (m->other_text && m->other_text[0]) {
+                    char *content = chat_content_text(m->other_text, true, &thinking);
+                    failures = 0;
+                    append_inkling2_multimodal_msg(&out, "<|message_user|>", content,
+                                                   &m->images, 0);
+                    free(content);
                 }
             } else {
                 char *content = chat_content_text(m->content, true, &thinking);
                 failures = 0;
-                if (m->images.len > 0) {
-                    /* Inkling-2 gives each image its own <|message_user|><|content_image|>...<|end_message|>
-                     * block; request_tokenize_multimodal_prompt replaces each marker with
-                     * <|content_image|> + N embeddings + <|end_message|>. */
-                    const char *cur = content;
-                    bool emitted_any = false;
-                    for (size_t img_i = 0; img_i < m->images.len; img_i++) {
-                        const char *mk = strstr(cur, m->images.v[img_i].marker);
-                        if (!mk) continue;
-                        size_t pre_len = (size_t)(mk - cur);
-                        if (pre_len > 0) {
-                            buf_puts(&out, "<|message_user|><|content_text|>");
-                            buf_append(&out, cur, pre_len);
-                            buf_puts(&out, "<|end_message|>");
-                            emitted_any = true;
-                        }
-                        buf_puts(&out, "<|message_user|>");
-                        buf_puts(&out, m->images.v[img_i].marker);
-                        emitted_any = true;
-                        cur = mk + strlen(m->images.v[img_i].marker);
-                    }
-                    if (*cur || !emitted_any) {
-                        buf_puts(&out, "<|message_user|><|content_text|>");
-                        buf_puts(&out, cur);
-                        buf_puts(&out, "<|end_message|>");
-                    }
-                } else {
-                    buf_puts(&out, "<|message_user|><|content_text|>");
-                    buf_puts(&out, content);
-                    buf_puts(&out, "<|end_message|>");
-                }
+                append_inkling2_multimodal_msg(&out, "<|message_user|>", content,
+                                               &m->images, 0);
                 free(content);
             }
         } else if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) {
             char *content = chat_content_text(m->content, false, NULL);
             failures = tool_response_is_error(content) ? failures + 1 : 0;
             const char *fn_name = find_inkling2_tool_name_by_id(msgs, i, m->tool_call_id);
-            if (m->images.len > 0) {
-                /* Inkling-2 gives each image its own <|message_tool|>{fn}<|content_image|>...<|end_message|>
-                 * block; request_tokenize_multimodal_prompt replaces each marker with
-                 * <|content_image|> + N embeddings + <|end_message|>. */
-                const char *cur = content;
-                bool emitted_any = false;
-                for (size_t img_i = 0; img_i < m->images.len; img_i++) {
-                    const char *mk = strstr(cur, m->images.v[img_i].marker);
-                    if (!mk) continue;
-                    size_t pre_len = (size_t)(mk - cur);
-                    if (pre_len > 0) {
-                        buf_puts(&out, "<|message_tool|>");
-                        buf_puts(&out, fn_name);
-                        buf_puts(&out, "<|content_text|>");
-                        buf_append(&out, cur, pre_len);
-                        buf_puts(&out, "<|end_message|>");
-                        emitted_any = true;
-                    }
-                    buf_puts(&out, "<|message_tool|>");
-                    buf_puts(&out, fn_name);
-                    buf_puts(&out, m->images.v[img_i].marker);
-                    emitted_any = true;
-                    cur = mk + strlen(m->images.v[img_i].marker);
-                }
-                if (*cur || !emitted_any) {
-                    buf_puts(&out, "<|message_tool|>");
-                    buf_puts(&out, fn_name);
-                    buf_puts(&out, "<|content_text|>");
-                    buf_puts(&out, cur);
-                    append_tool_error_warning(&out, failures);
-                    buf_puts(&out, "<|end_message|>");
-                }
-            } else {
-                buf_puts(&out, "<|message_tool|>");
-                buf_puts(&out, fn_name);
-                buf_puts(&out, "<|content_text|>");
-                buf_puts(&out, content);
-                append_tool_error_warning(&out, failures);
-                buf_puts(&out, "<|end_message|>");
-            }
+            buf pfx = {0};
+            buf_printf(&pfx, "<|message_tool|>%s", fn_name);
+            append_inkling2_multimodal_msg(&out, pfx.ptr, content, &m->images, failures);
+            buf_free(&pfx);
             free(content);
         } else if (!strcmp(m->role, "assistant")) {
             char *reasoning = NULL;

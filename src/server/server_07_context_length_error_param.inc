@@ -207,6 +207,7 @@ typedef struct {
     bool emitted_any;
     bool args_open;
     bool first_param;
+    char *fn_name;
     char *param_name;
     char **ids;
     int ids_cap;
@@ -232,8 +233,10 @@ static void openai_tool_stream_free(openai_tool_stream *ts) {
     if (!ts) return;
     for (int i = 0; i < ts->ids_cap; i++) free(ts->ids[i]);
     free(ts->ids);
+    free(ts->fn_name);
     free(ts->param_name);
     ts->ids = NULL;
+    ts->fn_name = NULL;
     ts->param_name = NULL;
     ts->ids_cap = 0;
 }

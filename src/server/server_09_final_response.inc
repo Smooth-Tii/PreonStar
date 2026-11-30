@@ -24,7 +24,7 @@ static bool final_response(int fd, const request *r, const char *id, const char 
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
         buf_puts(&b, ",\"choices\":[{\"text\":");
-        json_escape(&b, text);
+        json_escape(&b, text ? text : "");
         buf_puts(&b, ",\"index\":0,\"finish_reason\":");
         json_escape(&b, finish);
         buf_puts(&b, "}],\"usage\":");
@@ -41,7 +41,8 @@ static bool final_response(int fd, const request *r, const char *id, const char 
 static const char *responses_status(const char *finish) {
     if (finish && !strcmp(finish, "in_progress")) return "in_progress";
     if (finish && !strcmp(finish, "error")) return "failed";
-    if (finish && !strcmp(finish, "length")) return "incomplete";
+    if (finish && (!strcmp(finish, "length") || !strcmp(finish, "action_budget")))
+        return "incomplete";
     return "completed";
 }
 
@@ -226,11 +227,15 @@ static bool responses_sse_finish(int fd, const request *r, const char *id,
             tc->arguments ? tc->arguments : "{}", tc, finish, true);
     }
     if (ok) {
-        buf_puts(&b, "{\"type\":\"response.completed\",\"response\":");
+        const char *st_name = responses_status(finish);
+        const char *ev_name = !strcmp(st_name, "incomplete") ? "response.incomplete" :
+                              !strcmp(st_name, "failed") ? "response.failed" :
+                              "response.completed";
+        buf_printf(&b, "{\"type\":\"%s\",\"response\":", ev_name);
         append_responses_object(&b, r, id, text, reasoning, calls, finish,
                                 prompt_tokens, completion_tokens);
         buf_putc(&b, '}');
-        ok = responses_sse_event(fd, "response.completed", b.ptr);
+        ok = responses_sse_event(fd, ev_name, b.ptr);
         buf_free(&b);
     }
     return ok;
@@ -238,7 +243,8 @@ static bool responses_sse_finish(int fd, const request *r, const char *id,
 
 static const char *anthropic_stop_reason(const char *finish) {
     if (finish && !strcmp(finish, "tool_calls")) return "tool_use";
-    if (finish && !strcmp(finish, "length")) return "max_tokens";
+    if (finish && (!strcmp(finish, "length") || !strcmp(finish, "action_budget")))
+        return "max_tokens";
     return "end_turn";
 }
 
@@ -473,14 +479,14 @@ static size_t text_stream_safe_limit(const char *raw, size_t start,
              * dropped. */
             while (limit > start && isspace((unsigned char)raw[limit - 1])) limit--;
 
-            /* Also hold a partial '<...tool_calls...' marker that may be split
-             * across generated tokens. */
-            const size_t max_marker = 80;
-            size_t scan = raw_len - start > max_marker ? raw_len - max_marker : start;
-            for (size_t i = raw_len; i > scan; i--) {
-                if (raw[i - 1] == '<') {
-                    size_t marker = i - 1;
-                    if (marker < limit) limit = marker;
+            /* Also hold a trailing partial "<tool_call>" prefix that may be
+             * split across generated tokens, without stalling on ordinary '<'. */
+            const size_t tlen = strlen(P36_TOOL_CALLS_START);
+            size_t scan = raw_len - start > tlen - 1 ? raw_len - (tlen - 1) : start;
+            for (size_t pos = scan; pos < raw_len; pos++) {
+                size_t rem = raw_len - pos;
+                if (raw[pos] == '<' && !strncmp(raw + pos, P36_TOOL_CALLS_START, rem)) {
+                    if (pos < limit) limit = pos;
                     break;
                 }
             }

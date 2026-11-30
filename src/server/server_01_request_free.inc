@@ -84,10 +84,14 @@ static bool parse_reasoning_effort_value(const char **p, p36_think_mode *out) {
 }
 
 static bool parse_thinking_control_value(const char **p, bool *thinking_enabled,
-                                         int *thinking_budget) {
+                                         bool *got_thinking, int *thinking_budget) {
     json_ws(p);
     if (json_lit(p, "null")) return true;
-    if (**p == 't' || **p == 'f') return json_bool(p, thinking_enabled);
+    if (**p == 't' || **p == 'f') {
+        if (!json_bool(p, thinking_enabled)) return false;
+        if (got_thinking) *got_thinking = true;
+        return true;
+    }
     if (**p != '{') return json_skip_value(p);
     (*p)++;
     json_ws(p);
@@ -106,8 +110,13 @@ static bool parse_thinking_control_value(const char **p, bool *thinking_enabled,
                 free(key);
                 return false;
             }
-            if (!strcmp(type, "enabled")) *thinking_enabled = true;
-            else if (!strcmp(type, "disabled")) *thinking_enabled = false;
+            if (!strcmp(type, "enabled") || !strcmp(type, "adaptive")) {
+                *thinking_enabled = true;
+                if (got_thinking) *got_thinking = true;
+            } else if (!strcmp(type, "disabled")) {
+                *thinking_enabled = false;
+                if (got_thinking) *got_thinking = true;
+            }
             free(type);
         } else if (!strcmp(key, "budget_tokens")) {
             double value;
@@ -276,18 +285,23 @@ static void stop_list_clear(stop_list *stops) {
     stops->max_len = 0;
 }
 
-static void stop_list_push(stop_list *stops, char *s) {
+static bool stop_list_push(stop_list *stops, char *s) {
     if (!s || !s[0]) {
         free(s);
-        return;
+        return true;
+    }
+    size_t n = strlen(s);
+    if (stops->len >= 16 || n > 256) {
+        free(s);
+        return false;
     }
     if (stops->len == stops->cap) {
         stops->cap = stops->cap ? stops->cap * 2 : 4;
         stops->v = xrealloc(stops->v, (size_t)stops->cap * sizeof(stops->v[0]));
     }
-    size_t n = strlen(s);
     if (n > stops->max_len) stops->max_len = n;
     stops->v[stops->len++] = s;
+    return true;
 }
 
 static bool parse_stop(const char **p, stop_list *out) {
@@ -296,8 +310,7 @@ static bool parse_stop(const char **p, stop_list *out) {
     if (**p == '"') {
         char *s = NULL;
         if (!json_string(p, &s)) return false;
-        stop_list_push(out, s);
-        return true;
+        return stop_list_push(out, s);
     }
     if (**p != '[') return json_skip_value(p);
     (*p)++;
@@ -306,7 +319,7 @@ static bool parse_stop(const char **p, stop_list *out) {
         if (**p == '"') {
             char *s = NULL;
             if (!json_string(p, &s)) return false;
-            stop_list_push(out, s);
+            if (!stop_list_push(out, s)) return false;
         } else if (!json_skip_value(p)) {
             return false;
         }
@@ -561,6 +574,46 @@ static char *openai_function_schema_from_tool(const char *raw) {
     return NULL;
 }
 
+/* Parse one property schema object, advancing *p past it, and report whether
+ * it explicitly declares "type": "string". */
+static bool parse_schema_prop_is_string(const char **p, bool *is_string) {
+    *is_string = false;
+    json_ws(p);
+    if (**p != '{') return json_skip_value(p);
+    (*p)++;
+    json_ws(p);
+    while (**p && **p != '}') {
+        char *key = NULL;
+        if (!json_string(p, &key)) return false;
+        json_ws(p);
+        if (**p != ':') {
+            free(key);
+            return false;
+        }
+        (*p)++;
+        json_ws(p);
+        if (!strcmp(key, "type") && **p == '"') {
+            char *t = NULL;
+            if (!json_string(p, &t)) {
+                free(key);
+                return false;
+            }
+            if (!strcmp(t, "string")) *is_string = true;
+            free(t);
+        } else if (!json_skip_value(p)) {
+            free(key);
+            return false;
+        }
+        free(key);
+        json_ws(p);
+        if (**p == ',') (*p)++;
+        json_ws(p);
+    }
+    if (**p != '}') return false;
+    (*p)++;
+    return true;
+}
+
 static bool parse_schema_properties(const char *json, tool_schema_order *order) {
     const char *p = json;
     json_ws(&p);
@@ -591,8 +644,12 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
                     return false;
                 }
                 p++;
-                tool_schema_order_prop_push(order, prop);
-                if (!json_skip_value(&p)) return false;
+                bool is_string = false;
+                if (!parse_schema_prop_is_string(&p, &is_string)) {
+                    free(prop);
+                    return false;
+                }
+                tool_schema_order_prop_push(order, prop, is_string);
                 json_ws(&p);
                 if (*p == ',') p++;
                 json_ws(&p);
@@ -728,10 +785,13 @@ typedef struct {
 static int compare_tool_entries(const void *a, const void *b) {
     const parsed_tool_entry *ta = a;
     const parsed_tool_entry *tb = b;
-    if (!ta->name && !tb->name) return 0;
-    if (!ta->name) return 1;
-    if (!tb->name) return -1;
-    return strcmp(ta->name, tb->name);
+    int c = 0;
+    if (!ta->name && !tb->name) c = 0;
+    else if (!ta->name) c = 1;
+    else if (!tb->name) c = -1;
+    else c = strcmp(ta->name, tb->name);
+    if (c != 0) return c;
+    return strcmp(ta->schema ? ta->schema : "", tb->schema ? tb->schema : "");
 }
 
 /* OpenAI wraps tools as {"type":"function","function":{...}}. Anthropic sends

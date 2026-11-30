@@ -156,6 +156,13 @@ static int kv_cache_continued_store_target(const kv_disk_cache *kc,
  * smaller one: the payload was validated against the context capacity recorded
  * in the file.  If the existing file cannot be used by this server, replace it
  * so this context can still populate its own cache. */
+static bool kv_file_text_bytes_valid(FILE *fp, uint32_t text_bytes) {
+    if (text_bytes > 64u * 1024u * 1024u) return false;
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || st.st_size < 0) return false;
+    return KV_CACHE_FIXED_HEADER + 4ull + (uint64_t)text_bytes <= (uint64_t)st.st_size;
+}
+
 static bool kv_cache_file_text_matches(const char *path, const char *ident, const char sha[41],
                                        const char *text, size_t text_len) {
     if (text_len > UINT32_MAX) return false;
@@ -165,7 +172,8 @@ static bool kv_cache_file_text_matches(const char *path, const char *ident, cons
     kv_entry hdr = {0};
     uint32_t text_bytes = 0;
     bool ok = kv_read_header(fp, &hdr, &text_bytes) &&
-              text_bytes == (uint32_t)text_len;
+              text_bytes == (uint32_t)text_len &&
+              kv_file_text_bytes_valid(fp, text_bytes);
     char *stored = NULL;
     if (ok) {
         stored = xmalloc((size_t)text_bytes + 1);
@@ -207,32 +215,59 @@ static bool kv_cache_existing_compatible(kv_disk_cache *kc, const char *path,
 
 static void kv_cache_rewrite_tool_map(server *s, const char *path, const char *text) {
     if (!s || !path || !text || tool_memory_count_qwen_tool_in_text(s, text) == 0) return;
-    FILE *fp = fopen(path, "r+b");
-    if (!fp) return;
+    FILE *src = fopen(path, "rb");
+    if (!src) return;
     kv_entry hdr = {0};
     uint32_t text_bytes = 0;
-    bool ok = kv_read_header(fp, &hdr, &text_bytes);
-    uint64_t end = KV_CACHE_FIXED_HEADER + 4ull + (uint64_t)text_bytes + hdr.payload_bytes;
-    if (ok && end <= (uint64_t)INT64_MAX &&
-        fseeko(fp, (off_t)end, SEEK_SET) == 0 &&
-        ftruncate(fileno(fp), (off_t)end) == 0)
-    {
-        uint64_t ignored = 0;
-        ok = kv_tool_map_write(s, fp, text, &ignored) && fflush(fp) == 0;
-        if (ok && ignored > 0) {
-            uint8_t h[KV_CACHE_FIXED_HEADER];
-            uint64_t now = (uint64_t)time(NULL);
-            kv_fill_header(h, hdr.quant_bits, hdr.reason,
-                           (uint8_t)(hdr.ext_flags | KV_EXT_TOOL_MAP),
-                           hdr.tokens, hdr.hits, hdr.ctx_size,
-                           hdr.created_at, now, hdr.payload_bytes);
-            ok = fseeko(fp, 0, SEEK_SET) == 0 &&
-                 fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
-                 fflush(fp) == 0;
-        }
+    bool ok = kv_read_header(src, &hdr, &text_bytes) &&
+              kv_file_text_bytes_valid(src, text_bytes);
+    uint64_t body_len = 0;
+    if (ok) {
+        if (hdr.payload_bytes > (uint64_t)INT64_MAX - 4ull - (uint64_t)text_bytes) ok = false;
+        else body_len = 4ull + (uint64_t)text_bytes + hdr.payload_bytes;
     }
-    fclose(fp);
-    (void)ok;
+    if (!ok) {
+        fclose(src);
+        return;
+    }
+
+    /* Write atomically via a temp file + rename so concurrent readers never
+     * see a truncated or partially rewritten .kv file. */
+    static uint64_t tmp_seq;
+    uint64_t seq = __atomic_add_fetch(&tmp_seq, 1u, __ATOMIC_RELAXED);
+    buf tmp = {0};
+    buf_printf(&tmp, "%s.tmp.%ld.%llu", path, (long)getpid(), (unsigned long long)seq);
+    FILE *dst = fopen(tmp.ptr, "wb");
+    if (!dst) {
+        buf_free(&tmp);
+        fclose(src);
+        return;
+    }
+    uint8_t h[KV_CACHE_FIXED_HEADER];
+    uint64_t now = (uint64_t)time(NULL);
+    kv_fill_header(h, hdr.quant_bits, hdr.reason,
+                   (uint8_t)(hdr.ext_flags | KV_EXT_TOOL_MAP),
+                   hdr.tokens, hdr.hits, hdr.ctx_size,
+                   hdr.created_at, now, hdr.payload_bytes);
+    ok = fseeko(src, KV_CACHE_FIXED_HEADER, SEEK_SET) == 0 &&
+         fwrite(h, 1, sizeof(h), dst) == sizeof(h);
+    uint8_t copy_buf[65536];
+    uint64_t rem = body_len;
+    while (ok && rem > 0) {
+        size_t chunk = rem < sizeof(copy_buf) ? (size_t)rem : sizeof(copy_buf);
+        if (fread(copy_buf, 1, chunk, src) != chunk ||
+            fwrite(copy_buf, 1, chunk, dst) != chunk) {
+            ok = false;
+            break;
+        }
+        rem -= chunk;
+    }
+    uint64_t written = 0;
+    if (ok) ok = kv_tool_map_write(s, dst, text, &written) && written > 0 && fflush(dst) == 0;
+    fclose(src);
+    if (fclose(dst) != 0) ok = false;
+    if (!ok || rename(tmp.ptr, path) != 0) unlink(tmp.ptr);
+    buf_free(&tmp);
 }
 
 static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
@@ -422,7 +457,8 @@ static bool kv_read_entry_text(const kv_entry *e, char **out_text, uint32_t *out
     if (!fp) return false;
     kv_entry hdr = {0};
     uint32_t text_bytes = 0;
-    bool ok = kv_read_header(fp, &hdr, &text_bytes);
+    bool ok = kv_read_header(fp, &hdr, &text_bytes) &&
+              kv_file_text_bytes_valid(fp, text_bytes);
     char *text = NULL;
     if (ok) {
         text = xmalloc((size_t)text_bytes + 1);
@@ -516,7 +552,8 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     uint32_t text_bytes = 0;
     kv_entry hdr = {0};
     const char *fail_reason = "invalid header";
-    bool header_ok = kv_read_header(fp, &hdr, &text_bytes);
+    bool header_ok = kv_read_header(fp, &hdr, &text_bytes) &&
+                     kv_file_text_bytes_valid(fp, text_bytes);
     char *cached_text = NULL;
     buf stripped_text = {0};
     size_t prefix_bytes = text_bytes;
@@ -608,33 +645,39 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
 static void strip_assistant_reasoning_blocks(buf *out, const char *text, size_t len) {
     static const char assistant[] = "<|im_start|>assistant\n";
     static const char open_tag[] = "<think>\n";
+    static const char qwen_hdr[] = "<|im_start|>assistant\n<think>\n";
     static const char close_tag[] = "</think>";
+    static const char im_end[] = "<|im_end|>";
+    static const char im_start[] = "<|im_start|>";
     static const char ink_open[] = "<|message_model|><|content_thinking|>";
     static const char ink_close[] = "<|end_message|>";
     const char *p = text;
     const char *end = text + len;
     while (p < end) {
-        const char *qwen_block = strstr(p, "<|im_start|>assistant\n<think>\n");
-        const char *ink_block = strstr(p, ink_open);
+        size_t rem = (size_t)(end - p);
+        const char *qwen_block = memmem(p, rem, qwen_hdr, sizeof(qwen_hdr) - 1);
+        const char *ink_block = memmem(p, rem, ink_open, sizeof(ink_open) - 1);
         if (ink_block && (!qwen_block || ink_block < qwen_block)) {
             buf_append(out, p, (size_t)(ink_block - p));
-            const char *body = ink_block + strlen(ink_open);
-            const char *close_at = strstr(body, ink_close);
-            p = close_at ? close_at + strlen(ink_close) : end;
+            const char *body = ink_block + sizeof(ink_open) - 1;
+            const char *close_at = memmem(body, (size_t)(end - body),
+                                          ink_close, sizeof(ink_close) - 1);
+            p = close_at ? close_at + sizeof(ink_close) - 1 : end;
             continue;
         }
         const char *block = qwen_block;
         if (!block) break;
-        const char *body = block + strlen(assistant) + strlen(open_tag);
-        const char *close_at = strstr(body, close_tag);
-        const char *end_mark = strstr(body, "<|im_end|>");
-        const char *next_mark = strstr(body, "<|im_start|>");
+        const char *body = block + (sizeof(assistant) - 1) + (sizeof(open_tag) - 1);
+        size_t body_rem = (size_t)(end - body);
+        const char *close_at = memmem(body, body_rem, close_tag, sizeof(close_tag) - 1);
+        const char *end_mark = memmem(body, body_rem, im_end, sizeof(im_end) - 1);
+        const char *next_mark = memmem(body, body_rem, im_start, sizeof(im_start) - 1);
         if (next_mark && (!end_mark || next_mark < end_mark)) end_mark = next_mark;
         buf_append(out, p, (size_t)(block - p));
         buf_puts(out, assistant);
         const char *after;
         if (close_at && (!end_mark || close_at < end_mark)) {
-            after = close_at + strlen(close_tag);
+            after = close_at + sizeof(close_tag) - 1;
             for (int nl = 0; nl < 2 && after < end && *after == '\n'; nl++) after++;
         } else {
             /* A turn cut off at max_tokens has no closing tag and no content;
