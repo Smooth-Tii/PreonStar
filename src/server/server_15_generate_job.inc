@@ -11,6 +11,11 @@ static int server_default_thinking_budget(int max_tokens) {
     return budget > 0 ? budget : 0;
 }
 
+/* Repeat penalty applied once a thinking loop is detected. 1.1 is the value
+ * measured on the Inkling-2 family to leave a degenerate "#? " cycle while
+ * keeping the rest of the reasoning intact. */
+#define SERVER_THINK_LOOP_REPEAT_PENALTY 1.1f
+
 static void generate_job(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -282,7 +287,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     int think_close_id = -1;
-    if (effective_thinking_budget > 0) {
+    /* Resolve the close token even without a budget: the loop guard needs it to
+     * end a thinking phase the model cannot leave on its own. */
+    if (effective_thinking_budget > 0 ||
+        (j->req.kind == REQ_CHAT && p36_think_mode_enabled(j->req.think_mode))) {
         p36_tokens close = {0};
         p36_tokenize_rendered_chat(s->engine,
                                    j->req.inkling2 ? "<|end_message|>" : "</think>",
@@ -305,6 +313,16 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
     size_t think_recovery_scan_from = 0;
+    /* Thinking self-loop guard. Greedy decode can lock onto a degenerate token
+     * cycle ("#? #? #? ...") right after it re-reads a list, and then spends
+     * the whole thinking budget on it; the FINAL answer is then built from the
+     * unfinished list. The first hit raises repeat_penalty to the value measured
+     * to clear the cycle, which keeps thinking open so the work completes. If
+     * the cycle survives the nudge, close thinking instead of feeding it. */
+    agent_repetition_detector think_loop = {0};
+    bool think_loop_nudged = false;
+    bool think_loop_close = false;
+    int think_loop_bytes_since_nudge = 0;
     qwen_tool_decode_tracker qwen_tool_tracker;
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
@@ -337,13 +355,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             frequency_penalty = 0.0f;
             repeat_penalty = 1.0f;
         }
+        /* Tool-call syntax stays unbiased. After a thinking loop the penalty is
+         * kept for the rest of the turn: the model has just shown it will sit on
+         * a cycle, and the answer is written from the same context. */
+        if (think_loop_nudged && !in_tool_call && repeat_penalty < SERVER_THINK_LOOP_REPEAT_PENALTY)
+            repeat_penalty = SERVER_THINK_LOOP_REPEAT_PENALTY;
         /* Tool-call syntax is decoded greedily and unbiased, like the penalties. */
         const p36_logit_bias bias = {j->req.bias_ids, j->req.bias_vals,
             in_tool_call && !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_state) ?
             0 : j->req.n_bias};
         int close_rank = 0;
-        const bool hard_think_close = think_close_id >= 0 && effective_thinking_budget_hard &&
-            p36_session_in_think(slot->session) && thinking_tokens >= effective_thinking_budget;
+        const bool hard_think_close = think_close_id >= 0 && p36_session_in_think(slot->session) &&
+            (think_loop_close ||
+             (effective_thinking_budget_hard && thinking_tokens >= effective_thinking_budget));
         if (!hard_think_close && think_close_id >= 0 && p36_session_in_think(slot->session)) {
             /* A hard budget (top-level thinking_budget or server auto-reserve) follows
              * the local agent's schedule: soft close bias from 75%, forced at 100%. */
@@ -363,7 +387,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 slot->session, temperature, top_k, top_p, min_p,
                 generated_tokens.v, generated_tokens.len,
                 presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
-        if (hard_think_close)
+        if (hard_think_close && think_loop_close)
+            trace_event(s, trace_id, "thinking loop close at thinking_tokens=%d",
+                        thinking_tokens);
+        else if (hard_think_close)
             trace_event(s, trace_id, "hard thinking budget close at thinking_tokens=%d",
                         thinking_tokens);
         else if (close_rank > 0)
@@ -512,8 +539,30 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             bool was_thinking = thinking.inside;
             if (!qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
-            if (was_thinking) thinking_tokens++;
-            else if (j->req.action_budget > 0 && j->req.kind == REQ_CHAT &&
+            if (was_thinking) {
+                thinking_tokens++;
+                if (!think_loop_close) {
+                    think_loop_bytes_since_nudge += (int)piece_len;
+                    if (agent_repetition_detector_feed_short(&think_loop, piece, piece_len)) {
+                        if (!think_loop_nudged) {
+                            think_loop_nudged = true;
+                            think_loop_bytes_since_nudge = 0;
+                            trace_event(s, trace_id,
+                                        "thinking loop at thinking_tokens=%d; repeat_penalty=%.2f",
+                                        thinking_tokens,
+                                        (double)SERVER_THINK_LOOP_REPEAT_PENALTY);
+                        } else if (think_loop_bytes_since_nudge >=
+                                   AGENT_REPETITION_SHORT_PERIOD_MIN_RUN) {
+                            /* The cycle survived the penalty and kept growing:
+                             * stop paying for it. */
+                            think_loop_close = true;
+                            trace_event(s, trace_id,
+                                        "thinking loop persisted; closing thinking at thinking_tokens=%d",
+                                        thinking_tokens);
+                        }
+                    }
+                }
+            } else if (j->req.action_budget > 0 && j->req.kind == REQ_CHAT &&
                      !thinking.inside && !saw_tool_start &&
                      !qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode) &&
                      agent_action_leak_feed(leak, j->req.action_budget, piece, piece_len)) {

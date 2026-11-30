@@ -13,6 +13,17 @@
 #define AGENT_REPETITION_NEAR_LINE_RUN 32
 #define AGENT_REPETITION_NGRAM_REPEATS 8
 #define AGENT_REPETITION_NGRAM_MIN_TOTAL 256
+#define AGENT_REPETITION_SHORT_PERIOD_MIN_RUN 96
+
+/* This header is also included by translation units that only use one of the
+ * guards below; keep the unused-statistic warnings quiet. */
+#ifndef P36_MAYBE_UNUSED
+#if defined(__GNUC__)
+#define P36_MAYBE_UNUSED __attribute__((unused))
+#else
+#define P36_MAYBE_UNUSED
+#endif
+#endif
 
 typedef struct {
     size_t start;
@@ -87,6 +98,38 @@ static bool agent_repetition_lines_near(const char *a, size_t an,
     for (size_t i = 0; i < common && mismatches <= allowed; i++)
         if (a[i] != b[i]) mismatches++;
     return mismatches <= allowed;
+}
+
+/* Short-period degenerate run: a 2..8 byte phrase repeated without a break at
+ * the end of the buffer. Greedy decode locks onto these and emits them for
+ * thousands of tokens. The n-gram test below cannot see them: its periods
+ * start at 16 bytes and it requires four distinct bytes, so a "#? " cycle
+ * (period 3, three distinct bytes) never matches. A one-byte period is left
+ * out on purpose, because rule and separator lines are legitimate text. */
+static bool agent_repetition_short_period(const char *text, size_t len) {
+    if (!text || len < AGENT_REPETITION_SHORT_PERIOD_MIN_RUN) return false;
+    const char *suffix = text + len - AGENT_REPETITION_SHORT_PERIOD_MIN_RUN;
+    for (size_t period = 2; period <= 8; period++) {
+        bool same = true;
+        for (size_t i = period; i < AGENT_REPETITION_SHORT_PERIOD_MIN_RUN; i++) {
+            if (suffix[i] != suffix[i % period]) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) continue;
+        unsigned char seen[8];
+        int distinct = 0;
+        for (size_t i = 0; i < period; i++) {
+            unsigned char c = (unsigned char)suffix[i];
+            bool dup = false;
+            for (int j = 0; j < distinct; j++)
+                if (seen[j] == c) dup = true;
+            if (!dup) seen[distinct++] = c;
+        }
+        if (distinct >= 2) return true;
+    }
+    return false;
 }
 
 /* Conservative byte-level loop detection. It only considers a suffix made of
@@ -177,6 +220,16 @@ static bool agent_repetition_detector_feed(agent_repetition_detector *d,
     if (d->unchecked < 32 && !newline) return false;
     d->unchecked = 0;
     return agent_repetition_text_detected(d->text, d->len);
+}
+
+/* Variant for thinking streams, where a two- or three-byte cycle ("#? ") is a
+ * real lockup rather than formatting: the accumulated window is also tested for
+ * a short-period run at its end. */
+static P36_MAYBE_UNUSED bool agent_repetition_detector_feed_short(
+                                                 agent_repetition_detector *d,
+                                                 const char *text, size_t len) {
+    bool hit = agent_repetition_detector_feed(d, text, len);
+    return hit || (d && agent_repetition_short_period(d->text, d->len));
 }
 
 /* Post-think leak detector.

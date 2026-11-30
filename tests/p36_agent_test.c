@@ -1875,6 +1875,42 @@ static void test_think_policy_and_flags(void) {
     AGENT_TEST_ASSERT(agent_think_budget_for(&c, 0) == 500);
 }
 
+static void test_short_period_thinking_loop_detected(void) {
+    /* Greedy decode on the Inkling-2 family locks onto a two-character cycle
+     * ("#? #? #? ...") and emits it for thousands of tokens. The line and
+     * 16-byte n-gram tests cannot see it, so the thinking feed must catch it
+     * through the short-period test. */
+    char li[4096];
+    size_t len = (size_t)snprintf(li, sizeof(li), "Eligible orders: ");
+    while (len + 3 < sizeof(li)) len += (size_t)snprintf(li + len, sizeof(li) - len, "#? ");
+
+    agent_repetition_detector plain = {0};
+    AGENT_TEST_ASSERT(!agent_repetition_detector_feed(&plain, li, len));
+
+    agent_repetition_detector guard = {0};
+    bool hit = false;
+    for (size_t off = 0; off < len && !hit; off += 8)
+        hit = agent_repetition_detector_feed_short(&guard, li + off,
+                                                   len - off < 8 ? len - off : 8);
+    AGENT_TEST_ASSERT(hit);
+
+    /* Four-distinct-byte cycles were already visible to the n-gram test. */
+    char dq[1024];
+    size_t dlen = (size_t)snprintf(dq, sizeof(dq), "orders: ");
+    while (dlen + 4 < sizeof(dq)) dlen += (size_t)snprintf(dq + dlen, sizeof(dq) - dlen, "d=? ");
+    AGENT_TEST_ASSERT(agent_repetition_short_period(dq, dlen));
+
+    /* Separators and normal prose must not trip it. */
+    char rule[256];
+    size_t rlen = (size_t)snprintf(rule, sizeof(rule), "---");
+    while (rlen + 1 < sizeof(rule)) rlen += (size_t)snprintf(rule + rlen, sizeof(rule) - rlen, "-");
+    AGENT_TEST_ASSERT(!agent_repetition_short_period(rule, rlen));
+    const char prose[] =
+        "The 5000 threshold applies to the order total, so order 7923 stays out "
+        "of the free-unit list while 1062 at 7176 does not.";
+    AGENT_TEST_ASSERT(!agent_repetition_short_period(prose, sizeof(prose) - 1));
+}
+
 static void test_repetitive_tool_aborted_before_execution(void) {
     char path[] = "/tmp/p36-agent-repetition-XXXXXX";
     int fd = mkstemp(path);
@@ -2428,6 +2464,7 @@ int main(int argc, char **argv) {
     test_compaction_boundaries();
     test_partial_tool_interrupt_rollback();
     test_repetitive_tool_aborted_before_execution();
+    test_short_period_thinking_loop_detected();
     test_action_leak_and_watchdog();
     test_think_policy_and_flags();
     test_remote_client_sse();
