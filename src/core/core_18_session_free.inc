@@ -785,6 +785,13 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
         !p36_backend_uses_graph(e->backend) || e->ssd_streaming) {
         return false;
     }
+    /* The native batch driver (p36_sessions_eval_batch_vulkan) is written for the
+     * Qwen layer kinds. The Inkling runtime leaves rt->full[] zeroed (0 == F16), so the
+     * KV-type check below would pass and the Qwen driver would run on Inkling weights:
+     * it overruns a one-row embed stage buffer and fails on rt->hidden == NULL, after
+     * which every session in the batch is invalidated. Inkling uses the ordered
+     * fallback until it has its own batched driver. Nabu 2026-12-01. */
+    if (e->variant == P36_VARIANT_INKLING2_LOOP) return false;
     for (int i = 0; i < count; i++) {
         p36_session *s = items[i].session;
         if (s && s->vision_state) return false;
