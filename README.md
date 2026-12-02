@@ -34,14 +34,17 @@ has no Python and no framework, and `make` is the whole build system.
 
 ## Speed on one BC-250
 
-Measured 2026-11-24 with `p36-bench`: warm 2048-token prefill, 128 greedy
-decode tokens, GPU governor running.
+Measured on one AMD BC-250 (16 GB UMA, RADV, GPU governor active) with
+`p36-bench` (2048-token prefill, 128 greedy decode tokens; Sage from
+2026-11-24, Inkling-2-Mini refreshed 2026-12-02 with default `Q4_1` KV;
+`chunk=2048` uses `P36_VK_PREFILL_CHUNK_UNSAFE=1`):
 
-| Model | Prefill | Decode |
-|---|---:|---:|
-| Sage-A1.5 (Qwen3.6-35B-A3B finetune), APEX-I-NanoPlus | ~1,000 t/s | 118 t/s |
-| Inkling-2-Mini, APEX-I-NanoPlus | ~750 t/s | 84 t/s |
-| Inkling-2-Mini, APEX-I-MiniPlus | ~750 t/s | 83 t/s |
+| Model | Prefill (`chunk=1024` / `2048`) | Decode (1-slot) | Decode (`--batched-session 4`) |
+|---|---:|---:|---:|
+| Sage-A1.5 (Qwen3.6-35B-A3B finetune), APEX-I-NanoPlus | ~1,000 t/s | 118 t/s | — |
+| Inkling-2-Mini, APEX-I-NanoPlus | 799 / **827 t/s** | **85.4 t/s** | **126–127 t/s** *(4× concurrent)* |
+| Inkling-2-Mini, APEX-I-MiniPlus | 775 / **848 t/s** | **83.2 t/s** | — |
+| Inkling-2-Mini, MiniPlus-R2 | 793 / **859 t/s** | **78.9 t/s** | **121.5 t/s** *(4× concurrent)* |
 
 > **Endorsed quants:** PreonStar approves and endorses the
 > [IsValorum](https://huggingface.co/IsValorum) custom APEX-I quants,
@@ -161,9 +164,9 @@ pages are still loading from SSD, and on Sage it reads about 450 to 550 t/s.
 
 | Model (APEX-I quant) | Base | Prefill (warm, 2048 tok) | Decode tg128 @ 4k |
 |---|---|---:|---:|
-| Sage-A1.5 NanoPlus-V2.1 | Qwen3.6-35B-A3B finetune | **985-1105 t/s** | **118.2 t/s** |
-| Inkling-2-Mini NanoPlus-V2.1 | Inkling-2-Mini | **739-753 t/s** | **84.0 t/s** |
-| Inkling-2-Mini MiniPlus-V2.1 | Inkling-2-Mini | **741-753 t/s** | **83.4 t/s** |
+| Sage-A1.5 NanoPlus-V2.1 *(2026-11-24)* | Qwen3.6-35B-A3B finetune | **985-1105 t/s** | **118.2 t/s** |
+| Inkling-2-Mini NanoPlus-V2.1 *(2026-12-02, `Q4_1` KV)* | Inkling-2-Mini | **772 / 810 t/s** *(chunk 1024 / 2048)* | **85.1 t/s** |
+| Inkling-2-Mini MiniPlus-V2.1 *(2026-12-02, `Q4_1` KV)* | Inkling-2-Mini | **715 / 815 t/s** *(chunk 1024 / 2048)* | **82.6 t/s** |
 
 Axion-1.0-35B (Qwen3.6-35B-A3B finetune) at ctx 1024, 64 generated tokens,
 decodes at 111.78 t/s, up from about 103.9 at the start of the 2026-11-20
@@ -198,14 +201,33 @@ specialized `dense_q6k_mmq`/`dense_q6k_decode` and token-packed wave32
 Measured 2026-12-02 on one BC-250 (`MiniPlus-R2` —
 [Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF](https://huggingface.co/Trecto/Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF),
 12.39 GiB weights, `p36-bench`, `gen=128`, no profiler, default `Q4_1` KV,
-governor active):
+governor active; `chunk=2048` uses `P36_VK_PREFILL_CHUNK_UNSAFE=1`, bit-exact
+with `chunk=1024` at all tested frontiers):
 
-| Context | Prefill (`0 → ctx` avg) | Decode (`tg128`) | Total KV VRAM (`Q4_1`) |
+| Context | Prefill `chunk=1024` | Prefill `chunk=2048` | Decode (`tg128`) | Total KV VRAM (`Q4_1`) |
+|---|---:|---:|---:|---:|
+| `2K` (`2,048`) | **792.7 t/s** | **859.0 t/s** *(+8.4%)* | **78.9 t/s** | `~70 MiB` |
+| `8K` (`2k → 8k`) | **669.9 t/s** | **731.1 t/s** *(+9.1%)* | **76.4 t/s** | `130 MiB` |
+| `32K` (`0 → 32k` avg) | **559.4 t/s** | **602.0 t/s** *(+7.6%)* | **70.8–71.5 t/s** | `370 MiB` (`610 MiB` w/ 1024 scratch) |
+| `64K` (`0 → 64k` avg) | **453.0 t/s** | — | **64.1 t/s** | `690 MiB` |
+| `128K` *(est. safe max)* | — | — | — | `1.30 GiB` |
+
+On `APEX-I-NanoPlus-V2.1` (10.23 GiB, default `Q4_1` KV), `p36-bench` reads
+**798.5 / 827.3 t/s** prefill (`chunk=1024` / `2048`, **85.4 t/s** decode) at
+`2K`, **706.6 / 766.0 t/s** (`82.6 t/s` decode) at `8K`, and **549.6 /
+591.3 t/s** (`74.2 t/s` decode) at `32K`.
+
+With `p36-server --batched-session 4` (native 2–4 row Inkling batched decode,
+including vision sessions, default `Q4_1` KV, `c=4096`, 128 generated tokens):
+
+| Model | `K=1` | `K=2` (native vs ordered) | `K=4` (native vs ordered) |
 |---|---:|---:|---:|
-| `2K` (`2,048`) | **758 t/s** | **78.9 t/s** | `~70 MiB` |
-| `32K` (`32,768`) | **550–574 t/s** | **70.9 t/s** | `370 MiB` (`614 MiB` w/ scratch) |
-| `64K` (`65,536`) | **453.0 t/s** | **64.1 t/s** | `690 MiB` |
-| `128K` *(est. safe max)* | — | — | `1.30 GiB` |
+| `NanoPlus-V2.1` | 88.2 t/s | **109.2** vs 86.4 t/s *(+26%)* | **126.3–127.1** vs 84.1 t/s *(+51%)* |
+| `MiniPlus-R2` | — | — | **121.5 t/s** *(102.7 t/s agg wall)* |
+
+With 3 concurrent image requests + 1 text request (`mmproj-Inkling-2-Mini-Q8_0`,
+`c=8192`), native vision batching finishes **18.5% faster** warm (`6.12 s` vs
+`7.51 s` ordered).
 
 40 of the 48 logical layers use sliding-window attention with a fixed window of
 1024 (**50 MiB** total in default `Q4_1` KV; `85 MiB` in `Q8`, `160 MiB` in

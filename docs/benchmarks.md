@@ -108,28 +108,41 @@ about 20-28% slower and looks like a regression.
 | Model | Context | Measurement | Result | Date / source |
 |---|---:|---|---:|---|
 | Sage-A1.5 NanoPlus-V2.1 (Qwen3.6-35B-A3B finetune) | 4096 | warm 2048-tok prefill / tg128 | **985-1105 / 118.2 t/s** (cold first frontier ~450-550) | 2026-11-24, `p36-bench` |
-| Inkling-2-Mini MiniPlus-R2 (`Q4_1` KV) | 2048 | 0→2k prefill / tg128 | **758 / 78.9 t/s** | 2026-12-02, `p36-bench` (`08b0010`) |
-| | 32768 | 0→32k prefill / tg128 | **550-574 / 70.9 t/s** (`370 MiB` KV) | 2026-12-02, `p36-bench` (`08b0010`) |
-| | 65536 | 0→64k prefill / tg128 | **453.0 / 64.1 t/s** (`690 MiB` KV) | 2026-12-02, `p36-bench` (`08b0010`) |
+| Inkling-2-Mini MiniPlus-R2 (`Q4_1` KV) | 2048 | 0→2k prefill (`chunk=1024` / `2048`) / tg128 | **792.7 / 859.0 t/s** (+8.4%) / **78.9 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 8192 | 2k→8k prefill (`chunk=1024` / `2048`) / tg128 | **669.9 / 731.1 t/s** (+9.1%) / **76.4 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 32768 | 0→32k prefill (`chunk=1024` / `2048`) / tg128 | **559.4 / 602.0 t/s** (+7.6%) / **70.8–71.5 t/s** (`370 MiB` KV) | 2026-12-02, `p36-bench` (PR #5) |
+| | 65536 | 0→64k prefill (`chunk=1024`) / tg128 | **453.0 / 64.1 t/s** (`690 MiB` KV) | 2026-12-02, `p36-bench` (`08b0010`) |
+| | 4096 | `p36-server --batched-session 4`, K=4 gen 128 | **121.5 t/s** sum decode (`102.7 t/s` agg wall) | 2026-12-02, PR #1 |
+| Inkling-2-Mini NanoPlus-V2.1 (`Q4_1` KV) | 2048 | 0→2k prefill (`chunk=1024` / `2048`) / tg128 | **798.5 / 827.3 t/s** (+3.6%) / **85.4 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 4096 | 2k→4k prefill (`chunk=1024` / `2048`) / tg128 | **771.6 / 810.4 t/s** (+5.0%) / **85.1 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 8192 | 6k→8k prefill (`chunk=1024` / `2048`) / tg128 | **706.6 / 766.0 t/s** (+8.4%) / **82.6 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 32768 | 0→32k prefill (`chunk=1024` / `2048`) / tg128 | **549.6 / 591.3 t/s** (+7.6%) / **74.2 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 4096 | `p36-server --batched-session 4`, K=1 / K=2 / K=4 | **88.2 / 109.2 / 126.3–127.1 t/s** (+26% K=2, +51% K=4 vs ordered) | 2026-12-02, PR #1 (`0d06e6f`) |
+| | 8192 | `p36-server --batched-session 4 --vision`, 3 img + 1 text | **9.82 s** cold / **6.12 s** warm (vs 11.08 / 7.51 s ordered, -18.5% warm) | 2026-12-02, PR #4 (`0d06e6f`) |
+| Inkling-2-Mini MiniPlus-V2.1 (`Q4_1` KV) | 2048 | 0→2k prefill (`chunk=1024` / `2048`) / tg128 | **774.7 / 847.5 t/s** (+9.4%) / **83.2 t/s** | 2026-12-02, `p36-bench` (PR #5) |
+| | 4096 | 2k→4k prefill (`chunk=1024` / `2048`) / tg128 | **714.7 / 814.7 t/s** (+14.0%) / **82.6 t/s** | 2026-12-02, `p36-bench` (PR #5) |
 | Inkling-2-Mini GSQ-RCO-IQ3_S | 2048 | prefill (`matmul_bf16_t8`) | **725.7 t/s** (+6.49% vs 681.4) | 2026-11-30, `a0610a5` |
-| Inkling-2-Mini NanoPlus-V2.1 | 4096 | warm 2048-tok prefill / tg128 | **739-753 / 84.0 t/s** | 2026-11-24, `p36-bench` |
-| Inkling-2-Mini MiniPlus-V2.1 | 4096 | warm 2048-tok prefill / tg128 | **741-753 / 83.4 t/s** | 2026-11-24, `p36-bench` |
+| | 4096 | `p36-server --batched-session 4`, K=2 gen 48 | **92.7 t/s** sum decode (`2/2 OK`, `IQ1_S`/`Q2_0` native) | 2026-12-02, `2668f01` |
 | Axion-1.0-35B (Qwen3.6-35B-A3B finetune) | 1024 | decode, gen 64 | **111.78 t/s** (from ~103.9 at sprint start, bit-identical) | 2026-11-20, ROADMAP.md |
-| Inkling-2-Mini NanoPlus-V2.1 | 1024 | pp1024 | 655.41 t/s | recorded run, `p36-bench` n=128 |
-| | 1k / 2k | tg128 | 77.08 / 76.89 t/s | llama.cpp inkling2 fork: 47.06 t/s |
-| Inkling-2-Mini MiniPlus-V2.1 | 1024 | pp1024 | 634.28 t/s | recorded run, `p36-bench` n=128 |
-| | 1k / 2k | tg128 | 75.42 / 75.09 t/s | |
-| | 8192 | 6,495-token needle | 582.61 pp / 66.53 tg t/s | |
+| Inkling-2-Mini NanoPlus-V2.1 *(earlier baseline)* | 1024 | pp1024 / tg128 @ 1k / 2k | 655.41 / 77.08 / 76.89 t/s | llama.cpp inkling2 fork: 47.06 t/s |
+| Inkling-2-Mini MiniPlus-V2.1 *(earlier baseline)* | 1024 | pp1024 / tg128 @ 1k / 2k | 634.28 / 75.42 / 75.09 t/s | 6.5k needle: 582.61 pp / 66.53 tg t/s |
 
 The 2026-12-01..02 `MiniPlus-R2` sprint (`c8ac8f8`..`08b0010`) added affine
 `Q4_1` KV as default (`-41.2%` KV VRAM vs `Q8`, `-68.8%` vs `F16`), specialized
 `dense_q6k_mmq`/`dense_q6k_decode` and wave32 `matmul_q8_0_mm_f16`, `blk32` +
 `far_split` + `kvq4_h` + `4.6 KB` LDS + `wave32` decode attention (`-27.5%`
 32k kernel, `+4.3%` 32k decode, `+7.9%` 64k decode), and `BQ=16` (`512`-thread,
-`64` VGPR) prefill attention (`-7.2%` to `-9.1%` kernel). Earlier post-Nov-24
-Inkling commits (`5c08a39` upload re-layout, `18648e8` attention prefill,
-`4931f3d` `IQ1_S`/`Q2_0` MoE kernels, `a0610a5` `matmul_bf16_t8`) are included
-in the 2026-12-02 builds.
+`64` VGPR) prefill attention (`-7.2%` to `-9.1%` kernel). PRs #1–#5 on
+2026-12-02 added native 2–4 row Inkling batched decode (including vision
+sessions, ported onto `blk32` decode attention and fixed for `IQ1_S`/`Q2_0`),
+fixed Inkling disk KV checkpoints (`swa_cap=1024` + reasoning-stripped prefix
+selection), and lifted the Inkling prefill chunk hard clamp to `4096` (with
+bit-exact `chunk=2048` prefill gains of `+7.6%` to `+14.0%` using
+`P36_VK_PREFILL_CHUNK_UNSAFE=1`, `+234 MiB` scratch; `chunk=4096` is also
+bit-exact at `+703 MiB` scratch but slightly slower than `2048`). Earlier
+post-Nov-24 Inkling commits (`5c08a39` upload re-layout, `18648e8` attention
+prefill, `4931f3d` `IQ1_S`/`Q2_0` MoE kernels, `a0610a5` `matmul_bf16_t8`) are
+included in the 2026-12-02 builds.
 
 Older Qwen3.6-35B-A3B Q2 imatrix sweep (`speed-bench/bc250.csv`, `--gen-tokens 128`,
 prefill / decode t/s): 2048 640 / 82, 8192 502 / 75, 32768 244 / 51.

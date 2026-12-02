@@ -82,10 +82,17 @@ option. Switches, all read from the environment:
 
 When more than one session is planned, each session's prefill scratch slab (about
 250 MB) is released at the end of every sync, so idle sessions do not hold it.
-The multi-row kernels are checked against the single-row kernels by `tests/test_inkling2_batch_kernels` (random data, 2 to 4 rows).
+The multi-row kernels are checked against the single-row kernels by `tests/test_inkling2_batch_kernels` (random data, 2 to 4 rows, across `Q4_1`, `Q8`, and `F16` KV).
 Batched rows are not bitwise equal to single-session decode. The test gate compares
 each batched row with the same row run alone (bitwise) and with single decode (KLD
 and argmax flips): see `tests/p36_test.c`.
+
+Measured on BC-250 (`--batched-session 4`, default `Q4_1` KV, 128 generated tokens,
+`c=4096`): `NanoPlus-V2.1` scales from `88.2 t/s` (`K=1`) to `109.2 t/s` (`K=2`,
+`+26%` vs ordered) and `126.3–127.1 t/s` (`K=4`, `+51%` vs ordered); `MiniPlus-R2`
+reaches `121.5 t/s` aggregate decode at `K=4`. With 3 concurrent image requests plus
+1 text request (`mmproj-Inkling-2-Mini-Q8_0`, `c=8192`), native vision batching cuts
+warm wall time by `18.5%` (`6.12 s` vs `7.51 s` ordered).
 
 Supported endpoints:
 

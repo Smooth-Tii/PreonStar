@@ -202,6 +202,12 @@ or `p36-server`; they are read once at first use.
 | `P36_VK_MOE_PAIR_DECODE` | on | `=0` disables the fused expert pair at decode and restores the bit-exact q8 route (decode 74-76 -> 52-54 t/s on the BC-250). Use `=0` when you need token-for-token reproducibility against builds from before the pair route. |
 | `P36_INK_KV_Q8` / `P36_INK_KV_Q4` | `Q4_1` | `P36_INK_KV_Q8=1` (or `P36_INK_KV_Q4=0`) switches Inkling-2-Mini from default affine `Q4_1` KV (`10 KiB/tok`) to `Q8` (`17 KiB/tok`). |
 | `P36_INK_KV_F16` | off | `=1` switches Inkling-2-Mini KV cache to `F16` (`32 KiB/tok`, `160 MiB` SWA). Takes precedence over `Q8`/`Q4`. |
+| `P36_INK_SESSION_BATCH` | on | `=0` forces Inkling-2-Mini `--batched-session` onto the ordered single-session fallback. |
+| `P36_INK_BATCH_VISION` | on | `=0` keeps Inkling-2-Mini vision sessions on the ordered fallback while text sessions still batch natively. |
+| `P36_INK_Q8_NX` | on | `=0` disables the dense `q8_0` nx multi-row path during Inkling batched decode (debugging only). |
+| `P36_INK_BATCH_SPLIT` | off | `=1` test oracle running one live row mirrored across the batch for bitwise row-independence checks. |
+| `P36_VK_SESSION_BATCH_LOG` | off | `=1` logs per-step session batch size and native vs ordered routing. |
+| `P36_VK_PREFILL_CHUNK_UNSAFE` | off | `=1` bypasses the default 1024-token prefill-chunk clamp. On Inkling-2-Mini, `--prefill-chunk 2048` (hard clamp `4096`) is bit-exact and raises prefill +7.6% to +14% at the cost of +234 MiB scratch (`470 MiB` vs `235 MiB`). |
 | `P36_INK_DOWN_SPLIT` | on | `=0` disables the upload-time split layout for Inkling-2-Mini `IQ4_NL` MoE down weights. |
 | `P36_INK_GU_STEPMAJOR` | on | `=0` disables the upload-time step-major layout for Inkling-2-Mini `Q4_K`/`IQ3_XXS` MoE gate-up weights. |
 | `P36_VK_DENSE_Q6K_MMQ` | on | `=0` disables the specialized wave32 `dense_q6k_mmq` prefill kernel and falls back to the generic k-quant MMQ shader. |

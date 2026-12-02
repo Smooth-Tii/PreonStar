@@ -2,6 +2,36 @@
 
 ## 2026-12-02
 
+### Inkling-2-Mini native batched decode, disk KV checkpoints, vision batching & `chunk=2048/4096` (PRs #1–#5)
+
+- **Native 2–4 row Inkling batched decode (PR #1, #2, `2668f01`):** Added
+  `p36_inkling2_sessions_eval_batch_vulkan` with multi-row MoE, dense `Q4_K` /
+  `Q8_0` pair, loop controller, merged `clip_qr` / `moe_down_reduce_conv`, and
+  batched `blk32`/wave32 decode attention + combine kernels, plus byte-range
+  Vulkan hazard tracking (`96` ranges). Added missing `IQ1_S` / `Q2_0` cases in
+  `p36_gpu_inkling2_moe_ffn_decode_batch_tensor` (`GSQ-RCO-IQ3_S` `K=2` passes
+  natively at `92.7 t/s`) and fixed `tests/test_inkling2_batch_kernels` to
+  validate finite outputs across `Q4_1`, `Q8`, and `F16` KV (`max_ulp=0`). On
+  BC-250 (default `Q4_1` KV), `NanoPlus-V2.1` scales to `109.2 t/s` (`K=2`,
+  `+26%`) and `126.3–127.1 t/s` (`K=4`, `+51%` vs ordered); `MiniPlus-R2` hits
+  `121.5 t/s` at `K=4`.
+- **Vision sessions in native Inkling batch (PR #4):** Allowed Inkling vision
+  sessions in the native 2–4 row batch (`P36_INK_BATCH_VISION=0` kill switch),
+  cutting 3-image + 1-text warm round time by `18.5%` (`6.12 s` vs `7.51 s`).
+- **Disk KV checkpoints for Inkling (PR #3):** Fixed `p36_session_payload_bytes`
+  `swa_cap` mismatch (`2048 → 1024`, eliminating `50 MiB` `Q4_1` / `85 MiB` `Q8`
+  header inflation on checkpoints `> 1024` tokens) and updated
+  `kv_cache_try_load_text` to pick the longer of exact vs reasoning-stripped
+  prefix matches.
+- **Prefill chunk hard clamp lifted to 4096 (PR #5):** Lifted Inkling's runtime
+  prefill cap from `1024` to `4096` and updated the SWA ring commit to copy only
+  the trailing `swa_kv_cap` rows when `rn > 1024`. With
+  `P36_VK_PREFILL_CHUNK_UNSAFE=1 --prefill-chunk 2048`, frontier logits are
+  bit-exact (`1024 == 2048 == 4096`) and prefill improves `+7.6%` to `+14.0%`
+  (`MiniPlus-R2`: `793 → 859 t/s` at 2k, `559 → 602 t/s` at 32k;
+  `NanoPlus-V2.1`: `799 → 827 t/s` at 2k, `550 → 591 t/s` at 32k;
+  `MiniPlus-V2.1`: `775 → 848 t/s` at 2k, `715 → 815 t/s` at 4k).
+
 ### Inkling-2-Mini `Q4_1` KV cache default & long-context attention (`c8ac8f8`..`08b0010`)
 
 - **Affine `Q4_1` KV cache default (`75ccafb`):** Inkling-2-Mini now defaults to
