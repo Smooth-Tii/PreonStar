@@ -140,7 +140,7 @@ These flags cover most use. The rest are in [configuration.md](docs/configuratio
 | `-m, --model FILE` | Model to load. Defaults to the q2 imatrix download |
 | `--ctx N` | Context window in tokens |
 | `--ssd-streaming` | Stream experts from disk instead of keeping them resident |
-| `-ctk` / `-ctv` | KV cache types: `f16`, `q8_0`, `q4_0` (GPU default q8_0 / q4_0) |
+| `-ctk` / `-ctv` | Qwen KV cache types: `f16`, `q8_0`, `q4_0` (GPU default `q8_0` / `q4_0`). Inkling-2 defaults to affine `Q4_1` KV (`P36_INK_KV_Q8=1` or `P36_INK_KV_F16=1` to override) |
 | `--backend` | `vulkan` or `cpu` |
 | `--kv-disk-dir DIR` | Persist the KV cache so restarts skip prefill |
 
@@ -184,16 +184,38 @@ shaders (`vulkan/inkling2_*.comp`). It reads both the APEX-I and the upstream
 | **PreonStar NanoPlus-V2.1** | 10.23 GiB | **655.4 t/s** | **77.1 t/s** | **77.1 t/s** | **76.9 t/s** | n/a | **~64K to 96K** *(32 KiB/tok)* |
 | **PreonStar MiniPlus-V2.1** | 12.09 GiB | **634.3 t/s** | **75.4 t/s** | **75.4 t/s** | **75.1 t/s** | **582.6 / 66.5 t/s** | **~16K to 32K** *(16K w/ LifeOS, 32K bare)* |
 
-Two later commits are not in this table: the MoE expert re-layout at upload
-(+4.7% MiniPlus decode, bit-identical, 5c08a39) and faster long-context
-attention prefill (+4%, MiniPlus 16k to 32k prefill 516.9 to 542.0 t/s,
-bit-identical, 18648e8).
+Two later November commits (`5c08a39` MoE expert upload re-layout, +4.7%
+MiniPlus decode; `18648e8` long-context attention prefill, +4%) were followed
+by the 2026-12-01..02 Inkling-2-Mini kernel & KV sprint (`c8ac8f8`..`08b0010`):
+specialized `dense_q6k_mmq`/`dense_q6k_decode` and token-packed wave32
+`matmul_q8_0_mm_f16`, affine `Q4_1` KV cache as default (`-41.2%` KV VRAM vs
+`Q8`, `-68.8%` vs `F16`), 32-token contiguous per-head KV blocks (`blk32`) +
+`far_split` + packed-f16 `kvq4_h` + `4.6 KB` LDS + `wave32` decode attention
+(`-27.5%` 32k kernel, marginal 16k→32k bandwidth `158 → 265 GB/s`), and `BQ=16`
+(`512`-thread, `64` VGPR, `1,024` threads/CU) prefill attention (`-7.2%` to
+`-9.1%` kernel).
+
+Measured 2026-12-02 on one BC-250 (`Inkling-2-Mini-MiniPlus-R2.gguf`, 12.39 GiB
+weights, `p36-bench`, `gen=128`, no profiler, default `Q4_1` KV, governor
+active):
+
+| Context | Prefill (`0 → ctx` avg) | Decode (`tg128`) | Total KV VRAM (`Q4_1`) |
+|---|---:|---:|---:|
+| `2K` (`2,048`) | **758 t/s** | **78.9 t/s** | `~70 MiB` |
+| `32K` (`32,768`) | **550–574 t/s** | **70.9 t/s** | `370 MiB` (`614 MiB` w/ scratch) |
+| `64K` (`65,536`) | **453.0 t/s** | **64.1 t/s** | `690 MiB` |
+| `128K` *(est. safe max)* | — | — | `1.30 GiB` |
 
 40 of the 48 logical layers use sliding-window attention with a fixed window of
-1024 (160 MiB total), so only the 8 full-attention layers grow with context
-(`32 KiB/tok` in F16, plus ~0.35 GiB of fixed runtime buffers). Exact needle
-retrieval (`COBALT-7749`) passed at 6,495 tokens (`--ctx 8192`, six wraps of the
-SWA ring buffer, 0.22 GiB context buffers).
+1024 (**50 MiB** total in default `Q4_1` KV; `85 MiB` in `Q8`, `160 MiB` in
+`F16`), so only the 8 full-attention layers grow with context (**`10 KiB/tok`**
+in default `Q4_1`, `17 KiB/tok` in `Q8`, `32 KiB/tok` in `F16`; override with
+`P36_INK_KV_Q8=1` or `P36_INK_KV_F16=1`). On a 16 GB BC-250, `MiniPlus-R2`
+(12.39 GiB weights) now fits **`~128K` safe / `~160K` hard** (up from `~40K`
+safe / `~48K` hard in `F16`). Quality under default `Q4_1` KV passed 17 real
+non-repeating 8k–16k NLL frontiers (`mean_nll = 1.9616`, `0` non-finite) and
+verbatim needle retrieval at 19k tokens (`7391842`) as well as the earlier 6.5k
+(`COBALT-7749`) check.
 
 ### Fitting in 16 GB
 
