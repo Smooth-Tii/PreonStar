@@ -1698,6 +1698,16 @@ fail:
     return NULL;
 }
 
+/* Vision sessions decode like text sessions on Inkling: p36_session_sync_vision forces
+ * rope_delta to 0 for P36_VARIANT_INKLING2_LOOP and the forward pass ignores the 3-axis image
+ * positions, so a row's decode position is checkpoint.len exactly as for a text row. The Qwen
+ * driver needs rope_delta, which is why it excludes vision sessions. P36_INK_BATCH_VISION=0
+ * puts image sessions back on the ordered path. */
+static bool p36_ink_batch_vision_enabled(void) {
+    const char *v = getenv("P36_INK_BATCH_VISION");
+    return !(v && v[0] == '0');
+}
+
 static bool p36_inkling2_sessions_batch_supported(p36_decode_item *items, int count, p36_engine *e) {
     const char *en = getenv("P36_INK_SESSION_BATCH");
     if (en && en[0] && !strcmp(en, "0")) return false;
@@ -1707,7 +1717,8 @@ static bool p36_inkling2_sessions_batch_supported(p36_decode_item *items, int co
     for (int i = 0; i < count; i++) {
         p36_session *s = items[i].session;
         p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
-        if (!s || s->engine != e || s->vision_state || !s->checkpoint_valid || !rt || !rt->ink)
+        if (!s || s->engine != e || (s->vision_state && !p36_ink_batch_vision_enabled()) ||
+            !s->checkpoint_valid || !rt || !rt->ink)
             return false;
     }
     return true;

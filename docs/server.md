@@ -56,7 +56,7 @@ recurrent state, and graph scratch fit. Backend behavior is:
 | Backend | Multi-session execution |
 | --- | --- |
 | Vulkan resident, 2-8 decode-ready rows | Native row-batched shared projections and FFN work with private positions, recurrent state, and typed KV when graph scratch can hold every row. F16/F16 and Q8_0/Q4_0 KV are supported; other KV pairs and unsupported shapes use ordered fallback. |
-| Vulkan resident Inkling-2-Mini, 2-4 decode-ready rows | Native batched decode through its own driver (not the Qwen one) and multi-row decode kernels: every row keeps its own position, KV ring and conv state. Falls back to ordered decode for vision sessions, SSD streaming, more than 4 rows or `P36_INK_SESSION_BATCH=0`. |
+| Vulkan resident Inkling-2-Mini, 2-4 decode-ready rows | Native batched decode through its own driver (not the Qwen one) and multi-row decode kernels: every row keeps its own position, KV ring and conv state. Falls back to ordered decode for SSD streaming, more than 4 rows or `P36_INK_SESSION_BATCH=0`. Vision sessions are included. |
 | Vulkan SSD streaming | Deterministic ordered fallback, preserving expert-cache ownership. |
 | CPU, batches above 8, or forced `P36_VK_SESSION_BATCH=0` | Deterministic ordered fallback.  |
 
@@ -75,6 +75,7 @@ option. Switches, all read from the environment:
 | Variable | Effect |
 | --- | --- |
 | `P36_INK_SESSION_BATCH=0` | Force the ordered fallback for Inkling. |
+| `P36_INK_BATCH_VISION=0` | Keep sessions that hold images on the ordered path. |
 | `P36_INK_Q8_NX=0` | Do not route dense q8_0 rows 2..8 through the nx path during a batched step. Slower, for debugging only. |
 | `P36_INK_BATCH_SPLIT=1` | Test oracle. One row is live and the others mirror it, so a batched step can be compared bitwise with a single-row run. Used by `p36_test --vulkan-ink-session-batch`. |
 | `P36_VK_SESSION_BATCH_LOG=1` | Log the number of rows per step and whether the step was native or ordered. |
