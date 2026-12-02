@@ -255,10 +255,13 @@ VULKAN_SHADERS := \
 	vulkan/inkling2_control_gate_decode_n4.spv \
 	vulkan/inkling2_f32_to_f16.spv \
 	vulkan/inkling2_conv.spv \
+	vulkan/inkling2_conv_batch.spv \
 	vulkan/inkling2_conv_kv_store.spv \
 	vulkan/inkling2_conv_kv_store_q8.spv \
 	vulkan/inkling2_conv_kv_store_q4.spv \
 	vulkan/inkling2_clip_norm.spv \
+	vulkan/inkling2_clip_norm_batch.spv \
+	vulkan/inkling2_moe_down_reduce_conv_batch.spv \
 	vulkan/inkling2_rms_norm_q8k.spv \
 	vulkan/inkling2_router_topk.spv \
 	vulkan/inkling2_moe_reduce.spv \
@@ -384,6 +387,15 @@ vulkan/inkling2_conv_kv_store_q4.spv: vulkan/inkling2_conv_kv_store.comp
 
 vulkan/inkling2_clip_norm.spv: vulkan/inkling2_clip_norm.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/inkling2_clip_norm_batch.spv: vulkan/inkling2_clip_norm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_conv_batch.spv: vulkan/inkling2_conv.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_moe_down_reduce_conv_batch.spv: vulkan/inkling2_moe_down_reduce_conv.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
 
 vulkan/inkling2_rms_norm_q8k.spv: vulkan/inkling2_rms_norm_q8k.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<

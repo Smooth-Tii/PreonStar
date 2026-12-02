@@ -1217,6 +1217,20 @@ static bool p36_inkling2_layer_rows(p36_ink_fwd *f, uint32_t il) {
     /* Per-descriptor: K/V short-conv + KV store, Q/R clip, attention, SWA commit.
      * These read or write the session's own state at the session's own position. */
     const float kv_conv_scale = is_swa ? inv_sqrt_5 : inv_sqrt_9;
+    const bool batch_clip = (n_tok >= 2u && n_tok <= 4u && f->n_row == n_tok);
+    if (batch_clip) {
+        uint32_t pos_arr[4] = { 0, 0, 0, 0 };
+        for (uint32_t r = 0; r < n_tok; r++) {
+            uint32_t src_r = (f->row[r].ghost_of >= 0) ? (uint32_t)f->row[r].ghost_of : r;
+            pos_arr[r] = f->row[src_r].pos0;
+        }
+        INK_CHK(p36_gpu_inkling2_clip_qr_batch_tensor(sc->q_buf, sc->r_buf, m->map, m->size,
+                                                      l->attn_q_clip->abs_offset, l->attn_q_clip->bytes,
+                                                      l->attn_rel_clip->abs_offset, l->attn_rel_clip->bytes,
+                                                      hp->n_head, n_tok, pos_arr, is_swa ? 0u : 1u,
+                                                      hp->qk_clip, hp->rel_clip,
+                                                      hp->log_scale_floor, hp->log_scale_alpha), "clip_qr_b");
+    }
     for (uint32_t r = 0; r < f->n_row; r++) {
         const p36_ink_row *rd = &f->row[r];
         if (rd->ghost_of >= 0) continue;
@@ -1251,12 +1265,14 @@ static bool p36_inkling2_layer_rows(p36_ink_fwd *f, uint32_t il) {
                                                       kv_conv_scale, hp->qk_clip), "conv_kv");
 
         /* Fused Q clip + R clip (1 dispatch instead of 2!) */
-        INK_CHK(p36_gpu_inkling2_clip_qr_tensor(q_r, r_r, m->map, m->size,
-                                                l->attn_q_clip->abs_offset, l->attn_q_clip->bytes,
-                                                l->attn_rel_clip->abs_offset, l->attn_rel_clip->bytes,
-                                                hp->n_head, rn, pos0, is_swa ? 0u : 1u,
-                                                hp->qk_clip, hp->rel_clip,
-                                                hp->log_scale_floor, hp->log_scale_alpha), "clip_qr");
+        if (!batch_clip) {
+            INK_CHK(p36_gpu_inkling2_clip_qr_tensor(q_r, r_r, m->map, m->size,
+                                                    l->attn_q_clip->abs_offset, l->attn_q_clip->bytes,
+                                                    l->attn_rel_clip->abs_offset, l->attn_rel_clip->bytes,
+                                                    hp->n_head, rn, pos0, is_swa ? 0u : 1u,
+                                                    hp->qk_clip, hp->rel_clip,
+                                                    hp->log_scale_floor, hp->log_scale_alpha), "clip_qr");
+        }
 
         /* FlashAttention + fused sigmoid gate */
         INK_CHK(p36_gpu_inkling2_attn_tensor(ao_r, q_r, r_r,

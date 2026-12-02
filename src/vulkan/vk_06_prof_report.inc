@@ -509,9 +509,9 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
             int ok = p36_vk_begin_batch_unlocked(&cmd);
             if (ok) {
                 bool need_barrier = p36_vk_hazard_all ||
-                    p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, src_root) ||
-                    p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, dst_root) ||
-                    p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, dst_root);
+                    p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, src_root, root_src_offset, root_src_offset + bytes) ||
+                    p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes) ||
+                    p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, dst_root, root_dst_offset, root_dst_offset + bytes);
                 if (need_barrier) {
                     VkMemoryBarrier barrier = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -536,8 +536,8 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                 src_root->last_use_seq = p36_vk_submit_seq + 1;
                 dst_root->last_use_seq = p36_vk_submit_seq + 1;
                 dst_root->gpu_written = true;
-                p36_vk_hazard_add(p36_vk_hazard_read, &p36_vk_hazard_read_n, src_root);
-                p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, dst_root);
+                p36_vk_hazard_add(p36_vk_hazard_read, &p36_vk_hazard_read_n, src_root, root_src_offset, root_src_offset + bytes);
+                p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes);
                 p36_vk_note_written_tensor(dst_root);
                 p36_vk_prof_dispatches++;
                 p36_vk_prof_op_add("tensor_copy", 1, 0, 1, 0, 0, 0, 0);

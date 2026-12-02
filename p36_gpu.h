@@ -1164,6 +1164,36 @@ int p36_gpu_inkling2_conv_tensor(
         uint32_t              head_dim,
         float                 inv_scale);
 
+int p36_gpu_inkling2_conv_decode_batch_tensor(
+        p36_gpu_tensor       *out,
+        const p36_gpu_tensor *cur,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        p36_gpu_tensor *const *states,
+        const p36_gpu_tensor *res,
+        uint32_t              n_channels,
+        uint32_t              n_tok,
+        float                 inv_scale);
+
+int p36_gpu_inkling2_clip_qr_batch_tensor(
+        p36_gpu_tensor       *q_buf,
+        p36_gpu_tensor       *r_buf,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              q_scale_offset,
+        uint64_t              q_scale_bytes,
+        uint64_t              r_scale_offset,
+        uint64_t              r_scale_bytes,
+        uint32_t              n_heads,
+        uint32_t              n_tok,
+        const uint32_t       *pos0_arr,
+        uint32_t              use_tau,
+        float                 qk_clip,
+        float                 rel_clip,
+        float                 log_floor,
+        float                 log_alpha);
+
 int p36_gpu_inkling2_clip_qr_tensor(
         p36_gpu_tensor       *q_buf,
         p36_gpu_tensor       *r_buf,
