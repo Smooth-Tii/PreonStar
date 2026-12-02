@@ -56,6 +56,7 @@ recurrent state, and graph scratch fit. Backend behavior is:
 | Backend | Multi-session execution |
 | --- | --- |
 | Vulkan resident, 2-8 decode-ready rows | Native row-batched shared projections and FFN work with private positions, recurrent state, and typed KV when graph scratch can hold every row. F16/F16 and Q8_0/Q4_0 KV are supported; other KV pairs and unsupported shapes use ordered fallback. |
+| Vulkan resident Inkling-2-Mini, 2-4 decode-ready rows | Native batched decode through its own driver (not the Qwen one) and multi-row decode kernels: every row keeps its own position, KV ring and conv state. Falls back to ordered decode for vision sessions, SSD streaming, more than 4 rows or `P36_INK_SESSION_BATCH=0`. |
 | Vulkan SSD streaming | Deterministic ordered fallback, preserving expert-cache ownership. |
 | CPU, batches above 8, or forced `P36_VK_SESSION_BATCH=0` | Deterministic ordered fallback.  |
 
@@ -64,6 +65,26 @@ all members are invalidated so none can silently continue from a partially
 advanced frontier. Ordered fallback preserves concurrency and scheduling
 fairness, but does not provide the aggregate throughput gain of native GPU
 batching.
+
+### Inkling-2-Mini batched decode
+
+Inkling-2-Mini has its own batched decode driver (`p36_inkling2_sessions_eval_batch_vulkan`)
+for 2 to 4 resident sessions. It is reached through the same `--batched-session N`
+option. Switches, all read from the environment:
+
+| Variable | Effect |
+| --- | --- |
+| `P36_INK_SESSION_BATCH=0` | Force the ordered fallback for Inkling. |
+| `P36_INK_Q8_NX=0` | Do not route dense q8_0 rows 2..8 through the nx path during a batched step. Slower, for debugging only. |
+| `P36_INK_BATCH_SPLIT=1` | Test oracle. One row is live and the others mirror it, so a batched step can be compared bitwise with a single-row run. Used by `p36_test --vulkan-ink-session-batch`. |
+| `P36_VK_SESSION_BATCH_LOG=1` | Log the number of rows per step and whether the step was native or ordered. |
+
+When more than one session is planned, each session's prefill scratch slab (about
+250 MB) is released at the end of every sync, so idle sessions do not hold it.
+The multi-row kernels are checked against the single-row kernels by `tests/test_inkling2_batch_kernels` (random data, 2 to 4 rows).
+Batched rows are not bitwise equal to single-session decode. The test gate compares
+each batched row with the same row run alone (bitwise) and with single decode (KLD
+and argmax flips): see `tests/p36_test.c`.
 
 Supported endpoints:
 

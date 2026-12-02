@@ -189,7 +189,17 @@ bool p36_session_vision_prefix_matches(const p36_session *s,
     return true;
 }
 
+static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen);
+
 int p36_session_sync(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen) {
+    int rc = p36_session_sync_inner(s, prompt, err, errlen);
+#ifndef P36_NO_GPU
+    p36_session_release_prefill_slab(s);
+#endif
+    return rc;
+}
+
+static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {
         if (err && errlen) snprintf(err, errlen, "invalid sync arguments");
         return 1;
@@ -785,13 +795,12 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
         !p36_backend_uses_graph(e->backend) || e->ssd_streaming) {
         return false;
     }
-    /* The native batch driver (p36_sessions_eval_batch_vulkan) is written for the
-     * Qwen layer kinds. The Inkling runtime leaves rt->full[] zeroed (0 == F16), so the
-     * KV-type check below would pass and the Qwen driver would run on Inkling weights:
-     * it overruns a one-row embed stage buffer and fails on rt->hidden == NULL, after
-     * which every session in the batch is invalidated. Inkling uses the ordered
-     * fallback until it has its own batched driver. Nabu 2026-12-01. */
-    if (e->variant == P36_VARIANT_INKLING2_LOOP) return false;
+    /* The Qwen batch driver (p36_sessions_eval_batch_vulkan) must never see Inkling:
+     * the Inkling runtime leaves rt->full[] zeroed (0 == F16), so the KV-type check below
+     * would pass, and that driver overruns a one-row embed stage and fails on
+     * rt->hidden == NULL. Inkling has its own driver and its own support check. */
+    if (e->variant == P36_VARIANT_INKLING2_LOOP)
+        return p36_inkling2_sessions_batch_supported(items, count, e);
     for (int i = 0; i < count; i++) {
         p36_session *s = items[i].session;
         if (s && s->vision_state) return false;
@@ -873,7 +882,9 @@ int p36_sessions_eval_batch(p36_decode_item *items, int count,
 
 #ifndef P36_NO_GPU
     if (p36_sessions_eval_batch_vulkan_supported(items, count, e)) {
-        bool ok = p36_sessions_eval_batch_vulkan(items, count);
+        bool ok = e->variant == P36_VARIANT_INKLING2_LOOP
+                      ? p36_inkling2_sessions_eval_batch_vulkan(items, count)
+                      : p36_sessions_eval_batch_vulkan(items, count);
         if (!ok) {
             for (int i = 0; i < count; i++) p36_session_invalidate(items[i].session);
             if (err && errlen) {

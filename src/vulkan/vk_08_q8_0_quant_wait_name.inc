@@ -83,6 +83,14 @@ void p36_gpu_set_micro_batch(bool enabled) {
     p36_vk_micro_batch = enabled;
 }
 
+/* Inkling batched decode: rows 2..8 of dense q8_0 matvecs use the nx kernel,
+ * bitwise equal per row to single-row decode. The generic mm kernel is ~78x slower there. */
+static bool p36_vk_q8_nx_rows;
+
+void p36_gpu_set_q8_nx_rows(bool enabled) {
+    p36_vk_q8_nx_rows = enabled;
+}
+
 /* Clover block decode runs 5..16-row micro batches (block preview and its
  * verify); only there do the multi-row matvec routes stretch past 4 rows.
  * Every other model keeps the 4-row cap, so its routing is unchanged. */
@@ -235,6 +243,68 @@ int p36_gpu_matmul_q8_0_pair_scaled_tensor(p36_gpu_tensor *out_a,
  * weight load. Weight traffic equals one matvec and each token's
  * accumulation order equals the single-token kernel, so MTP verify rows
  * are bit-identical to plain decode of the same tokens. */
+int p36_gpu_matmul_q8_0_f32b_pair_batch(
+        p36_gpu_tensor *out_a,
+        p36_gpu_tensor *out_b,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t weight_a_offset,
+        uint64_t weight_b_offset,
+        const p36_gpu_tensor *x,
+        uint32_t n_tok,
+        uint64_t in_dim,
+        uint64_t out_a_dim,
+        uint64_t out_b_dim,
+        float scale_a,
+        float scale_b,
+        uint32_t x_stride,
+        uint32_t ya_stride,
+        uint32_t yb_stride) {
+    if (n_tok == 0u || n_tok > 4u || (x_stride % 4u) != 0u) return 0;
+    if (n_tok == 1u) {
+        return p36_gpu_matmul_q8_0_pair_scaled_tensor(out_a, out_b, model_map, model_size,
+                                                      weight_a_offset, weight_b_offset,
+                                                      in_dim, out_a_dim, out_b_dim, x, scale_a, scale_b);
+    }
+    if (p36_gpu_quality || !p36_vk_use_q8_0_f32b() || !p36_vk_use_q8_0_gpu() || (in_dim % 32u) != 0u) return 0;
+    if (out_a_dim == 0 || out_b_dim > out_a_dim ||
+        in_dim > UINT32_MAX || out_a_dim > UINT32_MAX || out_b_dim > UINT32_MAX) return 0;
+    uint64_t blocks = in_dim / 32u;
+    uint64_t row_bytes = blocks * 34u;
+    uint64_t weight_a_bytes = 0, weight_b_bytes = 0;
+    if (!p36_u64_mul_ok(out_a_dim, row_bytes, &weight_a_bytes) ||
+        !p36_u64_mul_ok(out_b_dim, row_bytes, &weight_b_bytes)) return 0;
+    uint64_t x_need = ((uint64_t)(n_tok - 1u) * x_stride + in_dim) * sizeof(float);
+    uint64_t ya_need = ((uint64_t)(n_tok - 1u) * ya_stride + out_a_dim) * sizeof(float);
+    uint64_t yb_need = ((uint64_t)(n_tok - 1u) * yb_stride + out_b_dim) * sizeof(float);
+    if (!p36_gpu_tensor_range_ok(x, 0, x_need) ||
+        !p36_gpu_tensor_range_ok(out_a, 0, ya_need) ||
+        !p36_gpu_tensor_range_ok(out_b, 0, yb_need)) return 0;
+    const unsigned char *wa = p36_gpu_weight_bytes(model_map, model_size, weight_a_offset, weight_a_bytes);
+    const unsigned char *wb = p36_gpu_weight_bytes(model_map, model_size, weight_b_offset, weight_b_bytes);
+    if (!wa || !wb) return 0;
+    struct {
+        uint32_t out_a, out_b, blocks;
+        float scale_a, scale_b;
+        uint32_t x_stride4, ya_stride, yb_stride;
+    } push = {
+        (uint32_t)out_a_dim, (uint32_t)out_b_dim, (uint32_t)blocks,
+        scale_a, scale_b, x_stride / 4u, ya_stride, yb_stride
+    };
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.ready) { pthread_mutex_unlock(&p36_vk_mu); return 0; }
+    p36_gpu_tensor *weights_a = p36_vk_weight_get_unlocked(wa, weight_a_bytes);
+    p36_gpu_tensor *weights_b = weights_a ? p36_vk_weight_get_unlocked(wb, weight_b_bytes) : NULL;
+    int ok = weights_a != NULL && weights_b != NULL;
+    if (ok) {
+        const p36_gpu_tensor *bindings[5] = { weights_a, weights_b, x, out_a, out_b };
+        ok = p36_vk_run_unlocked("dense_q8_0_d_pair_b", &p36_vk.matmul_q8_0_f32b_pair_n[n_tok - 2u],
+                                 bindings, &push, sizeof(push), (uint32_t)out_a_dim, 1, 1);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
 static int p36_vk_matmul_q8_0_f32b_nx(p36_gpu_tensor *out,
                                       const unsigned char *w,
                                       uint64_t weight_bytes,
@@ -372,7 +442,7 @@ int p36_gpu_matmul_q8_0_scaled_tensor(p36_gpu_tensor *out,
                 (unsigned long long)out_dim, (unsigned long long)n_tok,
                 (int)p36_vk_micro_batch, (int)p36_vk_use_q8_0_f32b());
     }
-    if (!p36_gpu_quality && (p36_vk_micro_batch || getenv("P36_VK_Q8_NX") || getenv("P36_VK_STRICT_PARITY")) &&
+    if (!p36_gpu_quality && (p36_vk_micro_batch || p36_vk_q8_nx_rows || getenv("P36_VK_Q8_NX") || getenv("P36_VK_STRICT_PARITY")) &&
         n_tok >= 2 && n_tok <= 8 &&
         p36_vk_use_q8_0_f32b() && p36_vk_use_q8_0_gpu() &&
         out_dim <= UINT32_MAX && blocks <= UINT32_MAX && row_bytes <= UINT32_MAX &&

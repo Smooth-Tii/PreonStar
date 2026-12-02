@@ -120,6 +120,7 @@ int p36_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint6
 void p36_gpu_set_quality(bool quality);
 void p36_gpu_set_dense_model(bool dense);
 void p36_gpu_set_micro_batch(bool enabled);
+void p36_gpu_set_q8_nx_rows(bool enabled);
 void p36_gpu_set_wide_rows(bool enabled);
 /* True when the fused attention path will serve p36_gpu_attn_decode_tensor;
  * the runtime then skips the per-context scores scratch. Sampled once. */
@@ -252,6 +253,24 @@ int p36_gpu_matmul_q8_0_scaled_tensor(
         const p36_gpu_tensor *x,
         uint64_t                n_tok,
         float                   scale);
+
+int p36_gpu_matmul_q8_0_f32b_pair_batch(
+        p36_gpu_tensor *out_a,
+        p36_gpu_tensor *out_b,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t weight_a_offset,
+        uint64_t weight_b_offset,
+        const p36_gpu_tensor *x,
+        uint32_t n_tok,
+        uint64_t in_dim,
+        uint64_t out_a_dim,
+        uint64_t out_b_dim,
+        float scale_a,
+        float scale_b,
+        uint32_t x_stride,
+        uint32_t ya_stride,
+        uint32_t yb_stride);
 
 int p36_gpu_matmul_q8_0_pair_scaled_tensor(
         p36_gpu_tensor       *out_a,
@@ -1042,6 +1061,81 @@ int p36_gpu_inkling2_conv_kv_store_tensor(
         float                 inv_scale,
         float                 qk_clip);
 
+int p36_gpu_inkling2_control_prep_down_batch_tensor(
+        p36_gpu_tensor       *h_out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              down_offset,
+        const p36_gpu_tensor *cur,
+        const p36_gpu_tensor *msg,
+        uint32_t              n_tok,
+        uint32_t              n_embd,
+        uint32_t              rank,
+        uint32_t              cur_tok_stride,
+        uint32_t              msg_tok_stride,
+        uint32_t              h_tok_stride);
+
+int p36_gpu_inkling2_control_prep_down3_batch_tensor(
+        p36_gpu_tensor       *h_out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              down0_offset,
+        uint64_t              down1_offset,
+        uint64_t              down2_offset,
+        const p36_gpu_tensor *cur,
+        const p36_gpu_tensor *msg,
+        uint32_t              n_tok,
+        uint32_t              n_embd,
+        uint32_t              rank,
+        uint32_t              cur_stride,
+        uint32_t              msg_stride,
+        uint32_t              h_stride,
+        uint32_t              cur_tok_stride,
+        uint32_t              msg_tok_stride,
+        uint32_t              h_tok_stride);
+
+int p36_gpu_inkling2_control_gate_decode_batch_tensor(
+        p36_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              forget_offset,
+        uint64_t              gain_offset,
+        const p36_gpu_tensor *h,
+        const p36_gpu_tensor *cur,
+        const p36_gpu_tensor *msg,
+        uint32_t              n_tok,
+        uint32_t              n_embd,
+        uint32_t              rank,
+        uint32_t              cur_tok_stride,
+        uint32_t              msg_tok_stride,
+        uint32_t              h_tok_stride,
+        uint32_t              out_tok_stride);
+
+int p36_gpu_inkling2_control_gate3_decode_batch_tensor(
+        p36_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              f0_offset,
+        uint64_t              g0_offset,
+        uint64_t              f1_offset,
+        uint64_t              g1_offset,
+        uint64_t              f2_offset,
+        uint64_t              g2_offset,
+        const p36_gpu_tensor *h,
+        const p36_gpu_tensor *cur,
+        const p36_gpu_tensor *msg,
+        uint32_t              n_tok,
+        uint32_t              n_embd,
+        uint32_t              rank,
+        uint32_t              cur_stride,
+        uint32_t              msg_stride,
+        uint32_t              h_stride,
+        uint32_t              out_stride,
+        uint32_t              cur_tok_stride,
+        uint32_t              msg_tok_stride,
+        uint32_t              h_tok_stride,
+        uint32_t              out_tok_stride);
+
 int p36_gpu_inkling2_control_gate_tensor(
         p36_gpu_tensor       *out,
         const void           *model_map,
@@ -1069,6 +1163,24 @@ int p36_gpu_inkling2_conv_tensor(
         uint32_t              n_heads,
         uint32_t              head_dim,
         float                 inv_scale);
+
+int p36_gpu_inkling2_clip_qr_batch_tensor(
+        p36_gpu_tensor       *q_buf,
+        p36_gpu_tensor       *r_buf,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              q_scale_offset,
+        uint64_t              q_scale_bytes,
+        uint64_t              r_scale_offset,
+        uint64_t              r_scale_bytes,
+        uint32_t              n_heads,
+        uint32_t              n_tok,
+        const uint32_t       *pos0_arr,
+        uint32_t              use_tau,
+        float                 qk_clip,
+        float                 rel_clip,
+        float                 log_floor,
+        float                 log_alpha);
 
 int p36_gpu_inkling2_clip_qr_tensor(
         p36_gpu_tensor       *q_buf,
@@ -1205,6 +1317,44 @@ int p36_gpu_inkling2_qkv_rel_q6k_decode_tensor(
         uint32_t              out_v,
         uint32_t              out_r);
 
+int p36_gpu_inkling2_qkv_rel_q4k_decode_batch_tensor(
+        p36_gpu_tensor       *yq,
+        p36_gpu_tensor       *yk,
+        p36_gpu_tensor       *yv,
+        p36_gpu_tensor       *yr,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              wq_offset,
+        uint64_t              wk_offset,
+        uint64_t              wv_offset,
+        uint64_t              wr_offset,
+        const p36_gpu_tensor *q8_0,
+        const p36_gpu_tensor *q8_1,
+        const p36_gpu_tensor *q8_2,
+        uint32_t              n_tok,
+        uint32_t              in_dim,
+        uint32_t              out_q,
+        uint32_t              out_k,
+        uint32_t              out_v,
+        uint32_t              out_r,
+        uint32_t              q8_stride_words,
+        uint32_t              yq_stride,
+        uint32_t              yk_stride,
+        uint32_t              yv_stride,
+        uint32_t              yr_stride);
+
+int p36_gpu_inkling2_wo_q4k_decode_batch_tensor(
+        p36_gpu_tensor       *y,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              w_offset,
+        const p36_gpu_tensor *x,
+        uint32_t              n_tok,
+        uint32_t              in_dim,
+        uint32_t              out_dim,
+        uint32_t              x_stride,
+        uint32_t              y_stride);
+
 int p36_gpu_inkling2_wo_q4k_decode_tensor(
         p36_gpu_tensor       *y,
         const void           *model_map,
@@ -1235,6 +1385,28 @@ int p36_gpu_inkling2_post_attn_mix_tensor(
         uint32_t              has_res,
         float                 inv_scale,
         float                 eps);
+
+int p36_gpu_inkling2_attn_decode_batch_tensor(
+        p36_gpu_tensor       *out,
+        const p36_gpu_tensor *q,
+        const p36_gpu_tensor *r,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              rel_bias_offset,
+        uint64_t              rel_bias_bytes,
+        const p36_gpu_tensor *sinks,
+        const p36_gpu_tensor *gate,
+        const p36_gpu_tensor *const *cache_k,
+        const p36_gpu_tensor *const *cache_v,
+        uint32_t              n_head,
+        uint32_t              n_head_kv,
+        uint32_t              n_tok,
+        const uint32_t       *pos_arr,
+        const uint32_t       *kv_cap_arr,
+        uint32_t              active_mask,
+        uint32_t              is_swa,
+        uint32_t              rel_extent,
+        float                 scale);
 
 int p36_gpu_inkling2_attn_tensor(
         p36_gpu_tensor       *out,
@@ -1308,6 +1480,38 @@ int p36_gpu_inkling2_moe_ffn_tensor(
         bool                  has_down_scale,
         uint64_t              conv_w_offset,
         p36_gpu_tensor       *conv_state,
+        const p36_gpu_tensor *res,
+        float                 conv_inv_scale,
+        const p36_gpu_tensor *x,
+        const p36_gpu_tensor *selected,
+        const p36_gpu_tensor *weights,
+        uint32_t              n_tok,
+        uint32_t              in_dim,
+        uint32_t              mid_dim,
+        uint32_t              out_dim,
+        uint32_t              n_expert,
+        uint32_t              n_used,
+        float                 situ_beta,
+        float                 situ_lb);
+
+int p36_gpu_inkling2_moe_ffn_decode_batch_tensor(
+        p36_gpu_tensor       *out,
+        p36_gpu_tensor       *mid_scratch,
+        p36_gpu_tensor       *down_scratch,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              gate_up_offset,
+        uint32_t              gate_up_type,
+        uint64_t              gate_up_bytes,
+        uint64_t              gate_up_scale_offset,
+        bool                  has_gate_up_scale,
+        uint64_t              down_offset,
+        uint32_t              down_type,
+        uint64_t              down_bytes,
+        uint64_t              down_scale_offset,
+        bool                  has_down_scale,
+        uint64_t              conv_w_offset,
+        p36_gpu_tensor *const *conv_states,
         const p36_gpu_tensor *res,
         float                 conv_inv_scale,
         const p36_gpu_tensor *x,

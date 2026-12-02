@@ -459,9 +459,14 @@ static bool p36_vk_batch_dirty_all;
  * the GPU instead of draining the pipeline ~1300 times per decoded token.
  * Weight-arena roots never enter the sets: they are uploaded from the host
  * before use and no shader writes them. */
-enum { P36_VK_HAZARD_CAP = 48 };
-static p36_gpu_tensor *p36_vk_hazard_written[P36_VK_HAZARD_CAP];
-static p36_gpu_tensor *p36_vk_hazard_read[P36_VK_HAZARD_CAP];
+enum { P36_VK_HAZARD_CAP = 96 };
+typedef struct {
+    p36_gpu_tensor *root;
+    uint64_t off;
+    uint64_t end;
+} p36_vk_hazard_range;
+static p36_vk_hazard_range p36_vk_hazard_written[P36_VK_HAZARD_CAP];
+static p36_vk_hazard_range p36_vk_hazard_read[P36_VK_HAZARD_CAP];
 static uint32_t p36_vk_hazard_written_n;
 static uint32_t p36_vk_hazard_read_n;
 static bool p36_vk_hazard_all;
@@ -505,17 +510,22 @@ static bool p36_vk_barrier_src(void) {
     return cached == 1;
 }
 
-static bool p36_vk_hazard_in(p36_gpu_tensor **set, uint32_t n, const p36_gpu_tensor *root) {
+static bool p36_vk_hazard_in(const p36_vk_hazard_range *set, uint32_t n,
+                             const p36_gpu_tensor *root, uint64_t off, uint64_t end) {
     for (uint32_t i = 0; i < n; i++) {
-        if (set[i] == root) return true;
+        if (set[i].root == root && off < set[i].end && set[i].off < end) return true;
     }
     return false;
 }
 
-static void p36_vk_hazard_add(p36_gpu_tensor **set, uint32_t *n, p36_gpu_tensor *root) {
-    if (root->weight_only || p36_vk_hazard_in(set, *n, root)) return;
+static void p36_vk_hazard_add(p36_vk_hazard_range *set, uint32_t *n,
+                              p36_gpu_tensor *root, uint64_t off, uint64_t end) {
+    if (root->weight_only || end <= off) return;
+    for (uint32_t i = 0; i < *n; i++) {
+        if (set[i].root == root && set[i].off == off && set[i].end == end) return;
+    }
     if (*n == P36_VK_HAZARD_CAP) p36_vk_hazard_all = true;
-    else set[(*n)++] = root;
+    else set[(*n)++] = (p36_vk_hazard_range){ root, off, end };
 }
 
 static void p36_vk_hazard_reset(void) {

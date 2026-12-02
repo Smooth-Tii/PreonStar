@@ -21,6 +21,11 @@ layout(push_constant) uniform Push {
     float rel_clip;
     float log_floor;
     float log_alpha;
+#ifdef P36_BATCH
+    uint pos0_1;
+    uint pos0_2;
+    uint pos0_3;
+#endif
 } pc;
 
 void main(void) {
@@ -30,7 +35,12 @@ void main(void) {
 
     float tau = 1.0;
     if (pc.use_tau != 0u) {
+#ifdef P36_BATCH
+        uint p0 = (t == 0u) ? pc.pos0 : (t == 1u) ? pc.pos0_1 : (t == 2u) ? pc.pos0_2 : pc.pos0_3;
+        float r = max(1.0, float(p0 + 1u) / pc.log_floor);
+#else
         float r = max(1.0, float(pc.pos0 + t + 1u) / pc.log_floor);
+#endif
         tau = 1.0 + pc.log_alpha * log(r);
     }
 

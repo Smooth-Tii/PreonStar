@@ -245,22 +245,34 @@ VULKAN_SHADERS := \
 	vulkan/inkling2_f32_gemm_exact.spv \
 	vulkan/inkling2_control_prep.spv \
 	vulkan/inkling2_control_prep_down.spv \
+	vulkan/inkling2_control_prep_down_n2.spv \
+	vulkan/inkling2_control_prep_down_n3.spv \
+	vulkan/inkling2_control_prep_down_n4.spv \
 	vulkan/inkling2_control_gate.spv \
 	vulkan/inkling2_control_gate_decode.spv \
+	vulkan/inkling2_control_gate_decode_n2.spv \
+	vulkan/inkling2_control_gate_decode_n3.spv \
+	vulkan/inkling2_control_gate_decode_n4.spv \
 	vulkan/inkling2_f32_to_f16.spv \
 	vulkan/inkling2_conv.spv \
 	vulkan/inkling2_conv_kv_store.spv \
 	vulkan/inkling2_conv_kv_store_q8.spv \
 	vulkan/inkling2_conv_kv_store_q4.spv \
 	vulkan/inkling2_clip_norm.spv \
+	vulkan/inkling2_clip_norm_batch.spv \
+	vulkan/inkling2_moe_down_reduce_conv_batch.spv \
 	vulkan/inkling2_rms_norm_q8k.spv \
 	vulkan/inkling2_router_topk.spv \
 	vulkan/inkling2_moe_reduce.spv \
 	vulkan/inkling2_softcap.spv \
 	vulkan/inkling2_attn_decode.spv \
+	vulkan/inkling2_attn_decode_batch.spv \
 	vulkan/inkling2_attn_decode_q8.spv \
 	vulkan/inkling2_attn_decode_q4.spv \
+	vulkan/inkling2_attn_decode_q8_batch.spv \
+	vulkan/inkling2_attn_decode_q4_batch.spv \
 	vulkan/inkling2_attn_combine.spv \
+	vulkan/inkling2_attn_combine_batch.spv \
 	vulkan/inkling2_attn_prefill.spv \
 	vulkan/inkling2_attn_prefill_q8.spv \
 	vulkan/inkling2_attn_prefill_q4.spv \
@@ -295,7 +307,16 @@ VULKAN_SHADERS := \
 	vulkan/inkling2_moe_gate_up_gemm_q4k_sm.spv \
 	vulkan/inkling2_qkv_rel_q4k_decode.spv \
 	vulkan/inkling2_qkv_rel_q6k_decode.spv \
-	vulkan/inkling2_wo_q4k_decode.spv
+	vulkan/inkling2_wo_q4k_decode.spv \
+	vulkan/inkling2_wo_q4k_decode_n2.spv \
+	vulkan/inkling2_wo_q4k_decode_n3.spv \
+	vulkan/inkling2_wo_q4k_decode_n4.spv \
+	vulkan/inkling2_qkv_rel_q4k_decode_n2.spv \
+	vulkan/inkling2_qkv_rel_q4k_decode_n3.spv \
+	vulkan/inkling2_qkv_rel_q4k_decode_n4.spv \
+	vulkan/matmul_q8_0_f32b_pair_n2.spv \
+	vulkan/matmul_q8_0_f32b_pair_n3.spv \
+	vulkan/matmul_q8_0_f32b_pair_n4.spv
 
 vulkan/inkling2_mix.spv: vulkan/inkling2_mix.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -318,6 +339,15 @@ vulkan/inkling2_qkv_rel_q6k_decode.spv: vulkan/inkling2_qkv_rel_q6k_decode.comp
 vulkan/inkling2_wo_q4k_decode.spv: vulkan/inkling2_wo_q4k_decode.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
+vulkan/inkling2_wo_q4k_decode_n%.spv: vulkan/inkling2_wo_q4k_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_NTOK=$* -o $@ $<
+
+vulkan/inkling2_qkv_rel_q4k_decode_n%.spv: vulkan/inkling2_qkv_rel_q4k_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_NTOK=$* -o $@ $<
+
+vulkan/matmul_q8_0_f32b_pair_n%.spv: vulkan/matmul_q8_0_f32b_pair.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_NTOK=$* -o $@ $<
+
 vulkan/inkling2_f32_gemm.spv: vulkan/inkling2_f32_gemm.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
@@ -333,8 +363,14 @@ vulkan/inkling2_control_prep_down.spv: vulkan/inkling2_control_prep_down.comp
 vulkan/inkling2_control_gate.spv: vulkan/inkling2_control_gate.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
+vulkan/inkling2_control_prep_down_n%.spv: vulkan/inkling2_control_prep_down.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_NTOK=$* -o $@ $<
+
 vulkan/inkling2_control_gate_decode.spv: vulkan/inkling2_control_gate.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DP36_DECODE -o $@ $<
+
+vulkan/inkling2_control_gate_decode_n%.spv: vulkan/inkling2_control_gate.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_DECODE -DP36_NTOK=$* -o $@ $<
 
 vulkan/inkling2_f32_to_f16.spv: vulkan/inkling2_f32_to_f16.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -354,6 +390,12 @@ vulkan/inkling2_conv_kv_store_q4.spv: vulkan/inkling2_conv_kv_store.comp
 
 vulkan/inkling2_clip_norm.spv: vulkan/inkling2_clip_norm.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/inkling2_clip_norm_batch.spv: vulkan/inkling2_clip_norm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_moe_down_reduce_conv_batch.spv: vulkan/inkling2_moe_down_reduce_conv.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
 
 vulkan/inkling2_rms_norm_q8k.spv: vulkan/inkling2_rms_norm_q8k.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -379,8 +421,20 @@ vulkan/inkling2_attn_decode_q8.spv: vulkan/inkling2_attn_decode.comp
 vulkan/inkling2_attn_decode_q4.spv: vulkan/inkling2_attn_decode.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DKV_Q4 -o $@ $<
 
+vulkan/inkling2_attn_decode_batch.spv: vulkan/inkling2_attn_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_attn_decode_q8_batch.spv: vulkan/inkling2_attn_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DKV_Q8 -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_attn_decode_q4_batch.spv: vulkan/inkling2_attn_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DKV_Q4 -DP36_BATCH -o $@ $<
+
 vulkan/inkling2_attn_combine.spv: vulkan/inkling2_attn_combine.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/inkling2_attn_combine_batch.spv: vulkan/inkling2_attn_combine.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
 
 vulkan/inkling2_attn_prefill.spv: vulkan/inkling2_attn_prefill.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -1014,6 +1068,12 @@ $(MOE_GATE_UP_TEST): tests/test_moe_gate_up.o p36_ssd.o p36_prompt_prefix.o $(CO
 
 MOE_DOWN_TEST := tests/test_moe_down
 
+tests/test_inkling2_batch_kernels.o: tests/test_inkling2_batch_kernels.c p36_gpu.h p36_cli_args.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_inkling2_batch_kernels: tests/test_inkling2_batch_kernels.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -pthread -ldl -lvulkan
+
 tests/test_moe_down.o: tests/test_moe_down.c p36_gpu.h p36_cli_args.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
@@ -1257,8 +1317,9 @@ test-qwen27b-vulkan-parity: p36_test
 test-qwen27b-llama-parity: p36_llama_test
 	./p36_llama_test --llama-parity-seq --model $(QWEN27B_MODEL) --case short
 
-test-vulkan: p36_test
+test-vulkan: p36_test tests/test_inkling2_batch_kernels
 	./p36_test --vulkan-kernels
+	./tests/test_inkling2_batch_kernels
 
 test-streaming: p36_test
 	./p36_test --ssd-streaming-parity

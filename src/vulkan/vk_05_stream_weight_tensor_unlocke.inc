@@ -101,21 +101,27 @@ static int p36_vk_run_unlocked(
     VkCommandBuffer cmd;
     if (!p36_vk_begin_batch_unlocked(&cmd)) return 0;
     p36_gpu_tensor *roots[16];
+    uint64_t r_offs[16];
+    uint64_t r_ends[16];
     for (uint32_t i = 0; i < kernel->bindings; i++) {
-        roots[i] = p36_gpu_tensor_root(bindings[i], NULL);
+        uint64_t off = 0;
+        roots[i] = p36_gpu_tensor_root(bindings[i], &off);
+        r_offs[i] = off;
+        r_ends[i] = off + (bindings[i] ? bindings[i]->bytes : 0u);
     }
     {
         /* Barrier only on a real hazard against work recorded since the
          * last barrier - including work in earlier eager-submitted buffers,
          * which executes in submission order and is still covered by a
-         * barrier recorded here. Independent dispatches overlap. */
+         * barrier recorded here. Disjoint byte ranges on the same root
+         * buffer (e.g. per-row views) do not serialize. */
         bool has_raw = p36_vk_hazard_all;
         bool has_waw = p36_vk_hazard_all;
         bool has_war = p36_vk_hazard_all;
         for (uint32_t i = 0; i < kernel->bindings; i++) {
             if (roots[i]->weight_only) continue;
-            bool written_before = p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, roots[i]);
-            bool read_before = p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, roots[i]);
+            bool written_before = p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, roots[i], r_offs[i], r_ends[i]);
+            bool read_before = p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, roots[i], r_offs[i], r_ends[i]);
             bool writes_here = ((kernel->write_mask >> i) & 1u) != 0;
             if (written_before && writes_here) has_waw = true;
             else if (written_before) has_raw = true;
@@ -207,10 +213,10 @@ static int p36_vk_run_unlocked(
         if ((kernel->write_mask >> i) & 1u) {
             roots[i]->gpu_written = true;
             roots[i]->write_gen++;
-            p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, roots[i]);
+            p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, roots[i], r_offs[i], r_ends[i]);
             p36_vk_note_written_tensor((p36_gpu_tensor *)bindings[i]);
         } else {
-            p36_vk_hazard_add(p36_vk_hazard_read, &p36_vk_hazard_read_n, roots[i]);
+            p36_vk_hazard_add(p36_vk_hazard_read, &p36_vk_hazard_read_n, roots[i], r_offs[i], r_ends[i]);
         }
     }
     if (p36_vk.prof_ops) p36_vk_prof_book_ns += p36_vk_now_ns() - prof_ph;
@@ -297,7 +303,10 @@ int p36_gpu_init(void) {
     p36_vk.matmul_q8_0_p36 = P36_VK_KERNEL("vulkan/matmul_q8_0_p36.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_f32b = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_f32b_pair = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair.spv", 5, 20,
-                                                 (1u << 3) | (1u << 4));
+                                               (1u << 3) | (1u << 4));
+    p36_vk.matmul_q8_0_f32b_pair_n[0] = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair_n2.spv", 5, 32, (1u << 3) | (1u << 4));
+    p36_vk.matmul_q8_0_f32b_pair_n[1] = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair_n3.spv", 5, 32, (1u << 3) | (1u << 4));
+    p36_vk.matmul_q8_0_f32b_pair_n[2] = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair_n4.spv", 5, 32, (1u << 3) | (1u << 4));
     p36_vk.shared_gate_up_decode = P36_VK_KERNEL("vulkan/shared_gate_up_decode.spv", 4, 16, 1u << 3);
     p36_vk.shared_down_tail_decode = P36_VK_KERNEL("vulkan/shared_down_tail_decode.spv", 4, 12, 1u << 3);
     p36_vk.matmul_q8_0_mm = P36_VK_KERNEL("vulkan/matmul_q8_0_mm.spv", 3, 20, 1u << 2);
