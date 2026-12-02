@@ -394,6 +394,14 @@ int p36_session_top_logprobs(p36_session *s, p36_token_score *out, int k);
 int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first,
                              float *nll_out, int *argmax_out, float *pmax_out,
                              char *err, size_t errlen);
+/* Same as p36_session_score_tokens, and additionally calls row_fn(ud, o, logits,
+ * n_vocab) for every scored row, in ascending order, o = p - first.  The logits
+ * pointer is valid only during the call.  A nonzero return aborts scoring. */
+typedef int (*p36_score_row_fn)(void *ud, int o, const float *logits, int n_vocab);
+int p36_session_score_tokens_rows(p36_session *s, const p36_tokens *tokens, int first,
+                                  float *nll_out, int *argmax_out, float *pmax_out,
+                                  p36_score_row_fn row_fn, void *row_ud,
+                                  char *err, size_t errlen);
 int p36_session_eval(p36_session *s, int token, char *err, size_t errlen);
 int p36_sessions_eval_batch(p36_decode_item *items, int count,
                             char *err, size_t errlen);

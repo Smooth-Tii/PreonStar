@@ -178,3 +178,42 @@ same memory; expect roughly an order of magnitude less prefill and decode.
   compute-matched.
 - A change that helps prefill and hurts decode (or vice versa) is a tradeoff, not
   a win, unless the project's gate says otherwise.
+
+## KL divergence between two quantizations (`p36-perplexity`)
+
+`p36-perplexity` scores a text the way llama.cpp `perplexity` does (tokens
+[n_ctx/2 + 1, n_ctx) of each chunk). Two extra modes compare two quantizations of
+the same model without holding both in memory, like llama.cpp `--kl-divergence-base`
+and `--kl-divergence`. They use the batched path only; `--decode` refuses them.
+
+```sh
+./p36-perplexity -m OLD.gguf -f text.txt -c 512 --chunks 50 --kld-save /data/old.kld   # run 1, reference
+./p36-perplexity -m NEW.gguf -f text.txt -c 512 --chunks 50 --kld-base /data/old.kld   # run 2, candidate
+```
+
+The two options are mutually exclusive. Run 1 stores, for every scored token, the
+target id and log-softmax(logits) over the vocabulary as IEEE half floats clamped to
+[-40, 0]. File size:
+
+    40 + n_scored_total * (4 + 2 * n_vocab) bytes
+    n_scored_total = chunks * (n_ctx - n_ctx/2 - 1)
+
+Run 1 prints this estimate and refuses to start if the output directory has less
+room. Run 2 checks magic, n_vocab, n_ctx, chunk count, bos, a hash of the full token
+array and the file size, and aborts with a message on any mismatch. It then prints
+mean KLD(base || new) with standard error, median, 90/99/99.9th percentile and max,
+the same-top-token percentage, the RMS delta of the target-token probability, the PPL
+of both runs, their ratio, and the mean NLL difference with standard error. The file
+format is documented at the top of `p36_kld.c`. The math is checked by
+`make test-kld` (no model, no GPU).
+
+Read the numbers with care:
+
+- A KLD against an older quant measures the difference between two quants. It is not
+  fidelity to the original weights. Use a high-precision run for that.
+- The KV cache mode (`-ctk`, `-ctv`) must be identical in both runs, as must `-c`,
+  `--chunks`, `--bos` and the text. The tool checks the text, `-c`, `--chunks` and
+  `--bos`. It cannot see the KV types.
+- Stored log-probs are half precision. The stored target NLL carries a relative error
+  up to 2^-11, and near-tied top tokens can compare equal, so "same top p" is
+  accurate to a fraction of a percent.
