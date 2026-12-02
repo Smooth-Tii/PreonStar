@@ -4994,3 +4994,33 @@ ISA inspection of `vulkan/inkling2_attn_prefill_q8.spv` (RADV ACO, `isadump`) sh
 * **Rejected along the way:**
   - `e7-predec-v` with **32-dim f16 QK (`qk32`) + 32-key f16 PV (`pv32`)**: faster (`−19.3%` kernel, `1,907` instrs), 0 non-finite, `17/17` top-1, **but** systematic `+0.0111` median dNLL (`15/17` frontiers worse vs `ctl`) — rejected on quality.
   - `e4-bitexact` / `e7-bitexact` (3 WGs/CU LDS aliasing + unrolled f32 PV, 100% md5 bit-identical across all 17 frontiers): `−6.1%` kernel (kept as fallback reference; superseded by `e7-dot8-pv8` at `−15.2%` with zero NLL regression).
+
+## 2026-12-01 Inkling-2-Mini & Qwen3.6 dense prefill GEMMs: specialized `dense_q6k_mmq` (−17.3%, bit-identical) + token-packed `matmul_q8_0_mm_f16` (−30.3%) — ACCEPTED
+
+After the attention prefill pass (`c8ac8f8`), `dense_kquant_mmq` (`Q6_K`, 100% of MiniPlus-R2's K-quant prefill dispatches, `3,985.7 ms` / `14.8%` at 16k) and `matmul_q8_0_mm_f16` (`1,506.2 ms` / `5.6%` at 16k) together accounted for `20.4%` of MiniPlus-R2 16k prefill (22.6% at 2k), both stuck at `8` subgroups/SIMD (`VGPRs = 96` and `120`) on BC-250.
+
+* **Change 1 (`vulkan/dense_q6k_mmq.comp` → `dense_q6k_mmq.spv`, gated on `P36_VK_DENSE_Q6K_MMQ`, default ON).**
+  - Dedicated `Q6_K` `64×128` MMQ with `local_size_x = 256` (`4×4` packed-f16 tile = 4 rows × 8 tokens in 16 `f16vec2` accumulators), `uint16_t wb16[]` loads (eliminating branched unaligned `load_u32` on 210-byte blocks), all-256-thread `q6_ds` (`d * sc * pc.scale`) staging, and subgroup-size-independent indexing (runs under `force_wave32`, which beat wave64 by 5.3%: `357.5–360.2` vs `376.7–378.2 ms` at 2k).
+  - ACO stats: `VGPRs 96 → 64`, `Subgroups/SIMD 8 → 16`, `Code size 19.1 → 8.9 KB` (fits in 16 KB L0 I$), `Instructions 2982 → 1370`, `VMEM 106 → 38`.
+  - **Bit-exact:** `200,058 / 200,058` logits at 2k `max_abs = 0.0` (`exact = True`) vs `dense_kquant_mmq.spv`.
+* **Change 2 (`vulkan/matmul_q8_0_mm_f16.comp` + `"matmul_q8_0_mm_f16.spv"` in `p36_vk_force_wave32[]`).**
+  - Replaced the K-packed `8×4` tile + per-32-elem f32 flush (`120 VGPRs`, `8` subgroups/SIMD) with a token-packed `4×4` tile (`local_size_x = 256`, `128×64`, 16 `f16vec2` accumulators, `q * d` staged into `buf_a`, `pc.scale` applied at epilogue, bank-conflict-free swizzled `buf_a` + `B_STRIDE = 32` `buf_b`, wave32).
+  - ACO stats: `VGPRs 120 → 64`, `Subgroups/SIMD 8 → 16`, `LDS 12.8 → 12.3 KB`, `Inverse Throughput 11054 → 9960`. Wave32 added a further −6.9% over wave64 (`121.9 → 113.5 ms` at 2k).
+* **Kernel & End-to-End Measurements (BC-250, `MiniPlus-R2`, chunk 1024):**
+  - 2k warm consecutive (`P36_VK_PROF_KERNEL=1`): `dense_q6k_mmq` **446.8 → 370.6 ms (−17.1%)**, `matmul_q8_0_mm_f16` **160.8 → 118.1 ms (−26.6%)**, total GPU **2,687.7 → 2,577.8 ms (−4.09%)**, prefill **729.63 → 758.23 t/s (+3.92%)**.
+  - 16k full profile (`prof-r2-16k-cand.txt` vs `prof-r2-final-e7-dot8-pv8.txt`, clock-normalized against unchanged kernels `0.8974×`): `dense_q6k_mmq` **−17.3%** (`2,957.9 ms`, share `14.8% → 12.8%`), `matmul_q8_0_mm_f16` **−30.3%** (`942.0 ms`, share `5.6% → 4.1%`), combined **−4.25% total GPU time** (`695.13 t/s` cool 16k).
+  - Steady-state interleaved `0→16k` / `16k→32k` (`ab-r2-q6k-q8tp.csv`, pairs 2–3 after thermal settling; note `ctl` also inherited wave32 on baseline `matmul_q8_0_mm_f16`): `0→16k` `604.38 → 617.37` (`+2.15%`), `626.67 → 628.90` (`+0.36%`); `16k→32k` **`467.28 → 480.46` (+2.82%)**, **`473.45 → 480.97` (+1.59%)** (clean separation on `16k→32k`).
+  - `Sage-A1.5.APEX-I-NanoPlus-V2.1.gguf` (Qwen3.6 MoE, 2k–4k): `matmul_q8_0_mm_f16` **248.2 → 189.2 ms (−23.8%)**.
+* **Accuracy (`p3stats.py` + `nonfinite.py`):**
+  - `MiniPlus-R2` 17 real non-repeating frontiers 8k–16k (`nll-r2-final.txt`): `ctl = 1.9723`, **`cand = 1.9582`**, `dNLL mean = -0.0141`, `med = -0.0008`, `12/17` better, `top1 = 8/17` (`15/17` same), **`0` non-finite** (`max|logit| = 29.812`). Against `--quality` f32 at 2k: `cand` MAE `0.2119` vs `ctl` `0.4104` (2× closer to exact f32).
+  - `Sage` 5 real non-repeating frontiers 2k–4k vs `--quality` f32 (`1.6691`): `ctl = 1.5682` (`mean|d| = 0.3219`), `cand = 1.7134` (`mean|d| = 0.2596`, `med = -0.0025`, `3/5` better than `--quality`, `0` non-finite).
+* **Evidence:** `karpathy/evidence/raw/ink-q6k-q8-tp-20261201/` (`prof-r2-16k-cand.txt`, `ab-r2-q6k-q8tp.csv`, `nll-r2-final.txt`).
+* **Rejected prototypes in this pass (do not repeat):**
+  - `inkling2_moe_down_gemm_iq4nl_split` `BM=128` (`8×4` tile): VGPRs `64 → 116`, occupancy `16 → 8` subgroups/SIMD, `531.5 → 589.4 ms` (**+10.9% slower**).
+  - `inkling2_moe_down_gemm_iq4nl_split` `BM=64` (`8×2` tile): VGPRs `64`, `16` subgroups/SIMD, but lost `live1`/`live3` early-skip tiers and lowered FMAs/LDS-read `4.0 → 3.2`, `526.5 → 697.7 ms` (**+32% slower**).
+  - `inkling2_moe_gate_up_gemm` `guopt` (`uvec2` XOR sign-flip for `IQ3_XXS`/`IQ3_S` + skipping `Dg/Du=1.0` in `Q4_K`): ~`−1%` on those kernels (~`0.4%` whole model, inside noise).
+  - `dense_q6k_mmq` `v2` (`subgroupShuffle` scales to save 4 KB LDS and 1 barrier): `374.2 vs 364–370 ms` (slower due to live `ds0..ds3` VGPR/throughput overhead).
+  - `dense_q6k_mmq` `BK=64`: VGPRs `64 → 84`, occupancy `16 → 8`, `386.5 vs 364–370 ms` (slower overall, though helped tiny `2304×384` `29.4 → 25.7 ms`).
+  - `dense_q6k_mmq` `BM=32, BN=128` (128 threads): VGPRs `72`, occupancy `10`, `InvThroughput 31,220 vs 21,878` (2× `b16` staging per thread).
+  - `matmul_q8_0_mm_f16` `local_size_x = 512` (`4×4` K-packed f32 flush): `64 VGPRs` / `16` subgroups/SIMD, bit-identical, but `163.2 → 166.5 ms` (**+2.0% slower**; 8-wave barrier overhead + lower FMAs/LDS-read `4.0 vs 5.33`).
+  - `matmul_q8_0_mm_f16` token-packed with per-block f32 flush (`q8_tp256_f32`): `84 VGPRs`, `12` subgroups/SIMD, `141.2 ms` (−13.7% vs −30.6% for pure token-packed wave32).

@@ -205,6 +205,7 @@ VULKAN_SHADERS := \
 	vulkan/dense_extra_mmq.spv \
 	vulkan/dense_extra_mmq_q2_0.spv \
 	vulkan/dense_kquant_mmq.spv \
+	vulkan/dense_q6k_mmq.spv \
 	vulkan/dense_kquant_decode.spv \
 	vulkan/dense_q4k_decode.spv \
 	vulkan/dense_q4k_decode_r1.spv \
@@ -615,6 +616,9 @@ vulkan/predequant_b16.spv: vulkan/predequant_b16.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/dense_kquant_mmq.spv: vulkan/dense_kquant_mmq.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/dense_q6k_mmq.spv: vulkan/dense_q6k_mmq.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/dense_kquant_decode.spv: vulkan/dense_kquant_decode.comp

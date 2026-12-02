@@ -1,0 +1,21 @@
+misc/ink-moe-20261201/nll-ctl: n=17 mean_nll=1.9723 top1=8/17
+misc/ink-moe-20261201/nll-final: n=17 mean_nll=1.9582 top1=8/17
+   vs misc/ink-moe-20261201/nll-ctl: dNLL mean=-0.0141 med=-0.0008 MAD=0.0196 mean|d|=0.0554 worse=5 better=12 top1_same=15/17
+   frontier 8192: dNLL +0.019
+   frontier 8704: dNLL -0.109
+   frontier 9216: dNLL -0.008
+   frontier 9728: dNLL -0.327
+   frontier 10240: dNLL -0.043
+   frontier 10752: dNLL -0.000
+   frontier 11264: dNLL -0.000
+   frontier 11776: dNLL +0.000
+   frontier 12288: dNLL -0.036
+   frontier 12800: dNLL -0.000
+   frontier 13312: dNLL -0.019
+   frontier 13824: dNLL +0.176
+   frontier 14336: dNLL +0.104
+   frontier 14848: dNLL -0.001
+   frontier 15360: dNLL +0.052
+   frontier 15872: dNLL -0.047
+   frontier 16384: dNLL -0.001
+dirs=1 files=17 nonfinite_values=0 max|logit|=29.812

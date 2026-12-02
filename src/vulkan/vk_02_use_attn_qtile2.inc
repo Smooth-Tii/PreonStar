@@ -489,6 +489,7 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
         "rope_qwen.spv",
         "rope_qwen_mrope.spv",
         "quantize_q8_0.spv",
+        "matmul_q8_0_mm_f16.spv",
     };
     /* The old suffix test was "_mmq.spv", which misses the _r4 / _bm64
      * variants because those end in "_mmq_r4.spv".  Specifically
