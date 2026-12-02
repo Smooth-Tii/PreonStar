@@ -4970,3 +4970,27 @@ GSQ prefill; MiniPlus-R2 keeps `attn_rel` in Q6_K and never calls it.
 * reconsider_if: the BF16 tensors move to another quant; or a kernel that keeps
   the row in registers for 4 rows x 8 tokens is wanted (x traffic then stops
   dominating, ~1.4x further on this kernel alone).
+
+## 2026-12-01 Inkling-2-Mini attention prefill: LDS aliasing (3 WGs/CU) + packed-f16 P·V + pre-decoded V — ACCEPTED, −15.2% kernel, +4.9–5.0% 16k→32k MiniPlus-R2 prefill
+
+ISA inspection of `vulkan/inkling2_attn_prefill_q8.spv` (RADV ACO, `isadump`) showed three bottlenecks:
+(1) `LDS = 30,208 B` and `VGPRs = 128` capped residency at 2 WGs/CU (8 subgroups/SIMD) on RDNA1's 64 KB LDS;
+(2) `for (j = 0; j < j_end; j++)` compiled to 32 branched basic blocks with `s_waitcnt lgkmcnt(0)` per key and 12 scalar `v_fma_mix_f32` per key;
+(3) `K_STRIDE = 65` forced 32-bit `ds_read2_b32` reads instead of 64-bit `ds_read_b64`.
+
+* **Change (`vulkan/inkling2_attn_prefill.comp`, both `_q8.spv` and `.spv`).**
+  - Alias `sh_kv` (`uvec2[32*33]`, 8-byte aligned `ds_read_b64` conflict-free) across K and V, and `sh_rbp` across `rel_bias` and f16-packed `P`; pre-decode current tile's `V` into `uvec2 dv[4]` before `FETCH_TILE` so the QK→PV barrier gap only runs 4 `ds_write_b64` ops. Drops `VGPRs 128 → 84`, `LDS 30,208 → 18,944 B`, lifting occupancy **8 → 12 subgroups/SIMD (3 WGs/CU)**; instructions `2408 → 2140`, VALU `1388 → 1221`.
+  - Fixed `[[unroll]]` over `BK = 32` in 8-key packed-f16 `P·V` chunks (`v_pk_fma_f16`) flushed to f32 `o0/o1/o2` (exact same 8-key packed-f16 PV precision as Qwen3.6 FA step B `96a78f5`), keeping original `dot8` QK unchanged.
+* **Kernel (MiniPlus-R2, 0→16k, `P36_VK_PROF_KERNEL=1`):** `inkling2_attn_prefill_q8.spv` **5,222.4 → 4,429.0 ms (−15.2%)**, share `19.2% → 16.4%`.
+* **Interleaved A/B (MiniPlus-R2, chunk 1024, `0→16k` / `16k→32k`):**
+  - `ctl 0`: `575.34` / `436.16 t/s`
+  - `cand 1`: **`577.30`** / **`452.33 t/s`** (`+5.05%` vs neighbor controls on `16k→32k`, `+1.55%` on `0→16k`)
+  - `ctl 2`: `561.66` / `425.05 t/s`
+  - `cand 3`: **`571.86`** / **`446.03 t/s`** (`+4.94%` vs adjacent warm `ctl 2`, clean separation `min cand 446.03 > max ctl 436.16`)
+* **Accuracy (MiniPlus-R2, 17 frontiers 8k–16k on real non-repeating text, `p3stats.py` + `nonfinite.py`):**
+  - `f16ref` (`P36_INK_KV_F16=1`): `mean_nll = 1.9835`, `top1 = 8/17`
+  - `ctl` (shipped int8 KV): `mean_nll = 1.9966`, `dNLL vs f16ref = +0.0131 (med -0.0000)`
+  - **`cand` (`e7-dot8-pv8`)**: **`mean_nll = 1.9723`**, `dNLL vs f16ref = -0.0113 (med -0.0000)`, `dNLL vs ctl = -0.0243 (med +0.0001)`, **`top1_same = 17/17`** vs `ctl`, **`0` non-finite** (`max|logit| = 29.818`).
+* **Rejected along the way:**
+  - `e7-predec-v` with **32-dim f16 QK (`qk32`) + 32-key f16 PV (`pv32`)**: faster (`−19.3%` kernel, `1,907` instrs), 0 non-finite, `17/17` top-1, **but** systematic `+0.0111` median dNLL (`15/17` frontiers worse vs `ctl`) — rejected on quality.
+  - `e4-bitexact` / `e7-bitexact` (3 WGs/CU LDS aliasing + unrolled f32 PV, 100% md5 bit-identical across all 17 frontiers): `−6.1%` kernel (kept as fallback reference; superseded by `e7-dot8-pv8` at `−15.2%` with zero NLL regression).
