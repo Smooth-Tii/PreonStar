@@ -1,0 +1,98 @@
+p36: timestamps period_ns=10.000000 computeAndGraphics=1 valid_bits=64 queue_family=0 (graphics fallback) ace=0
+p36: Vulkan device AMD BC-250 (RADV GFX1013), 15.34 GiB UMA
+p36: Vulkan generic backend, BC-250 fast path, subgroup 64
+p36: Vulkan queue family 0: graphics fallback (1 queue exposed)
+p36: Inkling IQ4_NL down experts in split layout: 24 of 24 tensors
+p36: Inkling gate_up experts step-major: 12 of 12 Q4_K/IQ3_XXS tensors
+p36-bench: context buffers 1424.83 MiB (scratch=235.14 MiB, raw=1026.03 MiB, compressed=163.66 MiB, ctx=32833, backend=vulkan, prefill_chunk=1024, raw_kv_rows=32833, compressed_kv_rows=0)
+ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,kvcache_bytes
+32768,32768,540.48,64,59.54,131084
+p36: Vulkan prof dispatches=185498 record_ms=1262.8 flushes=69 submit_wait_ms=1274.5
+p36: Vulkan record split desc_ms=628.7 cmd_ms=583.6 book_ms=37.5 (per dispatch us: 3.39 / 3.15 / 0.20)
+p36: Vulkan op profile
+p36:   op inkling2_f32_to_f16          dispatches=144 flushes=0 barriers=0 groups=27648 record_ms=2.713 submit_wait_ms=0.000 gpu_ms=0.527 wall_ms=0.000
+p36:   op vk_end_cb                    dispatches=0 flushes=0 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=3.236 gpu_ms=0.000 wall_ms=0.000
+p36:   op vk_queue_submit              dispatches=0 flushes=0 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=205.459 gpu_ms=0.000 wall_ms=0.000
+p36:   op submit_eager                 dispatches=0 flushes=2870 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=122429.949 gpu_ms=0.000 wall_ms=0.000
+p36:   op vk_wait_fence                dispatches=0 flushes=0 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=123459.829 gpu_ms=0.000 wall_ms=0.000
+p36:   op submit_wait_explicit         dispatches=0 flushes=1 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=0.099 gpu_ms=0.000 wall_ms=0.000
+p36:   op embed_stage_copy             dispatches=512 flushes=0 barriers=446 groups=2361600 record_ms=3.373 submit_wait_ms=0.000 gpu_ms=12.757 wall_ms=0.000
+p36:   op inkling2_norm_q8k            dispatches=10496 flushes=0 barriers=10496 groups=7216000 record_ms=38.252 submit_wait_ms=0.000 gpu_ms=378.516 wall_ms=0.000
+p36:   op predequant_b16               dispatches=15360 flushes=0 barriers=15360 groups=37748736 record_ms=82.200 submit_wait_ms=0.000 gpu_ms=254.236 wall_ms=0.000
+p36:   op dense_kquant_mmq_q6k         dispatches=15360 flushes=0 barriers=15360 groups=2998272 record_ms=85.317 submit_wait_ms=0.000 gpu_ms=14180.531 wall_ms=0.000
+p36:   op dense_q8_0_p_other           dispatches=7168 flushes=0 barriers=7168 groups=1245184 record_ms=38.068 submit_wait_ms=0.000 gpu_ms=5469.948 wall_ms=0.000
+p36:   op inkling2_conv_kv             dispatches=6144 flushes=0 barriers=6144 groups=3170304 record_ms=60.829 submit_wait_ms=0.000 gpu_ms=227.651 wall_ms=0.000
+p36:   op tensor_copy                  dispatches=17664 flushes=0 barriers=0 groups=17664 record_ms=0.000 submit_wait_ms=0.000 gpu_ms=0.000 wall_ms=0.000
+p36:   op inkling2_clip_qr             dispatches=6144 flushes=0 barriers=3072 groups=75571200 record_ms=25.704 submit_wait_ms=0.000 gpu_ms=218.949 wall_ms=0.000
+p36:   op inkling2_attn_pf             dispatches=3072 flushes=0 barriers=3072 groups=3145728 record_ms=57.002 submit_wait_ms=0.000 gpu_ms=31403.010 wall_ms=0.000
+p36:   op q8_k_quant                   dispatches=6146 flushes=0 barriers=3586 groups=37785618 record_ms=21.666 submit_wait_ms=0.000 gpu_ms=139.290 wall_ms=0.000
+p36:   op inkling2_mix                 dispatches=8960 flushes=0 barriers=7424 groups=5639552 record_ms=37.210 submit_wait_ms=0.000 gpu_ms=711.388 wall_ms=0.000
+p36:   op inkling2_conv                dispatches=6144 flushes=0 barriers=6142 groups=14155776 record_ms=477.007 submit_wait_ms=0.000 gpu_ms=515.976 wall_ms=0.000
+p36:   op inkling2_mix_norm            dispatches=4096 flushes=0 barriers=4032 groups=2884864 record_ms=20.588 submit_wait_ms=0.000 gpu_ms=389.259 wall_ms=0.000
+p36:   op inkling2_f32_gemm            dispatches=9216 flushes=0 barriers=9216 groups=786432 record_ms=53.395 submit_wait_ms=0.000 gpu_ms=2964.003 wall_ms=0.000
+p36:   op inkling2_router              dispatches=6144 flushes=0 barriers=6144 groups=3148800 record_ms=23.291 submit_wait_ms=0.000 gpu_ms=40.255 wall_ms=0.000
+p36:   op moe_tiles                    dispatches=3072 flushes=0 barriers=3072 groups=3072 record_ms=19.481 submit_wait_ms=0.000 gpu_ms=131.022 wall_ms=0.000
+p36:   op inkling2_moe_gu_gemm         dispatches=3072 flushes=0 barriers=3072 groups=28311552 record_ms=23.448 submit_wait_ms=0.000 gpu_ms=43370.151 wall_ms=0.000
+p36:   op inkling2_moe_dn_gemm         dispatches=3072 flushes=0 barriers=3072 groups=28311552 record_ms=19.310 submit_wait_ms=0.000 gpu_ms=21211.299 wall_ms=0.000
+p36:   op inkling2_moe_reduce          dispatches=3072 flushes=0 barriers=3072 groups=28311552 record_ms=17.891 submit_wait_ms=0.000 gpu_ms=691.776 wall_ms=0.000
+p36:   op inkling2_ctrl_prep           dispatches=6144 flushes=0 barriers=6144 groups=6291456 record_ms=34.810 submit_wait_ms=0.000 gpu_ms=556.937 wall_ms=0.000
+p36:   op inkling2_ctrl_gate           dispatches=9216 flushes=0 barriers=9216 groups=17694720 record_ms=45.955 submit_wait_ms=0.000 gpu_ms=983.402 wall_ms=0.000
+p36:   op submit_wait_query_pool       dispatches=0 flushes=2 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=393.967 gpu_ms=0.000 wall_ms=0.000
+p36:   op dense_q6k_decode             dispatches=3138 flushes=0 barriers=3138 groups=5086368 record_ms=4.569 submit_wait_ms=0.000 gpu_ms=124.913 wall_ms=0.000
+p36:   op inkling2_softcap             dispatches=66 flushes=0 barriers=66 groups=206316 record_ms=1.096 submit_wait_ms=0.000 gpu_ms=0.242 wall_ms=0.000
+p36:   op top2_stage1                  dispatches=66 flushes=0 barriers=66 groups=8448 record_ms=0.870 submit_wait_ms=0.000 gpu_ms=0.767 wall_ms=0.000
+p36:   op top2_stage2                  dispatches=66 flushes=0 barriers=66 groups=66 record_ms=0.063 submit_wait_ms=0.000 gpu_ms=0.000 wall_ms=0.000
+p36:   op submit_wait_tensor_read      dispatches=0 flushes=66 barriers=0 groups=0 record_ms=0.000 submit_wait_ms=880.450 gpu_ms=0.000 wall_ms=0.000
+p36:   op inkling2_qkv_rel_q6k         dispatches=3072 flushes=0 barriers=3072 groups=2113536 record_ms=6.512 submit_wait_ms=0.000 gpu_ms=98.364 wall_ms=0.000
+p36:   op dense_q8_0_d_pair            dispatches=3072 flushes=0 barriers=0 groups=9437184 record_ms=4.325 submit_wait_ms=0.000 gpu_ms=68.950 wall_ms=0.000
+p36:   op inkling2_attn_dec            dispatches=3072 flushes=0 barriers=3072 groups=589824 record_ms=18.445 submit_wait_ms=0.000 gpu_ms=154.760 wall_ms=0.000
+p36:   op inkling2_attn_comb           dispatches=3072 flushes=0 barriers=3072 groups=73728 record_ms=5.214 submit_wait_ms=0.000 gpu_ms=18.129 wall_ms=0.000
+p36:   op inkling2_post_attn_mix       dispatches=3072 flushes=0 barriers=3072 groups=3072 record_ms=5.710 submit_wait_ms=0.000 gpu_ms=18.931 wall_ms=0.000
+p36:   op dense_f32f_d_other           dispatches=3072 flushes=0 barriers=3072 groups=393216 record_ms=4.985 submit_wait_ms=0.000 gpu_ms=14.546 wall_ms=0.000
+p36:   op inkling2_moe_gu_dec          dispatches=3072 flushes=0 barriers=3072 groups=7077888 record_ms=6.742 submit_wait_ms=0.000 gpu_ms=209.523 wall_ms=0.000
+p36:   op inkling2_moe_dn_dec          dispatches=3072 flushes=0 barriers=3072 groups=3538944 record_ms=5.170 submit_wait_ms=0.000 gpu_ms=128.129 wall_ms=0.000
+p36:   op inkling2_moe_dn_rc           dispatches=3072 flushes=0 barriers=3072 groups=110592 record_ms=5.263 submit_wait_ms=0.000 gpu_ms=12.894 wall_ms=0.000
+p36:   op dense_q8_0_d_other           dispatches=1024 flushes=0 barriers=0 groups=32768 record_ms=1.272 submit_wait_ms=0.000 gpu_ms=1.478 wall_ms=0.000
+p36:   op inkling2_ctrl_pd             dispatches=3072 flushes=0 barriers=3072 groups=393216 record_ms=5.090 submit_wait_ms=0.000 gpu_ms=15.839 wall_ms=0.000
+p36: Vulkan kernel GPU time total_ms=124718.345 barriers=156294 fence_ready=970 fence_blocked=1969 spin_ms=836.425 block_ms=83272.958
+p36:   vulkan/inkling2_f32_to_f16.spv   dispatches=3 groups=27648 gpu_ms=0.527 pct=0.0
+p36:   vulkan/copy_rows.spv             dispatches=512 groups=2361600 gpu_ms=12.757 pct=0.0
+p36:   vulkan/inkling2_rms_norm_q8k.spv dispatches=6850 groups=7216000 gpu_ms=378.516 pct=0.3
+p36:   vulkan/predequant_b16.spv        dispatches=15360 groups=37748736 gpu_ms=254.236 pct=0.2
+p36:   vulkan/dense_q6k_mmq.spv         dispatches=15360 groups=2998272 gpu_ms=14180.531 pct=11.4
+p36:   vulkan/matmul_q8_0_mm_f16.spv    dispatches=3072 groups=1179648 gpu_ms=4524.801 pct=3.6
+p36:   vulkan/matmul_q8_0_mm_f16_out32.spv dispatches=3084 groups=65536 gpu_ms=945.147 pct=0.8
+p36:   vulkan/inkling2_conv_kv_store_q4.spv dispatches=6144 groups=3170304 gpu_ms=227.651 pct=0.2
+p36:   vulkan/inkling2_clip_norm.spv    dispatches=6144 groups=75571200 gpu_ms=218.949 pct=0.2
+p36:   vulkan/inkling2_attn_prefill_q4.spv dispatches=3072 groups=3145728 gpu_ms=31403.010 pct=25.2
+p36:   vulkan/quantize_q8_k.spv         dispatches=6146 groups=37785618 gpu_ms=139.290 pct=0.1
+p36:   vulkan/inkling2_mix.spv          dispatches=10008 groups=8524416 gpu_ms=1100.647 pct=0.9
+p36:   vulkan/inkling2_conv.spv         dispatches=6144 groups=14155776 gpu_ms=515.976 pct=0.4
+p36:   vulkan/inkling2_f32_gemm_exact.spv dispatches=3072 groups=393216 gpu_ms=1155.813 pct=0.9
+p36:   vulkan/inkling2_router_topk.spv  dispatches=6144 groups=3148800 gpu_ms=40.255 pct=0.0
+p36:   vulkan/moe_tiles.spv             dispatches=3072 groups=3072 gpu_ms=131.022 pct=0.1
+p36:   vulkan/inkling2_moe_gate_up_gemm_iq3s.spv dispatches=768 groups=7077888 gpu_ms=11590.413 pct=9.3
+p36:   vulkan/inkling2_moe_down_gemm_iq4nl_split.spv dispatches=3072 groups=28311552 gpu_ms=21211.299 pct=17.0
+p36:   vulkan/inkling2_moe_reduce.spv   dispatches=3072 groups=28311552 gpu_ms=691.776 pct=0.6
+p36:   vulkan/inkling2_moe_gate_up_gemm_q4k_sm.spv dispatches=1152 groups=10616832 gpu_ms=15847.496 pct=12.7
+p36:   vulkan/inkling2_moe_gate_up_gemm_iq3xxs_sm.spv dispatches=1152 groups=10616832 gpu_ms=15932.242 pct=12.8
+p36:   vulkan/inkling2_control_prep.spv dispatches=6144 groups=6291456 gpu_ms=556.937 pct=0.4
+p36:   vulkan/inkling2_f32_gemm.spv     dispatches=6144 groups=393216 gpu_ms=1808.190 pct=1.4
+p36:   vulkan/inkling2_control_gate.spv dispatches=6144 groups=14155776 gpu_ms=969.902 pct=0.8
+p36:   vulkan/dense_q6k_decode.spv      dispatches=3138 groups=5086368 gpu_ms=124.913 pct=0.1
+p36:   vulkan/inkling2_softcap.spv      dispatches=66 groups=206316 gpu_ms=0.242 pct=0.0
+p36:   vulkan/top2.spv                  dispatches=66 groups=8514 gpu_ms=0.767 pct=0.0
+p36:   vulkan/inkling2_qkv_rel_q6k_decode.spv dispatches=3072 groups=2113536 gpu_ms=98.364 pct=0.1
+p36:   vulkan/matmul_q8_0_f32b_pair.spv dispatches=3072 groups=9437184 gpu_ms=68.950 pct=0.1
+p36:   vulkan/inkling2_attn_decode_q4.spv dispatches=3072 groups=589824 gpu_ms=154.760 pct=0.1
+p36:   vulkan/inkling2_attn_combine.spv dispatches=3072 groups=73728 gpu_ms=18.129 pct=0.0
+p36:   vulkan/inkling2_post_attn_mix.spv dispatches=3072 groups=3072 gpu_ms=18.931 pct=0.0
+p36:   vulkan/matmul_f32_fast.spv       dispatches=3072 groups=393216 gpu_ms=14.546 pct=0.0
+p36:   vulkan/inkling2_moe_gate_up_decode_iq3s.spv dispatches=768 groups=1769472 gpu_ms=55.384 pct=0.0
+p36:   vulkan/inkling2_moe_down_decode_iq4nl_split.spv dispatches=3072 groups=3538944 gpu_ms=128.129 pct=0.1
+p36:   vulkan/inkling2_moe_down_reduce_conv.spv dispatches=3072 groups=110592 gpu_ms=12.894 pct=0.0
+p36:   vulkan/matmul_q8_0_f32b.spv      dispatches=512 groups=32768 gpu_ms=1.478 pct=0.0
+p36:   vulkan/inkling2_moe_gate_up_decode_q4k_sm.spv dispatches=1152 groups=2654208 gpu_ms=80.567 pct=0.1
+p36:   vulkan/inkling2_moe_gate_up_decode_iq3xxs_sm.spv dispatches=1152 groups=2654208 gpu_ms=73.572 pct=0.1
+p36:   vulkan/inkling2_control_prep_down.spv dispatches=3072 groups=393216 gpu_ms=15.839 pct=0.0
+p36:   vulkan/inkling2_control_gate_decode.spv dispatches=3072 groups=3538944 gpu_ms=13.500 pct=0.0

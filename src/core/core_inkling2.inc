@@ -389,13 +389,7 @@ typedef struct {
     p36_inkling2_scratch prefill;      /* lazy aliased slab (freed on decode/reset) */
 } p36_inkling2_runtime;
 
-/* KV row = 8 heads x 128 dims. Default int8 (128 x int8 + 4 f16 scales = 136 B/head) halves the
- * KV bytes that decode attention reads; P36_INK_KV_F16=1 keeps F16 (vk_14 reads the same env). */
-static inline uint64_t p36_ink_kv_row_bytes(void) {
-    static int q8 = -1;
-    if (q8 < 0) q8 = getenv("P36_INK_KV_F16") ? 0 : 1;
-    return q8 ? 8ull * 136ull : 1024ull * sizeof(uint16_t);
-}
+/* p36_ink_kv_mode() and p36_ink_kv_row_bytes() are defined in core_04_think_mode_for_context.inc. */
 
 static inline uint64_t p36_ink_align256(uint64_t n) {
     return (n + 255ull) & ~255ull;

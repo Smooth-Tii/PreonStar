@@ -68,17 +68,23 @@ static void p36_vk_inkling2_init_kernels_unlocked(void) {
     p36_vk_ink_ctrl_gate_dec  = P36_VK_KERNEL("vulkan/inkling2_control_gate_decode.spv", 10, 28, 1u << 5);
     p36_vk_ink_f32_to_f16     = P36_VK_KERNEL("vulkan/inkling2_f32_to_f16.spv", 2, 4, 1u << 1);
     p36_vk_ink_conv           = P36_VK_KERNEL("vulkan/inkling2_conv.spv", 6, 28, (1u << 2) | (1u << 5));
-    /* Int8 KV by default; must match p36_ink_kv_row_bytes() in core_inkling2.inc. */
-    const bool kv_f16 = getenv("P36_INK_KV_F16") != NULL;
-    p36_vk_ink_conv_kv_store  = P36_VK_KERNEL(kv_f16 ? "vulkan/inkling2_conv_kv_store.spv" : "vulkan/inkling2_conv_kv_store_q8.spv", 10, 32, (1u << 4) | (1u << 5) | (1u << 8) | (1u << 9));
+    /* Affine Q4_1 KV by default; P36_INK_KV_Q8=1 (or P36_INK_KV_Q4=0) -> Q8, P36_INK_KV_F16=1 -> F16.
+     * Must match p36_ink_kv_mode() / p36_ink_kv_row_bytes() in core_04_think_mode_for_context.inc. */
+    const char *env_f16 = getenv("P36_INK_KV_F16");
+    const char *env_q8  = getenv("P36_INK_KV_Q8");
+    const char *env_q4  = getenv("P36_INK_KV_Q4");
+    const bool kv_f16 = env_f16 && env_f16[0] && env_f16[0] != '0';
+    const bool kv_q8  = !kv_f16 && ((env_q8 && env_q8[0] && env_q8[0] != '0') || (env_q4 && env_q4[0] == '0'));
+    const bool kv_q4  = !kv_f16 && !kv_q8;
+    p36_vk_ink_conv_kv_store  = P36_VK_KERNEL(kv_f16 ? "vulkan/inkling2_conv_kv_store.spv" : kv_q4 ? "vulkan/inkling2_conv_kv_store_q4.spv" : "vulkan/inkling2_conv_kv_store_q8.spv", 10, 32, (1u << 4) | (1u << 5) | (1u << 8) | (1u << 9));
     p36_vk_ink_clip_norm      = P36_VK_KERNEL("vulkan/inkling2_clip_norm.spv", 4, 28, (1u << 0) | (1u << 1));
     p36_vk_ink_rms_norm_q8k   = P36_VK_KERNEL("vulkan/inkling2_rms_norm_q8k.spv", 6, 24, (1u << 2) | (1u << 3));
     p36_vk_ink_router_topk    = P36_VK_KERNEL("vulkan/inkling2_router_topk.spv", 4, 16, (1u << 2) | (1u << 3));
     p36_vk_ink_moe_reduce     = P36_VK_KERNEL("vulkan/inkling2_moe_reduce.spv", 3, 8, 1u << 2);
     p36_vk_ink_softcap        = P36_VK_KERNEL("vulkan/inkling2_softcap.spv", 1, 12, 1u << 0);
-    p36_vk_ink_attn_decode    = P36_VK_KERNEL(kv_f16 ? "vulkan/inkling2_attn_decode.spv" : "vulkan/inkling2_attn_decode_q8.spv", 9, 32, (1u << 7) | (1u << 8));
+    p36_vk_ink_attn_decode    = P36_VK_KERNEL(kv_f16 ? "vulkan/inkling2_attn_decode.spv" : kv_q4 ? "vulkan/inkling2_attn_decode_q4.spv" : "vulkan/inkling2_attn_decode_q8.spv", 9, 32, (1u << 7) | (1u << 8));
     p36_vk_ink_attn_combine   = P36_VK_KERNEL("vulkan/inkling2_attn_combine.spv", 3, 4, 1u << 2);
-    p36_vk_ink_attn_prefill   = P36_VK_KERNEL(kv_f16 ? "vulkan/inkling2_attn_prefill.spv" : "vulkan/inkling2_attn_prefill_q8.spv", 10, 32, 1u << 7);
+    p36_vk_ink_attn_prefill   = P36_VK_KERNEL(kv_f16 ? "vulkan/inkling2_attn_prefill.spv" : kv_q4 ? "vulkan/inkling2_attn_prefill_q4.spv" : "vulkan/inkling2_attn_prefill_q8.spv", 10, 32, 1u << 7);
     p36_vk_ink_gu_dec_iq2xxs  = P36_VK_KERNEL("vulkan/inkling2_moe_gate_up_decode_iq2xxs.spv", 6, 32, 1u << 3);
     p36_vk_ink_gu_dec_iq2xs   = P36_VK_KERNEL("vulkan/inkling2_moe_gate_up_decode_iq2xs.spv", 6, 32, 1u << 3);
     p36_vk_ink_gu_dec_iq2s    = P36_VK_KERNEL("vulkan/inkling2_moe_gate_up_decode_iq2s.spv", 6, 32, 1u << 3);

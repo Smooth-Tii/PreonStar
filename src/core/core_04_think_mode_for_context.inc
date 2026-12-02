@@ -35,6 +35,31 @@ static uint64_t p36_vulkan_scratch_bytes(uint32_t ctx, uint32_t cap) {
     return bytes;
 }
 
+/* Inkling-2-Mini KV format (8 heads x 128 dims):
+ *   default: affine Q4_1 (80 B/head = 640 B/row, -41.2% vs Q8, -68.8% vs F16)
+ *   P36_INK_KV_Q8=1 (or P36_INK_KV_Q4=0): int8 (136 B/head = 1088 B/row)
+ *   P36_INK_KV_F16=1: F16 (256 B/head = 2048 B/row)
+ * Must match vk_14_inkling2.inc kernel selection. */
+static inline int p36_ink_kv_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *f16 = getenv("P36_INK_KV_F16");
+        const char *q8  = getenv("P36_INK_KV_Q8");
+        const char *q4  = getenv("P36_INK_KV_Q4");
+        if (f16 && f16[0] && f16[0] != '0') mode = 0;                       /* F16 */
+        else if ((q8 && q8[0] && q8[0] != '0') || (q4 && q4[0] == '0')) mode = 1; /* Q8 */
+        else mode = 2;                                                       /* Q4_1 (default) */
+    }
+    return mode;
+}
+
+static inline uint64_t p36_ink_kv_row_bytes(void) {
+    int m = p36_ink_kv_mode();
+    if (m == 0) return 1024ull * sizeof(uint16_t);
+    if (m == 1) return 8ull * 136ull;
+    return 8ull * 80ull;
+}
+
 p36_context_memory p36_context_memory_estimate_configured(
         p36_backend backend,
         int ctx_size,
@@ -70,7 +95,7 @@ p36_context_memory p36_context_memory_estimate_configured(
             uint64_t full_layers = 8ull;
             uint64_t swa_layers = 40ull;
             uint64_t swa_cap = 1024ull;
-            uint64_t kv_row = 1024ull * sizeof(uint16_t);
+            uint64_t kv_row = p36_ink_kv_row_bytes();
             uint64_t conv_per_layer = (2ull * 3ull * 1024ull + 2ull * 3ull * 2304ull) * sizeof(float);
             m.raw_bytes = full_layers * (uint64_t)ctx_size * (2ull * kv_row);
             m.compressed_bytes = swa_layers * swa_cap * (2ull * kv_row) + 48ull * conv_per_layer;

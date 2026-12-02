@@ -5041,3 +5041,16 @@ Pure 64-token decode profiling of `MiniPlus-R2` at ctx 2048 showed `dense_kquant
   - `inkling2_qkv_rel_q6k_decode` `[[dont_unroll]]`: `193.7 → 197.2 ms` (+1.8% slower; unrolling `b=0..8` hides VMEM latency).
   - `wave32` on `inkling2_moe_down_gemm`, `inkling2_moe_gate_up_gemm`, `inkling2_attn_prefill` (4k): `+7.9%`, `+4.6%`, `+7.5%` slower than `wave64` (64-lane LDS broadcast wins).
 * **Evidence:** `karpathy/evidence/raw/ink-q6k-decode-20261202/ab-r2-q6k-dec.csv`.
+
+## 2026-12-02 Inkling-2-Mini affine `Q4_1` KV cache default (−41.2% KV RAM, `core_04` estimator fixed) — ACCEPTED; `inkling2_attn_prefill` `qk16` — REJECTED
+
+* **Change (`vulkan/inkling2_{conv_kv_store,attn_decode,attn_prefill}.comp` `-DKV_Q4`, `src/core/core_04_think_mode_for_context.inc`, `src/core/core_inkling2.inc`, `src/vulkan/vk_14_inkling2.inc`).**
+  - Added affine `Q4_1` KV cache (`20` `uint32` = `80 B/head` = `640 B/row`: 16 words of packed 4-bit unsigned nibbles + 4 words of `f16(scale, min)` per 32 dims) as the default for Inkling-2 (`P36_INK_KV_Q8=1` or `P36_INK_KV_Q4=0` restores `Q8`; `P36_INK_KV_F16=1` restores `F16`).
+  - Fixed `p36_estimate_context_memory_with_kv()` (`core_04_think_mode_for_context.inc`), which previously hardcoded `F16` (`2048 B/row`) for `P36_VARIANT_INKLING2_LOOP`, to call `p36_ink_kv_row_bytes()` (now matches actual allocated KV RAM: 32k context buffers drop from `1,424.8 MiB` estimated / `~1,050 MiB` Q8 actual to **`614 MiB`** under `Q4_1`).
+* **Speed (MiniPlus-R2, BC-250, 32k context, `ab-32k-q8-vs-q4.csv`):** Neutral (`Q8` `540.26/539.87` prefill, `68.99/68.28` decode vs `Q4_1` `539.66/538.45` prefill, `68.24/68.23` decode) — 40/48 layers are 1k SWA in L2 and 4-bit unpack ALU balances the −41% DRAM bytes on the 8 full-attention layers. Value is **−41.2% KV VRAM** (~1.7× higher context ceiling on BC-250 16 GB UMA).
+* **Quality (MiniPlus-R2):**
+  - 17 real non-repeating frontiers 8k–16k (`p3stats.py` + `nonfinite.py`): `Q4_1` **`mean_nll = 2.0108`** (`med dNLL = -0.0000`, `MAD = 0.0237`, `9/17` better than `Q8 1.9582`, **`17/17` top-1 match**, `0` non-finite; 16/17 frontiers averaged `−0.024` better with one `+1.279` MoE-routing outlier at frontier 9728; `K8V4` also measured `1.9784`, `med -0.0000`).
+  - 19,113-token needle-in-a-haystack (`7391842` at 25% depth): verbatim quote and exact 7-digit retrieval under `Q4_1`.
+* **Rejected in same pass (`inkling2_attn_prefill` second pass):**
+  - `qk16_pv16` (`4,075 ms`, −5.6% kernel) and `qk16_pv32` (`4,053 ms`, −6.1% kernel) both failed the real 8k–16k NLL gate (`mean_nll = 2.0406` / `2.0225`, `11/17` worse, `med dNLL +0.0033 / +0.0046`), and `pv32` over `pv16` was only `22 ms` (`< 0.1%` total). Keep `c8ac8f8` (`dot8 + pv8`).
+* **Evidence:** `karpathy/evidence/raw/ink-kv-q4-20261202/` (`prof-32k-q8.txt`, `prof-32k-q4.txt`, `ab-32k-q8-vs-q4.csv`).

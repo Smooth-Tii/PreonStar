@@ -17,7 +17,19 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-#ifdef KV_Q8
+#ifdef KV_Q4
+/* Affine Q4_1 KV: per (slot, head) 20 words = 16 words (128 x uint4) + 4 words (4 x f16(d, min)). */
+#define KV_HEAD(slot) (((slot) * pc.n_head_kv + kvh) * 20u)
+vec4 kvq4(uint w, uint sm, uint lane) {
+    uint nibs = (w >> ((lane & 1u) * 16u)) & 0xffffu;
+    vec2 dm = unpackHalf2x16(sm);
+    vec4 q = vec4(float(nibs & 15u), float((nibs >> 4u) & 15u),
+                  float((nibs >> 8u) & 15u), float((nibs >> 12u) & 15u));
+    return fma(q, vec4(dm.x), vec4(dm.y));
+}
+#define LOAD_KV(BUF, hb) kvq4(BUF[(hb) + (lane >> 1u)], BUF[(hb) + 16u + (lane >> 3u)], lane)
+#define KV_ELEM uint
+#elif defined(KV_Q8)
 /* Int8 KV: per (slot, head) 34 words = 128 x int8 + 4 x f16 scale (one per 32 dims = 8 lanes). */
 #define KV_HEAD(slot) (((slot) * pc.n_head_kv + kvh) * 34u)
 vec4 kvq8(uint w, uint sw, uint lane) {
