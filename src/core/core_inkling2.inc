@@ -780,7 +780,7 @@ static p36_vulkan_runtime *p36_inkling2_vulkan_runtime_create(int ctx_size, uint
     p36_inkling2_runtime *ink = xcalloc(1, sizeof(*ink));
     rt->ink = ink;
     if (prefill_cap < 1u) prefill_cap = 1u;
-    if (prefill_cap > 1024u) prefill_cap = 1024u;
+    if (prefill_cap > 4096u) prefill_cap = 4096u;
     rt->prefill_cap = prefill_cap;
     ink->prefill_cap = prefill_cap;
     ink->full_kv_limit = (uint32_t)ctx_size;
@@ -1293,20 +1293,24 @@ static bool p36_inkling2_layer_rows(p36_ink_fwd *f, uint32_t il) {
 
         /* Commit staged SWA prefill K/V into the 1024-slot ring buffer */
         if (swa_stage) {
-            uint32_t start = pos0 & (ink->swa_kv_cap - 1u);
+            /* Only the last swa_kv_cap rows of the chunk survive in the ring. For rn <= swa_kv_cap
+             * (cnt == rn, src_off == 0) this is identical to the original commit. */
+            uint32_t cnt = rn > ink->swa_kv_cap ? ink->swa_kv_cap : rn;
+            uint32_t src_off = rn - cnt;
+            uint32_t start = (pos0 + src_off) & (ink->swa_kv_cap - 1u);
             uint32_t first = ink->swa_kv_cap - start;
-            if (first > rn) first = rn;
+            if (first > cnt) first = cnt;
             uint64_t kv_row_bytes = p36_ink_kv_row_bytes();
             INK_CHK(p36_gpu_tensor_copy(ink->kv_k[il], (uint64_t)start * kv_row_bytes,
-                                        sc->swa_tmp_k, 0, (uint64_t)first * kv_row_bytes), "swa_commit_k1");
+                                        sc->swa_tmp_k, (uint64_t)src_off * kv_row_bytes, (uint64_t)first * kv_row_bytes), "swa_commit_k1");
             INK_CHK(p36_gpu_tensor_copy(ink->kv_v[il], (uint64_t)start * kv_row_bytes,
-                                        sc->swa_tmp_v, 0, (uint64_t)first * kv_row_bytes), "swa_commit_v1");
-            if (rn > first) {
-                uint32_t second = rn - first;
+                                        sc->swa_tmp_v, (uint64_t)src_off * kv_row_bytes, (uint64_t)first * kv_row_bytes), "swa_commit_v1");
+            if (cnt > first) {
+                uint32_t second = cnt - first;
                 INK_CHK(p36_gpu_tensor_copy(ink->kv_k[il], 0, sc->swa_tmp_k,
-                                            (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_k2");
+                                            (uint64_t)(src_off + first) * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_k2");
                 INK_CHK(p36_gpu_tensor_copy(ink->kv_v[il], 0, sc->swa_tmp_v,
-                                            (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_v2");
+                                            (uint64_t)(src_off + first) * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_v2");
             }
         }
     }
