@@ -480,8 +480,10 @@ static bool kv_read_entry_text(const kv_entry *e, char **out_text, uint32_t *out
  * full-text hash (kv_cache_find_text_prefix) misses.  Match the
  * reasoning-stripped stored text as a literal prompt prefix instead, mirroring
  * live_text_prefix_prompt for the in-memory checkpoint. */
-static int kv_cache_find_stripped_prefix(kv_disk_cache *kc, const char *prompt_text,
-                                         int quant_bits, int ctx_size) {
+static int kv_cache_find_stripped_prefix_len(kv_disk_cache *kc, const char *prompt_text,
+                                             int quant_bits, int ctx_size,
+                                             size_t *out_len) {
+    if (out_len) *out_len = 0;
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
     int best = -1;
@@ -517,8 +519,17 @@ static int kv_cache_find_stripped_prefix(kv_disk_cache *kc, const char *prompt_t
         buf_free(&stripped);
         free(text);
     }
+    if (out_len) *out_len = best_len;
     return best;
 }
+
+#ifdef P36_SERVER_TEST
+/* Used by the server tests only; the server itself calls the _len variant. */
+static int kv_cache_find_stripped_prefix(kv_disk_cache *kc, const char *prompt_text,
+                                         int quant_bits, int ctx_size) {
+    return kv_cache_find_stripped_prefix_len(kc, prompt_text, quant_bits, ctx_size, NULL);
+}
+#endif
 
 static int kv_cache_try_load_text(server *s, server_slot *slot,
                                   const char *prompt_text, bool allow_stripped,
@@ -534,10 +545,23 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     int idx = kv_cache_find_text_prefix(kc, prompt_text, quant_bits,
                                         p36_session_ctx(slot->session));
     bool stripped_mode = false;
-    if (idx < 0 && allow_stripped) {
-        idx = kv_cache_find_stripped_prefix(kc, prompt_text, quant_bits,
-                                            p36_session_ctx(slot->session));
-        stripped_mode = idx >= 0;
+    if (allow_stripped) {
+        /* Nabu 2026-11-29: the reasoning-stripped match used to run only when
+         * the exact text match found nothing.  The cold first-prompt checkpoint
+         * always matches exactly, so a much longer evict/shutdown/continued
+         * checkpoint of the same conversation (stored with its sampled
+         * reasoning) was never considered and the whole history was prefilled
+         * again.  Look for the stripped match always and take it when it
+         * covers more prompt bytes than the exact one. */
+        size_t stripped_len = 0;
+        const size_t exact_len = idx >= 0 ? (size_t)kc->entry[idx].text_bytes : 0;
+        int sidx = kv_cache_find_stripped_prefix_len(kc, prompt_text, quant_bits,
+                                                     p36_session_ctx(slot->session),
+                                                     &stripped_len);
+        if (sidx >= 0 && (idx < 0 || stripped_len > exact_len)) {
+            idx = sidx;
+            stripped_mode = true;
+        }
     }
     if (idx < 0) return 0;
 

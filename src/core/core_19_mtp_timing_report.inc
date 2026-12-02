@@ -801,7 +801,13 @@ uint64_t p36_session_payload_bytes(p36_session *s) {
     bytes += (uint64_t)rows * sizeof(int32_t);
     bytes += (uint64_t)P36_N_VOCAB * sizeof(float);
     if (s->engine && s->engine->variant == P36_VARIANT_INKLING2_LOOP) {
-        uint32_t swa_cap = 2048u;
+        /* Must equal ink->swa_kv_cap (core_inkling2.inc, 1024), which is what
+         * p36_session_save_payload writes and p36_session_load_payload reads.
+         * It was 2048 here, so for rows > 1024 the declared payload was larger
+         * than the bytes written (89,128,960 bytes too many at rows >= 2048)
+         * and the disk KV store rejected every such file as truncated.
+         * Nabu 2026-11-29. */
+        uint32_t swa_cap = 1024u;
         uint32_t swa_rows = rows < swa_cap ? rows : swa_cap;
         uint64_t conv_layer_bytes = (2ull * 3ull * 1024ull + 2ull * 3ull * 2304ull) * sizeof(float);
         for (uint32_t il = 0; il < 48u; il++) {
