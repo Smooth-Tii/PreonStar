@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -60,6 +61,8 @@ const uint Q8K_WORDS = 74u;
 #define QTYPE Q3_K
 #elif defined(P36_Q5K_ONLY)
 #define QTYPE Q5_K
+#elif defined(P36_Q6K_ONLY)
+#define QTYPE Q6_K
 #else
 #define QTYPE pc.type
 #endif
@@ -326,6 +329,71 @@ void main(void) {
                 acc[r][t] = fma(yd[t], part, acc[r][t]);
             }
 #endif
+        }
+    }
+#elif defined(P36_Q6K_ONLY)
+    /* Fast Q6_K decode: branchless uint16_t wh[] loads + precomputed q8_K
+     * bsums + hoisted per-lane offsets (48 VGPRs, 20 subgroups/SIMD, 3.0 KB
+     * code vs 21.8 KB uber-shader). Preserves exact per-row lane order
+     * (bit-identical to the generic Q6_K path). */
+    uint half_block = itid >> 3u;
+    uint sel = (itid >> 1u) & 3u;
+    uint l0 = (itid & 1u) * 16u;
+    uint ql_u16 = (half_block * 64u + ((sel & 1u) != 0u ? 32u : 0u) + l0) >> 1u;
+    uint qh_u16 = (128u + half_block * 32u + l0) >> 1u;
+    uint ql_shift = (sel >= 2u) ? 4u : 0u;
+    uint qh_shift = 2u * sel;
+    uint sc_u16 = 96u + (itid >> 1u);
+    int sc_bit = int((itid & 1u) * 8u);
+    uint bsum_off = 66u + (itid >> 1u);
+    int bsum_bit = int((itid & 1u) * 16u);
+    uint row_u16 = pc.row_bytes >> 1u;
+    for (uint b = lid >> 4u; b < pc.blocks; b += 4u) {
+        vec4 qvec[TOK][4];
+        float qsum[TOK];
+        float yd[TOK];
+        for (uint t = 0u; t < TOK; t++) {
+            uint qrow = b + (tok0 + min(t, ntok - 1u)) * pc.blocks;
+            uint qbase = qrow * Q8K_WORDS;
+            yd[t] = uintBitsToFloat(q8[qbase]);
+            qsum[t] = float(bitfieldExtract(int(q8[qbase + bsum_off]), bsum_bit, 16));
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                uint qv = q8[qbase + 2u + 4u * itid + i];
+                qvec[t][i] = vec4(float(bitfieldExtract(int(qv), 0, 8)),
+                                  float(bitfieldExtract(int(qv), 8, 8)),
+                                  float(bitfieldExtract(int(qv), 16, 8)),
+                                  float(bitfieldExtract(int(qv), 24, 8)));
+            }
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            uint row = first_row + r;
+#if P36_BOUNDS
+            if (row >= pc.out_dim) continue;
+#endif
+            uint wbase = row * row_u16 + 105u * b;
+            float qdot[TOK];
+            for (uint t = 0u; t < TOK; t++) qdot[t] = 0.0;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                uint ql = WH_LOAD(wbase + ql_u16 + 2u * i) |
+                          (WH_LOAD(wbase + ql_u16 + 2u * i + 1u) << 16u);
+                uint qh = WH_LOAD(wbase + qh_u16 + 2u * i) |
+                          (WH_LOAD(wbase + qh_u16 + 2u * i + 1u) << 16u);
+                uint low = (ql >> ql_shift) & 0x0f0f0f0fu;
+                uint packed = low | (((qh >> qh_shift) & 0x03030303u) << 4u);
+                vec4 wv = vec4(float(packed & 255u),
+                               float((packed >> 8u) & 255u),
+                               float((packed >> 16u) & 255u),
+                               float(packed >> 24u));
+                for (uint t = 0u; t < TOK; t++)
+                    qdot[t] += dot(wv, qvec[t][i]);
+            }
+            float d = unpackHalf2x16(WH_LOAD(wbase + 104u)).x;
+            int sc = bitfieldExtract(int(WH_LOAD(wbase + sc_u16)), sc_bit, 8);
+            float dsc = d * float(sc);
+            for (uint t = 0u; t < TOK; t++) {
+                float part = dsc * (qdot[t] - 32.0 * qsum[t]);
+                acc[r][t] = fma(yd[t], part, acc[r][t]);
+            }
         }
     }
 #else

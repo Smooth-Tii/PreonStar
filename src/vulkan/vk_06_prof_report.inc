@@ -176,6 +176,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_r1);
     p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode);
+    p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q3k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q2k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q3k_rows);
@@ -704,6 +705,7 @@ static void p36_vk_prepare_dense_kernels(void) {
         &p36_vk.dense_q4k_decode,
         &p36_vk.dense_q4k_decode_r1,
         &p36_vk.dense_kquant_decode,
+        &p36_vk.dense_q6k_decode,
         &p36_vk.dense_extra_decode_iq2s,
         &p36_vk.dense_extra_decode_iq2xxs,
         &p36_vk.dense_extra_decode_iq2xs,

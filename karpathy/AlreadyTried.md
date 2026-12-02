@@ -5024,3 +5024,20 @@ After the attention prefill pass (`c8ac8f8`), `dense_kquant_mmq` (`Q6_K`, 100% o
   - `dense_q6k_mmq` `BM=32, BN=128` (128 threads): VGPRs `72`, occupancy `10`, `InvThroughput 31,220 vs 21,878` (2× `b16` staging per thread).
   - `matmul_q8_0_mm_f16` `local_size_x = 512` (`4×4` K-packed f32 flush): `64 VGPRs` / `16` subgroups/SIMD, bit-identical, but `163.2 → 166.5 ms` (**+2.0% slower**; 8-wave barrier overhead + lower FMAs/LDS-read `4.0 vs 5.33`).
   - `matmul_q8_0_mm_f16` token-packed with per-block f32 flush (`q8_tp256_f32`): `84 VGPRs`, `12` subgroups/SIMD, `141.2 ms` (−13.7% vs −30.6% for pure token-packed wave32).
+
+## 2026-12-02 Inkling-2-Mini decode: specialized `dense_q6k_decode.spv` (−7.9% kernel, +1.14% decode, bit-identical) — ACCEPTED
+
+Pure 64-token decode profiling of `MiniPlus-R2` at ctx 2048 showed `dense_kquant_decode.spv` (`48 × attn_output` + `1 × lm_head`, all `Q6_K`, `658.7 MB/tok`) was the #1 single decode kernel (`16.7%` of GPU time, `2.07 ms/tok`, `315 GB/s`), still falling through to the unspecialized 21.8 KB 5-quant uber-shader (`Q2_K..Q5_K` already had specialized decoders).
+
+* **Change (`vulkan/dense_kquant_decode.comp` `#elif defined(P36_Q6K_ONLY)` → `dense_q6k_decode.spv`, gated on `P36_VK_DENSE_Q6K_DECODE`, default ON).**
+  - Branchless `uint16_t wh[]` loads + precomputed `q8_K` `bsums` + hoisted per-lane offsets; keeps per-row `P36_BOUNDS=1` check so ACO stays at `48 VGPRs` / `20` subgroups/SIMD (`3.0 KB` code vs `21.8 KB`, `547` vs `4,102` instrs, `Latency 12,720` vs `20,471`). Also automatically upgrades `dense_q6k_rows{,2,3}.spv`.
+* **Kernel (MiniPlus-R2, ctx 2048, gen 128):** `dense_q6k_decode.spv` **264.5 → 243.8 ms (−7.9%, ~344 GB/s)**.
+* **A/B (no-profiler, 3 interleaved pairs, ctx 2048, gen 128, `ab-r2-q6k-dec.csv`):** `ctl` `77.71 / 78.17 / 78.18 t/s` → `cand` **`78.77 / 78.92 / 79.07 t/s`** (**+1.14% median**, 3/3 positive, clean separation `min cand 78.77 > max ctl 78.18`).
+* **Parity:** 64-token greedy output byte-identical (`md5 = df50b35cf1a0e8752ed56adb89d5010c`).
+* **Rejected decode prototypes in this pass:**
+  - `q6k_dec` with `uint ww[]` + branched `load_16b_u16()` (`if ((u16_off & 1u) != 0u)`): `271.1–271.7 ms` (**+2.6% slower** than `264.4 ms` ctl; branch breaks VMEM coalescing).
+  - `q6k_dec` `16`-lanes/row `sum16` (`u16-s16`): `255.2 ms` (−3.5%, beaten by 4-row `q8_K` reuse `u16-r4` at `243.8 ms`).
+  - `q6k_dec` `P36_BOUNDS=0` (`u16-r4nb`): `VGPRs 48 → 64`, occupancy `20 → 16`, `251.5 ms` (slower than `243.8 ms`).
+  - `inkling2_qkv_rel_q6k_decode` `[[dont_unroll]]`: `193.7 → 197.2 ms` (+1.8% slower; unrolling `b=0..8` hides VMEM latency).
+  - `wave32` on `inkling2_moe_down_gemm`, `inkling2_moe_gate_up_gemm`, `inkling2_attn_prefill` (4k): `+7.9%`, `+4.6%`, `+7.5%` slower than `wave64` (64-lane LDS broadcast wins).
+* **Evidence:** `karpathy/evidence/raw/ink-q6k-decode-20261202/ab-r2-q6k-dec.csv`.

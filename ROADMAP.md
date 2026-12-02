@@ -60,6 +60,7 @@ files only with memory headroom.
 - [x] Q4_K trunk decode — read precomputed `q8_K` `bsums`, `unpackHalf2x16` d/dmin, direct word scale unpack, stream `q8` words for `ROWS=1` (`dense_q4k_decode_r1` −16.1% kernel, Axion decode **103.89 → 108.34 t/s, +4.28%**, clean separation, bit-identical on Axion + Qwen3.6)
 - [x] `matmul_f32_fast` decode 4× unroll (router `256×2048`, shared gate `1×N`, `ssm_alpha/beta`) — −44.1% kernel (`43.7 → 24.4 ms`), Axion decode **108.77 → 110.44 t/s (+1.54%**, clean separation, bit-identical on Axion + Qwen3.6)
 - [x] `router_topk` single-wave64 zero-barrier + parallel lanes `0..7` `exp`/`ddiv` — −40.5% kernel (`13.0 → 7.7 ms`), Axion decode **110.21 → 110.55 t/s (+0.31%**, 4/5 pairs positive, bit-identical on Axion + Qwen3.6)
+- [x] Q6_K trunk/lm_head decode (`dense_q6k_decode.spv`, `-DP36_Q6K_ONLY=1`, branchless `uint16_t` loads + precomputed `q8_K` `bsums`, `48 VGPRs`, `20` subgroups/SIMD, `3.0 KB` vs `21.8 KB` uber-shader) — kernel **264.5 → 243.8 ms (−7.9%)**, MiniPlus-R2 2k decode **78.17 → 78.92 t/s (+1.14% median, 3/3 pairs positive, clean separation `min 78.77 > max 78.18`, byte-identical)**
 - [x] Q4_K decode shape-aware row count (`out_dim >= 4096 || (out_dim >= 2048 && in_dim <= 512) → 4 rows`, else 1 row) — `2048×8192` −8.6%, `512×2048` −7.4%, Axion decode **109.44 → 111.78 t/s (+2.14%**, 5/5 pairs positive, bit-identical on Axion + Qwen3.6)
 
 ## Prefill kernels

@@ -150,6 +150,8 @@ int p36_gpu_matmul_k_quant_q8_scaled_tensor(p36_gpu_tensor *out,
             bool q2_full = weight_type == P36_VK_TENSOR_Q2_K &&
                            out_dim % 4u == 0u &&
                            p36_vk_env_default_on("P36_VK_DENSE_Q2K_DECODE");
+            bool q6_opt = weight_type == P36_VK_TENSOR_Q6_K &&
+                          p36_vk_env_default_on("P36_VK_DENSE_Q6K_DECODE");
             /* Q4_K decode row-packing by shape: large out_dim (>= 4096) or
              * short K (<= 512 with out_dim >= 2048) saturates all 40 CUs at 4
              * rows/WG and saves ~5.6% by sharing q8 reads across 4 rows;
@@ -170,6 +172,7 @@ int p36_gpu_matmul_k_quant_q8_scaled_tensor(p36_gpu_tensor *out,
                                    q5_full ? &p36_vk.dense_q5k_decode :
                                    q3_full ? &p36_vk.dense_q3k_decode :
                                    q2_full ? &p36_vk.dense_q2k_decode :
+                                   q6_opt  ? &p36_vk.dense_q6k_decode :
                                              &p36_vk.dense_kquant_decode;
             ok = p36_vk_run_unlocked(op, kernel,
                                      bindings, &push, sizeof(push),
