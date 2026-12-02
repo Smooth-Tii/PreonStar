@@ -19,7 +19,6 @@ static p36_vk_kernel p36_vk_ink_ctrl_gate_dec;
 static p36_vk_kernel p36_vk_ink_ctrl_gate_dec_n[3];
 static p36_vk_kernel p36_vk_ink_f32_to_f16;
 static p36_vk_kernel p36_vk_ink_conv;
-static p36_vk_kernel p36_vk_ink_conv_batch;
 static p36_vk_kernel p36_vk_ink_conv_kv_store;
 static p36_vk_kernel p36_vk_ink_clip_norm;
 static p36_vk_kernel p36_vk_ink_clip_norm_batch;
@@ -162,7 +161,6 @@ static void p36_vk_inkling2_cleanup_unlocked(void) {
     for (int i = 0; i < 3; i++) p36_vk_kernel_destroy(&p36_vk_ink_ctrl_gate_dec_n[i]);
     p36_vk_kernel_destroy(&p36_vk_ink_f32_to_f16);
     p36_vk_kernel_destroy(&p36_vk_ink_conv);
-    p36_vk_kernel_destroy(&p36_vk_ink_conv_batch);
     p36_vk_kernel_destroy(&p36_vk_ink_conv_kv_store);
     p36_vk_kernel_destroy(&p36_vk_ink_clip_norm);
     p36_vk_kernel_destroy(&p36_vk_ink_clip_norm_batch);
@@ -991,59 +989,6 @@ int p36_gpu_inkling2_conv_tensor(
         uint64_t row_bytes = (uint64_t)n_channels * sizeof(float);
         ok = p36_gpu_tensor_copy(state, 0, cur, (uint64_t)(n_tok - 3u) * row_bytes, 3u * row_bytes);
     }
-    return ok;
-}
-
-int p36_gpu_inkling2_conv_decode_batch_tensor(
-        p36_gpu_tensor       *out,
-        const p36_gpu_tensor *cur,
-        const void           *model_map,
-        uint64_t              model_size,
-        uint64_t              weight_offset,
-        p36_gpu_tensor *const *states,
-        const p36_gpu_tensor *res,
-        uint32_t              n_channels,
-        uint32_t              n_tok,
-        float                 inv_scale) {
-    if (n_tok == 0u || n_tok > 4u || !states || !out || !cur) return 0;
-    uint32_t active_mask = 0u;
-    p36_gpu_tensor *dummy_st = NULL;
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        if (states[t]) {
-            active_mask |= (1u << t);
-            if (!dummy_st) dummy_st = states[t];
-        }
-    }
-    if (!dummy_st) return 1;
-    uint64_t w_bytes = (uint64_t)n_channels * 4u * sizeof(float);
-    int ok = 0;
-    pthread_mutex_lock(&p36_vk_mu);
-    if (!p36_vk.ready) { pthread_mutex_unlock(&p36_vk_mu); return 0; }
-    p36_vk_inkling2_init_kernels_unlocked();
-    const unsigned char *w_src = p36_gpu_weight_bytes(model_map, model_size, weight_offset, w_bytes);
-    if (!w_src) { pthread_mutex_unlock(&p36_vk_mu); return 0; }
-    p36_gpu_tensor *w_t = p36_vk_weight_get_unlocked(w_src, w_bytes);
-    if (!w_t) { pthread_mutex_unlock(&p36_vk_mu); return 0; }
-    const p36_gpu_tensor *bindings[9] = {
-        cur, w_t,
-        states[0] ? states[0] : dummy_st,
-        cur,
-        res ? res : cur,
-        out,
-        (n_tok > 1u && states[1]) ? states[1] : dummy_st,
-        (n_tok > 2u && states[2]) ? states[2] : dummy_st,
-        (n_tok > 3u && states[3]) ? states[3] : dummy_st
-    };
-    struct {
-        uint32_t n_channels, n_tok, has_dyn, n_heads, head_dim, has_res;
-        float inv_scale;
-        uint32_t active_mask;
-    } pc = {
-        n_channels, 1u, 0u, 0u, 1u, res ? 1u : 0u, inv_scale, active_mask
-    };
-    ok = p36_vk_run_unlocked("inkling2_conv_b", &p36_vk_ink_conv_batch, bindings, &pc, sizeof(pc),
-                             (n_channels + 63u) / 64u, n_tok, 1);
-    pthread_mutex_unlock(&p36_vk_mu);
     return ok;
 }
 
