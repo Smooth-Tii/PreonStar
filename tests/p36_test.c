@@ -7109,6 +7109,254 @@ static void test_vulkan_session_batch(void) {
     }
 }
 
+/* Inkling batched decode (E2/E3).  Rows sit at different depths (one below the
+ * 1024-slot SWA ring, three past it, one crossing the 4096 full-KV growth step
+ * during the batched steps), run several teacher-forced decode steps (conv
+ * history), and every row is checked against a single-session oracle that
+ * decoded the same tokens alone.
+ *   P36_TEST_CORPUS        text file the prompts are cut from (required)
+ *   P36_TEST_INK_ROWS      2 or 4 (default: both)
+ *   P36_TEST_INK_STEPS     decode steps (default 8)
+ *   P36_TEST_INK_ORACLE_DUMP / P36_TEST_INK_BATCH_DUMP
+ *                          raw f32 logits [steps][rows][vocab], for cmp across
+ *                          builds (E1) or P36_INK_BATCH_SPLIT=1 runs (E3). */
+static FILE *test_ink_open_dump(const char *env, int rows) {
+    const char *base = getenv(env);
+    if (!base || !base[0]) return NULL;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s.rows%d.f32", base, rows);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) fprintf(stderr, "p36-test: cannot open %s\n", path);
+    return fp;
+}
+
+/* KL(p_ref || p_cand) over softmax of full logits, in nats. */
+static double test_ink_kld(const float *ref, const float *cand, int n) {
+    double mr = -1e300, mc = -1e300, sr = 0.0, scand = 0.0, kl = 0.0;
+    for (int i = 0; i < n; i++) { if (ref[i] > mr) mr = ref[i]; if (cand[i] > mc) mc = cand[i]; }
+    for (int i = 0; i < n; i++) { sr += exp((double)ref[i] - mr); scand += exp((double)cand[i] - mc); }
+    const double lr = mr + log(sr), lc = mc + log(scand);
+    for (int i = 0; i < n; i++) {
+        double lp = (double)ref[i] - lr;
+        kl += exp(lp) * (lp - ((double)cand[i] - lc));
+    }
+    return kl;
+}
+
+static bool test_ink_batch_rows(p36_engine *engine, const p36_tokens *corpus,
+                                const int *depths, int count, int steps) {
+    p36_tokens prompts[4] = {0};
+    int *tok = calloc((size_t)count * (size_t)(steps + 1), sizeof(int));
+    float **oracle = calloc((size_t)count * (size_t)steps, sizeof(float *));
+    float *prefill_ref[4] = {0};
+    const char *pref_env = getenv("P36_TEST_INK_PREFILL_REF");
+    float **batched = (pref_env && pref_env[0] == '1')
+        ? calloc((size_t)count * (size_t)steps, sizeof(float *)) : NULL;
+    p36_session *sessions[4] = {0};
+    p36_decode_item items[4] = {{0}};
+    char err[256] = {0};
+    bool ok = tok && oracle;
+    const int n_vocab = p36_engine_vocab_size(engine);
+    const size_t vbytes = (size_t)n_vocab * sizeof(float);
+    FILE *odump = test_ink_open_dump("P36_TEST_INK_ORACLE_DUMP", count);
+    FILE *bdump = test_ink_open_dump("P36_TEST_INK_BATCH_DUMP", count);
+
+    /* Disjoint corpus slices so the rows do not share a prefix. */
+    int off = 0;
+    for (int i = 0; ok && i < count; i++) {
+        if (off + depths[i] > corpus->len) { ok = false; break; }
+        for (int t = 0; t < depths[i]; t++) p36_tokens_push(&prompts[i], corpus->v[off + t]);
+        off += depths[i];
+    }
+    TEST_ASSERT(ok);
+
+    /* Oracle: each row alone, single-session decode. */
+    for (int i = 0; ok && i < count; i++) {
+        p36_session *s = NULL;
+        if (p36_session_create(&s, engine, 8192) != 0 ||
+            p36_session_sync(s, &prompts[i], err, sizeof(err)) != 0) {
+            fprintf(stderr, "p36-test: ink oracle row %d prefill failed: %s\n", i, err);
+            ok = false;
+            p36_session_free(s);
+            break;
+        }
+        int nv = 0;
+        const float *lg = p36_session_logits(s, &nv);
+        prefill_ref[i] = malloc(vbytes);
+        if (!prefill_ref[i] || nv != n_vocab) { ok = false; p36_session_free(s); break; }
+        memcpy(prefill_ref[i], lg, vbytes);
+        tok[i * (steps + 1)] = p36_session_argmax(s);
+        for (int t = 0; ok && t < steps; t++) {
+            if (p36_session_eval(s, tok[i * (steps + 1) + t], err, sizeof(err)) != 0) {
+                fprintf(stderr, "p36-test: ink oracle row %d step %d failed: %s\n", i, t, err);
+                ok = false;
+                break;
+            }
+            lg = p36_session_logits(s, &nv);
+            float *o = malloc(vbytes);
+            if (!o) { ok = false; break; }
+            memcpy(o, lg, vbytes);
+            oracle[t * count + i] = o;
+            tok[i * (steps + 1) + t + 1] = p36_session_argmax(s);
+        }
+        p36_session_free(s);
+    }
+    if (ok && odump) {
+        for (int t = 0; t < steps; t++)
+            for (int i = 0; i < count; i++) fwrite(oracle[t * count + i], 1, vbytes, odump);
+    }
+
+    /* Batched: all rows live at once, same teacher-forced tokens. */
+    for (int i = 0; ok && i < count; i++) {
+        if (p36_session_create(&sessions[i], engine, 8192) != 0 ||
+            p36_session_sync(sessions[i], &prompts[i], err, sizeof(err)) != 0) {
+            fprintf(stderr, "p36-test: ink batch row %d prefill failed: %s\n", i, err);
+            ok = false;
+            break;
+        }
+        int nv = 0;
+        const float *lg = p36_session_logits(sessions[i], &nv);
+        bool same = nv == n_vocab && !memcmp(lg, prefill_ref[i], vbytes);
+        fprintf(stderr, "p36-test: ink rows=%d item=%d depth=%d prefill_logits_bitwise_equal=%d\n",
+                count, i, depths[i], same ? 1 : 0);
+        TEST_ASSERT(same);
+        items[i].session = sessions[i];
+    }
+    float worst[4] = {0};
+    int argmax_miss[4] = {0};
+    for (int t = 0; ok && t < steps; t++) {
+        for (int i = 0; i < count; i++) items[i].token = tok[i * (steps + 1) + t];
+        if (p36_sessions_eval_batch(items, count, err, sizeof(err)) != 0) {
+            fprintf(stderr, "p36-test: ink batch step %d failed: %s\n", t, err);
+            ok = false;
+            break;
+        }
+        for (int i = 0; i < count; i++) {
+            int nv = 0;
+            const float *lg = p36_session_logits(sessions[i], &nv);
+            TEST_ASSERT(nv == n_vocab);
+            if (bdump) fwrite(lg, 1, vbytes, bdump);
+            test_logit_comparison cmp = test_compare_logits(lg, oracle[t * count + i], n_vocab);
+            int am_b = test_sample_argmax_local(lg, n_vocab);
+            int am_o = test_sample_argmax_local(oracle[t * count + i], n_vocab);
+            fprintf(stderr,
+                    "p36-test: ink rows=%d step=%d item=%d pos=%d max_abs=%g rms=%g kld=%.3e argmax_batch=%d argmax_oracle=%d%s\n",
+                    count, t, i, depths[i] + t, cmp.max_abs, cmp.rms,
+                    test_ink_kld(oracle[t * count + i], lg, n_vocab), am_b, am_o,
+                    am_b == am_o ? "" : " ARGMAX_MISMATCH");
+            if (batched) {
+                batched[t * count + i] = malloc(vbytes);
+                if (batched[t * count + i]) memcpy(batched[t * count + i], lg, vbytes);
+            }
+            TEST_ASSERT(cmp.nonfinite == 0);
+            if (cmp.max_abs > worst[i]) worst[i] = cmp.max_abs;
+            if (am_b != am_o) argmax_miss[i]++;
+        }
+    }
+    for (int i = 0; i < count; i++) { p36_session_free(sessions[i]); sessions[i] = NULL; }
+
+    /* Diagnostic: the same positions through the single-session PREFILL path
+     * (multi-row kernels, like the batched driver) -> how far apart are the two
+     * kernel families on their own, without any batching? */
+    for (int i = 0; ok && batched && i < count; i++) {
+        for (int t = 0; ok && t < steps; t++) {
+            p36_tokens pt = {0};
+            for (int k = 0; k < prompts[i].len; k++) p36_tokens_push(&pt, prompts[i].v[k]);
+            for (int k = 0; k <= t; k++) p36_tokens_push(&pt, tok[i * (steps + 1) + k]);
+            p36_session *s = NULL;
+            if (p36_session_create(&s, engine, 8192) != 0 || p36_session_sync(s, &pt, err, sizeof(err)) != 0) {
+                ok = false;
+            } else {
+                int nv = 0;
+                const float *P = p36_session_logits(s, &nv);
+                const float *O = oracle[t * count + i];
+                const float *Bt = batched[t * count + i];
+                test_logit_comparison po = test_compare_logits(P, O, n_vocab);
+                test_logit_comparison pb = test_compare_logits(P, Bt, n_vocab);
+                int am_p = test_sample_argmax_local(P, n_vocab);
+                fprintf(stderr,
+                        "p36-test: ink prefill_ref rows=%d step=%d item=%d pos=%d "
+                        "decode_vs_prefill max_abs=%g kld=%.3e | batch_vs_prefill max_abs=%g kld=%.3e | "
+                        "argmax prefill=%d decode=%d batch=%d\n",
+                        count, t, i, depths[i] + t, po.max_abs, test_ink_kld(P, O, n_vocab),
+                        pb.max_abs, test_ink_kld(P, Bt, n_vocab), am_p,
+                        test_sample_argmax_local(O, n_vocab), test_sample_argmax_local(Bt, n_vocab));
+            }
+            p36_session_free(s);
+            p36_tokens_free(&pt);
+        }
+    }
+
+    for (int i = 0; ok && i < count; i++) {
+        fprintf(stderr, "p36-test: ink rows=%d item=%d depth=%d steps=%d worst_max_abs=%g argmax_mismatches=%d\n",
+                count, i, depths[i], steps, worst[i], argmax_miss[i]);
+        TEST_ASSERT(argmax_miss[i] == 0);
+        TEST_ASSERT(worst[i] <= 0.25f);
+    }
+
+    if (odump) fclose(odump);
+    if (bdump) fclose(bdump);
+    for (int i = 0; i < count; i++) {
+        p36_session_free(sessions[i]);
+        p36_tokens_free(&prompts[i]);
+        free(prefill_ref[i]);
+    }
+    if (oracle) for (int k = 0; k < count * steps; k++) free(oracle[k]);
+    free(oracle);
+    if (batched) for (int k = 0; k < count * steps; k++) free(batched[k]);
+    free(batched);
+    free(tok);
+    return ok;
+}
+
+static void test_vulkan_ink_session_batch(void) {
+    const char *corpus_path = getenv("P36_TEST_CORPUS");
+    if (!test_model_available(test_model_path()) || !corpus_path || !test_model_available(corpus_path)) {
+        test_skip("vulkan-ink-session-batch", "model or P36_TEST_CORPUS not found");
+        return;
+    }
+    if (test_is_cpu_only_build()) {
+        test_skip("vulkan-ink-session-batch", "requires Vulkan backend build");
+        return;
+    }
+    p36_engine *engine = NULL;
+    p36_engine_options opt = {
+        .model_path = test_model_path(),
+        .backend = P36_BACKEND_VULKAN,
+        .context_size = 8192,
+        .session_count = 4,
+        .prefill_chunk = 1024,
+    };
+    TEST_ASSERT(p36_engine_open(&engine, &opt) == 0);
+    if (!engine) return;
+
+    /* ~60 KB of text is enough for 8.9k tokens; cut at a byte budget. */
+    FILE *fp = fopen(corpus_path, "rb");
+    char *text = fp ? calloc(1, 200001) : NULL;
+    size_t got = (fp && text) ? fread(text, 1, 200000, fp) : 0;
+    if (fp) fclose(fp);
+    p36_tokens corpus = {0};
+    if (got) p36_tokenize_text(engine, text, &corpus);
+    free(text);
+    fprintf(stderr, "p36-test: ink corpus tokens=%d\n", corpus.len);
+
+    int steps = 8;
+    const char *steps_env = getenv("P36_TEST_INK_STEPS");
+    if (steps_env && atoi(steps_env) > 0) steps = atoi(steps_env);
+    const char *rows_env = getenv("P36_TEST_INK_ROWS");
+    int want = rows_env ? atoi(rows_env) : 0;
+
+    /* 700: below the SWA ring.  1500/2600: ring wrapped.  4090: ring wrapped and
+     * the batched steps cross the 4096 full-KV growth boundary. */
+    static const int depths2[2] = {700, 4090};
+    static const int depths4[4] = {700, 1500, 2600, 4090};
+    if (want == 0 || want == 2) TEST_ASSERT(test_ink_batch_rows(engine, &corpus, depths2, 2, steps));
+    if (want == 0 || want == 4) TEST_ASSERT(test_ink_batch_rows(engine, &corpus, depths4, 4, steps));
+
+    p36_tokens_free(&corpus);
+    p36_engine_close(engine);
+}
+
 static void test_session_sync_resume_matches_cold_rebuild(void) {
     if (!test_model_available(test_model_path())) {
         test_skip("session-sync-resume", "model file not found");
@@ -8323,6 +8571,7 @@ static const p36_test_entry test_entries[] = {
     {"--kv-cache-save-restore", "kv-cache-save-restore", "disk KV cache save/restore cycle", test_kv_cache_save_restore},
     {"--session-sync-resume", "session-sync-resume", "warm session sync matches cold rebuild", test_session_sync_resume_matches_cold_rebuild},
     {"--vulkan-session-batch", "vulkan-session-batch", "native Vulkan 1/2/4/8 resident-session decode", test_vulkan_session_batch},
+    {"--vulkan-ink-session-batch", "vulkan-ink-session-batch", "Inkling batched decode vs single-session oracle, mixed depths", test_vulkan_ink_session_batch},
     {"--gpu-cpu-parity", "gpu-cpu-parity", "CPU/GPU logits top1/top5/top15/top64 parity", test_gpu_cpu_parity},
     {"--ssd-streaming-parity", "ssd-streaming-parity", "resident/warm/cold/cache-pressure GPU parity", test_ssd_streaming_parity},
     {"--vulkan-fusion-parity", "vulkan-fusion-parity", "fused Vulkan path against complete feature fallbacks", test_vulkan_fusion_parity},

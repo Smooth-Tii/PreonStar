@@ -621,6 +621,7 @@ void p36_engine_close(p36_engine *e) {
     free(e->vision_gpu_offsets);
     p36_gpu_tensor_free(e->directional_steering_gpu);
     p36_gpu_tensor_free(e->session_batch_logits);
+    p36_inkling2_batch_free(e);
     if (p36_backend_uses_graph(e->backend)) p36_gpu_cleanup();
 #endif
     free(e->directional_steering_dirs);

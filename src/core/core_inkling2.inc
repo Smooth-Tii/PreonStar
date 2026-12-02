@@ -903,6 +903,575 @@ static bool p36_inkling2_control_vk(const p36_model *m,
                                                 n_tok, hp->n_embd, hp->loop_gate_rank);
 }
 
+/* Row-descriptor forward.  One descriptor = one session's state (KV, conv
+ * histories) plus the token rows that belong to it.  Single-session prefill or
+ * decode passes ONE descriptor with n_tok rows; batched decode passes N
+ * descriptors with one row each (row r = scratch row r).  Every op that only
+ * reads weights runs once over all rows; the five ops that read or write
+ * per-session state (conv_kv_store, clip_qr, attention + SWA commit,
+ * attn_post conv, ffn_post conv) run once per descriptor. */
+#define P36_INK_BATCH_MAX 4u
+
+typedef struct {
+    p36_inkling2_runtime *ink;  /* this session's KV + conv state */
+    uint32_t pos0;              /* position of the descriptor's first row */
+    uint32_t n_tok;             /* rows in this descriptor (1 in batched decode) */
+    int ghost_of;               /* -1 = live row; >= 0 = E3 filler that mirrors row ghost_of */
+} p36_ink_row;
+
+/* Per-row views of the scratch buffers that the per-descriptor ops touch. */
+enum {
+    P36_INK_RV_Q, P36_INK_RV_K, P36_INK_RV_V, P36_INK_RV_R, P36_INK_RV_SINKS,
+    P36_INK_RV_GATE, P36_INK_RV_KDYN, P36_INK_RV_VDYN, P36_INK_RV_ATTN_OUT,
+    P36_INK_RV_WO_OUT, P36_INK_RV_CUR, P36_INK_RV_FFN_INP, P36_INK_RV_MOE_OUT,
+    P36_INK_RV_COUNT
+};
+
+typedef struct {
+    const p36_model *m;
+    const p36_inkling2_hparams *hp;
+    const p36_inkling2_weights *w;
+    p36_inkling2_scratch *sc;
+    const p36_ink_row *row;
+    uint32_t n_row;
+    uint32_t n_tok;                              /* scratch rows in use */
+    p36_gpu_tensor *(*rv)[P36_INK_BATCH_MAX];    /* [P36_INK_RV_*][row]; used only when n_row > 1 */
+    uint32_t n_core;
+    uint32_t n_blocks;
+    uint32_t prelude_n_blocks;
+    uint32_t bank_n;
+} p36_ink_fwd;
+
+static inline p36_gpu_tensor *p36_ink_rv(const p36_ink_fwd *f, p36_gpu_tensor *base,
+                                         int kind, uint32_t r) {
+    return f->n_row == 1u ? base : f->rv[kind][r];
+}
+
+/* E3 filler rows copy their live row's per-descriptor output, so the
+ * row-parallel kernels see N finite rows and no session state is written twice. */
+static bool p36_ink_ghost_copy(const p36_ink_fwd *f, p36_gpu_tensor *base, uint64_t row_bytes) {
+    if (f->n_row <= 1u) return true;
+    for (uint32_t r = 0; r < f->n_row; r++) {
+        int src = f->row[r].ghost_of;
+        if (src < 0) continue;
+        if (!p36_gpu_tensor_copy(base, (uint64_t)r * row_bytes, base, (uint64_t)src * row_bytes, row_bytes))
+            return false;
+    }
+    return true;
+}
+
+#define INK_CHK(expr, tag) do { if (!(expr)) { fprintf(stderr, "p36: inkling2 fail at %s (il=%u ip=%u n_tok=%u)\n", (tag), il, ip, n_tok); return false; } } while (0)
+
+static bool p36_inkling2_layer_rows(p36_ink_fwd *f, uint32_t il) {
+    const p36_model *m = f->m;
+    const p36_inkling2_hparams *hp = f->hp;
+    const p36_inkling2_weights *w = f->w;
+    p36_inkling2_scratch *sc = f->sc;
+    const uint32_t n_tok = f->n_tok;
+    const uint32_t n_core = f->n_core;
+    const uint32_t D = hp->n_embd;
+    const uint32_t Q = hp->n_head * hp->n_head_dim;
+    const uint32_t KV = hp->n_head_kv * hp->n_head_dim;
+    const uint32_t state_stride = sc->cap * D;
+    const float inv_sqrt_5 = 1.0f / sqrtf(5.0f);
+    const float inv_sqrt_9 = 1.0f / 3.0f;
+    const float attn_scale = 1.0f / sqrtf((float)hp->n_head_dim);
+    uint32_t n_blocks = f->n_blocks;
+    uint32_t prelude_n_blocks = f->prelude_n_blocks;
+    uint32_t bank_n = f->bank_n;
+
+    uint32_t ip;
+    int pass = -1;
+    if (n_core > 0 && il >= hp->loop_start && il < hp->loop_start + n_core * hp->loop_count) {
+        pass = (int)((il - hp->loop_start) / n_core);
+        ip = hp->loop_start + ((il - hp->loop_start) % n_core);
+    } else if (n_core > 0 && il >= hp->loop_start + n_core * hp->loop_count) {
+        ip = hp->loop_end + (il - (hp->loop_start + n_core * hp->loop_count));
+    } else {
+        ip = il;
+    }
+
+    const p36_inkling2_layer_weights *l = &w->layer[ip];
+    const bool is_swa = hp->is_swa[ip];
+
+    /* Loop boundary handling */
+    if (n_core > 0 && ip == hp->loop_start && pass >= 0) {
+        if (pass == 0) {
+            prelude_n_blocks = n_blocks;
+            INK_CHK(p36_gpu_copy_f32_tensor(sc->prelude_cur, sc->cur, n_tok * D), "prelude_copy");
+        } else {
+            bank_n = 0;
+            for (uint32_t bi = prelude_n_blocks + 1u; bi < n_blocks; bi++) {
+                uint64_t src_off = (uint64_t)bi * state_stride * sizeof(float);
+                uint64_t dst_off = (uint64_t)bank_n * state_stride * sizeof(float);
+                INK_CHK(p36_gpu_tensor_copy(sc->bank_normed, dst_off, sc->blocks_normed, src_off,
+                                            (uint64_t)n_tok * D * sizeof(float)), "bank_copy");
+                bank_n++;
+            }
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
+                                                0, 0, NULL, n_tok, D, 0, 1, 0, 0,
+                                                state_stride, state_stride, bank_n), "bank_push");
+            bank_n++;
+            n_blocks = prelude_n_blocks;
+            INK_CHK(p36_gpu_copy_f32_tensor(sc->cur, sc->prelude_cur, n_tok * D), "prelude_restore");
+        }
+    }
+
+    /* Compute loop messages for pass > 0 */
+    if (pass > 0) {
+        if (l->loop_msg_query) {
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
+                                                l->loop_msg_query->abs_offset, l->loop_msg_query->bytes,
+                                                sc->msg_buf, n_tok, D, bank_n, 0, 4, 0,
+                                                state_stride, state_stride, 0xffffffffu), "loop_msg");
+        } else {
+            uint32_t row = 2u * (ip - hp->loop_start);
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
+                                                w->loop_res_query->abs_offset, w->loop_res_query->bytes,
+                                                sc->msg_view[0], n_tok, D, bank_n, 0, 1, row,
+                                                state_stride, state_stride, 0xffffffffu), "loop_msg0");
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
+                                                w->loop_res_query->abs_offset, w->loop_res_query->bytes,
+                                                sc->msg_view[3], n_tok, D, bank_n, 0, 1, row + 1u,
+                                                state_stride, state_stride, 0xffffffffu), "loop_msg3");
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
+                                                w->loop_kv_res_query->abs_offset, w->loop_kv_res_query->bytes,
+                                                sc->msg_view_12, n_tok, D, bank_n, 0, 2, row,
+                                                state_stride, state_stride, 0xffffffffu), "loop_msg12");
+        }
+    }
+
+    /* Zero-copy inpSA: sc->cur is untouched until FFN mix overwrites sc->cur */
+    p36_gpu_tensor *inp_sa_t = sc->cur;
+
+    /* Depth-residual mix + loop control + RMSNorm + Q8_K for attention inputs */
+    p36_gpu_tensor *n_in[3];
+    p36_gpu_tensor *q8_in[3];
+    if (is_swa && pass <= 0 && l->attn_res_query) {
+        /* Fused mix + RMSNorm + Q8_K (1 dispatch instead of 3!) */
+        INK_CHK(p36_gpu_inkling2_mix_norm_tensor(sc->blocks_normed, inp_sa_t, m->map, m->size,
+                                                 l->attn_res_query->abs_offset, l->attn_res_query->bytes,
+                                                 l->attn_norm->abs_offset,
+                                                 sc->norm[0], sc->q8[0], n_tok, D, n_blocks, 1,
+                                                 state_stride, hp->rms_eps), "attn_mix_norm_q8");
+        n_in[0] = n_in[1] = n_in[2] = sc->norm[0];
+        q8_in[0] = q8_in[1] = q8_in[2] = sc->q8[0];
+    } else {
+        p36_gpu_tensor *inp[3] = { inp_sa_t, inp_sa_t, inp_sa_t };
+        if (l->attn_res_query) {
+            uint32_t n_q = is_swa ? 1u : 3u;
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->blocks_normed, inp_sa_t, m->map, m->size,
+                                                l->attn_res_query->abs_offset, l->attn_res_query->bytes,
+                                                sc->attn_in_buf, n_tok, D, n_blocks, 1, n_q, 0,
+                                                state_stride, state_stride, 0xffffffffu), "attn_mix");
+            if (is_swa) {
+                inp[0] = inp[1] = inp[2] = sc->attn_in_view[0];
+            } else {
+                inp[0] = sc->attn_in_view[0];
+                inp[1] = sc->attn_in_view[1];
+                inp[2] = sc->attn_in_view[2];
+            }
+        }
+        if (pass > 0) {
+            if (n_tok == 1u) {
+                /* Fused 3-way Q/K/V loop controllers: 2 dispatches instead of 6! (-96 disp/tok) */
+                uint32_t cur_str = is_swa ? 0u : state_stride;
+                uint32_t h_str = sc->cap * 64u;
+                const p36_gpu_tensor *ctrl_cur = is_swa ? inp[0] : sc->attn_in_buf;
+                INK_CHK(p36_gpu_inkling2_control_prep_down3_tensor(
+                            sc->ctrl_h_buf, m->map, m->size,
+                            l->loop_down[0]->abs_offset, l->loop_down[1]->abs_offset, l->loop_down[2]->abs_offset,
+                            ctrl_cur, sc->msg_buf, D, hp->loop_gate_rank,
+                            cur_str, state_stride, h_str), "ctrl_pd3");
+                INK_CHK(p36_gpu_inkling2_control_gate3_tensor(
+                            sc->ctrl_out_buf, m->map, m->size,
+                            l->loop_forget[0]->abs_offset, l->loop_gain[0]->abs_offset,
+                            l->loop_forget[1]->abs_offset, l->loop_gain[1]->abs_offset,
+                            l->loop_forget[2]->abs_offset, l->loop_gain[2]->abs_offset,
+                            sc->ctrl_h_buf, ctrl_cur, sc->msg_buf, D, hp->loop_gate_rank,
+                            cur_str, state_stride, h_str, state_stride), "ctrl_g3");
+                inp[0] = sc->ctrl_out[0];
+                inp[1] = sc->ctrl_out[1];
+                inp[2] = sc->ctrl_out[2];
+            } else {
+                for (int j = 0; j < 3; j++) {
+                    INK_CHK(p36_inkling2_control_vk(m, l, hp, sc, sc->ctrl_out[j], inp[j], sc->msg_view[j], j, n_tok), "ctrl_qkv");
+                    inp[j] = sc->ctrl_out[j];
+                }
+            }
+        }
+        if (is_swa && pass <= 0) {
+            INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[0], sc->q8[0], inp[0],
+                                                         m->map, m->size, l->attn_norm->abs_offset,
+                                                         D, n_tok, hp->rms_eps), "attn_norm_q8_swa");
+            n_in[0] = n_in[1] = n_in[2] = sc->norm[0];
+            q8_in[0] = q8_in[1] = q8_in[2] = sc->q8[0];
+        } else if (n_tok == 1u) {
+            const p36_tensor *nw[3] = {
+                is_swa ? l->attn_norm : l->attn_q_inp_norm,
+                is_swa ? l->attn_norm : l->attn_k_inp_norm,
+                is_swa ? l->attn_norm : l->attn_v_inp_norm,
+            };
+            p36_gpu_tensor *inp_base = (pass > 0) ? sc->ctrl_out_buf : sc->attn_in_buf;
+            INK_CHK(p36_gpu_inkling2_rms_norm_q8k3_tensor(
+                        sc->norm_buf, sc->q8_buf, inp_base, m->map, m->size,
+                        nw[0]->abs_offset, nw[1]->abs_offset, nw[2]->abs_offset,
+                        D, state_stride, sc->cap * (D / 256u), hp->rms_eps), "attn_norm_q8_3");
+            for (int j = 0; j < 3; j++) {
+                n_in[j] = sc->norm[j];
+                q8_in[j] = sc->q8[j];
+            }
+        } else {
+            const p36_tensor *nw[3] = {
+                is_swa ? l->attn_norm : l->attn_q_inp_norm,
+                is_swa ? l->attn_norm : l->attn_k_inp_norm,
+                is_swa ? l->attn_norm : l->attn_v_inp_norm,
+            };
+            for (int j = 0; j < 3; j++) {
+                INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[j], sc->q8[j], inp[j],
+                                                             m->map, m->size, nw[j]->abs_offset,
+                                                             D, n_tok, hp->rms_eps), "attn_norm_q8_3");
+                n_in[j] = sc->norm[j];
+                q8_in[j] = sc->q8[j];
+            }
+        }
+    }
+
+    /* Attention projections */
+    bool fused_gate = false;
+    if (n_tok == 1u &&
+        l->attn_q->type == P36_TENSOR_Q4_K && l->attn_k->type == P36_TENSOR_Q4_K &&
+        l->attn_v->type == P36_TENSOR_Q4_K && l->attn_rel->type == P36_TENSOR_Q4_K &&
+        p36_gpu_inkling2_qkv_rel_q4k_decode_tensor(sc->q_buf, sc->k_buf, sc->v_buf, sc->r_buf,
+                                                   m->map, m->size,
+                                                   l->attn_q->abs_offset, l->attn_k->abs_offset,
+                                                   l->attn_v->abs_offset, l->attn_rel->abs_offset,
+                                                   q8_in[0], q8_in[1], q8_in[2],
+                                                   D, Q, KV, KV, hp->n_head * hp->n_relative)) {
+        /* Fused 0%-tail Q4_K decode: Q + K + V + rel in 1 dispatch! (-144 disp/tok) */
+    } else if (n_tok == 1u &&
+        l->attn_q->type == P36_TENSOR_Q6_K && l->attn_k->type == P36_TENSOR_Q6_K &&
+        l->attn_v->type == P36_TENSOR_Q6_K && l->attn_rel->type == P36_TENSOR_Q6_K &&
+        p36_gpu_inkling2_qkv_rel_q6k_decode_tensor(sc->q_buf, sc->k_buf, sc->v_buf, sc->r_buf,
+                                                   m->map, m->size,
+                                                   l->attn_q->abs_offset, l->attn_k->abs_offset,
+                                                   l->attn_v->abs_offset, l->attn_rel->abs_offset,
+                                                   q8_in[0], q8_in[1], q8_in[2],
+                                                   D, Q, KV, KV, hp->n_head * hp->n_relative)) {
+        /* Fused 0%-tail Q6_K decode: Q + K + V + rel in 1 dispatch! (-144 disp/tok) */
+    } else {
+        if (n_tok == 1u &&
+            l->attn_q->type == P36_TENSOR_Q8_0 && l->attn_gate->type == P36_TENSOR_Q8_0 &&
+            p36_gpu_matmul_q8_0_pair_scaled_tensor(sc->q_buf, sc->gate_buf, m->map, m->size,
+                                                   l->attn_q->abs_offset, l->attn_gate->abs_offset,
+                                                   D, Q, Q, n_in[0], 1.0f, 1.0f)) {
+            fused_gate = true;
+        } else {
+            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_q, n_in[0], q8_in[0], sc->q_buf, D, Q, n_tok, 1.0f), "attn_q");
+        }
+        if (n_tok == 1u && n_in[1] == n_in[2] &&
+            l->attn_k->type == P36_TENSOR_Q8_0 && l->attn_v->type == P36_TENSOR_Q8_0 &&
+            p36_gpu_matmul_q8_0_pair_scaled_tensor(sc->k_buf, sc->v_buf, m->map, m->size,
+                                                   l->attn_k->abs_offset, l->attn_v->abs_offset,
+                                                   D, KV, KV, n_in[1], 1.0f, 1.0f)) {
+            /* Fused Q8_0 pair: attn_k + attn_v on SWA pass 0 */
+        } else {
+            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_k, n_in[1], q8_in[1], sc->k_buf, D, KV, n_tok, 1.0f), "attn_k");
+            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_v, n_in[2], q8_in[2], sc->v_buf, D, KV, n_tok, 1.0f), "attn_v");
+        }
+        INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_rel, n_in[0], q8_in[0], sc->r_buf, D, hp->n_head * hp->n_relative, n_tok, 1.0f), "attn_rel");
+    }
+    if (fused_gate) {
+        INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_sink_proj, n_in[0], q8_in[0], sc->sinks_buf, D, hp->n_head, n_tok, 1.0f), "attn_sink");
+    } else if (n_tok == 1u &&
+        l->attn_gate->type == P36_TENSOR_Q8_0 && l->attn_sink_proj->type == P36_TENSOR_Q8_0 &&
+        p36_gpu_matmul_q8_0_pair_scaled_tensor(sc->gate_buf, sc->sinks_buf, m->map, m->size,
+                                               l->attn_gate->abs_offset, l->attn_sink_proj->abs_offset,
+                                               D, Q, hp->n_head,
+                                               n_in[0], 1.0f, 1.0f)) {
+        /* Fused Q8_0 pair: attn_gate + attn_sink_proj in 1 dispatch! (-48 disp/tok) */
+    } else {
+        INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_gate, n_in[0], q8_in[0], sc->gate_buf, D, Q, n_tok, 1.0f), "attn_gate");
+        INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_sink_proj, n_in[0], q8_in[0], sc->sinks_buf, D, hp->n_head, n_tok, 1.0f), "attn_sink");
+    }
+    if (!is_swa) {
+        INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_k_conv_proj, n_in[1], q8_in[1], sc->k_dyn, D, hp->n_conv * hp->n_head_kv, n_tok, 1.0f), "k_dyn");
+        INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_v_conv_proj, n_in[2], q8_in[2], sc->v_dyn, D, hp->n_conv * hp->n_head_kv, n_tok, 1.0f), "v_dyn");
+    }
+
+    /* Per-descriptor: K/V short-conv + KV store, Q/R clip, attention, SWA commit.
+     * These read or write the session's own state at the session's own position. */
+    const float kv_conv_scale = is_swa ? inv_sqrt_5 : inv_sqrt_9;
+    for (uint32_t r = 0; r < f->n_row; r++) {
+        const p36_ink_row *rd = &f->row[r];
+        if (rd->ghost_of >= 0) continue;
+        p36_inkling2_runtime *ink = rd->ink;
+        const uint32_t rn = rd->n_tok;
+        const uint32_t pos0 = rd->pos0;
+        const uint32_t kv_cap = is_swa ? ink->swa_kv_cap : ink->full_kv_cap;
+        p36_gpu_tensor *q_r = p36_ink_rv(f, sc->q_buf, P36_INK_RV_Q, r);
+        p36_gpu_tensor *k_r = p36_ink_rv(f, sc->k_buf, P36_INK_RV_K, r);
+        p36_gpu_tensor *v_r = p36_ink_rv(f, sc->v_buf, P36_INK_RV_V, r);
+        p36_gpu_tensor *r_r = p36_ink_rv(f, sc->r_buf, P36_INK_RV_R, r);
+        p36_gpu_tensor *sinks_r = p36_ink_rv(f, sc->sinks_buf, P36_INK_RV_SINKS, r);
+        p36_gpu_tensor *gate_r = p36_ink_rv(f, sc->gate_buf, P36_INK_RV_GATE, r);
+        p36_gpu_tensor *kdyn_r = p36_ink_rv(f, sc->k_dyn, P36_INK_RV_KDYN, r);
+        p36_gpu_tensor *vdyn_r = p36_ink_rv(f, sc->v_dyn, P36_INK_RV_VDYN, r);
+        p36_gpu_tensor *ao_r = p36_ink_rv(f, sc->attn_out, P36_INK_RV_ATTN_OUT, r);
+
+        /* Fused K/V short-conv + K clip + V rmsnorm + F16 KV store (1 dispatch instead of 3!)
+         * For SWA prefill (rn > 1), stage new chunk in swa_tmp_k/v so swa_kv_cap=1024
+         * ring slots aren't overwritten before attn_prefill reads past keys. */
+        const bool swa_stage = is_swa && (rn > 1u);
+        INK_CHK(p36_gpu_inkling2_conv_kv_store_tensor(k_r, v_r, m->map, m->size,
+                                                      l->attn_k_conv->abs_offset, l->attn_v_conv->abs_offset,
+                                                      ink->conv_k[il], ink->conv_v[il],
+                                                      is_swa ? NULL : kdyn_r, is_swa ? NULL : vdyn_r,
+                                                      swa_stage ? sc->swa_tmp_k : ink->kv_k[il],
+                                                      swa_stage ? sc->swa_tmp_v : ink->kv_v[il],
+                                                      hp->n_head_kv, rn,
+                                                      swa_stage ? 0u : pos0,
+                                                      kv_cap,
+                                                      swa_stage ? 0u : (is_swa ? 1u : 0u),
+                                                      kv_conv_scale, hp->qk_clip), "conv_kv");
+
+        /* Fused Q clip + R clip (1 dispatch instead of 2!) */
+        INK_CHK(p36_gpu_inkling2_clip_qr_tensor(q_r, r_r, m->map, m->size,
+                                                l->attn_q_clip->abs_offset, l->attn_q_clip->bytes,
+                                                l->attn_rel_clip->abs_offset, l->attn_rel_clip->bytes,
+                                                hp->n_head, rn, pos0, is_swa ? 0u : 1u,
+                                                hp->qk_clip, hp->rel_clip,
+                                                hp->log_scale_floor, hp->log_scale_alpha), "clip_qr");
+
+        /* FlashAttention + fused sigmoid gate */
+        INK_CHK(p36_gpu_inkling2_attn_tensor(ao_r, q_r, r_r,
+                                             m->map, m->size, l->attn_rel_bias->abs_offset, l->attn_rel_bias->bytes,
+                                             sinks_r, gate_r, ink->kv_k[il], ink->kv_v[il],
+                                             swa_stage ? sc->swa_tmp_k : NULL, swa_stage ? sc->swa_tmp_v : NULL,
+                                             hp->n_head, hp->n_head_kv, rn, pos0, kv_cap,
+                                             is_swa ? 1u : 0u, hp->n_relative_extent, attn_scale), "attn");
+
+        /* Commit staged SWA prefill K/V into the 1024-slot ring buffer */
+        if (swa_stage) {
+            uint32_t start = pos0 & (ink->swa_kv_cap - 1u);
+            uint32_t first = ink->swa_kv_cap - start;
+            if (first > rn) first = rn;
+            uint64_t kv_row_bytes = p36_ink_kv_row_bytes();
+            INK_CHK(p36_gpu_tensor_copy(ink->kv_k[il], (uint64_t)start * kv_row_bytes,
+                                        sc->swa_tmp_k, 0, (uint64_t)first * kv_row_bytes), "swa_commit_k1");
+            INK_CHK(p36_gpu_tensor_copy(ink->kv_v[il], (uint64_t)start * kv_row_bytes,
+                                        sc->swa_tmp_v, 0, (uint64_t)first * kv_row_bytes), "swa_commit_v1");
+            if (rn > first) {
+                uint32_t second = rn - first;
+                INK_CHK(p36_gpu_tensor_copy(ink->kv_k[il], 0, sc->swa_tmp_k,
+                                            (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_k2");
+                INK_CHK(p36_gpu_tensor_copy(ink->kv_v[il], 0, sc->swa_tmp_v,
+                                            (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_v2");
+            }
+        }
+    }
+    INK_CHK(p36_ink_ghost_copy(f, sc->attn_out, (uint64_t)Q * sizeof(float)), "ghost_attn");
+
+    /* Output projection */
+    if (n_tok == 1u && l->attn_output->type == P36_TENSOR_Q4_K &&
+        p36_gpu_inkling2_wo_q4k_decode_tensor(sc->wo_out, m->map, m->size,
+                                              l->attn_output->abs_offset, sc->attn_out, Q, D)) {
+        /* Direct F32->Q4_K decode: eliminates 40 quantize_q8_k dispatches + barriers/tok */
+    } else {
+        INK_CHK(p36_gpu_tensor_matmul_scaled(m, l->attn_output, sc->attn_out, sc->wo_out, Q, D, n_tok, 1.0f), "attn_out");
+    }
+
+    /* Block residual boundary + attn_post_conv + FFN mix (+ optional ffn_norm) */
+    if (n_tok == 1u) {
+        /* n_tok == 1 implies exactly one descriptor (single-session decode). */
+        p36_inkling2_runtime *ink = f->row[0].ink;
+        bool is_boundary = ((ip % hp->attn_res_block_size) == 0u);
+        uint32_t push_slot = is_boundary ? n_blocks : 0xffffffffu;
+        uint32_t has_res = is_boundary ? 0u : 1u;
+        INK_CHK(p36_gpu_inkling2_post_attn_mix_tensor(sc->blocks_normed, sc->wo_out, inp_sa_t,
+                                                      m->map, m->size,
+                                                      l->attn_post_conv->abs_offset, ink->conv_attn_post[il],
+                                                      sc->ffn_inp,
+                                                      l->ffn_res_query->abs_offset, l->ffn_res_query->bytes,
+                                                      l->ffn_norm->abs_offset, pass <= 0,
+                                                      pass <= 0 ? sc->norm[0] : sc->cur,
+                                                      D, n_blocks, state_stride, push_slot, has_res,
+                                                      inv_sqrt_5, hp->rms_eps), "post_attn_mix");
+        if (is_boundary) n_blocks++;
+        if (pass > 0) {
+            INK_CHK(p36_inkling2_control_vk(m, l, hp, sc, sc->ctrl_out[3], sc->cur, sc->msg_view[3], 3, 1u), "ctrl_ffn_1");
+            INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[0], NULL, sc->ctrl_out[3], m->map, m->size,
+                                                         l->ffn_norm->abs_offset, D, 1u, hp->rms_eps), "ffn_norm_1");
+        }
+    } else {
+        const bool is_boundary = ((ip % hp->attn_res_block_size) == 0u);
+        if (is_boundary) {
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->blocks_normed, inp_sa_t, m->map, m->size,
+                                                0, 0, NULL, n_tok, D, 0, 1, 0, 0,
+                                                state_stride, state_stride, n_blocks), "blk_push");
+            n_blocks++;
+        }
+        for (uint32_t r = 0; r < f->n_row; r++) {
+            const p36_ink_row *rd = &f->row[r];
+            if (rd->ghost_of >= 0) continue;
+            p36_gpu_tensor *ffn_r = p36_ink_rv(f, sc->ffn_inp, P36_INK_RV_FFN_INP, r);
+            p36_gpu_tensor *wo_r = p36_ink_rv(f, sc->wo_out, P36_INK_RV_WO_OUT, r);
+            p36_gpu_tensor *cur_r = p36_ink_rv(f, sc->cur, P36_INK_RV_CUR, r);
+            if (is_boundary) {
+                INK_CHK(p36_gpu_inkling2_conv_tensor(ffn_r, wo_r, m->map, m->size,
+                                                     l->attn_post_conv->abs_offset, rd->ink->conv_attn_post[il],
+                                                     NULL, NULL, D, rd->n_tok, 0, 0, inv_sqrt_5), "post_conv_b");
+            } else {
+                INK_CHK(p36_gpu_inkling2_conv_tensor(ffn_r, wo_r, m->map, m->size,
+                                                     l->attn_post_conv->abs_offset, rd->ink->conv_attn_post[il],
+                                                     NULL, cur_r, D, rd->n_tok, 0, 0, inv_sqrt_5), "post_conv");
+            }
+        }
+        INK_CHK(p36_ink_ghost_copy(f, sc->ffn_inp, (uint64_t)D * sizeof(float)), "ghost_post_conv");
+        if (pass <= 0) {
+            INK_CHK(p36_gpu_inkling2_mix_norm_tensor(sc->blocks_normed, sc->ffn_inp, m->map, m->size,
+                                                     l->ffn_res_query->abs_offset, l->ffn_res_query->bytes,
+                                                     l->ffn_norm->abs_offset,
+                                                     sc->norm[0], NULL, n_tok, D, n_blocks, 1,
+                                                     state_stride, hp->rms_eps), "ffn_mix_norm");
+        } else {
+            INK_CHK(p36_gpu_inkling2_mix_tensor(sc->blocks_normed, sc->ffn_inp, m->map, m->size,
+                                                l->ffn_res_query->abs_offset, l->ffn_res_query->bytes,
+                                                sc->cur, n_tok, D, n_blocks, 1, 1, 0,
+                                                state_stride, state_stride, 0xffffffffu), "ffn_mix");
+            INK_CHK(p36_inkling2_control_vk(m, l, hp, sc, sc->ctrl_out[3], sc->cur, sc->msg_view[3], 3, n_tok), "ctrl_ffn");
+            INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[0], NULL, sc->ctrl_out[3], m->map, m->size,
+                                                         l->ffn_norm->abs_offset, D, n_tok, hp->rms_eps), "ffn_norm");
+        }
+    }
+
+    /* MoE router + top-k + gate_up/SITU + down + ffn_post_conv + residual add */
+    if (n_tok >= 16u && l->ffn_gate_inp->type == P36_TENSOR_F32 && (hp->n_expert % 64u) == 0u) {
+        INK_CHK(p36_gpu_inkling2_f32_gemm_tensor(sc->router_logits, m->map, m->size,
+                                                 l->ffn_gate_inp->abs_offset,
+                                                 sc->norm[0], D, hp->n_expert, n_tok), "router_gemm");
+    } else {
+        INK_CHK(p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_inp, sc->norm[0], sc->router_logits, D, hp->n_expert, n_tok, 1.0f), "router_mm");
+    }
+    INK_CHK(p36_gpu_inkling2_router_topk_tensor(sc->selected, sc->router_w, sc->router_logits,
+                                                m->map, m->size,
+                                                l->exp_probs_b ? l->exp_probs_b->abs_offset : 0,
+                                                l->exp_probs_b != NULL,
+                                                n_tok, hp->n_expert, hp->n_expert_used, hp->expert_weights_scale), "router_topk");
+    /* The fused decode reduce+conv (n_tok == 1) reads the one descriptor's ffn_post
+     * state; the multi-row path leaves conv_state unused and convolves per descriptor below. */
+    INK_CHK(p36_gpu_inkling2_moe_ffn_tensor(n_tok == 1u ? sc->cur : sc->moe_out,
+                                            sc->moe_mid, sc->moe_down,
+                                            m->map, m->size,
+                                            l->ffn_gate_up_exps->abs_offset, l->ffn_gate_up_exps->type, l->ffn_gate_up_exps->bytes,
+                                            l->ffn_gate_up_exps_scale ? l->ffn_gate_up_exps_scale->abs_offset : 0,
+                                            l->ffn_gate_up_exps_scale != NULL,
+                                            l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, l->ffn_down_exps->bytes,
+                                            l->ffn_down_exps_scale ? l->ffn_down_exps_scale->abs_offset : 0,
+                                            l->ffn_down_exps_scale != NULL,
+                                            l->ffn_post_conv->abs_offset, f->row[0].ink->conv_ffn_post[il], sc->ffn_inp, inv_sqrt_5,
+                                            sc->norm[0], sc->selected, sc->router_w,
+                                            n_tok, D, hp->n_ff_exp, D, hp->n_expert, hp->n_expert_used,
+                                            hp->situ_beta, hp->situ_linear_beta), "moe_ffn");
+    if (n_tok > 1u) {
+        for (uint32_t r = 0; r < f->n_row; r++) {
+            const p36_ink_row *rd = &f->row[r];
+            if (rd->ghost_of >= 0) continue;
+            p36_gpu_tensor *cur_r = p36_ink_rv(f, sc->cur, P36_INK_RV_CUR, r);
+            p36_gpu_tensor *moe_r = p36_ink_rv(f, sc->moe_out, P36_INK_RV_MOE_OUT, r);
+            p36_gpu_tensor *ffn_r = p36_ink_rv(f, sc->ffn_inp, P36_INK_RV_FFN_INP, r);
+            INK_CHK(p36_gpu_inkling2_conv_tensor(cur_r, moe_r, m->map, m->size,
+                                                 l->ffn_post_conv->abs_offset, rd->ink->conv_ffn_post[il],
+                                                 NULL, ffn_r, D, rd->n_tok, 0, 0, inv_sqrt_5), "conv_ffn");
+        }
+        INK_CHK(p36_ink_ghost_copy(f, sc->cur, (uint64_t)D * sizeof(float)), "ghost_conv_ffn");
+    }
+
+    f->n_blocks = n_blocks;
+    f->prelude_n_blocks = prelude_n_blocks;
+    f->bank_n = bank_n;
+    return true;
+}
+
+/* Embed (+ token_embd_norm), all logical layers, final mix_norm, LM head.
+ * stage: host-visible [n_tok, D] embedding stage. */
+static bool p36_inkling2_forward_rows(p36_ink_fwd *f,
+                                      const int *tokens,
+                                      const float *embeddings,
+                                      p36_gpu_tensor *stage,
+                                      p36_gpu_tensor *logits_out,
+                                      bool logits_all_rows) {
+    const p36_model *m = f->m;
+    const p36_inkling2_hparams *hp = f->hp;
+    const p36_inkling2_weights *w = f->w;
+    p36_inkling2_scratch *sc = f->sc;
+    const uint32_t n_tok = f->n_tok;
+    const uint32_t D = hp->n_embd;
+    const uint32_t state_stride = sc->cap * D;
+
+    /* 1. Embed (host mmap row lookup — avoids 248.5 MiB GPU embedding copy) + token_embd_norm */
+    {
+        uint32_t il = 0, ip = 0;
+        if (embeddings) {
+            /* Raw vision embeddings bypass token_embd_norm (matches llama-inkling2). */
+            INK_CHK(p36_gpu_tensor_write(stage, 0, embeddings, (uint64_t)n_tok * D * sizeof(float)), "embed_write");
+            INK_CHK(p36_gpu_copy_f32_tensor(sc->cur, stage, n_tok * D), "embed_copy_raw");
+        } else {
+            INK_CHK(p36_inkling2_embed_tokens_host(m, w->token_embd, tokens, n_tok, D, hp->n_vocab_padded, stage), "embed_tokens");
+            INK_CHK(p36_gpu_copy_f32_tensor(sc->embed_hidden, stage, n_tok * D), "embed_copy");
+            INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->cur, NULL, sc->embed_hidden, m->map, m->size,
+                                                         w->token_embd_norm->abs_offset, D, n_tok, hp->rms_eps), "tok_norm");
+        }
+    }
+
+    f->n_blocks = 0;
+    f->prelude_n_blocks = 0;
+    f->bank_n = 0;
+    f->n_core = hp->loop_count > 1 ? (hp->loop_end - hp->loop_start) : 0;
+
+    for (uint32_t il = 0; il < hp->n_logical_layer; il++) {
+        if (!p36_inkling2_layer_rows(f, il)) return false;
+    }
+
+    /* Final fused depth-residual mix + output_norm (+ Q8_K on decode!) */
+    {
+        uint32_t il = hp->n_logical_layer, ip = 0;
+        p36_gpu_tensor *out_q8 = (n_tok == 1u && logits_out) ? sc->q8[0] : NULL;
+        INK_CHK(p36_gpu_inkling2_mix_norm_tensor(sc->blocks_normed, sc->cur, m->map, m->size,
+                                                 w->output_res_query->abs_offset, w->output_res_query->bytes,
+                                                 w->output_norm->abs_offset,
+                                                 sc->out_norm, out_q8, n_tok, D, f->n_blocks, 1,
+                                                 state_stride, hp->rms_eps), "out_mix_norm");
+
+        /* Final LM head projection + softcapping */
+        if (logits_out) {
+            p36_gpu_tensor *last = NULL;
+            const p36_gpu_tensor *out_in = sc->out_norm;
+            uint32_t rows = n_tok;
+            if (!logits_all_rows && n_tok > 1u) {
+                last = p36_gpu_tensor_view(sc->out_norm, (uint64_t)(n_tok - 1u) * D * sizeof(float), (uint64_t)D * sizeof(float));
+                out_in = last;
+                rows = 1u;
+            }
+            bool ok = out_in && (out_q8
+                ? p36_gpu_tensor_matmul_q8_or_float_scaled(m, w->output, out_in, out_q8, logits_out,
+                                                           D, hp->n_vocab_padded, 1u, 1.0f)
+                : p36_gpu_tensor_matmul_scaled(m, w->output, out_in, logits_out,
+                                               D, hp->n_vocab_padded, rows, 1.0f));
+            p36_gpu_tensor_free(last);
+            INK_CHK(ok, "lm_head");
+            if (hp->final_logit_softcapping > 0.0f) {
+                /* Rows are n_vocab_padded apart; cover every row's real
+                 * vocab (the padded tail in between is capped harmlessly).
+                 * rows == 1 is unchanged: exactly n_vocab_unpadded. */
+                const uint32_t cap_n = (rows - 1u) * hp->n_vocab_padded + hp->n_vocab_unpadded;
+                INK_CHK(p36_gpu_inkling2_softcap_tensor(logits_out, cap_n, hp->final_logit_softcapping), "softcap");
+            }
+        }
+    }
+    return true;
+}
+
 static bool p36_forward_tokens_inkling2_vulkan(p36_session *s,
                                                const int *tokens,
                                                const float *embeddings,
@@ -952,445 +1521,194 @@ static bool p36_forward_tokens_inkling2_vulkan(p36_session *s,
         }
         sc = &ink->prefill;
     }
-#define INK_CHK(expr, tag) do { if (!(expr)) { fprintf(stderr, "p36: inkling2 fail at %s (il=%u ip=%u n_tok=%u)\n", (tag), il, ip, n_tok); return false; } } while (0)
 
-    const uint32_t D = hp->n_embd;
-    const uint32_t Q = hp->n_head * hp->n_head_dim;
-    const uint32_t KV = hp->n_head_kv * hp->n_head_dim;
-    const uint32_t state_stride = sc->cap * D;
-    const float inv_sqrt_5 = 1.0f / sqrtf(5.0f);
-    const float inv_sqrt_9 = 1.0f / 3.0f;
-    const float attn_scale = 1.0f / sqrtf((float)hp->n_head_dim);
-
-    /* 1. Embed (host mmap row lookup — avoids 248.5 MiB GPU embedding copy) + token_embd_norm */
-    {
-        uint32_t il = 0, ip = 0;
-        p36_gpu_tensor *stage;
-        if (n_tok == 1u) {
-            stage = rt->embed_stage[rt->embed_flip & 1u];
-            rt->embed_flip ^= 1u;
-        } else {
-            stage = sc->embed_stage;
-        }
-        if (embeddings) {
-            /* Raw vision embeddings bypass token_embd_norm (matches llama-inkling2). */
-            INK_CHK(p36_gpu_tensor_write(stage, 0, embeddings, (uint64_t)n_tok * D * sizeof(float)), "embed_write");
-            INK_CHK(p36_gpu_copy_f32_tensor(sc->cur, stage, n_tok * D), "embed_copy_raw");
-        } else {
-            INK_CHK(p36_inkling2_embed_tokens_host(m, w->token_embd, tokens, n_tok, D, hp->n_vocab_padded, stage), "embed_tokens");
-            INK_CHK(p36_gpu_copy_f32_tensor(sc->embed_hidden, stage, n_tok * D), "embed_copy");
-            INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->cur, NULL, sc->embed_hidden, m->map, m->size,
-                                                         w->token_embd_norm->abs_offset, D, n_tok, hp->rms_eps), "tok_norm");
-        }
+    p36_gpu_tensor *stage;
+    if (n_tok == 1u) {
+        stage = rt->embed_stage[rt->embed_flip & 1u];
+        rt->embed_flip ^= 1u;
+    } else {
+        stage = sc->embed_stage;
     }
 
-    uint32_t n_blocks = 0;
-    uint32_t prelude_n_blocks = 0;
-    uint32_t bank_n = 0;
-    const uint32_t n_core = hp->loop_count > 1 ? (hp->loop_end - hp->loop_start) : 0;
+    const p36_ink_row row = { ink, pos0, n_tok, -1 };
+    p36_ink_fwd f = {
+        .m = m, .hp = hp, .w = w, .sc = sc,
+        .row = &row, .n_row = 1u, .n_tok = n_tok, .rv = NULL,
+    };
+    return p36_inkling2_forward_rows(&f, tokens, embeddings, stage, logits_out, logits_all_rows);
+}
 
-    for (uint32_t il = 0; il < hp->n_logical_layer; il++) {
-        uint32_t ip;
-        int pass = -1;
-        if (n_core > 0 && il >= hp->loop_start && il < hp->loop_start + n_core * hp->loop_count) {
-            pass = (int)((il - hp->loop_start) / n_core);
-            ip = hp->loop_start + ((il - hp->loop_start) % n_core);
-        } else if (n_core > 0 && il >= hp->loop_start + n_core * hp->loop_count) {
-            ip = hp->loop_end + (il - (hp->loop_start + n_core * hp->loop_count));
-        } else {
-            ip = il;
-        }
+/* ---- Batched decode across sessions (E2/E3) ------------------------------
+ * N sessions, one new token each, one forward: row r = items[r].  Weight-only
+ * ops run once over the N rows; the per-session ops run per row against that
+ * session's KV and conv state (p36_inkling2_layer_rows).  Uses the existing
+ * multi-row kernels only, so numerics follow the prefill path, not the fused
+ * single-row decode kernels.
+ *   P36_INK_SESSION_BATCH=0  -> ordered single-session fallback
+ *   P36_INK_BATCH_SPLIT=1    -> same driver, one live row per forward (the
+ *                               other N-1 rows mirror it): row-independence oracle */
+typedef struct {
+    p36_inkling2_scratch sc;                              /* cap = P36_INK_BATCH_MAX, unaliased */
+    p36_gpu_tensor *stage[2];                             /* host-visible [MAX, D] embed stage */
+    uint32_t stage_flip;
+    p36_gpu_tensor *logits;                               /* [MAX, n_vocab_padded] */
+    p36_gpu_tensor *rv[P36_INK_RV_COUNT][P36_INK_BATCH_MAX];
+} p36_ink_batch_state;
 
-        const p36_inkling2_layer_weights *l = &w->layer[ip];
-        const bool is_swa = hp->is_swa[ip];
-        const uint32_t kv_cap = is_swa ? ink->swa_kv_cap : ink->full_kv_cap;
+static void p36_inkling2_batch_free(p36_engine *e) {
+    p36_ink_batch_state *b = e ? (p36_ink_batch_state *)e->ink_batch : NULL;
+    if (!b) return;
+    for (int k = 0; k < P36_INK_RV_COUNT; k++)
+        for (uint32_t r = 0; r < P36_INK_BATCH_MAX; r++) p36_gpu_tensor_free(b->rv[k][r]);
+    p36_inkling2_scratch_free(&b->sc);
+    p36_gpu_tensor_free(b->stage[0]);
+    p36_gpu_tensor_free(b->stage[1]);
+    p36_gpu_tensor_free(b->logits);
+    free(b);
+    e->ink_batch = NULL;
+}
 
-        /* Loop boundary handling */
-        if (n_core > 0 && ip == hp->loop_start && pass >= 0) {
-            if (pass == 0) {
-                prelude_n_blocks = n_blocks;
-                INK_CHK(p36_gpu_copy_f32_tensor(sc->prelude_cur, sc->cur, n_tok * D), "prelude_copy");
-            } else {
-                bank_n = 0;
-                for (uint32_t bi = prelude_n_blocks + 1u; bi < n_blocks; bi++) {
-                    uint64_t src_off = (uint64_t)bi * state_stride * sizeof(float);
-                    uint64_t dst_off = (uint64_t)bank_n * state_stride * sizeof(float);
-                    INK_CHK(p36_gpu_tensor_copy(sc->bank_normed, dst_off, sc->blocks_normed, src_off,
-                                                (uint64_t)n_tok * D * sizeof(float)), "bank_copy");
-                    bank_n++;
-                }
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
-                                                    0, 0, NULL, n_tok, D, 0, 1, 0, 0,
-                                                    state_stride, state_stride, bank_n), "bank_push");
-                bank_n++;
-                n_blocks = prelude_n_blocks;
-                INK_CHK(p36_gpu_copy_f32_tensor(sc->cur, sc->prelude_cur, n_tok * D), "prelude_restore");
+static p36_ink_batch_state *p36_inkling2_batch_get(p36_engine *e, const p36_inkling2_hparams *hp) {
+    if (e->ink_batch) return (p36_ink_batch_state *)e->ink_batch;
+    p36_ink_batch_state *b = xcalloc(1, sizeof(*b));
+    e->ink_batch = b;
+    const uint64_t D = hp->n_embd;
+    const uint64_t Q = (uint64_t)hp->n_head * hp->n_head_dim;
+    const uint64_t KV = (uint64_t)hp->n_head_kv * hp->n_head_dim;
+    if (!p36_inkling2_scratch_init(&b->sc, P36_INK_BATCH_MAX, false)) goto fail;
+    b->stage[0] = p36_gpu_tensor_alloc((uint64_t)P36_INK_BATCH_MAX * D * sizeof(float));
+    b->stage[1] = p36_gpu_tensor_alloc((uint64_t)P36_INK_BATCH_MAX * D * sizeof(float));
+    b->logits = p36_gpu_tensor_alloc((uint64_t)P36_INK_BATCH_MAX * hp->n_vocab_padded * sizeof(float));
+    if (!b->stage[0] || !b->stage[1] || !b->logits) goto fail;
+    {
+        p36_gpu_tensor *base[P36_INK_RV_COUNT] = {
+            [P36_INK_RV_Q] = b->sc.q_buf,          [P36_INK_RV_K] = b->sc.k_buf,
+            [P36_INK_RV_V] = b->sc.v_buf,          [P36_INK_RV_R] = b->sc.r_buf,
+            [P36_INK_RV_SINKS] = b->sc.sinks_buf,  [P36_INK_RV_GATE] = b->sc.gate_buf,
+            [P36_INK_RV_KDYN] = b->sc.k_dyn,       [P36_INK_RV_VDYN] = b->sc.v_dyn,
+            [P36_INK_RV_ATTN_OUT] = b->sc.attn_out, [P36_INK_RV_WO_OUT] = b->sc.wo_out,
+            [P36_INK_RV_CUR] = b->sc.cur,          [P36_INK_RV_FFN_INP] = b->sc.ffn_inp,
+            [P36_INK_RV_MOE_OUT] = b->sc.moe_out,
+        };
+        const uint64_t width[P36_INK_RV_COUNT] = {
+            [P36_INK_RV_Q] = Q, [P36_INK_RV_K] = KV, [P36_INK_RV_V] = KV,
+            [P36_INK_RV_R] = (uint64_t)hp->n_head * hp->n_relative,
+            [P36_INK_RV_SINKS] = hp->n_head, [P36_INK_RV_GATE] = Q,
+            [P36_INK_RV_KDYN] = (uint64_t)hp->n_conv * hp->n_head_kv,
+            [P36_INK_RV_VDYN] = (uint64_t)hp->n_conv * hp->n_head_kv,
+            [P36_INK_RV_ATTN_OUT] = Q, [P36_INK_RV_WO_OUT] = D,
+            [P36_INK_RV_CUR] = D, [P36_INK_RV_FFN_INP] = D, [P36_INK_RV_MOE_OUT] = D,
+        };
+        for (int k = 0; k < P36_INK_RV_COUNT; k++) {
+            const uint64_t bytes = width[k] * sizeof(float);
+            for (uint32_t r = 0; r < P36_INK_BATCH_MAX; r++) {
+                b->rv[k][r] = p36_gpu_tensor_view(base[k], (uint64_t)r * bytes, bytes);
+                if (!b->rv[k][r]) goto fail;
             }
-        }
-
-        /* Compute loop messages for pass > 0 */
-        if (pass > 0) {
-            if (l->loop_msg_query) {
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
-                                                    l->loop_msg_query->abs_offset, l->loop_msg_query->bytes,
-                                                    sc->msg_buf, n_tok, D, bank_n, 0, 4, 0,
-                                                    state_stride, state_stride, 0xffffffffu), "loop_msg");
-            } else {
-                uint32_t row = 2u * (ip - hp->loop_start);
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
-                                                    w->loop_res_query->abs_offset, w->loop_res_query->bytes,
-                                                    sc->msg_view[0], n_tok, D, bank_n, 0, 1, row,
-                                                    state_stride, state_stride, 0xffffffffu), "loop_msg0");
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
-                                                    w->loop_res_query->abs_offset, w->loop_res_query->bytes,
-                                                    sc->msg_view[3], n_tok, D, bank_n, 0, 1, row + 1u,
-                                                    state_stride, state_stride, 0xffffffffu), "loop_msg3");
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->bank_normed, sc->cur, m->map, m->size,
-                                                    w->loop_kv_res_query->abs_offset, w->loop_kv_res_query->bytes,
-                                                    sc->msg_view_12, n_tok, D, bank_n, 0, 2, row,
-                                                    state_stride, state_stride, 0xffffffffu), "loop_msg12");
-            }
-        }
-
-        /* Zero-copy inpSA: sc->cur is untouched until FFN mix overwrites sc->cur */
-        p36_gpu_tensor *inp_sa_t = sc->cur;
-
-        /* Depth-residual mix + loop control + RMSNorm + Q8_K for attention inputs */
-        p36_gpu_tensor *n_in[3];
-        p36_gpu_tensor *q8_in[3];
-        if (is_swa && pass <= 0 && l->attn_res_query) {
-            /* Fused mix + RMSNorm + Q8_K (1 dispatch instead of 3!) */
-            INK_CHK(p36_gpu_inkling2_mix_norm_tensor(sc->blocks_normed, inp_sa_t, m->map, m->size,
-                                                     l->attn_res_query->abs_offset, l->attn_res_query->bytes,
-                                                     l->attn_norm->abs_offset,
-                                                     sc->norm[0], sc->q8[0], n_tok, D, n_blocks, 1,
-                                                     state_stride, hp->rms_eps), "attn_mix_norm_q8");
-            n_in[0] = n_in[1] = n_in[2] = sc->norm[0];
-            q8_in[0] = q8_in[1] = q8_in[2] = sc->q8[0];
-        } else {
-            p36_gpu_tensor *inp[3] = { inp_sa_t, inp_sa_t, inp_sa_t };
-            if (l->attn_res_query) {
-                uint32_t n_q = is_swa ? 1u : 3u;
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->blocks_normed, inp_sa_t, m->map, m->size,
-                                                    l->attn_res_query->abs_offset, l->attn_res_query->bytes,
-                                                    sc->attn_in_buf, n_tok, D, n_blocks, 1, n_q, 0,
-                                                    state_stride, state_stride, 0xffffffffu), "attn_mix");
-                if (is_swa) {
-                    inp[0] = inp[1] = inp[2] = sc->attn_in_view[0];
-                } else {
-                    inp[0] = sc->attn_in_view[0];
-                    inp[1] = sc->attn_in_view[1];
-                    inp[2] = sc->attn_in_view[2];
-                }
-            }
-            if (pass > 0) {
-                if (n_tok == 1u) {
-                    /* Fused 3-way Q/K/V loop controllers: 2 dispatches instead of 6! (-96 disp/tok) */
-                    uint32_t cur_str = is_swa ? 0u : state_stride;
-                    uint32_t h_str = sc->cap * 64u;
-                    const p36_gpu_tensor *ctrl_cur = is_swa ? inp[0] : sc->attn_in_buf;
-                    INK_CHK(p36_gpu_inkling2_control_prep_down3_tensor(
-                                sc->ctrl_h_buf, m->map, m->size,
-                                l->loop_down[0]->abs_offset, l->loop_down[1]->abs_offset, l->loop_down[2]->abs_offset,
-                                ctrl_cur, sc->msg_buf, D, hp->loop_gate_rank,
-                                cur_str, state_stride, h_str), "ctrl_pd3");
-                    INK_CHK(p36_gpu_inkling2_control_gate3_tensor(
-                                sc->ctrl_out_buf, m->map, m->size,
-                                l->loop_forget[0]->abs_offset, l->loop_gain[0]->abs_offset,
-                                l->loop_forget[1]->abs_offset, l->loop_gain[1]->abs_offset,
-                                l->loop_forget[2]->abs_offset, l->loop_gain[2]->abs_offset,
-                                sc->ctrl_h_buf, ctrl_cur, sc->msg_buf, D, hp->loop_gate_rank,
-                                cur_str, state_stride, h_str, state_stride), "ctrl_g3");
-                    inp[0] = sc->ctrl_out[0];
-                    inp[1] = sc->ctrl_out[1];
-                    inp[2] = sc->ctrl_out[2];
-                } else {
-                    for (int j = 0; j < 3; j++) {
-                        INK_CHK(p36_inkling2_control_vk(m, l, hp, sc, sc->ctrl_out[j], inp[j], sc->msg_view[j], j, n_tok), "ctrl_qkv");
-                        inp[j] = sc->ctrl_out[j];
-                    }
-                }
-            }
-            if (is_swa && pass <= 0) {
-                INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[0], sc->q8[0], inp[0],
-                                                             m->map, m->size, l->attn_norm->abs_offset,
-                                                             D, n_tok, hp->rms_eps), "attn_norm_q8_swa");
-                n_in[0] = n_in[1] = n_in[2] = sc->norm[0];
-                q8_in[0] = q8_in[1] = q8_in[2] = sc->q8[0];
-            } else if (n_tok == 1u) {
-                const p36_tensor *nw[3] = {
-                    is_swa ? l->attn_norm : l->attn_q_inp_norm,
-                    is_swa ? l->attn_norm : l->attn_k_inp_norm,
-                    is_swa ? l->attn_norm : l->attn_v_inp_norm,
-                };
-                p36_gpu_tensor *inp_base = (pass > 0) ? sc->ctrl_out_buf : sc->attn_in_buf;
-                INK_CHK(p36_gpu_inkling2_rms_norm_q8k3_tensor(
-                            sc->norm_buf, sc->q8_buf, inp_base, m->map, m->size,
-                            nw[0]->abs_offset, nw[1]->abs_offset, nw[2]->abs_offset,
-                            D, state_stride, sc->cap * (D / 256u), hp->rms_eps), "attn_norm_q8_3");
-                for (int j = 0; j < 3; j++) {
-                    n_in[j] = sc->norm[j];
-                    q8_in[j] = sc->q8[j];
-                }
-            } else {
-                const p36_tensor *nw[3] = {
-                    is_swa ? l->attn_norm : l->attn_q_inp_norm,
-                    is_swa ? l->attn_norm : l->attn_k_inp_norm,
-                    is_swa ? l->attn_norm : l->attn_v_inp_norm,
-                };
-                for (int j = 0; j < 3; j++) {
-                    INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[j], sc->q8[j], inp[j],
-                                                                 m->map, m->size, nw[j]->abs_offset,
-                                                                 D, n_tok, hp->rms_eps), "attn_norm_q8_3");
-                    n_in[j] = sc->norm[j];
-                    q8_in[j] = sc->q8[j];
-                }
-            }
-        }
-
-        /* Attention projections */
-        bool fused_gate = false;
-        if (n_tok == 1u &&
-            l->attn_q->type == P36_TENSOR_Q4_K && l->attn_k->type == P36_TENSOR_Q4_K &&
-            l->attn_v->type == P36_TENSOR_Q4_K && l->attn_rel->type == P36_TENSOR_Q4_K &&
-            p36_gpu_inkling2_qkv_rel_q4k_decode_tensor(sc->q_buf, sc->k_buf, sc->v_buf, sc->r_buf,
-                                                       m->map, m->size,
-                                                       l->attn_q->abs_offset, l->attn_k->abs_offset,
-                                                       l->attn_v->abs_offset, l->attn_rel->abs_offset,
-                                                       q8_in[0], q8_in[1], q8_in[2],
-                                                       D, Q, KV, KV, hp->n_head * hp->n_relative)) {
-            /* Fused 0%-tail Q4_K decode: Q + K + V + rel in 1 dispatch! (-144 disp/tok) */
-        } else if (n_tok == 1u &&
-            l->attn_q->type == P36_TENSOR_Q6_K && l->attn_k->type == P36_TENSOR_Q6_K &&
-            l->attn_v->type == P36_TENSOR_Q6_K && l->attn_rel->type == P36_TENSOR_Q6_K &&
-            p36_gpu_inkling2_qkv_rel_q6k_decode_tensor(sc->q_buf, sc->k_buf, sc->v_buf, sc->r_buf,
-                                                       m->map, m->size,
-                                                       l->attn_q->abs_offset, l->attn_k->abs_offset,
-                                                       l->attn_v->abs_offset, l->attn_rel->abs_offset,
-                                                       q8_in[0], q8_in[1], q8_in[2],
-                                                       D, Q, KV, KV, hp->n_head * hp->n_relative)) {
-            /* Fused 0%-tail Q6_K decode: Q + K + V + rel in 1 dispatch! (-144 disp/tok) */
-        } else {
-            if (n_tok == 1u &&
-                l->attn_q->type == P36_TENSOR_Q8_0 && l->attn_gate->type == P36_TENSOR_Q8_0 &&
-                p36_gpu_matmul_q8_0_pair_scaled_tensor(sc->q_buf, sc->gate_buf, m->map, m->size,
-                                                       l->attn_q->abs_offset, l->attn_gate->abs_offset,
-                                                       D, Q, Q, n_in[0], 1.0f, 1.0f)) {
-                fused_gate = true;
-            } else {
-                INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_q, n_in[0], q8_in[0], sc->q_buf, D, Q, n_tok, 1.0f), "attn_q");
-            }
-            if (n_tok == 1u && n_in[1] == n_in[2] &&
-                l->attn_k->type == P36_TENSOR_Q8_0 && l->attn_v->type == P36_TENSOR_Q8_0 &&
-                p36_gpu_matmul_q8_0_pair_scaled_tensor(sc->k_buf, sc->v_buf, m->map, m->size,
-                                                       l->attn_k->abs_offset, l->attn_v->abs_offset,
-                                                       D, KV, KV, n_in[1], 1.0f, 1.0f)) {
-                /* Fused Q8_0 pair: attn_k + attn_v on SWA pass 0 */
-            } else {
-                INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_k, n_in[1], q8_in[1], sc->k_buf, D, KV, n_tok, 1.0f), "attn_k");
-                INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_v, n_in[2], q8_in[2], sc->v_buf, D, KV, n_tok, 1.0f), "attn_v");
-            }
-            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_rel, n_in[0], q8_in[0], sc->r_buf, D, hp->n_head * hp->n_relative, n_tok, 1.0f), "attn_rel");
-        }
-        if (fused_gate) {
-            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_sink_proj, n_in[0], q8_in[0], sc->sinks_buf, D, hp->n_head, n_tok, 1.0f), "attn_sink");
-        } else if (n_tok == 1u &&
-            l->attn_gate->type == P36_TENSOR_Q8_0 && l->attn_sink_proj->type == P36_TENSOR_Q8_0 &&
-            p36_gpu_matmul_q8_0_pair_scaled_tensor(sc->gate_buf, sc->sinks_buf, m->map, m->size,
-                                                   l->attn_gate->abs_offset, l->attn_sink_proj->abs_offset,
-                                                   D, Q, hp->n_head,
-                                                   n_in[0], 1.0f, 1.0f)) {
-            /* Fused Q8_0 pair: attn_gate + attn_sink_proj in 1 dispatch! (-48 disp/tok) */
-        } else {
-            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_gate, n_in[0], q8_in[0], sc->gate_buf, D, Q, n_tok, 1.0f), "attn_gate");
-            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_sink_proj, n_in[0], q8_in[0], sc->sinks_buf, D, hp->n_head, n_tok, 1.0f), "attn_sink");
-        }
-        if (!is_swa) {
-            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_k_conv_proj, n_in[1], q8_in[1], sc->k_dyn, D, hp->n_conv * hp->n_head_kv, n_tok, 1.0f), "k_dyn");
-            INK_CHK(p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_v_conv_proj, n_in[2], q8_in[2], sc->v_dyn, D, hp->n_conv * hp->n_head_kv, n_tok, 1.0f), "v_dyn");
-        }
-
-        /* Fused K/V short-conv + K clip + V rmsnorm + F16 KV store (1 dispatch instead of 3!)
-         * For SWA prefill (n_tok > 1), stage new chunk in swa_tmp_k/v so swa_kv_cap=1024
-         * ring slots aren't overwritten before attn_prefill reads past keys. */
-        const float kv_conv_scale = is_swa ? inv_sqrt_5 : inv_sqrt_9;
-        const bool swa_stage = is_swa && (n_tok > 1u);
-        INK_CHK(p36_gpu_inkling2_conv_kv_store_tensor(sc->k_buf, sc->v_buf, m->map, m->size,
-                                                      l->attn_k_conv->abs_offset, l->attn_v_conv->abs_offset,
-                                                      ink->conv_k[il], ink->conv_v[il],
-                                                      is_swa ? NULL : sc->k_dyn, is_swa ? NULL : sc->v_dyn,
-                                                      swa_stage ? sc->swa_tmp_k : ink->kv_k[il],
-                                                      swa_stage ? sc->swa_tmp_v : ink->kv_v[il],
-                                                      hp->n_head_kv, n_tok,
-                                                      swa_stage ? 0u : pos0,
-                                                      kv_cap,
-                                                      swa_stage ? 0u : (is_swa ? 1u : 0u),
-                                                      kv_conv_scale, hp->qk_clip), "conv_kv");
-
-        /* Fused Q clip + R clip (1 dispatch instead of 2!) */
-        INK_CHK(p36_gpu_inkling2_clip_qr_tensor(sc->q_buf, sc->r_buf, m->map, m->size,
-                                                l->attn_q_clip->abs_offset, l->attn_q_clip->bytes,
-                                                l->attn_rel_clip->abs_offset, l->attn_rel_clip->bytes,
-                                                hp->n_head, n_tok, pos0, is_swa ? 0u : 1u,
-                                                hp->qk_clip, hp->rel_clip,
-                                                hp->log_scale_floor, hp->log_scale_alpha), "clip_qr");
-
-        /* FlashAttention + fused sigmoid gate */
-        INK_CHK(p36_gpu_inkling2_attn_tensor(sc->attn_out, sc->q_buf, sc->r_buf,
-                                             m->map, m->size, l->attn_rel_bias->abs_offset, l->attn_rel_bias->bytes,
-                                             sc->sinks_buf, sc->gate_buf, ink->kv_k[il], ink->kv_v[il],
-                                             swa_stage ? sc->swa_tmp_k : NULL, swa_stage ? sc->swa_tmp_v : NULL,
-                                             hp->n_head, hp->n_head_kv, n_tok, pos0, kv_cap,
-                                             is_swa ? 1u : 0u, hp->n_relative_extent, attn_scale), "attn");
-
-        /* Commit staged SWA prefill K/V into the 1024-slot ring buffer */
-        if (swa_stage) {
-            uint32_t start = pos0 & (ink->swa_kv_cap - 1u);
-            uint32_t first = ink->swa_kv_cap - start;
-            if (first > n_tok) first = n_tok;
-            uint64_t kv_row_bytes = p36_ink_kv_row_bytes();
-            INK_CHK(p36_gpu_tensor_copy(ink->kv_k[il], (uint64_t)start * kv_row_bytes,
-                                        sc->swa_tmp_k, 0, (uint64_t)first * kv_row_bytes), "swa_commit_k1");
-            INK_CHK(p36_gpu_tensor_copy(ink->kv_v[il], (uint64_t)start * kv_row_bytes,
-                                        sc->swa_tmp_v, 0, (uint64_t)first * kv_row_bytes), "swa_commit_v1");
-            if (n_tok > first) {
-                uint32_t second = n_tok - first;
-                INK_CHK(p36_gpu_tensor_copy(ink->kv_k[il], 0, sc->swa_tmp_k,
-                                            (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_k2");
-                INK_CHK(p36_gpu_tensor_copy(ink->kv_v[il], 0, sc->swa_tmp_v,
-                                            (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_v2");
-            }
-        }
-
-        /* Output projection */
-        if (n_tok == 1u && l->attn_output->type == P36_TENSOR_Q4_K &&
-            p36_gpu_inkling2_wo_q4k_decode_tensor(sc->wo_out, m->map, m->size,
-                                                  l->attn_output->abs_offset, sc->attn_out, Q, D)) {
-            /* Direct F32->Q4_K decode: eliminates 40 quantize_q8_k dispatches + barriers/tok */
-        } else {
-            INK_CHK(p36_gpu_tensor_matmul_scaled(m, l->attn_output, sc->attn_out, sc->wo_out, Q, D, n_tok, 1.0f), "attn_out");
-        }
-
-        /* Block residual boundary + attn_post_conv + FFN mix (+ optional ffn_norm) */
-        if (n_tok == 1u) {
-            bool is_boundary = ((ip % hp->attn_res_block_size) == 0u);
-            uint32_t push_slot = is_boundary ? n_blocks : 0xffffffffu;
-            uint32_t has_res = is_boundary ? 0u : 1u;
-            INK_CHK(p36_gpu_inkling2_post_attn_mix_tensor(sc->blocks_normed, sc->wo_out, inp_sa_t,
-                                                          m->map, m->size,
-                                                          l->attn_post_conv->abs_offset, ink->conv_attn_post[il],
-                                                          sc->ffn_inp,
-                                                          l->ffn_res_query->abs_offset, l->ffn_res_query->bytes,
-                                                          l->ffn_norm->abs_offset, pass <= 0,
-                                                          pass <= 0 ? sc->norm[0] : sc->cur,
-                                                          D, n_blocks, state_stride, push_slot, has_res,
-                                                          inv_sqrt_5, hp->rms_eps), "post_attn_mix");
-            if (is_boundary) n_blocks++;
-            if (pass > 0) {
-                INK_CHK(p36_inkling2_control_vk(m, l, hp, sc, sc->ctrl_out[3], sc->cur, sc->msg_view[3], 3, 1u), "ctrl_ffn_1");
-                INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[0], NULL, sc->ctrl_out[3], m->map, m->size,
-                                                             l->ffn_norm->abs_offset, D, 1u, hp->rms_eps), "ffn_norm_1");
-            }
-        } else {
-            if ((ip % hp->attn_res_block_size) == 0u) {
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->blocks_normed, inp_sa_t, m->map, m->size,
-                                                    0, 0, NULL, n_tok, D, 0, 1, 0, 0,
-                                                    state_stride, state_stride, n_blocks), "blk_push");
-                n_blocks++;
-                INK_CHK(p36_gpu_inkling2_conv_tensor(sc->ffn_inp, sc->wo_out, m->map, m->size,
-                                                     l->attn_post_conv->abs_offset, ink->conv_attn_post[il],
-                                                     NULL, NULL, D, n_tok, 0, 0, inv_sqrt_5), "post_conv_b");
-            } else {
-                INK_CHK(p36_gpu_inkling2_conv_tensor(sc->ffn_inp, sc->wo_out, m->map, m->size,
-                                                     l->attn_post_conv->abs_offset, ink->conv_attn_post[il],
-                                                     NULL, inp_sa_t, D, n_tok, 0, 0, inv_sqrt_5), "post_conv");
-            }
-            if (pass <= 0) {
-                INK_CHK(p36_gpu_inkling2_mix_norm_tensor(sc->blocks_normed, sc->ffn_inp, m->map, m->size,
-                                                         l->ffn_res_query->abs_offset, l->ffn_res_query->bytes,
-                                                         l->ffn_norm->abs_offset,
-                                                         sc->norm[0], NULL, n_tok, D, n_blocks, 1,
-                                                         state_stride, hp->rms_eps), "ffn_mix_norm");
-            } else {
-                INK_CHK(p36_gpu_inkling2_mix_tensor(sc->blocks_normed, sc->ffn_inp, m->map, m->size,
-                                                    l->ffn_res_query->abs_offset, l->ffn_res_query->bytes,
-                                                    sc->cur, n_tok, D, n_blocks, 1, 1, 0,
-                                                    state_stride, state_stride, 0xffffffffu), "ffn_mix");
-                INK_CHK(p36_inkling2_control_vk(m, l, hp, sc, sc->ctrl_out[3], sc->cur, sc->msg_view[3], 3, n_tok), "ctrl_ffn");
-                INK_CHK(p36_gpu_inkling2_rms_norm_q8k_tensor(sc->norm[0], NULL, sc->ctrl_out[3], m->map, m->size,
-                                                             l->ffn_norm->abs_offset, D, n_tok, hp->rms_eps), "ffn_norm");
-            }
-        }
-
-        /* MoE router + top-k + gate_up/SITU + down + ffn_post_conv + residual add */
-        if (n_tok >= 16u && l->ffn_gate_inp->type == P36_TENSOR_F32 && (hp->n_expert % 64u) == 0u) {
-            INK_CHK(p36_gpu_inkling2_f32_gemm_tensor(sc->router_logits, m->map, m->size,
-                                                     l->ffn_gate_inp->abs_offset,
-                                                     sc->norm[0], D, hp->n_expert, n_tok), "router_gemm");
-        } else {
-            INK_CHK(p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_inp, sc->norm[0], sc->router_logits, D, hp->n_expert, n_tok, 1.0f), "router_mm");
-        }
-        INK_CHK(p36_gpu_inkling2_router_topk_tensor(sc->selected, sc->router_w, sc->router_logits,
-                                                    m->map, m->size,
-                                                    l->exp_probs_b ? l->exp_probs_b->abs_offset : 0,
-                                                    l->exp_probs_b != NULL,
-                                                    n_tok, hp->n_expert, hp->n_expert_used, hp->expert_weights_scale), "router_topk");
-        INK_CHK(p36_gpu_inkling2_moe_ffn_tensor(n_tok == 1u ? sc->cur : sc->moe_out,
-                                                sc->moe_mid, sc->moe_down,
-                                                m->map, m->size,
-                                                l->ffn_gate_up_exps->abs_offset, l->ffn_gate_up_exps->type, l->ffn_gate_up_exps->bytes,
-                                                l->ffn_gate_up_exps_scale ? l->ffn_gate_up_exps_scale->abs_offset : 0,
-                                                l->ffn_gate_up_exps_scale != NULL,
-                                                l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, l->ffn_down_exps->bytes,
-                                                l->ffn_down_exps_scale ? l->ffn_down_exps_scale->abs_offset : 0,
-                                                l->ffn_down_exps_scale != NULL,
-                                                l->ffn_post_conv->abs_offset, ink->conv_ffn_post[il], sc->ffn_inp, inv_sqrt_5,
-                                                sc->norm[0], sc->selected, sc->router_w,
-                                                n_tok, D, hp->n_ff_exp, D, hp->n_expert, hp->n_expert_used,
-                                                hp->situ_beta, hp->situ_linear_beta), "moe_ffn");
-        if (n_tok > 1u) {
-            INK_CHK(p36_gpu_inkling2_conv_tensor(sc->cur, sc->moe_out, m->map, m->size,
-                                                 l->ffn_post_conv->abs_offset, ink->conv_ffn_post[il],
-                                                 NULL, sc->ffn_inp, D, n_tok, 0, 0, inv_sqrt_5), "conv_ffn");
         }
     }
+    return b;
 
-    /* Final fused depth-residual mix + output_norm (+ Q8_K on decode!) */
-    {
-        uint32_t il = hp->n_logical_layer, ip = 0;
-        p36_gpu_tensor *out_q8 = (n_tok == 1u && logits_out) ? sc->q8[0] : NULL;
-        INK_CHK(p36_gpu_inkling2_mix_norm_tensor(sc->blocks_normed, sc->cur, m->map, m->size,
-                                                 w->output_res_query->abs_offset, w->output_res_query->bytes,
-                                                 w->output_norm->abs_offset,
-                                                 sc->out_norm, out_q8, n_tok, D, n_blocks, 1,
-                                                 state_stride, hp->rms_eps), "out_mix_norm");
+fail:
+    fprintf(stderr, "p36: inkling2 batch scratch alloc failed\n");
+    p36_inkling2_batch_free(e);
+    return NULL;
+}
 
-        /* Final LM head projection + softcapping */
-        if (logits_out) {
-            p36_gpu_tensor *last = NULL;
-            const p36_gpu_tensor *out_in = sc->out_norm;
-            uint32_t rows = n_tok;
-            if (!logits_all_rows && n_tok > 1u) {
-                last = p36_gpu_tensor_view(sc->out_norm, (uint64_t)(n_tok - 1u) * D * sizeof(float), (uint64_t)D * sizeof(float));
-                out_in = last;
-                rows = 1u;
-            }
-            bool ok = out_in && (out_q8
-                ? p36_gpu_tensor_matmul_q8_or_float_scaled(m, w->output, out_in, out_q8, logits_out,
-                                                           D, hp->n_vocab_padded, 1u, 1.0f)
-                : p36_gpu_tensor_matmul_scaled(m, w->output, out_in, logits_out,
-                                               D, hp->n_vocab_padded, rows, 1.0f));
-            p36_gpu_tensor_free(last);
-            INK_CHK(ok, "lm_head");
-            if (hp->final_logit_softcapping > 0.0f) {
-                /* Rows are n_vocab_padded apart; cover every row's real
-                 * vocab (the padded tail in between is capped harmlessly).
-                 * rows == 1 is unchanged: exactly n_vocab_unpadded. */
-                const uint32_t cap_n = (rows - 1u) * hp->n_vocab_padded + hp->n_vocab_unpadded;
-                INK_CHK(p36_gpu_inkling2_softcap_tensor(logits_out, cap_n, hp->final_logit_softcapping), "softcap");
-            }
+static bool p36_inkling2_sessions_batch_supported(p36_decode_item *items, int count, p36_engine *e) {
+    const char *en = getenv("P36_INK_SESSION_BATCH");
+    if (en && en[0] && !strcmp(en, "0")) return false;
+    if (!items || !e || count < 2 || count > (int)P36_INK_BATCH_MAX) return false;
+    const p36_inkling2_hparams *hp = (const p36_inkling2_hparams *)e->ink_hparams;
+    if (!hp || !e->ink_weights || hp->n_vocab_unpadded != (uint32_t)P36_N_VOCAB) return false;
+    for (int i = 0; i < count; i++) {
+        p36_session *s = items[i].session;
+        p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
+        if (!s || s->engine != e || s->vision_state || !s->checkpoint_valid || !rt || !rt->ink)
+            return false;
+    }
+    return true;
+}
+
+/* One forward over `count` rows.  live < 0: every row is live.  live >= 0:
+ * only that row is live, the rest mirror it (E3 split mode). */
+static bool p36_inkling2_batch_forward(p36_ink_batch_state *b, p36_engine *e,
+                                       p36_decode_item *items, int count, int live) {
+    const p36_inkling2_hparams *hp = (const p36_inkling2_hparams *)e->ink_hparams;
+    p36_ink_row row[P36_INK_BATCH_MAX];
+    int tokens[P36_INK_BATCH_MAX];
+    for (int r = 0; r < count; r++) {
+        const int src = (live < 0) ? r : live;
+        p36_session *s = items[src].session;
+        row[r].ink = (p36_inkling2_runtime *)((p36_vulkan_runtime *)s->runtime)->ink;
+        row[r].pos0 = (uint32_t)s->checkpoint.len;
+        row[r].n_tok = 1u;
+        row[r].ghost_of = (live < 0 || r == live) ? -1 : live;
+        tokens[r] = items[src].token;
+    }
+    p36_gpu_tensor *stage = b->stage[b->stage_flip & 1u];
+    b->stage_flip ^= 1u;
+    p36_ink_fwd f = {
+        .m = &e->model, .hp = hp, .w = (const p36_inkling2_weights *)e->ink_weights,
+        .sc = &b->sc, .row = row, .n_row = (uint32_t)count, .n_tok = (uint32_t)count,
+        .rv = b->rv,
+    };
+    return p36_inkling2_forward_rows(&f, tokens, NULL, stage, b->logits, true);
+}
+
+static bool p36_inkling2_batch_read_logits(p36_ink_batch_state *b, const p36_inkling2_hparams *hp,
+                                           p36_session *s, int r) {
+    /* Rows are n_vocab_padded apart in the LM-head output, not P36_N_VOCAB. */
+    if (!p36_gpu_tensor_read(b->logits, (uint64_t)r * hp->n_vocab_padded * sizeof(float),
+                             s->logits, (uint64_t)hp->n_vocab_unpadded * sizeof(float)))
+        return false;
+    s->logits_host_valid = true;
+    s->gpu_top2_valid = false;
+    return true;
+}
+
+static bool p36_inkling2_sessions_eval_batch_vulkan(p36_decode_item *items, int count) {
+    p36_engine *e = items[0].session->engine;
+    const p36_inkling2_hparams *hp = (const p36_inkling2_hparams *)e->ink_hparams;
+    if (!hp || count < 1 || count > (int)P36_INK_BATCH_MAX) return false;
+    p36_ink_batch_state *b = p36_inkling2_batch_get(e, hp);
+    if (!b) return false;
+
+    for (int i = 0; i < count; i++) {
+        p36_session *s = items[i].session;
+        p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+        p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
+        const uint32_t pos = (uint32_t)s->checkpoint.len;
+        if (pos + 1u > ink->full_kv_cap &&
+            !p36_inkling2_vulkan_runtime_reserve_kv(rt, pos + 1u, ink->full_kv_limit, pos)) {
+            fprintf(stderr, "p36: inkling2 batch failed to grow full KV cache to %u\n", pos + 1u);
+            return false;
+        }
+        /* Same as the single-session decode path: drop the lazy prefill slab. */
+        if (ink->prefill.cap != 0) {
+            p36_gpu_synchronize();
+            p36_inkling2_scratch_free(&ink->prefill);
+            p36_gpu_trim_scratch();
+        }
+        s->spec_tail_valid = false;
+        s->logits_stale = false;
+    }
+
+    const char *split_env = getenv("P36_INK_BATCH_SPLIT");
+    const bool split = split_env && !strcmp(split_env, "1");
+    if (getenv("P36_VK_SESSION_BATCH_LOG"))
+        fprintf(stderr, "p36: inkling2 session batch rows=%d split=%d\n", count, split ? 1 : 0);
+    if (!split) {
+        if (!p36_inkling2_batch_forward(b, e, items, count, -1)) return false;
+        for (int i = 0; i < count; i++)
+            if (!p36_inkling2_batch_read_logits(b, hp, items[i].session, i)) return false;
+    } else {
+        for (int i = 0; i < count; i++) {
+            if (!p36_inkling2_batch_forward(b, e, items, count, i) ||
+                !p36_inkling2_batch_read_logits(b, hp, items[i].session, i)) return false;
         }
     }
     return true;
 }
+#undef INK_CHK
 #endif

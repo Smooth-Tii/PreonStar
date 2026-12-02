@@ -745,6 +745,7 @@ struct p36_engine {
     float clover_coreset_top_p;
     void *ink_hparams;
     void *ink_weights;
+    void *ink_batch;   /* p36_ink_batch_state, batched decode scratch */
 };
 
 struct p36_session {
