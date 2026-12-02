@@ -297,7 +297,10 @@ int p36_gpu_init(void) {
     p36_vk.matmul_q8_0_p36 = P36_VK_KERNEL("vulkan/matmul_q8_0_p36.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_f32b = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_f32b_pair = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair.spv", 5, 20,
-                                                 (1u << 3) | (1u << 4));
+                                               (1u << 3) | (1u << 4));
+    p36_vk.matmul_q8_0_f32b_pair_n[0] = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair_n2.spv", 5, 32, (1u << 3) | (1u << 4));
+    p36_vk.matmul_q8_0_f32b_pair_n[1] = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair_n3.spv", 5, 32, (1u << 3) | (1u << 4));
+    p36_vk.matmul_q8_0_f32b_pair_n[2] = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_pair_n4.spv", 5, 32, (1u << 3) | (1u << 4));
     p36_vk.shared_gate_up_decode = P36_VK_KERNEL("vulkan/shared_gate_up_decode.spv", 4, 16, 1u << 3);
     p36_vk.shared_down_tail_decode = P36_VK_KERNEL("vulkan/shared_down_tail_decode.spv", 4, 12, 1u << 3);
     p36_vk.matmul_q8_0_mm = P36_VK_KERNEL("vulkan/matmul_q8_0_mm.spv", 3, 20, 1u << 2);

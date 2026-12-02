@@ -7,6 +7,10 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 
+#ifndef P36_NTOK
+#define P36_NTOK 1
+#endif
+
 /* Fused loop controller gate (1-way or 3-way Q/K/V in decode):
  *   f = tanh(loop_forget @ h)
  *   g = tanh(loop_gain   @ h)
@@ -42,6 +46,12 @@ layout(push_constant) uniform Push {
     uint msg_stride;
     uint h_stride4;
     uint out_stride;
+#if defined(P36_DECODE) && (P36_NTOK > 1)
+    uint cur_tok_stride;
+    uint msg_tok_stride;
+    uint h_tok_stride4;
+    uint out_tok_stride;
+#endif
 } pc;
 
 #ifndef P36_DECODE
@@ -59,8 +69,9 @@ void main(void) {
     uint j = gl_WorkGroupID.y;
     uint row = gl_WorkGroupID.x * 4u + (tid >> 4u);
     uint k = tid & 15u;
-    vec4 vh = hv[j * pc.h_stride4 + k];
     uint widx = row * r4 + k;
+#if P36_NTOK == 1
+    vec4 vh = hv[j * pc.h_stride4 + k];
     float f;
     float g;
     if (j == 0u) {
@@ -82,6 +93,33 @@ void main(void) {
             (1.0 - tanh(f)) * cur[j * pc.cur_stride + row] +
             tanh(g) * msg[j * pc.msg_stride + row];
     }
+#else
+    vec4 fw, gw;
+    if (j == 0u) {
+        fw = vec4(wf0[widx]);
+        gw = vec4(wg0[widx]);
+    } else if (j == 1u) {
+        fw = vec4(wf1[widx]);
+        gw = vec4(wg1[widx]);
+    } else {
+        fw = vec4(wf2[widx]);
+        gw = vec4(wg2[widx]);
+    }
+    [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+        vec4 vh = hv[t * pc.h_tok_stride4 + j * pc.h_stride4 + k];
+        float f = dot(fw, vh);
+        float g = dot(gw, vh);
+        f += subgroupShuffleXor(f, 8u); g += subgroupShuffleXor(g, 8u);
+        f += subgroupShuffleXor(f, 4u); g += subgroupShuffleXor(g, 4u);
+        f += subgroupShuffleXor(f, 2u); g += subgroupShuffleXor(g, 2u);
+        f += subgroupShuffleXor(f, 1u); g += subgroupShuffleXor(g, 1u);
+        if (k == 0u && row < pc.n_embd) {
+            out_buf[t * pc.out_tok_stride + j * pc.out_stride + row] =
+                (1.0 - tanh(f)) * cur[t * pc.cur_tok_stride + j * pc.cur_stride + row] +
+                tanh(g) * msg[t * pc.msg_tok_stride + j * pc.msg_stride + row];
+        }
+    }
+#endif
 #else
     /* Prefill: 64 cols x up to 16 tokens per WG, packed-f16 coalesced 4-vec4 K-tiles (4.5 KiB LDS) */
     uint col0 = gl_WorkGroupID.x * 64u;

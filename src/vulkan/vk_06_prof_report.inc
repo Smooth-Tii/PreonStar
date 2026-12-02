@@ -305,6 +305,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_decode);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_f32b);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_f32b_pair);
+    for (int i = 0; i < 3; i++) p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_f32b_pair_n[i]);
     p36_vk_kernel_destroy(&p36_vk.shared_down_tail_decode);
     p36_vk_kernel_destroy(&p36_vk.shared_gate_up_decode);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_mm);

@@ -19,6 +19,9 @@ layout(push_constant) uniform Push {
     uint out_dim;
     uint n_used;
     float inv_scale;
+    uint xin_off;
+    uint y_off;
+    uint res_off;
 } pc;
 
 void main(void) {
@@ -27,7 +30,7 @@ void main(void) {
 
     float my_x3 = 0.0;
     for (uint s = 0u; s < pc.n_used; s++) {
-        my_x3 += xin[s * pc.out_dim + c];
+        my_x3 += xin[pc.xin_off + s * pc.out_dim + c];
     }
 
     vec4 kw = cw[c];
@@ -35,7 +38,7 @@ void main(void) {
     float s1 = cs[pc.out_dim + c];
     float s2 = cs[2u * pc.out_dim + c];
     float conv_acc = s0 * kw.x + s1 * kw.y + s2 * kw.z + my_x3 * kw.w;
-    y[c] = (my_x3 + conv_acc) * pc.inv_scale + res[c];
+    y[pc.y_off + c] = (my_x3 + conv_acc) * pc.inv_scale + res[pc.res_off + c];
     cs[c] = s1;
     cs[pc.out_dim + c] = s2;
     cs[2u * pc.out_dim + c] = my_x3;
