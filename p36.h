@@ -12,7 +12,7 @@
 #define P36_DEFAULT_MODEL_PATH "gguf/" P36_DEFAULT_MODEL_FILE
 #define P36_DEFAULT_VISION_PATH "gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf"
 #define P36_DENSE_VISION_PATH "gguf/Qwen3.8-27B-mmproj-F16.gguf"
-#define P36_CONTEXT_MAX 262144
+#define P36_CONTEXT_MAX 1048576
 #define P36_CONTEXT_ALLOC_MAX (P36_CONTEXT_MAX + 1)
 
 typedef enum {

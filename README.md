@@ -242,17 +242,18 @@ verbatim needle retrieval at 19k tokens (`7391842`) as well as the earlier 6.5k
 
 ### Fitting in 16 GB
 
-Engine hard cap: **`262,144` (256K) tokens** (`P36_CONTEXT_MAX` in `p36.h`).
+Engine hard cap: **`1,048,576` (1M) tokens** (`P36_CONTEXT_MAX` in `p36.h`,
+matching Inkling-2-Mini's native context; Qwen3.6 native context is `262,144`).
 On one BC-250 (`14.84 GiB` MemTotal / `~14.7 GiB` OOM ceiling, `chunk=1024`,
 default KV types; `+234 MiB` extra scratch if using `chunk=2048`):
 
 | Model | Weights | 1-slot safe max | 1-slot hard ceiling | 4-slot (`--batched-session 4`) per-slot safe max |
 |---|---:|---:|---:|---:|
-| Inkling-2-Mini `NanoPlus-V2.1` (`Q4_1` KV) | 10.23 GiB | **256K** *(engine cap; ~13.0 GiB total)* | 256K | **~64K** per slot |
+| Inkling-2-Mini `NanoPlus-V2.1` (`Q4_1` KV) | 10.23 GiB | **~320K** *(~13.6 GiB total)* | ~380K | **~64K–80K** per slot |
 | Inkling-2-Mini `MiniPlus-R2` (`Q4_1` KV) | 12.39 GiB | **~128K** *(~13.9 GiB total; 64K tested)* | ~160K | **~16K–24K** per slot |
 | Inkling-2-Mini `MiniPlus-V2.1` (`Q4_1` KV) | 12.09 GiB | **~128K–144K** | ~176K | **~24K–32K** per slot |
 | Sage-A1.5 / Qwen3.6 `NanoPlus` (`Q8_0`/`Q4_0` KV) | ~10.5 GiB | **~128K–160K** | ~192K | **~32K** per slot |
-| Any model w/ `--ssd-streaming` | streamed | **256K** *(engine cap)* | 256K | depends on stream cache |
+| Any model w/ `--ssd-streaming` | streamed | **256K** *(Qwen)* / **1M** *(Inkling)* | `ctx_train` | depends on stream cache |
 
 Overriding Inkling-2-Mini KV to `P36_INK_KV_Q8=1` (`17 KiB/tok` + `85 MiB` SWA)
 or `P36_INK_KV_F16=1` (`32 KiB/tok` + `160 MiB` SWA) reduces `MiniPlus-R2`

@@ -1061,7 +1061,7 @@ static void usage(FILE *fp) {
         "  -ctv, --cache-type-v TYPE\n"
         "      KV cache V type: f16, q8_0, or q4_0. Default: Vulkan resident q4_0, otherwise f16\n"
         "  -n, --tokens N          (alias: --default-tokens)\n"
-        "      Default max output tokens when the client omits a limit. Default: 262144 (256K)\n"
+        "      Default max output tokens when the client omits a limit. Default: 1048576 (1M)\n"
         "  --presence-penalty F    (alias: --default-presence-penalty)\n"
         "      Default presence_penalty when the client omits one. Range -2..2. Default: 0 (1.5 for KAT-Coder).\n"
         "      Guards against a request degenerating into verbatim repetition. Explicit client values win.\n"
