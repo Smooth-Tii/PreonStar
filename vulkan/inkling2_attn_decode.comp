@@ -54,7 +54,27 @@ layout(set = 0, binding = 5) readonly buffer CacheK { KV_ELEM cache_k[]; };
 layout(set = 0, binding = 6) readonly buffer CacheV { KV_ELEM cache_v[]; };
 layout(set = 0, binding = 7) writeonly buffer OutBuf { vec4 out_buf[]; };
 layout(set = 0, binding = 8) writeonly buffer PartBuf { float part_buf[]; };
-
+#ifdef P36_BATCH
+layout(set = 0, binding = 9) readonly buffer CacheK1 { KV_ELEM cache_k1[]; };
+layout(set = 0, binding = 10) readonly buffer CacheV1 { KV_ELEM cache_v1[]; };
+layout(set = 0, binding = 11) readonly buffer CacheK2 { KV_ELEM cache_k2[]; };
+layout(set = 0, binding = 12) readonly buffer CacheV2 { KV_ELEM cache_v2[]; };
+layout(set = 0, binding = 13) readonly buffer CacheK3 { KV_ELEM cache_k3[]; };
+layout(set = 0, binding = 14) readonly buffer CacheV3 { KV_ELEM cache_v3[]; };
+layout(push_constant) uniform Push {
+    uint n_head;
+    uint n_head_kv;
+    uint is_swa;
+    uint rel_extent;
+    uint part_splits;
+    uint active_mask;
+    float scale;
+    uint pad0;
+    uvec4 pos_arr;
+    uvec4 kv_cap_arr;
+    uvec4 n_splits_arr;
+} pc;
+#else
 layout(push_constant) uniform Push {
     uint n_head;
     uint n_head_kv;
@@ -65,6 +85,7 @@ layout(push_constant) uniform Push {
     uint n_splits;
     float scale;
 } pc;
+#endif
 
 const float LOG2E = 1.4426950408889634;
 const float LN2   = 0.6931471805599453;
@@ -98,31 +119,45 @@ void sum32_6(inout float a0, inout float a1, inout float a2,
 void main(void) {
     uint kvh = gl_WorkGroupID.x;
     uint split = gl_WorkGroupID.y;
+#ifdef P36_BATCH
+    uint tok = gl_WorkGroupID.z;
+    if ((pc.active_mask & (1u << tok)) == 0u) return;
+    uint pos_t = pc.pos_arr[tok];
+    uint kv_cap_t = pc.kv_cap_arr[tok];
+    uint n_splits_t = pc.n_splits_arr[tok];
+    if (split >= n_splits_t) return;
+    uint h_base = tok * pc.n_head;
+#else
+    uint pos_t = pc.pos;
+    uint kv_cap_t = pc.kv_cap;
+    uint n_splits_t = pc.n_splits;
+    uint h_base = 0u;
+#endif
     uint tid = gl_LocalInvocationID.x;
     uint hw = tid >> 5u;       /* 0..7 half-wave */
     uint lane = tid & 31u;     /* 0..31: 4 dims per lane -> 128 dims total */
 
     uint h0 = kvh * 3u;
     float q_scale = pc.scale * LOG2E;
-    vec4 q0 = q_buf[(h0 + 0u) * 32u + lane] * q_scale;
-    vec4 q1 = q_buf[(h0 + 1u) * 32u + lane] * q_scale;
-    vec4 q2 = q_buf[(h0 + 2u) * 32u + lane] * q_scale;
+    vec4 q0 = q_buf[(h_base + h0 + 0u) * 32u + lane] * q_scale;
+    vec4 q1 = q_buf[(h_base + h0 + 1u) * 32u + lane] * q_scale;
+    vec4 q2 = q_buf[(h_base + h0 + 2u) * 32u + lane] * q_scale;
 
-    float r0 = (lane < 16u) ? r_buf[(h0 + 0u) * 16u + lane] * LOG2E : 0.0;
-    float r1 = (lane < 16u) ? r_buf[(h0 + 1u) * 16u + lane] * LOG2E : 0.0;
-    float r2 = (lane < 16u) ? r_buf[(h0 + 2u) * 16u + lane] * LOG2E : 0.0;
+    float r0 = (lane < 16u) ? r_buf[(h_base + h0 + 0u) * 16u + lane] * LOG2E : 0.0;
+    float r1 = (lane < 16u) ? r_buf[(h_base + h0 + 1u) * 16u + lane] * LOG2E : 0.0;
+    float r2 = (lane < 16u) ? r_buf[(h_base + h0 + 2u) * 16u + lane] * LOG2E : 0.0;
 
-    uint k_start_all = (pc.is_swa != 0u && pc.pos >= pc.rel_extent) ? (pc.pos - pc.rel_extent + 1u) : 0u;
-    uint k_end_all = pc.pos + 1u;
+    uint k_start_all = (pc.is_swa != 0u && pos_t >= pc.rel_extent) ? (pos_t - pc.rel_extent + 1u) : 0u;
+    uint k_end_all = pos_t + 1u;
     uint k_total = k_end_all - k_start_all;
-    uint k_per = (k_total + pc.n_splits - 1u) / pc.n_splits;
+    uint k_per = (k_total + n_splits_t - 1u) / n_splits_t;
     uint k_begin = k_start_all + split * k_per;
     uint k_end = min(k_begin + k_per, k_end_all);
 
     bool is_sink_owner = (split == 0u && hw == 0u);
-    float m0 = is_sink_owner ? sinks[h0 + 0u] * LOG2E : -1.0e30;
-    float m1 = is_sink_owner ? sinks[h0 + 1u] * LOG2E : -1.0e30;
-    float m2 = is_sink_owner ? sinks[h0 + 2u] * LOG2E : -1.0e30;
+    float m0 = is_sink_owner ? sinks[h_base + h0 + 0u] * LOG2E : -1.0e30;
+    float m1 = is_sink_owner ? sinks[h_base + h0 + 1u] * LOG2E : -1.0e30;
+    float m2 = is_sink_owner ? sinks[h_base + h0 + 2u] * LOG2E : -1.0e30;
     float l0 = is_sink_owner ? 1.0 : 0.0;
     float l1 = is_sink_owner ? 1.0 : 0.0;
     float l2 = is_sink_owner ? 1.0 : 0.0;
@@ -130,7 +165,137 @@ void main(void) {
     vec4 o1 = vec4(0.0);
     vec4 o2 = vec4(0.0);
 
-    uint mask = pc.kv_cap - 1u;
+    uint mask = kv_cap_t - 1u;
+#ifdef P36_BATCH
+#define ATTN_KV_LOOP(CK, CV) do { \
+    uint k = k_begin + hw; \
+    for (; k + 8u < k_end; k += 16u) { \
+        uint k1 = k + 8u; \
+        uint slot0 = (pc.is_swa != 0u) ? (k & mask) : k; \
+        uint slot1 = (pc.is_swa != 0u) ? (k1 & mask) : k1; \
+        uint kv_base0 = KV_HEAD(slot0); \
+        uint kv_base1 = KV_HEAD(slot1); \
+        vec4 kv0 = LOAD_KV(CK, kv_base0); \
+        vec4 kv1 = LOAD_KV(CK, kv_base1); \
+        vec4 vv0 = LOAD_KV(CV, kv_base0); \
+        vec4 vv1 = LOAD_KV(CV, kv_base1); \
+ \
+        uint dist0 = pos_t - k; \
+        uint dist1 = pos_t - k1; \
+        float rb0 = (dist0 < pc.rel_extent && lane < 16u) ? rel_bias[dist0 * 16u + lane] : 0.0; \
+        float rb1 = (dist1 < pc.rel_extent && lane < 16u) ? rel_bias[dist1 * 16u + lane] : 0.0; \
+ \
+        float s0a = fma(r0, rb0, dot(q0, kv0)); \
+        float s1a = fma(r1, rb0, dot(q1, kv0)); \
+        float s2a = fma(r2, rb0, dot(q2, kv0)); \
+        float s0b = fma(r0, rb1, dot(q0, kv1)); \
+        float s1b = fma(r1, rb1, dot(q1, kv1)); \
+        float s2b = fma(r2, rb1, dot(q2, kv1)); \
+        sum32_6(s0a, s1a, s2a, s0b, s1b, s2b); \
+ \
+        float mp0 = max(s0a, s0b); \
+        if (mp0 > m0) { \
+            float a0 = exp2(m0 - mp0); \
+            float pa = exp2(s0a - mp0); \
+            float pb = exp2(s0b - mp0); \
+            o0 = fma(o0, vec4(a0), fma(vv0, vec4(pa), vv1 * pb)); \
+            l0 = fma(l0, a0, pa + pb); \
+            m0 = mp0; \
+        } else { \
+            float pa = exp2(s0a - m0); \
+            float pb = exp2(s0b - m0); \
+            o0 = fma(vv0, vec4(pa), fma(vv1, vec4(pb), o0)); \
+            l0 += pa + pb; \
+        } \
+ \
+        float mp1 = max(s1a, s1b); \
+        if (mp1 > m1) { \
+            float a1 = exp2(m1 - mp1); \
+            float pa = exp2(s1a - mp1); \
+            float pb = exp2(s1b - mp1); \
+            o1 = fma(o1, vec4(a1), fma(vv0, vec4(pa), vv1 * pb)); \
+            l1 = fma(l1, a1, pa + pb); \
+            m1 = mp1; \
+        } else { \
+            float pa = exp2(s1a - m1); \
+            float pb = exp2(s1b - m1); \
+            o1 = fma(vv0, vec4(pa), fma(vv1, vec4(pb), o1)); \
+            l1 += pa + pb; \
+        } \
+ \
+        float mp2 = max(s2a, s2b); \
+        if (mp2 > m2) { \
+            float a2 = exp2(m2 - mp2); \
+            float pa = exp2(s2a - mp2); \
+            float pb = exp2(s2b - mp2); \
+            o2 = fma(o2, vec4(a2), fma(vv0, vec4(pa), vv1 * pb)); \
+            l2 = fma(l2, a2, pa + pb); \
+            m2 = mp2; \
+        } else { \
+            float pa = exp2(s2a - m2); \
+            float pb = exp2(s2b - m2); \
+            o2 = fma(vv0, vec4(pa), fma(vv1, vec4(pb), o2)); \
+            l2 += pa + pb; \
+        } \
+    } \
+    if (k < k_end) { \
+        uint slot = (pc.is_swa != 0u) ? (k & mask) : k; \
+        uint kv_base = KV_HEAD(slot); \
+        vec4 kv = LOAD_KV(CK, kv_base); \
+ \
+        uint dist = pos_t - k; \
+        float rb = (dist < pc.rel_extent && lane < 16u) ? rel_bias[dist * 16u + lane] : 0.0; \
+ \
+        vec4 vv = LOAD_KV(CV, kv_base); \
+        float s0 = fma(r0, rb, dot(q0, kv)); \
+        float s1 = fma(r1, rb, dot(q1, kv)); \
+        float s2 = fma(r2, rb, dot(q2, kv)); \
+        sum32_3(s0, s1, s2); \
+ \
+        if (s0 > m0) { \
+            float a0 = exp2(m0 - s0); \
+            o0 = fma(o0, vec4(a0), vv); \
+            l0 = fma(l0, a0, 1.0); \
+            m0 = s0; \
+        } else { \
+            float p0 = exp2(s0 - m0); \
+            o0 = fma(vv, vec4(p0), o0); \
+            l0 += p0; \
+        } \
+ \
+        if (s1 > m1) { \
+            float a1 = exp2(m1 - s1); \
+            o1 = fma(o1, vec4(a1), vv); \
+            l1 = fma(l1, a1, 1.0); \
+            m1 = s1; \
+        } else { \
+            float p1 = exp2(s1 - m1); \
+            o1 = fma(vv, vec4(p1), o1); \
+            l1 += p1; \
+        } \
+ \
+        if (s2 > m2) { \
+            float a2 = exp2(m2 - s2); \
+            o2 = fma(o2, vec4(a2), vv); \
+            l2 = fma(l2, a2, 1.0); \
+            m2 = s2; \
+        } else { \
+            float p2 = exp2(s2 - m2); \
+            o2 = fma(vv, vec4(p2), o2); \
+            l2 += p2; \
+        } \
+    } \
+} while (false)
+    if (tok == 0u) {
+        ATTN_KV_LOOP(cache_k, cache_v);
+    } else if (tok == 1u) {
+        ATTN_KV_LOOP(cache_k1, cache_v1);
+    } else if (tok == 2u) {
+        ATTN_KV_LOOP(cache_k2, cache_v2);
+    } else {
+        ATTN_KV_LOOP(cache_k3, cache_v3);
+    }
+#else
     uint k = k_begin + hw;
     for (; k + 8u < k_end; k += 16u) {
         uint k1 = k + 8u;
@@ -143,8 +308,8 @@ void main(void) {
         vec4 vv0 = LOAD_KV(cache_v, kv_base0);
         vec4 vv1 = LOAD_KV(cache_v, kv_base1);
 
-        uint dist0 = pc.pos - k;
-        uint dist1 = pc.pos - k1;
+        uint dist0 = pos_t - k;
+        uint dist1 = pos_t - k1;
         float rb0 = (dist0 < pc.rel_extent && lane < 16u) ? rel_bias[dist0 * 16u + lane] : 0.0;
         float rb1 = (dist1 < pc.rel_extent && lane < 16u) ? rel_bias[dist1 * 16u + lane] : 0.0;
 
@@ -206,7 +371,7 @@ void main(void) {
         uint kv_base = KV_HEAD(slot);
         vec4 kv = LOAD_KV(cache_k, kv_base);
 
-        uint dist = pc.pos - k;
+        uint dist = pos_t - k;
         float rb = (dist < pc.rel_extent && lane < 16u) ? rel_bias[dist * 16u + lane] : 0.0;
 
         vec4 vv = LOAD_KV(cache_v, kv_base);
@@ -248,6 +413,7 @@ void main(void) {
             l2 += p2;
         }
     }
+#endif
 
     if (lane == 0u) {
         sh_m[0][hw] = m0; sh_l[0][hw] = l0;
@@ -271,13 +437,17 @@ void main(void) {
             oa += sh_o[hw][i][lane] * w;
         }
         uint h = h0 + hw;
-        if (pc.n_splits == 1u) {
+        if (n_splits_t == 1u) {
             vec4 y = oa * (1.0 / la);
-            vec4 g = 1.0 / (1.0 + exp(-gate_buf[h * 32u + lane]));
-            out_buf[h * 32u + lane] = y * g;
+            vec4 g = 1.0 / (1.0 + exp(-gate_buf[(h_base + h) * 32u + lane]));
+            out_buf[(h_base + h) * 32u + lane] = y * g;
         } else {
-            /* PartBuf layout: [n_head, n_splits, 132] -> [m (log2), l, pad, pad, O[0..127]] */
-            uint pbase = (h * pc.n_splits + split) * 132u;
+            /* PartBuf layout: [tok, n_head, part_splits/n_splits, 132] */
+#ifdef P36_BATCH
+            uint pbase = ((tok * pc.n_head * pc.part_splits) + h * n_splits_t + split) * 132u;
+#else
+            uint pbase = (h * n_splits_t + split) * 132u;
+#endif
             if (lane == 0u) {
                 part_buf[pbase + 0u] = ma;
                 part_buf[pbase + 1u] = la;

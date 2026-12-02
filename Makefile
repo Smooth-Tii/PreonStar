@@ -267,9 +267,13 @@ VULKAN_SHADERS := \
 	vulkan/inkling2_moe_reduce.spv \
 	vulkan/inkling2_softcap.spv \
 	vulkan/inkling2_attn_decode.spv \
+	vulkan/inkling2_attn_decode_batch.spv \
 	vulkan/inkling2_attn_decode_q8.spv \
 	vulkan/inkling2_attn_decode_q4.spv \
+	vulkan/inkling2_attn_decode_q8_batch.spv \
+	vulkan/inkling2_attn_decode_q4_batch.spv \
 	vulkan/inkling2_attn_combine.spv \
+	vulkan/inkling2_attn_combine_batch.spv \
 	vulkan/inkling2_attn_prefill.spv \
 	vulkan/inkling2_attn_prefill_q8.spv \
 	vulkan/inkling2_attn_prefill_q4.spv \
@@ -421,8 +425,20 @@ vulkan/inkling2_attn_decode_q8.spv: vulkan/inkling2_attn_decode.comp
 vulkan/inkling2_attn_decode_q4.spv: vulkan/inkling2_attn_decode.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DKV_Q4 -o $@ $<
 
+vulkan/inkling2_attn_decode_batch.spv: vulkan/inkling2_attn_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_attn_decode_q8_batch.spv: vulkan/inkling2_attn_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DKV_Q8 -DP36_BATCH -o $@ $<
+
+vulkan/inkling2_attn_decode_q4_batch.spv: vulkan/inkling2_attn_decode.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DKV_Q4 -DP36_BATCH -o $@ $<
+
 vulkan/inkling2_attn_combine.spv: vulkan/inkling2_attn_combine.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/inkling2_attn_combine_batch.spv: vulkan/inkling2_attn_combine.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DP36_BATCH -o $@ $<
 
 vulkan/inkling2_attn_prefill.spv: vulkan/inkling2_attn_prefill.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<

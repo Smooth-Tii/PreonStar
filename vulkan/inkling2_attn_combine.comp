@@ -13,9 +13,19 @@ layout(set = 0, binding = 0) readonly buffer PartBuf { vec4 part_v[]; };
 layout(set = 0, binding = 1) readonly buffer GateBuf { vec4 gate_buf[]; };
 layout(set = 0, binding = 2) writeonly buffer OutBuf { vec4 out_buf[]; };
 
+#ifdef P36_BATCH
+layout(push_constant) uniform Push {
+    uint n_head;
+    uint part_splits;
+    uint active_mask;
+    uint pad0;
+    uvec4 n_splits_arr;
+} pc;
+#else
 layout(push_constant) uniform Push {
     uint n_splits;
 } pc;
+#endif
 
 shared float sh_m[4];
 shared float sh_l[4];
@@ -23,6 +33,17 @@ shared vec4 sh_o[4][32];
 
 void main(void) {
     uint h = gl_WorkGroupID.x;
+#ifdef P36_BATCH
+    uint tok = gl_WorkGroupID.y;
+    uint n_splits = pc.n_splits_arr[tok];
+    if ((pc.active_mask & (1u << tok)) == 0u || n_splits <= 1u) return;
+    uint h_base = tok * pc.n_head;
+    uint p_tok_off = tok * pc.n_head * pc.part_splits;
+#else
+    uint n_splits = pc.n_splits;
+    uint h_base = 0u;
+    uint p_tok_off = 0u;
+#endif
     uint tid = gl_LocalInvocationID.x;
     uint grp = tid >> 5u;      /* 0..3: 4 parallel split-groups */
     uint lane = tid & 31u;     /* 0..31: 4 dims/lane = 128 dims */
@@ -32,8 +53,8 @@ void main(void) {
     vec4 oa = vec4(0.0);
 
     /* Stride = 132 floats = 33 vec4s: vec4[0] = (m_log2, l, 0, 0), vec4[1..32] = O[0..127] */
-    for (uint s = grp; s < pc.n_splits; s += 4u) {
-        uint pbase4 = (h * pc.n_splits + s) * 33u;
+    for (uint s = grp; s < n_splits; s += 4u) {
+        uint pbase4 = (p_tok_off + h * n_splits + s) * 33u;
         vec4 hdr = part_v[pbase4];
         float ms = hdr.x;
         float ls = hdr.y;
@@ -71,7 +92,7 @@ void main(void) {
             }
         }
         vec4 y = o_all * (1.0 / l_all);
-        vec4 g = 1.0 / (1.0 + exp(-gate_buf[h * 32u + lane]));
-        out_buf[h * 32u + lane] = y * g;
+        vec4 g = 1.0 / (1.0 + exp(-gate_buf[(h_base + h) * 32u + lane]));
+        out_buf[(h_base + h) * 32u + lane] = y * g;
     }
 }

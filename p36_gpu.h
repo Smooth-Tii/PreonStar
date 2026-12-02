@@ -1398,6 +1398,28 @@ int p36_gpu_inkling2_post_attn_mix_tensor(
         float                 inv_scale,
         float                 eps);
 
+int p36_gpu_inkling2_attn_decode_batch_tensor(
+        p36_gpu_tensor       *out,
+        const p36_gpu_tensor *q,
+        const p36_gpu_tensor *r,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              rel_bias_offset,
+        uint64_t              rel_bias_bytes,
+        const p36_gpu_tensor *sinks,
+        const p36_gpu_tensor *gate,
+        const p36_gpu_tensor *const *cache_k,
+        const p36_gpu_tensor *const *cache_v,
+        uint32_t              n_head,
+        uint32_t              n_head_kv,
+        uint32_t              n_tok,
+        const uint32_t       *pos_arr,
+        const uint32_t       *kv_cap_arr,
+        uint32_t              active_mask,
+        uint32_t              is_swa,
+        uint32_t              rel_extent,
+        float                 scale);
+
 int p36_gpu_inkling2_attn_tensor(
         p36_gpu_tensor       *out,
         const p36_gpu_tensor *q,

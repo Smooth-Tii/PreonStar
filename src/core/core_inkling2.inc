@@ -1275,12 +1275,14 @@ static bool p36_inkling2_layer_rows(p36_ink_fwd *f, uint32_t il) {
         }
 
         /* FlashAttention + fused sigmoid gate */
-        INK_CHK(p36_gpu_inkling2_attn_tensor(ao_r, q_r, r_r,
-                                             m->map, m->size, l->attn_rel_bias->abs_offset, l->attn_rel_bias->bytes,
-                                             sinks_r, gate_r, ink->kv_k[il], ink->kv_v[il],
-                                             swa_stage ? sc->swa_tmp_k : NULL, swa_stage ? sc->swa_tmp_v : NULL,
-                                             hp->n_head, hp->n_head_kv, rn, pos0, kv_cap,
-                                             is_swa ? 1u : 0u, hp->n_relative_extent, attn_scale), "attn");
+        if (!batch_clip) {
+            INK_CHK(p36_gpu_inkling2_attn_tensor(ao_r, q_r, r_r,
+                                                 m->map, m->size, l->attn_rel_bias->abs_offset, l->attn_rel_bias->bytes,
+                                                 sinks_r, gate_r, ink->kv_k[il], ink->kv_v[il],
+                                                 swa_stage ? sc->swa_tmp_k : NULL, swa_stage ? sc->swa_tmp_v : NULL,
+                                                 hp->n_head, hp->n_head_kv, rn, pos0, kv_cap,
+                                                 is_swa ? 1u : 0u, hp->n_relative_extent, attn_scale), "attn");
+        }
 
         /* Commit staged SWA prefill K/V into the 1024-slot ring buffer */
         if (swa_stage) {
@@ -1300,6 +1302,28 @@ static bool p36_inkling2_layer_rows(p36_ink_fwd *f, uint32_t il) {
                                             (uint64_t)first * kv_row_bytes, (uint64_t)second * kv_row_bytes), "swa_commit_v2");
             }
         }
+    }
+    if (batch_clip) {
+        const p36_gpu_tensor *ck[4] = { NULL, NULL, NULL, NULL };
+        const p36_gpu_tensor *cv[4] = { NULL, NULL, NULL, NULL };
+        uint32_t pos_a[4] = { 0, 0, 0, 0 };
+        uint32_t cap_a[4] = { 0, 0, 0, 0 };
+        uint32_t amask = 0u;
+        for (uint32_t r = 0; r < n_tok; r++) {
+            const p36_ink_row *rd = &f->row[r];
+            if (rd->ghost_of >= 0) continue;
+            amask |= (1u << r);
+            ck[r] = rd->ink->kv_k[il];
+            cv[r] = rd->ink->kv_v[il];
+            pos_a[r] = rd->pos0;
+            cap_a[r] = is_swa ? rd->ink->swa_kv_cap : rd->ink->full_kv_cap;
+        }
+        INK_CHK(p36_gpu_inkling2_attn_decode_batch_tensor(
+                    sc->attn_out, sc->q_buf, sc->r_buf,
+                    m->map, m->size, l->attn_rel_bias->abs_offset, l->attn_rel_bias->bytes,
+                    sc->sinks_buf, sc->gate_buf, ck, cv,
+                    hp->n_head, hp->n_head_kv, n_tok, pos_a, cap_a, amask,
+                    is_swa ? 1u : 0u, hp->n_relative_extent, attn_scale), "attn_dec_b");
     }
     INK_CHK(p36_ink_ghost_copy(f, sc->attn_out, (uint64_t)Q * sizeof(float)), "ghost_attn");
 
