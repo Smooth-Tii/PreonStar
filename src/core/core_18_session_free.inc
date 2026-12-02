@@ -189,7 +189,17 @@ bool p36_session_vision_prefix_matches(const p36_session *s,
     return true;
 }
 
+static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen);
+
 int p36_session_sync(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen) {
+    int rc = p36_session_sync_inner(s, prompt, err, errlen);
+#ifndef P36_NO_GPU
+    p36_session_release_prefill_slab(s);
+#endif
+    return rc;
+}
+
+static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {
         if (err && errlen) snprintf(err, errlen, "invalid sync arguments");
         return 1;

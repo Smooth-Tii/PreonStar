@@ -120,6 +120,7 @@ int p36_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint6
 void p36_gpu_set_quality(bool quality);
 void p36_gpu_set_dense_model(bool dense);
 void p36_gpu_set_micro_batch(bool enabled);
+void p36_gpu_set_q8_nx_rows(bool enabled);
 void p36_gpu_set_wide_rows(bool enabled);
 /* True when the fused attention path will serve p36_gpu_attn_decode_tensor;
  * the runtime then skips the per-context scores scratch. Sampled once. */

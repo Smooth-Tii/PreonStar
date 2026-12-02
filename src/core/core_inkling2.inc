@@ -1667,6 +1667,18 @@ static bool p36_inkling2_batch_read_logits(p36_ink_batch_state *b, const p36_ink
     return true;
 }
 
+/* Several planned sessions: an idle session must not keep its prefill slab (~250 MB at chunk 1024). */
+static void p36_session_release_prefill_slab(p36_session *s) {
+    if (!s || !s->engine || s->engine->planned_sessions <= 1u || !s->runtime) return;
+    if (s->engine->variant != P36_VARIANT_INKLING2_LOOP) return;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
+    if (!ink || ink->prefill.cap == 0) return;
+    p36_gpu_synchronize();
+    p36_inkling2_scratch_free(&ink->prefill);
+    p36_gpu_trim_scratch();
+}
+
 static bool p36_inkling2_sessions_eval_batch_vulkan(p36_decode_item *items, int count) {
     p36_engine *e = items[0].session->engine;
     const p36_inkling2_hparams *hp = (const p36_inkling2_hparams *)e->ink_hparams;
@@ -1698,17 +1710,19 @@ static bool p36_inkling2_sessions_eval_batch_vulkan(p36_decode_item *items, int 
     const bool split = split_env && !strcmp(split_env, "1");
     if (getenv("P36_VK_SESSION_BATCH_LOG"))
         fprintf(stderr, "p36: inkling2 session batch rows=%d split=%d\n", count, split ? 1 : 0);
+    bool ok = true;
+    p36_gpu_set_q8_nx_rows(getenv("P36_INK_Q8_NX") ? getenv("P36_INK_Q8_NX")[0] != '0' : true);
     if (!split) {
-        if (!p36_inkling2_batch_forward(b, e, items, count, -1)) return false;
-        for (int i = 0; i < count; i++)
-            if (!p36_inkling2_batch_read_logits(b, hp, items[i].session, i)) return false;
+        ok = p36_inkling2_batch_forward(b, e, items, count, -1);
+        for (int i = 0; ok && i < count; i++)
+            ok = p36_inkling2_batch_read_logits(b, hp, items[i].session, i);
     } else {
-        for (int i = 0; i < count; i++) {
-            if (!p36_inkling2_batch_forward(b, e, items, count, i) ||
-                !p36_inkling2_batch_read_logits(b, hp, items[i].session, i)) return false;
-        }
+        for (int i = 0; ok && i < count; i++)
+            ok = p36_inkling2_batch_forward(b, e, items, count, i) &&
+                 p36_inkling2_batch_read_logits(b, hp, items[i].session, i);
     }
-    return true;
+    p36_gpu_set_q8_nx_rows(false);
+    return ok;
 }
 #undef INK_CHK
 #endif

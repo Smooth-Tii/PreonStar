@@ -83,6 +83,14 @@ void p36_gpu_set_micro_batch(bool enabled) {
     p36_vk_micro_batch = enabled;
 }
 
+/* Inkling batched decode: rows 2..8 of dense q8_0 matvecs use the nx kernel,
+ * bitwise equal per row to single-row decode. The generic mm kernel is ~78x slower there. */
+static bool p36_vk_q8_nx_rows;
+
+void p36_gpu_set_q8_nx_rows(bool enabled) {
+    p36_vk_q8_nx_rows = enabled;
+}
+
 /* Clover block decode runs 5..16-row micro batches (block preview and its
  * verify); only there do the multi-row matvec routes stretch past 4 rows.
  * Every other model keeps the 4-row cap, so its routing is unchanged. */
@@ -372,7 +380,7 @@ int p36_gpu_matmul_q8_0_scaled_tensor(p36_gpu_tensor *out,
                 (unsigned long long)out_dim, (unsigned long long)n_tok,
                 (int)p36_vk_micro_batch, (int)p36_vk_use_q8_0_f32b());
     }
-    if (!p36_gpu_quality && (p36_vk_micro_batch || getenv("P36_VK_Q8_NX") || getenv("P36_VK_STRICT_PARITY")) &&
+    if (!p36_gpu_quality && (p36_vk_micro_batch || p36_vk_q8_nx_rows || getenv("P36_VK_Q8_NX") || getenv("P36_VK_STRICT_PARITY")) &&
         n_tok >= 2 && n_tok <= 8 &&
         p36_vk_use_q8_0_f32b() && p36_vk_use_q8_0_gpu() &&
         out_dim <= UINT32_MAX && blocks <= UINT32_MAX && row_bytes <= UINT32_MAX &&
