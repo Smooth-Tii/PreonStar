@@ -242,19 +242,61 @@ verbatim needle retrieval at 19k tokens (`7391842`) as well as the earlier 6.5k
 
 ### Fitting in 16 GB
 
-- Keep `--prefill-chunk` at its default with `--kv-disk-dir DIR`. On MoE models
-  it resolves to 1024, which fills the 32-slot expert tiles and prefills about
-  18% faster than 512 (Axion at 16k in `p36-bench`: 759 to 896 t/s; a cold
-  20.4k-token server prompt: 709 to 811 t/s end to end) for about 125 MiB more
-  scratch. Tested on 2026-11-17 up to 32k (`p36-bench`) and 20.4k (`p36-server`
-  with `--kv-disk-dir`) with no failures. The RADV 64 MB scratch-buffer failure
-  that older builds hit at 1024 no longer reproduces. Builds before the
-  2026-11-17 scratch-pool fix decoded about 23% slower after a multi-chunk
-  prefill at 1024 (Axion 76 vs 99 t/s), so rebuild before switching a server to
-  1024. Dense (GQA 6) models stay clamped to 256 on this board, where 512 gave
-  +3% prefill for 93 MiB more scratch.
+Engine hard cap: **`262,144` (256K) tokens** (`P36_CONTEXT_MAX` in `p36.h`).
+On one BC-250 (`14.84 GiB` MemTotal / `~14.7 GiB` OOM ceiling, `chunk=1024`,
+default KV types; `+234 MiB` extra scratch if using `chunk=2048`):
+
+| Model | Weights | 1-slot safe max | 1-slot hard ceiling | 4-slot (`--batched-session 4`) per-slot safe max |
+|---|---:|---:|---:|---:|
+| Inkling-2-Mini `NanoPlus-V2.1` (`Q4_1` KV) | 10.23 GiB | **256K** *(engine cap; ~13.0 GiB total)* | 256K | **~64K** per slot |
+| Inkling-2-Mini `MiniPlus-R2` (`Q4_1` KV) | 12.39 GiB | **~128K** *(~13.9 GiB total; 64K tested)* | ~160K | **~16K–24K** per slot |
+| Inkling-2-Mini `MiniPlus-V2.1` (`Q4_1` KV) | 12.09 GiB | **~128K–144K** | ~176K | **~24K–32K** per slot |
+| Sage-A1.5 / Qwen3.6 `NanoPlus` (`Q8_0`/`Q4_0` KV) | ~10.5 GiB | **~128K–160K** | ~192K | **~32K** per slot |
+| Any model w/ `--ssd-streaming` | streamed | **256K** *(engine cap)* | 256K | depends on stream cache |
+
+Overriding Inkling-2-Mini KV to `P36_INK_KV_Q8=1` (`17 KiB/tok` + `85 MiB` SWA)
+or `P36_INK_KV_F16=1` (`32 KiB/tok` + `160 MiB` SWA) reduces `MiniPlus-R2`
+1-slot safe max to **~72K** (`Q8`) or **~40K** (`F16`). Full-attention KV grows
+lazily from `2048` rows as prompts get longer; `--ctx` sets the upper bound.
+
+Recommended `p36-server` launches on a 16 GB BC-250:
+
+```sh
+# 1. Single-slot max speed + long context (Inkling-2-Mini, default Q4_1 KV, bit-exact chunk=2048)
+P36_VK_PREFILL_CHUNK_UNSAFE=1 ./p36-server --vulkan \
+  -m models/Inkling-2-Mini-MiniPlus-R2.gguf \
+  --vision models/mmproj-Inkling-2-Mini-Q8_0.gguf \
+  --ctx 65536 --prefill-chunk 2048 \
+  --kv-disk-dir ~/.p36/server-kv --kv-disk-space-mb 8192 \
+  --kv-system-checkpoint --warm-weights \
+  --host 0.0.0.0 --port 8000
+
+# 2. Multi-user concurrent batched server (2-4 slots, native text + vision batching)
+./p36-server --vulkan \
+  -m models/Inkling-2-Mini-APEX-I-NanoPlus-V2.1.gguf \
+  --vision models/mmproj-Inkling-2-Mini-Q8_0.gguf \
+  --batched-session 4 --ctx 32768 --prefill-chunk 1024 \
+  --kv-disk-dir ~/.p36/server-kv --kv-disk-space-mb 8192 \
+  --kv-system-checkpoint --warm-weights \
+  --host 0.0.0.0 --port 8000
+```
+
+*(For `MiniPlus-R2` with `--batched-session 4`, use `--ctx 16384`; for
+single-slot `MiniPlus-R2` up to `~128K`, drop `P36_VK_PREFILL_CHUNK_UNSAFE=1`
+and use `--prefill-chunk 1024`.)*
+
+- Keep `--prefill-chunk` at `1024` (the default on MoE models) unless you want
+  the `+8–14%` Inkling prefill boost of `P36_VK_PREFILL_CHUNK_UNSAFE=1 --prefill-chunk 2048`
+  in single-slot mode (`+234 MiB` scratch). On Qwen3.6 MoE models, `1024` fills
+  the 32-slot expert tiles and prefills about 18% faster than `512` (Axion at
+  16k in `p36-bench`: 759 to 896 t/s; a cold 20.4k-token server prompt: 709 to
+  811 t/s end to end) for about 125 MiB more scratch. Dense (GQA 6) models stay
+  clamped to `256` on this board, where `512` gave +3% prefill for 93 MiB more
+  scratch.
 - `--kv-disk-dir` leaves decode speed unchanged and lets a repeated prompt skip
   prefill (time to first token 15.88 s to 1.98 s at 10.8k, on an earlier build).
+  If switching Inkling from an older `Q8` disk KV cache to default `Q4_1`, clear
+  `--kv-disk-dir` once so old files are not mixed.
 - After a route change, rebuild every binary (`make -j16`, not only `make p36`).
   A stale `p36-server` keeps running the old route without an error and reads
   about 30% slower.
