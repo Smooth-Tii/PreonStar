@@ -55,7 +55,13 @@ Flags that change what the numbers mean -- record them with the result:
 ```
 
 Generation is always greedy, runs exactly `--gen-tokens` tokens, and skips EOS so
-every row covers the same work.
+every row covers the same work. Passing `--gen-tokens 0` benchmarks prefill
+only without snapshot/decode/restore, so each frontier extends the last (useful
+for fast multi-frontier prefill or `--dump-frontier-logits-dir` NLL sweeps).
+
+For per-kernel GPU timestamp breakdowns, set `P36_VK_PROF_KERNEL=1`. Because
+timestamp profiling serializes dispatches during decode, use it only for kernel
+attribution and run final end-to-end A/B comparisons without it.
 
 Plot a CSV:
 
@@ -102,6 +108,10 @@ about 20-28% slower and looks like a regression.
 | Model | Context | Measurement | Result | Date / source |
 |---|---:|---|---:|---|
 | Sage-A1.5 NanoPlus-V2.1 (Qwen3.6-35B-A3B finetune) | 4096 | warm 2048-tok prefill / tg128 | **985-1105 / 118.2 t/s** (cold first frontier ~450-550) | 2026-11-24, `p36-bench` |
+| Inkling-2-Mini MiniPlus-R2 (`Q4_1` KV) | 2048 | 0→2k prefill / tg128 | **758 / 78.9 t/s** | 2026-12-02, `p36-bench` (`08b0010`) |
+| | 32768 | 0→32k prefill / tg128 | **550-574 / 70.9 t/s** (`370 MiB` KV) | 2026-12-02, `p36-bench` (`08b0010`) |
+| | 65536 | 0→64k prefill / tg128 | **453.0 / 64.1 t/s** (`690 MiB` KV) | 2026-12-02, `p36-bench` (`08b0010`) |
+| Inkling-2-Mini GSQ-RCO-IQ3_S | 2048 | prefill (`matmul_bf16_t8`) | **725.7 t/s** (+6.49% vs 681.4) | 2026-11-30, `a0610a5` |
 | Inkling-2-Mini NanoPlus-V2.1 | 4096 | warm 2048-tok prefill / tg128 | **739-753 / 84.0 t/s** | 2026-11-24, `p36-bench` |
 | Inkling-2-Mini MiniPlus-V2.1 | 4096 | warm 2048-tok prefill / tg128 | **741-753 / 83.4 t/s** | 2026-11-24, `p36-bench` |
 | Axion-1.0-35B (Qwen3.6-35B-A3B finetune) | 1024 | decode, gen 64 | **111.78 t/s** (from ~103.9 at sprint start, bit-identical) | 2026-11-20, ROADMAP.md |
@@ -111,10 +121,15 @@ about 20-28% slower and looks like a regression.
 | | 1k / 2k | tg128 | 75.42 / 75.09 t/s | |
 | | 8192 | 6,495-token needle | 582.61 pp / 66.53 tg t/s | |
 
-Inkling improvements landed after those runs and were not re-tabulated: MoE expert
-re-layout at upload, +4.7% MiniPlus decode, bit-identical (5c08a39); long-context
-attention prefill +4% (MiniPlus 16k->32k prefill 516.9 -> 542.0 t/s,
-bit-identical, 18648e8).
+The 2026-12-01..02 `MiniPlus-R2` sprint (`c8ac8f8`..`08b0010`) added affine
+`Q4_1` KV as default (`-41.2%` KV VRAM vs `Q8`, `-68.8%` vs `F16`), specialized
+`dense_q6k_mmq`/`dense_q6k_decode` and wave32 `matmul_q8_0_mm_f16`, `blk32` +
+`far_split` + `kvq4_h` + `4.6 KB` LDS + `wave32` decode attention (`-27.5%`
+32k kernel, `+4.3%` 32k decode, `+7.9%` 64k decode), and `BQ=16` (`512`-thread,
+`64` VGPR) prefill attention (`-7.2%` to `-9.1%` kernel). Earlier post-Nov-24
+Inkling commits (`5c08a39` upload re-layout, `18648e8` attention prefill,
+`4931f3d` `IQ1_S`/`Q2_0` MoE kernels, `a0610a5` `matmul_bf16_t8`) are included
+in the 2026-12-02 builds.
 
 Older Qwen3.6-35B-A3B Q2 imatrix sweep (`speed-bench/bc250.csv`, `--gen-tokens 128`,
 prefill / decode t/s): 2048 640 / 82, 8192 502 / 75, 32768 244 / 51.

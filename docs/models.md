@@ -2,7 +2,7 @@
 
 This implementation works with the Qwen3.6/3.8 35B-A3B MoE family (e.g.
 Axion-1.0-35B and Sage, both finetunes of Qwen3.6-35B-A3B), dense Qwen3.8-27B (Swift-1.5 IQ3_S), and Inkling-2-Mini
-(`inkling2_loop`: NanoPlus-V2.1, MiniPlus-V2.1, with mmproj vision sidecars) GGUFs.
+(`inkling2_loop`: NanoPlus-V2.1, MiniPlus-V2.1, MiniPlus-R2, GSQ-RCO-IQ3_S, with mmproj vision sidecars) GGUFs.
 See [COMPAT.md](../COMPAT.md) for the supported quantization matrix.
 It is not a general GGUF loader: arbitrary GGUF files will not have the
 tensor layout, quantization mix, metadata, or optional MTP state the engine
@@ -93,7 +93,32 @@ hardware and full residency triggered the host OOM killer.
 ./run_swift_iq3_xxs.sh -p "Explain why the sky is blue." --nothink
 ```
 
-Then build for the target platform:
+## Inkling-2-Mini (`inkling2_loop`)
+
+Inkling-2-Mini is Thinking Machines' looped MoE architecture (24 physical layers
+executed as 48 logical layers, 40 sliding-window attention layers with a
+1024-token window, 8 full-attention layers, 1M trained context). PreonStar runs
+both APEX-I and upstream `llama.cpp` PR #32695 loop-controller tensor layouts
+through dedicated Vulkan shaders (`vulkan/inkling2_*.comp`).
+
+Tested quants on the 16 GB BC-250:
+
+- **APEX-I NanoPlus-V2.1** (`10.23 GiB`) and **MiniPlus-V2.1** (`12.09 GiB`):
+  custom mixed quants with `Q4_K`/`IQ3_XXS` gate-up and `IQ4_NL` down experts.
+- **MiniPlus-R2** ([Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF](https://huggingface.co/Trecto/Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF),
+  `12.39 GiB`): `Q6_K` attention output / `lm_head`, `Q4_K`/`IQ3_XXS` gate-up,
+  `IQ4_NL` down. With the default affine `Q4_1` KV cache (`10 KiB/tok`
+  full-attention + `50 MiB` SWA), `MiniPlus-R2` fits **`~128K` safe / `~160K`
+  hard** context on a 16 GB BC-250 (up from `~40K` safe / `~48K` hard in `F16`).
+- **GSQ-RCO-IQ3_S**: supported via dedicated `IQ1_S` gate-up, `Q2_0` down, and
+  8-token `BF16` prefill kernels (`matmul_bf16_t8`).
+
+Inkling-2-Mini vision `mmproj` sidecars are supported via `--vision` /
+`--vision-dir` / `--vision-for` (same streaming projector path as Qwen3-VL).
+
+## Building for the target platform
+
+Build for the target platform:
 
 ```sh
 make                  # Linux / generic Vulkan, automatic BC-250 fast path

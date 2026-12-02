@@ -399,6 +399,20 @@ off before any content, as a failed generation: it is not added to the
 transcript and goes through `--max-recoveries`, ending `BLOCKED:` rather than
 retrying forever.
 
+Thinking self-loop guard (`p36_loopguard.h`): during thinking generation, the
+server watches the accumulated thinking window for short-period repetition
+cycles (period 2..8 bytes over the last 96 bytes, at least two distinct bytes so
+separator lines do not false-trigger). On the first hit it raises
+`repeat_penalty` to `1.1` so the thought can recover and finish; if the cycle
+persists for another 96 bytes, it closes the thinking block so a hard attractor
+cannot burn the token budget. Both actions emit `--trace` events.
+
+Request and checkpoint hardening: `/v1/completions` tokenizes prompts verbatim
+without chat-template wrapping; `--nothink` cannot be bypassed by an in-band
+`<|think_on|>`; oversized HTTP request lines return `414`; disk KV checkpoints
+are written via temp file and atomic rename; and Inkling-2 Anthropic
+`tool_result` blocks keep unescaped content and inline image markers.
+
 Tests: `make test` (unit), `make test-server`, `tests/test_server_agent_controls.py URL`
 (live server), `tests/agent_regression.py --mode local|remote` (real agent runs,
 tasks A-F) and `--compare` for local/remote parity, `tests/bench_server_plain.py`

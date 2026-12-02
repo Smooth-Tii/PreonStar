@@ -1,5 +1,50 @@
 # Changelog
 
+## 2026-12-02
+
+### Inkling-2-Mini `Q4_1` KV cache default & long-context attention (`c8ac8f8`..`08b0010`)
+
+- **Affine `Q4_1` KV cache default (`75ccafb`):** Inkling-2-Mini now defaults to
+  affine `Q4_1` KV (`80 B/head` = `10 KiB/tok` full-attention + `50 MiB` fixed
+  SWA; `-41.2%` KV VRAM vs `Q8`, `-68.8%` vs `F16`, raising BC-250 `MiniPlus-R2`
+  safe max context from `~40K` to `~128K` / hard `~160K`). Override via
+  `P36_INK_KV_Q8=1` (or `P36_INK_KV_Q4=0`) and `P36_INK_KV_F16=1`. Fixed
+  `core_04` Inkling-2 context-memory estimation to use active KV row bytes.
+- **Long-context decode attention (`746fbd7`):** Blocked full-attention KV into
+  32-token contiguous per-head chunks (`blk32`: `[slot>>5, kvh, slot&31]`, 100%
+  cache-line efficiency vs 62.5% strided), added `far_split` fast path,
+  IEEE-754 `0x64006400` packed-f16 `Q4_1` unpack (`kvq4_h`), rescale-only
+  `[[branch]]` softmax, `4.6 KB` sequential-head LDS epilogue, and forced
+  `wave32` on `inkling2_attn_decode`. `MiniPlus-R2` 32k decode kernel
+  `160.6 → 116.4 ms` (`-27.5%`, marginal 16k→32k bandwidth `158 → 265 GB/s`);
+  no-profiler decode `+4.3%` at 32k (`68.0 → 70.9 t/s`) and `+7.9%` at 64k
+  (`59.4 → 64.1 t/s`).
+- **Long-context prefill attention (`c8ac8f8`, `08b0010`):** Added LDS aliasing
+  + packed-f16 `P·V` (`-15.2%` kernel), then raised query tile `BQ = 8 → 16`
+  (`512` threads, `64` VGPRs, `28.2 KB` LDS, `1,024` threads/CU, direct
+  `kvq4_u2` unpack, contiguous `blk32` `FETCH_TILE`), cutting kernel time a
+  further `-9.1%` at 16k and `-7.2%` at 32k (real 8k–16k NLL `1.9616`, `0`
+  non-finite, verbatim 19k needle recall).
+- **Dense `Q6_K` & `Q8_0` kernels (`87c1559`, `e28e0af`):** Added specialized
+  wave32 `dense_q6k_mmq` (`-17.3%`, bit-exact), token-packed wave32
+  `matmul_q8_0_mm_f16` (`-30.3%`), and specialized `dense_q6k_decode` (`-7.9%`
+  kernel, `+1.14%` 2k decode, byte-identical).
+
+## 2026-11-30
+
+- **`p36-server` thinking self-loop guard (`45d8fc4`):** Short-period (2..8
+  byte) repetition detector over the last 96 bytes of thinking raises
+  `repeat_penalty` to `1.1` on first hit and closes thinking if the cycle
+  persists another 96 bytes.
+- **`p36-server` hardening (`51a6d77`):** Self-pipe signal shutdown, atomic
+  temp+rename KV checkpoint writes, verbatim `/v1/completions` tokenization,
+  `--nothink` in-band guard, `414` on oversized request lines, hardened JSON /
+  base64 / XML tool-call parsing, and Inkling-2 Anthropic `tool_result` + image
+  rendering.
+- **Inkling-2-Mini `GSQ-RCO-IQ3_S` kernels (`4931f3d`, `a0610a5`):** Added
+  `IQ1_S` gate-up and `Q2_0` down MoE kernels plus 8-token-per-workgroup
+  `matmul_bf16_t8` prefill (`+6.49%` GSQ prefill, bit-identical).
+
 ## 2026-10-23
 
 ### Documentation restructured

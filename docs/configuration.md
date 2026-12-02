@@ -66,10 +66,19 @@ independently with `-ctk` and `-ctv`:
 ./p36-server -ctk f16 -ctv f16
 ```
 
-Resident Vulkan frontends default to Q8_0 keys and Q4_0 values. CPU
-and SSD streaming default to F16 for both. Explicit flags always override
+Resident Vulkan frontends default to Q8_0 keys and Q4_0 values for Qwen models.
+CPU and SSD streaming default to F16 for both. Explicit flags always override
 these defaults. KV quantization reduces context memory; it does not change
 model weight quantization or extend Qwen3.6's 262144-token native context.
+
+**Inkling-2-Mini (`inkling2_loop`)** uses its own Vulkan KV cache path and
+defaults to **affine `Q4_1`** (`80 B/head` = `640 B/row`: `10 KiB/tok` across
+the 8 full-attention layers plus `50 MiB` fixed for the 40 sliding-window
+layers). Full-attention KV rows are stored in 32-token contiguous per-head
+blocks (`[slot>>5, kvh, slot&31]`) for full cache-line efficiency. Override via
+environment variables: `P36_INK_KV_Q8=1` (or `P36_INK_KV_Q4=0`) selects `Q8`
+(`17 KiB/tok` + `85 MiB` SWA), and `P36_INK_KV_F16=1` selects `F16`
+(`32 KiB/tok` + `160 MiB` SWA).
 
 ## Disk KV Cache
 
@@ -191,4 +200,13 @@ or `p36-server`; they are read once at first use.
 | Variable | Default | Effect |
 |---|---|---|
 | `P36_VK_MOE_PAIR_DECODE` | on | `=0` disables the fused expert pair at decode and restores the bit-exact q8 route (decode 74-76 -> 52-54 t/s on the BC-250). Use `=0` when you need token-for-token reproducibility against builds from before the pair route. |
+| `P36_INK_KV_Q8` / `P36_INK_KV_Q4` | `Q4_1` | `P36_INK_KV_Q8=1` (or `P36_INK_KV_Q4=0`) switches Inkling-2-Mini from default affine `Q4_1` KV (`10 KiB/tok`) to `Q8` (`17 KiB/tok`). |
+| `P36_INK_KV_F16` | off | `=1` switches Inkling-2-Mini KV cache to `F16` (`32 KiB/tok`, `160 MiB` SWA). Takes precedence over `Q8`/`Q4`. |
+| `P36_INK_DOWN_SPLIT` | on | `=0` disables the upload-time split layout for Inkling-2-Mini `IQ4_NL` MoE down weights. |
+| `P36_INK_GU_STEPMAJOR` | on | `=0` disables the upload-time step-major layout for Inkling-2-Mini `Q4_K`/`IQ3_XXS` MoE gate-up weights. |
+| `P36_VK_DENSE_Q6K_MMQ` | on | `=0` disables the specialized wave32 `dense_q6k_mmq` prefill kernel and falls back to the generic k-quant MMQ shader. |
+| `P36_VK_DENSE_Q6K_DECODE` | on | `=0` disables the specialized `dense_q6k_decode` kernel and falls back to the multi-quant decode shader. |
+| `P36_VK_BF16_T8` | on | `=0` disables the 8-token-per-workgroup `matmul_bf16_t8` prefill kernel. |
+| `P36_SHADER_DIR` | repo root | Alternate root directory for compiled SPIR-V shaders (expects `$P36_SHADER_DIR/vulkan/<name>.spv`). Useful for A/B shader prototyping without rebuilding binaries. |
+| `P36_VK_PROF_KERNEL` | off | `=1` prints per-op and per-shader Vulkan GPU timestamp totals at exit. Adds timestamp barriers during decode; do not use for end-to-end decode throughput numbers. |
 
