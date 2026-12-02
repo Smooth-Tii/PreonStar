@@ -1663,6 +1663,7 @@ int p36_gpu_inkling2_moe_ffn_decode_batch_tensor(
         case P36_VK_TENSOR_IQ2_S:   gu_k = &p36_vk_ink_gu_dec_iq2s; break;
         case P36_VK_TENSOR_IQ3_XXS: gu_k = gu_split ? &p36_vk_ink_gu_dec_iq3xxs_sm : &p36_vk_ink_gu_dec_iq3xxs; break;
         case P36_VK_TENSOR_IQ3_S:   gu_k = &p36_vk_ink_gu_dec_iq3s; break;
+        case P36_VK_TENSOR_IQ1_S:   gu_k = &p36_vk_ink_gu_dec_iq1s; break;
         case P36_VK_TENSOR_Q4_K:    gu_k = gu_split ? &p36_vk_ink_gu_dec_q4k_sm : &p36_vk_ink_gu_dec_q4k; break;
         default: pthread_mutex_unlock(&p36_vk_mu); return 0;
     }
@@ -1670,6 +1671,7 @@ int p36_gpu_inkling2_moe_ffn_decode_batch_tensor(
         case P36_VK_TENSOR_IQ4_NL:  dn_k = dn_split ? &p36_vk_ink_down_dec_iq4nl_split : &p36_vk_ink_down_dec_iq4nl; break;
         case P36_VK_TENSOR_Q5_0:    dn_k = &p36_vk_ink_down_dec_q5_0; break;
         case P36_VK_TENSOR_NVFP4:   dn_k = &p36_vk_ink_down_dec_nvfp4; break;
+        case P36_VK_TENSOR_Q2_0:    dn_k = &p36_vk_ink_down_dec_q2_0; break;
         default: pthread_mutex_unlock(&p36_vk_mu); return 0;
     }
 

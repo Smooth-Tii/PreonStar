@@ -84,7 +84,7 @@ static int check_ulp1(const char *name, uint32_t n_tok, const float *got, const 
             if (ulp > max_ulp) max_ulp = ulp;
             float ad = fabsf(fg - fr);
             if (ad > max_abs) max_abs = ad;
-            if (ad > 1e-5f || isnan(fg) || isnan(fr)) {
+            if (!isfinite(fg) || !isfinite(fr) || ad > 1e-5f) {
                 fprintf(stderr, "FAIL %s (n_tok=%u) at t=%u i=%u: got=%g (0x%08x) ref=%g (0x%08x) ulp=%u\n",
                         name, n_tok, t, i, fg, a, fr, b, ulp);
                 return 0;
@@ -98,12 +98,14 @@ static int check_ulp1(const char *name, uint32_t n_tok, const float *got, const 
 static int check_bitwise(const char *name, uint32_t n_tok, const float *got, const float *ref, uint32_t dim, uint32_t stride) {
     for (uint32_t t = 0; t < n_tok; t++) {
         for (uint32_t i = 0; i < dim; i++) {
+            float fg = got[(size_t)t * stride + i];
+            float fr = ref[(size_t)t * stride + i];
             uint32_t a, b;
-            memcpy(&a, &got[(size_t)t * stride + i], 4);
-            memcpy(&b, &ref[(size_t)t * stride + i], 4);
-            if (a != b) {
+            memcpy(&a, &fg, 4);
+            memcpy(&b, &fr, 4);
+            if (!isfinite(fg) || !isfinite(fr) || a != b) {
                 fprintf(stderr, "FAIL %s (n_tok=%u) at t=%u i=%u: got=%g (0x%08x) ref=%g (0x%08x)\n",
-                        name, n_tok, t, i, got[(size_t)t * stride + i], a, ref[(size_t)t * stride + i], b);
+                        name, n_tok, t, i, fg, a, fr, b);
                 return 0;
             }
         }
@@ -437,7 +439,12 @@ static int test_k3e_attn_batch(void) {
     const uint32_t n_head = 24u, n_head_kv = 8u, head_dim = 128u, rel_extent = 128u;
     const uint32_t q_dim = n_head * head_dim;
     const uint32_t r_dim = n_head * 16u;
-    const uint32_t kv_words_per_head = 34u;
+    const char *f16_env = getenv("P36_INK_KV_F16");
+    const char *q8_env = getenv("P36_INK_KV_Q8");
+    const char *q4_env = getenv("P36_INK_KV_Q4");
+    const int kv_f16 = (f16_env && f16_env[0] == '1');
+    const int kv_q8 = !kv_f16 && ((q8_env && q8_env[0] == '1') || (q4_env && q4_env[0] == '0'));
+    const uint32_t kv_words_per_head = kv_f16 ? 64u : (kv_q8 ? 34u : 20u);
     const uint64_t rb_bytes = (uint64_t)n_head * rel_extent * rel_extent * 4u;
     uint8_t *m = malloc(rb_bytes);
     fill_rand_f32((float *)m, (uint32_t)(rb_bytes / 4u), 0.1f);
@@ -469,16 +476,40 @@ static int test_k3e_attn_batch(void) {
                 uint32_t *buf_v = malloc(kv_words * 4u);
                 for (uint64_t slot = 0; slot < kv_cap_arr[t]; slot++) {
                     for (uint32_t h = 0; h < n_head_kv; h++) {
-                        uint64_t base = (slot * n_head_kv + h) * kv_words_per_head;
-                        for (uint32_t w = 0; w < 32u; w++) {
-                            uint32_t v = (uint32_t)((slot * 131u + h * 17u + w * 7u + t * 29u) & 0xffu);
-                            buf_k[base + w] = (v * 0x01010101u) ^ 0x13572468u;
-                            buf_v[base + w] = (v * 0x01010101u) ^ 0x24681357u;
+                        uint64_t slot_idx = is_swa
+                            ? (slot * n_head_kv + h)
+                            : (((slot >> 5u) * n_head_kv + h) * 32u + (slot & 31u));
+                        uint64_t base = slot_idx * kv_words_per_head;
+                        if (kv_f16) {
+                            for (uint32_t w = 0; w < 64u; w++) {
+                                uint32_t v = (uint32_t)((slot * 131u + h * 17u + w * 7u + t * 29u) & 0x03ffu);
+                                uint32_t lo = ((w & 1u) ? 0xb000u : 0x3000u) | v;
+                                uint32_t hi = ((w & 2u) ? 0x3000u : 0xb000u) | ((v * 5u) & 0x03ffu);
+                                buf_k[base + w] = lo | (hi << 16u);
+                                buf_v[base + w] = hi | (lo << 16u);
+                            }
+                        } else if (kv_q8) {
+                            for (uint32_t w = 0; w < 32u; w++) {
+                                uint32_t v = (uint32_t)((slot * 131u + h * 17u + w * 7u + t * 29u) & 0xffu);
+                                buf_k[base + w] = (v * 0x01010101u) ^ 0x13572468u;
+                                buf_v[base + w] = (v * 0x01010101u) ^ 0x24681357u;
+                            }
+                            buf_k[base + 32u] = 0x28002800u;
+                            buf_k[base + 33u] = 0x28002800u;
+                            buf_v[base + 32u] = 0x28002800u;
+                            buf_v[base + 33u] = 0x28002800u;
+                        } else {
+                            /* Affine Q4_1: 16 words of 4-bit nibbles + 4 packed (d, m) f16 pairs */
+                            for (uint32_t w = 0; w < 16u; w++) {
+                                uint32_t v = (uint32_t)((slot * 131u + h * 17u + w * 7u + t * 29u) & 0xffu);
+                                buf_k[base + w] = (v * 0x01010101u) ^ 0x13572468u;
+                                buf_v[base + w] = (v * 0x01010101u) ^ 0x24681357u;
+                            }
+                            for (uint32_t w = 16u; w < 20u; w++) {
+                                buf_k[base + w] = 0xb0002800u;
+                                buf_v[base + w] = 0xb0002800u;
+                            }
                         }
-                        buf_k[base + 32u] = 0x28002800u;
-                        buf_k[base + 33u] = 0x28002800u;
-                        buf_v[base + 32u] = 0x28002800u;
-                        buf_v[base + 33u] = 0x28002800u;
                     }
                 }
                 ck[t] = p36_gpu_tensor_alloc(kv_words * 4u);
