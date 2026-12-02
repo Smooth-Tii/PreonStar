@@ -5054,3 +5054,25 @@ Pure 64-token decode profiling of `MiniPlus-R2` at ctx 2048 showed `dense_kquant
 * **Rejected in same pass (`inkling2_attn_prefill` second pass):**
   - `qk16_pv16` (`4,075 ms`, −5.6% kernel) and `qk16_pv32` (`4,053 ms`, −6.1% kernel) both failed the real 8k–16k NLL gate (`mean_nll = 2.0406` / `2.0225`, `11/17` worse, `med dNLL +0.0033 / +0.0046`), and `pv32` over `pv16` was only `22 ms` (`< 0.1%` total). Keep `c8ac8f8` (`dot8 + pv8`).
 * **Evidence:** `karpathy/evidence/raw/ink-kv-q4-20261202/` (`prof-32k-q8.txt`, `prof-32k-q4.txt`, `ab-32k-q8-vs-q4.csv`).
+
+## 2026-12-02 Inkling-2-Mini long-context decode attention: `blk32` KV + `far_split` + `kvq4_h` + `4.6 KB` LDS + `wave32` (−27.5% kernel, +4.0% 32k decode) — ACCEPTED
+
+At 32k context under `Q4_1` KV, `inkling2_attn_decode_q4.spv` (`160.6 ms` / 64 tok) only achieved `~158 GB/s` marginal long-context bandwidth (36% of BC-250's 437.5 GB/s GDDR6 bus) due to three bottlenecks: (1) linear `[slot, kvh]` layout strided 80-byte `Q4_1` rows by 640 B across heads, straddling two 64 B cache lines per read (62.5% bus efficiency); (2) wave64 + 334-instruction loop executing `rel_bias` checks/loads, unskipped `else` softmax (`15 v_exp_f32`), and scalar `f32` `kvq4` unpack on `far_split` (`k_end <= pos - rel_extent`, 97%+ of splits at 32k); (3) `12.8 KB` `sh_o[3][8][32]` capping occupancy at 5 WGs/CU.
+
+* **Change (`vulkan/inkling2_{conv_kv_store,attn_decode,attn_prefill}.comp`, `src/vulkan/vk_02_use_attn_qtile2.inc`, `src/core/core_inkling2.inc`, `src/core/core_19_mtp_timing_report.inc`).**
+  - **32-token contiguous KV blocks (`blk32`)** for full-attention layers (`[slot>>5, kvh, slot&31]`, `32 × 80 B = 2,560 B = 40` contiguous 64 B cache lines, 100% cache-line efficiency; SWA ring & staged `swa_stage` (`is_swa=2`) remain linear `[slot, kvh]`; `full_kv_cap`, dynamic KV growth copies, and KV checkpoints align full-attention rows to 32).
+  - **`far_split` fast path** (skips `rel_bias` loads/branches/FMAs and walks contiguous 32-key blocks with constant stride) + **rescale-only `[[branch]]` online softmax** (uniform in wave32, skipping rescale ~95% of iterations).
+  - **Fast `Q4_1` unpack (`kvq4_h`)**: IEEE-754 `0x64006400` (`1024.0h`) magic bias via `unpackFloat2x16` + `v_pk_add_f16` + `v_pk_fma_f16` + `v_pk_fma_f16` `Q·K` + direct `v_fma_mix_f32` `P·V` (paired-lane `(n0,n4,n1,n5)`/`(n2,n6,n3,n7)` with one-time `perm_to_pair`/`perm_from_pair`).
+  - **Sequential 1-head-at-a-time epilogue (`sh_o[8][32]`)**: drops LDS `12,800 → 4,608 B` (`64 VGPRs`, `16` subgroups/SIMD, zero spills across `q4`/`q8`/`f16`).
+  - **Forced `wave32`** (`inkling2_attn_decode` added to `p36_vk_force_wave32[]`; zero cross-32-lane subgroup ops).
+* **Kernel (MiniPlus-R2, `P36_VK_PROF_KERNEL=1`, `gen=64`):**
+  - 16k progression (`dense_q6k_decode ~ 124 ms`): `base w64` `92.56 ms` → `base w32` `90.31 ms` (−2.4%) → `d3b linear w64` `87.39 ms` (−6.6%) → `d3c_blk32 w64` `84.10 ms` (−10.9%) → `d3c_blk32 w32` **`79.56 ms`** (−14.0%; raw load-only bandwidth probe ceiling `47.09 ms`).
+  - 32k: `inkling2_attn_decode_q4.spv` **`160.65 → 116.45 ms` (−27.5% total, −34% on the 8 full-attention layers; marginal 16k→32k bandwidth `158 → 265 GB/s`, +68%)**.
+* **A/B (no-profiler, 2 interleaved pairs, 32k, `gen=128`, `ab-32k-base75-vs-blk32.csv`):**
+  - `base75`: `68.37 / 68.12 t/s` → `blk32+wave32`: **`71.28 / 70.68 t/s`** (**+4.0%**, clean separation `min 70.68 > max 68.37`). Prefill neutral (`543.0 vs 540.7 t/s` hot).
+* **Quality & tests:**
+  - Real 8k–16k 17-frontier NLL (`p3stats.py` + `nonfinite.py`): `new Q4` vs `base75` **bit-exact** (`mean_nll = 2.0108`, `dNLL mean=+0.0000 med=+0.0000 mean|d|=0.0000`, `17/17` top-1, `0` non-finite); `P36_INK_KV_Q8=1` `1.9582` (`0` non-finite) and `8/8` greedy decode match at 16k (`max|dlogit| = 0.047` from 32-aligned split boundary); `P36_INK_KV_F16=1` smoke pass; 19k needle recall (`7391842`) verbatim under default `Q4_1`; `make check` passed.
+* **Rejected decode prototypes in this pass:**
+  - `D4_16lane` (`16` lanes/key, `8` dims/lane, DPP-only `sum16`): `89.40 ms` at 16k (vs `84.10 ms` `d3c_blk32 w64`; 1-key-at-a-time triggered `s > m` rescale 2× more often with 8-dim `o *= a` + 2,860-instr 6-barrier epilogue).
+  - `D3e_vskip` (4-key `K`-first + zero-ULP `-24` `V`-skip): `80.71 ms` at 16k (vs `79.56 ms` `d3c_blk32 w32`; moving `cache_v` behind `[[branch]]` serialized `K` and `V` DRAM latency).
+* **Evidence:** `karpathy/evidence/raw/ink-attn-dec-blk32-20261202/` (`ab-32k-base75-vs-blk32.csv`, `prof-32k-blk32.txt`).

@@ -806,7 +806,7 @@ uint64_t p36_session_payload_bytes(p36_session *s) {
         uint64_t conv_layer_bytes = (2ull * 3ull * 1024ull + 2ull * 3ull * 2304ull) * sizeof(float);
         for (uint32_t il = 0; il < 48u; il++) {
             bool is_swa = ((il % 6u) != 5u);
-            uint32_t kv_rows = is_swa ? swa_rows : rows;
+            uint32_t kv_rows = is_swa ? swa_rows : ((rows + 31u) & ~31u);
             bytes += sizeof(uint32_t) + 2ull * (uint64_t)kv_rows * p36_ink_kv_row_bytes() + conv_layer_bytes;
         }
         return bytes;
@@ -1017,7 +1017,7 @@ int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen)
         for (uint32_t il = 0; il < ink->n_logical; il++) {
             uint32_t kv_rows = ink->is_swa_logical[il]
                 ? (rows < ink->swa_kv_cap ? rows : ink->swa_kv_cap)
-                : rows;
+                : ((rows + 31u) & ~31u);
             uint32_t cap = ink->is_swa_logical[il] ? ink->swa_kv_cap : ink->full_kv_cap;
             if (!ink->kv_k[il] || !ink->kv_v[il] || cap < kv_rows) {
                 p36_payload_set_err(err, errlen, "Vulkan Inkling2 KV cache is shorter than checkpoint");
@@ -1206,7 +1206,7 @@ static int p36_session_load_payload_impl(p36_session *s, FILE *fp, uint64_t payl
             for (uint32_t il = 0; il < ink->n_logical; il++) {
                 uint32_t expected_rows = ink->is_swa_logical[il]
                     ? (n_tokens < ink->swa_kv_cap ? n_tokens : ink->swa_kv_cap)
-                    : n_tokens;
+                    : ((n_tokens + 31u) & ~31u);
                 uint32_t cap = ink->is_swa_logical[il] ? ink->swa_kv_cap : ink->full_kv_cap;
                 uint32_t kv_rows = 0;
                 if (p36_payload_read_u32(fp, &kv_rows, &remaining, err, errlen) != 0) return 1;

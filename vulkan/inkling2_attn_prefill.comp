@@ -21,9 +21,15 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+/* Full-attention KV uses 32-token contiguous blocks per KV head [slot>>5, kvh, slot&31]
+ * for 100% cache-line efficiency; SWA ring + staged new_k/new_v stay linear [slot, kvh]. */
+#define KV_IDX(slot) ((pc.is_swa == 0u) \
+    ? ((((slot) >> 5u) * pc.n_head_kv + kvh) * 32u + ((slot) & 31u)) \
+    : ((slot) * pc.n_head_kv + kvh))
+
 #ifdef KV_Q4
 /* Affine Q4_1 KV: per (slot, head) 20 words = 16 words (128 x uint4) + 4 words (4 x f16(d, min)). */
-#define KV_HEAD(slot) (((slot) * pc.n_head_kv + kvh) * 20u)
+#define KV_HEAD(slot) (KV_IDX(slot) * 20u)
 vec4 kvq4(uint w, uint sm, uint lane) {
     uint nibs = (w >> ((lane & 1u) * 16u)) & 0xffffu;
     vec2 dm = unpackHalf2x16(sm);
@@ -39,7 +45,7 @@ vec4 kvq4(uint w, uint sm, uint lane) {
 #define DECODE_RAW(u) kvq4((u).x, (u).y, lane)
 #elif defined(KV_Q8)
 /* Int8 KV: per (slot, head) 34 words = 128 x int8 + 4 x f16 scale (one per 32 dims = 8 lanes). */
-#define KV_HEAD(slot) (((slot) * pc.n_head_kv + kvh) * 34u)
+#define KV_HEAD(slot) (KV_IDX(slot) * 34u)
 vec4 kvq8(uint w, uint sw, uint lane) {
     float d = unpackHalf2x16(sw >> (16u * ((lane >> 3u) & 1u))).x;
     return vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
@@ -53,7 +59,7 @@ vec4 kvq8(uint w, uint sw, uint lane) {
 #define LOAD_RAW(BUF, hb) uvec2(BUF[(hb) + lane], BUF[(hb) + 32u + (lane >> 4u)])
 #define DECODE_RAW(u) kvq8((u).x, (u).y, lane)
 #else
-#define KV_HEAD(slot) (((slot) * pc.n_head_kv + kvh) * 32u)
+#define KV_HEAD(slot) (KV_IDX(slot) * 32u)
 #define LOAD_KV(BUF, hb) vec4(BUF[(hb) + lane])
 #define KV_ELEM f16vec4
 #define KV_RAW f16vec4

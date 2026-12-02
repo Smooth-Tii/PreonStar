@@ -166,17 +166,23 @@ void main(void) {
         float v_inv = inversesqrt(subgroupAdd(vo0 * vo0 + vo1 * vo1) / 128.0 + 1.0e-6);
 
         uint pos = pc.pos0 + t;
-        uint slot = (pc.is_swa != 0u) ? (pos & mask) : pos;
+        /* is_swa == 0: full-attention, 32-token contiguous blocks per KV head [slot>>5, h, slot&31].
+         * is_swa == 1: SWA ring buffer (wrapped by mask), linear [slot, h].
+         * is_swa == 2: SWA prefill staging buffer (unwrapped), linear [slot, h]. */
+        uint slot = (pc.is_swa == 1u) ? (pos & mask) : pos;
+        uint kv_idx = (pc.is_swa == 0u)
+                    ? ((((slot >> 5u) * pc.n_head_kv + h) * 32u) + (slot & 31u))
+                    : (slot * pc.n_head_kv + h);
 #ifdef KV_Q4
-        uint hb = (slot * pc.n_head_kv + h) * 20u;
+        uint hb = kv_idx * 20u;
         store_q4(ko0 * kf, ko1 * kf, tid, hb, true);
         store_q4(vo0 * v_inv, vo1 * v_inv, tid, hb, false);
 #elif defined(KV_Q8)
-        uint hb = (slot * pc.n_head_kv + h) * 34u;
+        uint hb = kv_idx * 34u;
         store_q8(ko0 * kf, ko1 * kf, tid, hb, true);
         store_q8(vo0 * v_inv, vo1 * v_inv, tid, hb, false);
 #else
-        uint kv_base = (slot * pc.n_head_kv + h) * 128u;
+        uint kv_base = kv_idx * 128u;
         cache_k[kv_base + tid] = float16_t(ko0 * kf);
         cache_k[kv_base + tid + 64u] = float16_t(ko1 * kf);
         cache_v[kv_base + tid] = float16_t(vo0 * v_inv);

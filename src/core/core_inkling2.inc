@@ -632,11 +632,15 @@ static bool p36_inkling2_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
                                                    uint32_t rows) {
     if (!rt || !rt->ink || need > limit || rows > need) return false;
     p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
-    if (need <= ink->full_kv_cap) return true;
+    /* Full-attention KV uses 32-token contiguous blocks [slot>>5, kvh, slot&31]; align capacities to 32. */
+    uint32_t need_blk = (need + 31u) & ~31u;
+    uint32_t limit_blk = (limit + 31u) & ~31u;
+    if (need_blk <= ink->full_kv_cap) return true;
 
     const uint64_t row_bytes = p36_ink_kv_row_bytes();
-    uint32_t target_cap = p36_kv_next_cap(ink->full_kv_cap, need, limit);
+    uint32_t target_cap = p36_kv_next_cap(ink->full_kv_cap, need_blk, limit_blk);
     if (!target_cap) return false;
+    target_cap = (target_cap + 31u) & ~31u;
 
     /* Free lazy prefill scratch and drain pools before growing KV to minimize peak UMA usage. */
     if (ink->prefill.cap != 0) {
@@ -650,18 +654,18 @@ static bool p36_inkling2_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
     uint32_t min_cap = UINT32_MAX;
     for (uint32_t il = 0; il < ink->n_logical; il++) {
         if (ink->is_swa_logical[il]) continue;
-        if (ink->full_kv_layer_cap[il] >= need) {
+        if (ink->full_kv_layer_cap[il] >= need_blk) {
             if (ink->full_kv_layer_cap[il] < min_cap) min_cap = ink->full_kv_layer_cap[il];
             continue;
         }
         uint32_t try_cap = target_cap;
         p36_gpu_tensor *nk = p36_gpu_tensor_alloc_uninitialized((uint64_t)try_cap * row_bytes);
         p36_gpu_tensor *nv = nk ? p36_gpu_tensor_alloc_uninitialized((uint64_t)try_cap * row_bytes) : NULL;
-        if ((!nk || !nv) && try_cap > need) {
+        if ((!nk || !nv) && try_cap > need_blk) {
             p36_gpu_tensor_free(nk);
             p36_gpu_tensor_free(nv);
             p36_gpu_trim_scratch();
-            try_cap = need;
+            try_cap = need_blk;
             nk = p36_gpu_tensor_alloc_uninitialized((uint64_t)try_cap * row_bytes);
             nv = nk ? p36_gpu_tensor_alloc_uninitialized((uint64_t)try_cap * row_bytes) : NULL;
         }
@@ -675,7 +679,9 @@ static bool p36_inkling2_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
             return false;
         }
         if (rows > 0) {
-            uint64_t copy_bytes = (uint64_t)rows * row_bytes;
+            uint32_t copy_rows = (rows + 31u) & ~31u;
+            if (copy_rows > ink->full_kv_layer_cap[il]) copy_rows = ink->full_kv_layer_cap[il];
+            uint64_t copy_bytes = (uint64_t)copy_rows * row_bytes;
             if (!p36_gpu_tensor_copy(nk, 0, ink->kv_k[il], 0, copy_bytes) ||
                 !p36_gpu_tensor_copy(nv, 0, ink->kv_v[il], 0, copy_bytes) ||
                 !p36_gpu_synchronize()) {
@@ -778,7 +784,8 @@ static p36_vulkan_runtime *p36_inkling2_vulkan_runtime_create(int ctx_size, uint
     rt->prefill_cap = prefill_cap;
     ink->prefill_cap = prefill_cap;
     ink->full_kv_limit = (uint32_t)ctx_size;
-    ink->full_kv_init_cap = (uint32_t)ctx_size < 2048u ? (uint32_t)ctx_size : 2048u;
+    uint32_t init_cap = (uint32_t)ctx_size < 2048u ? (uint32_t)ctx_size : 2048u;
+    ink->full_kv_init_cap = (init_cap + 31u) & ~31u;
     ink->full_kv_cap = ink->full_kv_init_cap;
     ink->swa_kv_cap = 1024u;
     ink->n_logical = 48u;
@@ -1224,7 +1231,7 @@ static bool p36_forward_tokens_inkling2_vulkan(p36_session *s,
                                                       hp->n_head_kv, n_tok,
                                                       swa_stage ? 0u : pos0,
                                                       kv_cap,
-                                                      swa_stage ? 0u : (is_swa ? 1u : 0u),
+                                                      swa_stage ? 2u : (is_swa ? 1u : 0u),
                                                       kv_conv_scale, hp->qk_clip), "conv_kv");
 
         /* Fused Q clip + R clip (1 dispatch instead of 2!) */
