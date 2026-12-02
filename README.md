@@ -182,7 +182,7 @@ shaders (`vulkan/inkling2_*.comp`). It reads both the APEX-I and the upstream
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `llama-inkling2` `UD-IQ3_XXS` *(ref)* | n/a | 421.5 t/s | 47.1 t/s | n/a | n/a | n/a | n/a |
 | **PreonStar NanoPlus-V2.1** | 10.23 GiB | **655.4 t/s** | **77.1 t/s** | **77.1 t/s** | **76.9 t/s** | n/a | **~64K to 96K** *(32 KiB/tok)* |
-| **PreonStar MiniPlus-V2.1** | 12.09 GiB | **634.3 t/s** | **75.4 t/s** | **75.4 t/s** | **75.1 t/s** | **582.6 / 66.5 t/s** | **~16K to 32K** *(16K w/ LifeOS, 32K bare)* |
+| **PreonStar MiniPlus-V2.1** | 12.09 GiB | **634.3 t/s** | **75.4 t/s** | **75.4 t/s** | **75.1 t/s** | **582.6 / 66.5 t/s** | **~32K** *(32 KiB/tok, F16 KV)* |
 
 Two later November commits (`5c08a39` MoE expert upload re-layout, +4.7%
 MiniPlus decode; `18648e8` long-context attention prefill, +4%) were followed
@@ -195,9 +195,10 @@ specialized `dense_q6k_mmq`/`dense_q6k_decode` and token-packed wave32
 (`512`-thread, `64` VGPR, `1,024` threads/CU) prefill attention (`-7.2%` to
 `-9.1%` kernel).
 
-Measured 2026-12-02 on one BC-250 (`Inkling-2-Mini-MiniPlus-R2.gguf`, 12.39 GiB
-weights, `p36-bench`, `gen=128`, no profiler, default `Q4_1` KV, governor
-active):
+Measured 2026-12-02 on one BC-250 (`MiniPlus-R2` —
+[Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF](https://huggingface.co/Trecto/Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF),
+12.39 GiB weights, `p36-bench`, `gen=128`, no profiler, default `Q4_1` KV,
+governor active):
 
 | Context | Prefill (`0 → ctx` avg) | Decode (`tg128`) | Total KV VRAM (`Q4_1`) |
 |---|---:|---:|---:|
