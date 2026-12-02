@@ -1317,8 +1317,9 @@ test-qwen27b-vulkan-parity: p36_test
 test-qwen27b-llama-parity: p36_llama_test
 	./p36_llama_test --llama-parity-seq --model $(QWEN27B_MODEL) --case short
 
-test-vulkan: p36_test
+test-vulkan: p36_test tests/test_inkling2_batch_kernels
 	./p36_test --vulkan-kernels
+	./tests/test_inkling2_batch_kernels
 
 test-streaming: p36_test
 	./p36_test --ssd-streaming-parity

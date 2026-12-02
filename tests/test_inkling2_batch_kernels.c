@@ -378,6 +378,160 @@ static int test_k3_ctrl(void) {
     return 1;
 }
 
+
+static int test_k3d_clip_qr_batch(void) {
+    const uint32_t n_heads = 24u;
+    const uint32_t q_dim = n_heads * 128u;
+    const uint32_t r_dim = n_heads * 16u;
+    const uint64_t qs_bytes = (uint64_t)q_dim * 4u;
+    const uint64_t rs_bytes = (uint64_t)r_dim * 4u;
+    const uint64_t tot = qs_bytes + rs_bytes;
+    uint8_t *m = malloc(tot);
+    fill_rand_f32((float *)m, q_dim + r_dim, 0.5f);
+    for (uint32_t i = 0; i < q_dim + r_dim; i++) ((float *)m)[i] = fabsf(((float *)m)[i]) + 0.1f;
+
+    const uint32_t pos_arr[4] = { 17u, 129u, 513u, 2049u };
+    for (uint32_t use_tau = 0u; use_tau <= 1u; use_tau++) {
+        for (uint32_t n_tok = 2u; n_tok <= 4u; n_tok++) {
+            float *q_h = malloc((size_t)n_tok * q_dim * 4u);
+            float *r_h = malloc((size_t)n_tok * r_dim * 4u);
+            float *q_ref = calloc(n_tok * q_dim, 4u), *q_got = calloc(n_tok * q_dim, 4u);
+            float *r_ref = calloc(n_tok * r_dim, 4u), *r_got = calloc(n_tok * r_dim, 4u);
+            fill_rand_f32(q_h, n_tok * q_dim, 1.5f);
+            fill_rand_f32(r_h, n_tok * r_dim, 1.5f);
+
+            p36_gpu_tensor *q1 = p36_gpu_tensor_alloc(q_dim * 4u);
+            p36_gpu_tensor *r1 = p36_gpu_tensor_alloc(r_dim * 4u);
+            for (uint32_t t = 0; t < n_tok; t++) {
+                p36_gpu_tensor_write(q1, 0, q_h + (size_t)t * q_dim, q_dim * 4u);
+                p36_gpu_tensor_write(r1, 0, r_h + (size_t)t * r_dim, r_dim * 4u);
+                if (!p36_gpu_inkling2_clip_qr_tensor(q1, r1, m, tot, 0, qs_bytes, qs_bytes, rs_bytes,
+                                                     n_heads, 1u, pos_arr[t], use_tau, 8.0f, 8.0f, 1.0f, 0.2f)) return 0;
+                p36_gpu_tensor_read(q1, 0, q_ref + (size_t)t * q_dim, q_dim * 4u);
+                p36_gpu_tensor_read(r1, 0, r_ref + (size_t)t * r_dim, r_dim * 4u);
+            }
+
+            p36_gpu_tensor *qb = p36_gpu_tensor_alloc((uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor *rb = p36_gpu_tensor_alloc((uint64_t)n_tok * r_dim * 4u);
+            p36_gpu_tensor_write(qb, 0, q_h, (uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor_write(rb, 0, r_h, (uint64_t)n_tok * r_dim * 4u);
+            if (!p36_gpu_inkling2_clip_qr_batch_tensor(qb, rb, m, tot, 0, qs_bytes, qs_bytes, rs_bytes,
+                                                       n_heads, n_tok, pos_arr, use_tau, 8.0f, 8.0f, 1.0f, 0.2f)) return 0;
+            p36_gpu_tensor_read(qb, 0, q_got, (uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor_read(rb, 0, r_got, (uint64_t)n_tok * r_dim * 4u);
+            const char *tag_q = use_tau ? "K3d_clip_q_tau" : "K3d_clip_q";
+            const char *tag_r = use_tau ? "K3d_clip_r_tau" : "K3d_clip_r";
+            if (!check_bitwise(tag_q, n_tok, q_got, q_ref, q_dim, q_dim) ||
+                !check_bitwise(tag_r, n_tok, r_got, r_ref, r_dim, r_dim)) return 0;
+
+            p36_gpu_tensor_free(q1); p36_gpu_tensor_free(r1);
+            p36_gpu_tensor_free(qb); p36_gpu_tensor_free(rb);
+            free(q_h); free(r_h); free(q_ref); free(q_got); free(r_ref); free(r_got);
+        }
+    }
+    free(m);
+    return 1;
+}
+
+static int test_k3e_attn_batch(void) {
+    const uint32_t n_head = 24u, n_head_kv = 8u, head_dim = 128u, rel_extent = 128u;
+    const uint32_t q_dim = n_head * head_dim;
+    const uint32_t r_dim = n_head * 16u;
+    const uint32_t kv_words_per_head = 34u;
+    const uint64_t rb_bytes = (uint64_t)n_head * rel_extent * rel_extent * 4u;
+    uint8_t *m = malloc(rb_bytes);
+    fill_rand_f32((float *)m, (uint32_t)(rb_bytes / 4u), 0.1f);
+    const float scale = 1.0f / sqrtf((float)head_dim);
+
+    const uint32_t pos_arr[4] = { 32u, 300u, 700u, 1200u };
+    const uint32_t kv_cap_arr[4] = { 512u, 512u, 1024u, 2048u };
+
+    for (uint32_t is_swa = 0u; is_swa <= 1u; is_swa++) {
+        for (uint32_t n_tok = 2u; n_tok <= 4u; n_tok++) {
+            float *q_h = malloc((size_t)n_tok * q_dim * 4u);
+            float *r_h = malloc((size_t)n_tok * r_dim * 4u);
+            float *g_h = malloc((size_t)n_tok * q_dim * 4u);
+            float *s_h = malloc((size_t)n_tok * n_head * 4u);
+            float *o_ref = calloc(n_tok * q_dim, 4u), *o_got = calloc(n_tok * q_dim, 4u);
+            fill_rand_f32(q_h, n_tok * q_dim, 0.5f);
+            fill_rand_f32(r_h, n_tok * r_dim, 0.5f);
+            fill_rand_f32(g_h, n_tok * q_dim, 0.5f);
+            fill_rand_f32(s_h, n_tok * n_head, 0.25f);
+
+            p36_gpu_tensor *sinks = p36_gpu_tensor_alloc((uint64_t)n_tok * n_head * 4u);
+            p36_gpu_tensor *s1 = p36_gpu_tensor_alloc(n_head * 4u);
+            p36_gpu_tensor_write(sinks, 0, s_h, (uint64_t)n_tok * n_head * 4u);
+            p36_gpu_tensor *ck[4] = {NULL, NULL, NULL, NULL};
+            p36_gpu_tensor *cv[4] = {NULL, NULL, NULL, NULL};
+            for (uint32_t t = 0; t < n_tok; t++) {
+                uint64_t kv_words = (uint64_t)kv_cap_arr[t] * n_head_kv * kv_words_per_head;
+                uint32_t *buf_k = malloc(kv_words * 4u);
+                uint32_t *buf_v = malloc(kv_words * 4u);
+                for (uint64_t slot = 0; slot < kv_cap_arr[t]; slot++) {
+                    for (uint32_t h = 0; h < n_head_kv; h++) {
+                        uint64_t base = (slot * n_head_kv + h) * kv_words_per_head;
+                        for (uint32_t w = 0; w < 32u; w++) {
+                            uint32_t v = (uint32_t)((slot * 131u + h * 17u + w * 7u + t * 29u) & 0xffu);
+                            buf_k[base + w] = (v * 0x01010101u) ^ 0x13572468u;
+                            buf_v[base + w] = (v * 0x01010101u) ^ 0x24681357u;
+                        }
+                        buf_k[base + 32u] = 0x28002800u;
+                        buf_k[base + 33u] = 0x28002800u;
+                        buf_v[base + 32u] = 0x28002800u;
+                        buf_v[base + 33u] = 0x28002800u;
+                    }
+                }
+                ck[t] = p36_gpu_tensor_alloc(kv_words * 4u);
+                cv[t] = p36_gpu_tensor_alloc(kv_words * 4u);
+                p36_gpu_tensor_write(ck[t], 0, buf_k, kv_words * 4u);
+                p36_gpu_tensor_write(cv[t], 0, buf_v, kv_words * 4u);
+                free(buf_k); free(buf_v);
+            }
+
+            p36_gpu_tensor *q1 = p36_gpu_tensor_alloc(q_dim * 4u);
+            p36_gpu_tensor *r1 = p36_gpu_tensor_alloc(r_dim * 4u);
+            p36_gpu_tensor *g1 = p36_gpu_tensor_alloc(q_dim * 4u);
+            p36_gpu_tensor *o1 = p36_gpu_tensor_alloc(q_dim * 4u);
+            for (uint32_t t = 0; t < n_tok; t++) {
+                p36_gpu_tensor_write(q1, 0, q_h + (size_t)t * q_dim, q_dim * 4u);
+                p36_gpu_tensor_write(r1, 0, r_h + (size_t)t * r_dim, r_dim * 4u);
+                p36_gpu_tensor_write(g1, 0, g_h + (size_t)t * q_dim, q_dim * 4u);
+                p36_gpu_tensor_write(s1, 0, s_h + (size_t)t * n_head, n_head * 4u);
+                if (!p36_gpu_inkling2_attn_tensor(o1, q1, r1, m, rb_bytes, 0, rb_bytes, s1, g1,
+                                                  ck[t], cv[t], NULL, NULL,
+                                                  n_head, n_head_kv, 1u, pos_arr[t], kv_cap_arr[t],
+                                                  is_swa, rel_extent, scale)) return 0;
+                p36_gpu_tensor_read(o1, 0, o_ref + (size_t)t * q_dim, q_dim * 4u);
+            }
+
+            p36_gpu_tensor *qb = p36_gpu_tensor_alloc((uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor *rb = p36_gpu_tensor_alloc((uint64_t)n_tok * r_dim * 4u);
+            p36_gpu_tensor *gb = p36_gpu_tensor_alloc((uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor *ob = p36_gpu_tensor_alloc((uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor_write(qb, 0, q_h, (uint64_t)n_tok * q_dim * 4u);
+            p36_gpu_tensor_write(rb, 0, r_h, (uint64_t)n_tok * r_dim * 4u);
+            p36_gpu_tensor_write(gb, 0, g_h, (uint64_t)n_tok * q_dim * 4u);
+            uint32_t active_mask = (1u << n_tok) - 1u;
+            if (!p36_gpu_inkling2_attn_decode_batch_tensor(ob, qb, rb, m, rb_bytes, 0, rb_bytes, sinks, gb,
+                                                           (const p36_gpu_tensor *const *)ck, (const p36_gpu_tensor *const *)cv, n_head, n_head_kv, n_tok,
+                                                           pos_arr, kv_cap_arr, active_mask,
+                                                           is_swa, rel_extent, scale)) return 0;
+            p36_gpu_tensor_read(ob, 0, o_got, (uint64_t)n_tok * q_dim * 4u);
+
+            const char *tag = is_swa ? "K3e_attn_swa" : "K3e_attn_full";
+            if (!check_ulp1(tag, n_tok, o_got, o_ref, q_dim, q_dim)) return 0;
+
+            p36_gpu_tensor_free(sinks); p36_gpu_tensor_free(s1);
+            p36_gpu_tensor_free(q1); p36_gpu_tensor_free(r1); p36_gpu_tensor_free(g1); p36_gpu_tensor_free(o1);
+            p36_gpu_tensor_free(qb); p36_gpu_tensor_free(rb); p36_gpu_tensor_free(gb); p36_gpu_tensor_free(ob);
+            for (uint32_t t = 0; t < n_tok; t++) { p36_gpu_tensor_free(ck[t]); p36_gpu_tensor_free(cv[t]); }
+            free(q_h); free(r_h); free(g_h); free(s_h); free(o_ref); free(o_got);
+        }
+    }
+    free(m);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int cli_rc = p36_cli_require_no_arguments(argc, argv, "test_inkling2_batch_kernels");
     if (cli_rc) return cli_rc;
@@ -388,6 +542,8 @@ int main(int argc, char **argv) {
     if (!test_k1_moe()) return 1;
     if (!test_k2_dense()) return 1;
     if (!test_k3_ctrl()) return 1;
-    printf("ALL K1/K2/K3 BITWISE TESTS PASSED\n");
+    if (!test_k3d_clip_qr_batch()) return 1;
+    if (!test_k3e_attn_batch()) return 1;
+    printf("ALL K1/K2/K3/K3D/K3E BATCH KERNEL TESTS PASSED\n");
     return 0;
 }
