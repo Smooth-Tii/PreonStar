@@ -56,7 +56,7 @@ recurrent state, and graph scratch fit. Backend behavior is:
 | Backend | Multi-session execution |
 | --- | --- |
 | Vulkan resident, 2-8 decode-ready rows | Native row-batched shared projections and FFN work with private positions, recurrent state, and typed KV when graph scratch can hold every row. F16/F16 and Q8_0/Q4_0 KV are supported; other KV pairs and unsupported shapes use ordered fallback. |
-| Vulkan resident Inkling-2-Mini, 2-4 decode-ready rows | Native batched decode through its own driver (not the Qwen one): every row keeps its own position, KV ring and conv state. Falls back to ordered decode for vision sessions, SSD streaming, more than 4 rows or `P36_INK_SESSION_BATCH=0`. |
+| Vulkan resident Inkling-2-Mini, 2-4 decode-ready rows | Native batched decode through its own driver (not the Qwen one) and multi-row decode kernels: every row keeps its own position, KV ring and conv state. Falls back to ordered decode for vision sessions, SSD streaming, more than 4 rows or `P36_INK_SESSION_BATCH=0`. |
 | Vulkan SSD streaming | Deterministic ordered fallback, preserving expert-cache ownership. |
 | CPU, batches above 8, or forced `P36_VK_SESSION_BATCH=0` | Deterministic ordered fallback.  |
 
@@ -81,6 +81,7 @@ option. Switches, all read from the environment:
 
 When more than one session is planned, each session's prefill scratch slab (about
 250 MB) is released at the end of every sync, so idle sessions do not hold it.
+The multi-row kernels are checked against the single-row kernels by `tests/test_inkling2_batch_kernels` (random data, 2 to 4 rows).
 Batched rows are not bitwise equal to single-session decode. The test gate compares
 each batched row with the same row run alone (bitwise) and with single decode (KLD
 and argmax flips): see `tests/p36_test.c`.
