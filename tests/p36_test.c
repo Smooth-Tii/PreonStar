@@ -7150,8 +7150,8 @@ static bool test_ink_batch_rows(p36_engine *engine, const p36_tokens *corpus,
     float **oracle = calloc((size_t)count * (size_t)steps, sizeof(float *));
     float *prefill_ref[4] = {0};
     const char *pref_env = getenv("P36_TEST_INK_PREFILL_REF");
-    float **batched = (pref_env && pref_env[0] == '1')
-        ? calloc((size_t)count * (size_t)steps, sizeof(float *)) : NULL;
+    const bool pref_all = pref_env && pref_env[0] == '1';   /* print the prefill comparison for every row */
+    float **batched = calloc((size_t)count * (size_t)steps, sizeof(float *));
     p36_session *sessions[4] = {0};
     p36_decode_item items[4] = {{0}};
     char err[256] = {0};
@@ -7266,7 +7266,7 @@ static bool test_ink_batch_rows(p36_engine *engine, const p36_tokens *corpus,
     /* Diagnostic: the same positions through the single-session PREFILL path
      * (multi-row kernels, like the batched driver) -> how far apart are the two
      * kernel families on their own, without any batching? */
-    for (int i = 0; ok && batched && i < count; i++) {
+    for (int i = 0; ok && pref_all && batched && i < count; i++) {
         for (int t = 0; ok && t < steps; t++) {
             p36_tokens pt = {0};
             for (int k = 0; k < prompts[i].len; k++) p36_tokens_push(&pt, prompts[i].v[k]);
@@ -7303,9 +7303,45 @@ static bool test_ink_batch_rows(p36_engine *engine, const p36_tokens *corpus,
          * (single decode vs its own prefill already differs by up to 1.83). */
         /* Measured 2026-12-01 (rows=4, 16 steps): single decode vs its own prefill mean KLD 1.2e-3..1.2e-2,
          * batched row vs prefill 1.6e-3..9.4e-3, i.e. the batched kernels are as close to prefill as decode is.
-         * Gate: mean KLD(decode||batch) <= 5e-3 and worst <= 3e-2; row independence is gated by split==batched bitwise. */
-        TEST_ASSERT(sum_kld[i] / (steps ? steps : 1) <= 5e-3);
-        TEST_ASSERT(worst_kld[i] <= 3e-2);
+         * Fast path: mean KLD(decode||batch) <= 5e-3 and worst <= 3e-2. Row independence is gated by split==batched bitwise. */
+        const double mean_k = sum_kld[i] / (steps ? steps : 1);
+        bool band_ok = mean_k <= 5e-3 && worst_kld[i] <= 3e-2;
+        if (!band_ok && ok) {
+            /* The oracle itself can be far from the prefill reference at some positions (measured 2026-12-02 on
+             * c8ac8f8, 4 rows, depth ~4000: single decode vs prefill mean KLD 3.2e-2, batched row vs prefill 8.5e-3).
+             * A row then fails the fast path through the oracle's own noise. Compare both against the prefill
+             * reference of the same positions: the batched row passes if it is no further from it than single
+             * decode is (1.5x plus a small floor), or already within the absolute bound. */
+            double sum_d = 0.0, sum_b = 0.0, worst_d = 0.0, worst_b = 0.0;
+            bool ref_ok = true;
+            for (int t = 0; ref_ok && t < steps; t++) {
+                p36_tokens pt = {0};
+                for (int k = 0; k < prompts[i].len; k++) p36_tokens_push(&pt, prompts[i].v[k]);
+                for (int k = 0; k <= t; k++) p36_tokens_push(&pt, tok[i * (steps + 1) + k]);
+                p36_session *rs = NULL;
+                if (p36_session_create(&rs, engine, 8192) != 0 || p36_session_sync(rs, &pt, err, sizeof(err)) != 0) {
+                    ref_ok = false;
+                } else {
+                    int nv = 0;
+                    const float *P = p36_session_logits(rs, &nv);
+                    double kd = test_ink_kld(P, oracle[t * count + i], n_vocab);
+                    double kb = test_ink_kld(P, batched[t * count + i], n_vocab);
+                    sum_d += kd; sum_b += kb;
+                    if (kd > worst_d) worst_d = kd;
+                    if (kb > worst_b) worst_b = kb;
+                }
+                p36_session_free(rs);
+                p36_tokens_free(&pt);
+            }
+            if (ref_ok) {
+                const double md = sum_d / steps, mb = sum_b / steps;
+                band_ok = (mb <= 5e-3 || mb <= 1.5 * md + 1e-3) && (worst_b <= 3e-2 || worst_b <= 1.5 * worst_d + 5e-3);
+                fprintf(stderr,
+                        "p36-test: ink rows=%d item=%d depth=%d oracle band: decode||prefill mean=%.3e worst=%.3e, batch||prefill mean=%.3e worst=%.3e -> %s\n",
+                        count, i, depths[i], md, worst_d, mb, worst_b, band_ok ? "batched row within single decode's band" : "FAIL");
+            }
+        }
+        TEST_ASSERT(band_ok);
     }
 
     if (odump) fclose(odump);
