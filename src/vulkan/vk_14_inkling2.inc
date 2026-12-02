@@ -923,7 +923,7 @@ int p36_gpu_inkling2_attn_tensor(
             float scale;
         } pc = { n_head, n_head_kv, n_tok, pos0, kv_cap, is_swa, rel_extent, scale };
         ok = p36_vk_run_unlocked("inkling2_attn_pf", &p36_vk_ink_attn_prefill, bindings, &pc, sizeof(pc),
-                                 n_head_kv, (n_tok + 7u) / 8u, 1);
+                                 n_head_kv, (n_tok + 15u) / 16u, 1);
     }
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;

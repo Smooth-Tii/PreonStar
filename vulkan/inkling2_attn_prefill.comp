@@ -7,65 +7,55 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
 
-/* Inkling-2-Mini GQA-3 FlashAttention prefill (head_dim == 128, BK == 32), key-per-lane.
- * 1 workgroup owns 1 KV head (all 3 GQA query heads) x 8 query tokens (8 half-waves of 32 lanes).
- * For each 32-key tile, lane j of a half-wave scores key j for its query token against all
- * 128 dims (Q broadcast from LDS), so the softmax needs one 32-lane max/sum per TILE instead of
- * a 32-lane dot reduction plus redundant exp2 per KEY. P.V then uses 4 output dims per lane
- * with P broadcast from LDS.
- *
- * LDS aliasing (K/V share sh_kv, rel_bias/P share sh_rbp) keeps LDS at 18.9 KB and VGPRs at 84,
- * raising RDNA1 occupancy from 2 to 3 WGs/CU (8 -> 12 subgroups/SIMD). Packed-f16 P.V runs in
- * 8-key chunks (v_pk_fma_f16) flushed to f32 accumulators, matching Qwen3.6 FA step B precision.
- * Dispatch: (n_head_kv = 8, ceil(n_tok / 8), 1). */
+/* BQ=16 Inkling-2-Mini GQA-3 FlashAttention prefill (head_dim=128, BK=32, 512 threads).
+ * 16 half-waves of 32 lanes = 16 query tokens/WG, 2 WGs/CU (28.2 KB LDS, 64 VGPRs, 1024 threads/CU).
+ * Halves KV DRAM reads, FETCH_TILE work, and DECODE_RAW vs BQ=8 while keeping exact dot8 + pv8. */
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
-/* Full-attention KV uses 32-token contiguous blocks per KV head [slot>>5, kvh, slot&31]
- * for 100% cache-line efficiency; SWA ring + staged new_k/new_v stay linear [slot, kvh]. */
-#define KV_IDX(slot) ((pc.is_swa == 0u) \
-    ? ((((slot) >> 5u) * pc.n_head_kv + kvh) * 32u + ((slot) & 31u)) \
-    : ((slot) * pc.n_head_kv + kvh))
+#define BQ 16u
+#define WG_SIZE 512u
+#define ROWS_PER_HW 2u
 
 #ifdef KV_Q4
-/* Affine Q4_1 KV: per (slot, head) 20 words = 16 words (128 x uint4) + 4 words (4 x f16(d, min)). */
-#define KV_HEAD(slot) (KV_IDX(slot) * 20u)
-vec4 kvq4(uint w, uint sm, uint lane) {
-    uint nibs = (w >> ((lane & 1u) * 16u)) & 0xffffu;
-    vec2 dm = unpackHalf2x16(sm);
-    vec4 q = vec4(float(nibs & 15u), float((nibs >> 4u) & 15u),
-                  float((nibs >> 8u) & 15u), float((nibs >> 12u) & 15u));
-    return fma(q, vec4(dm.x), vec4(dm.y));
+#define KV_WORDS 20u
+/* Fast exact Q4_1 -> packed uvec2(f16x2, f16x2) via IEEE-754 0x64006400 (1024.0h) magic bias. */
+uvec2 kvq4_u2(uint w, uint sm, uint lane) {
+    uint nibs = w >> ((lane & 1u) * 16u);
+    uint p01 = (nibs & 0x000fu) | ((nibs & 0x00f0u) << 12u) | 0x64006400u;
+    uint p23 = ((nibs >> 8u) & 0x000fu) | ((nibs & 0xf000u) << 4u) | 0x64006400u;
+    f16vec2 dm = unpackFloat2x16(sm);
+    f16vec2 d = f16vec2(dm.x), m = f16vec2(dm.y);
+    const f16vec2 b = f16vec2(1024.0hf);
+    f16vec2 lo = fma(unpackFloat2x16(p01) - b, d, m);
+    f16vec2 hi = fma(unpackFloat2x16(p23) - b, d, m);
+    return uvec2(packFloat2x16(lo), packFloat2x16(hi));
 }
-#define LOAD_KV(BUF, hb) kvq4(BUF[(hb) + (lane >> 1u)], BUF[(hb) + 16u + (lane >> 3u)], lane)
 #define KV_ELEM uint
 #define KV_RAW uvec2
 #define KV_RAW_ZERO uvec2(0u)
 #define LOAD_RAW(BUF, hb) uvec2(BUF[(hb) + (lane >> 1u)], BUF[(hb) + 16u + (lane >> 3u)])
-#define DECODE_RAW(u) kvq4((u).x, (u).y, lane)
+#define DECODE_U2(u) kvq4_u2((u).x, (u).y, lane)
 #elif defined(KV_Q8)
-/* Int8 KV: per (slot, head) 34 words = 128 x int8 + 4 x f16 scale (one per 32 dims = 8 lanes). */
-#define KV_HEAD(slot) (KV_IDX(slot) * 34u)
-vec4 kvq8(uint w, uint sw, uint lane) {
+#define KV_WORDS 34u
+uvec2 kvq8_u2(uint w, uint sw, uint lane) {
     float d = unpackHalf2x16(sw >> (16u * ((lane >> 3u) & 1u))).x;
-    return vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
-                float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8))) * d;
+    vec4 v = vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
+                  float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8))) * d;
+    return uvec2(packFloat2x16(f16vec2(v.xy)), packFloat2x16(f16vec2(v.zw)));
 }
-#define LOAD_KV(BUF, hb) kvq8(BUF[(hb) + lane], BUF[(hb) + 32u + (lane >> 4u)], lane)
 #define KV_ELEM uint
-/* Raw words prefetched one tile ahead (16 VGPRs), decoded when written to LDS. */
 #define KV_RAW uvec2
 #define KV_RAW_ZERO uvec2(0u)
 #define LOAD_RAW(BUF, hb) uvec2(BUF[(hb) + lane], BUF[(hb) + 32u + (lane >> 4u)])
-#define DECODE_RAW(u) kvq8((u).x, (u).y, lane)
+#define DECODE_U2(u) kvq8_u2((u).x, (u).y, lane)
 #else
-#define KV_HEAD(slot) (KV_IDX(slot) * 32u)
-#define LOAD_KV(BUF, hb) vec4(BUF[(hb) + lane])
+#define KV_WORDS 32u
 #define KV_ELEM f16vec4
 #define KV_RAW f16vec4
 #define KV_RAW_ZERO f16vec4(0.0)
 #define LOAD_RAW(BUF, hb) BUF[(hb) + lane]
-#define DECODE_RAW(u) vec4(u)
+#define DECODE_U2(u) uvec2(packFloat2x16((u).xy), packFloat2x16((u).zw))
 #endif
 
 layout(set = 0, binding = 0) readonly buffer QBuf { vec4 q_buf[]; };
@@ -91,16 +81,17 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint BK = 32u;
-const uint RB_ROWS = 40u;
-const uint K_STRIDE2 = 33u;  /* uvec2 (f16x4) words per K row; +1 pad -> ds_read_b64 conflict-free */
-const uint RB_STRIDE = 17u;  /* +1 pad for the per-lane rel_bias row reads */
+const uint RB_ROWS = 48u;    /* 32 + 16 */
+const uint K_STRIDE2 = 33u;  /* 32 * 33 uvec2 = 8448 B */
+const uint RB_STRIDE = 17u;  /* 48 * 17 u32 = 3264 B < P (16 * 32 * 2 u32 = 4096 B) */
 const float LOG2E = 1.4426950408889634;
 const float NEG = -1.0e30;
 
-shared uvec2 sh_kv[BK * K_STRIDE2];      /* K (32*33 uvec2 = 8448 B) then V (32*32 uvec2 = 8192 B) */
-shared uint sh_rbp[RB_ROWS * RB_STRIDE]; /* rel_bias (40*17 f32 = 2720 B) then P (8*32*2 u32 = 2048 B) */
-shared uvec4 sh_q[8][3][16];             /* per query token: 3 heads x 128 dims as f16, pre-scaled */
-shared float sh_r[8][3][16];             /* per query token: 3 heads x 16 rel coefs, pre-scaled */
+/* Total LDS = 8448 + 4096 + 12288 + 3072 = 27904 B (< 32 KB -> 2 WGs/CU = 1024 threads/CU!) */
+shared uvec2 sh_kv[BK * K_STRIDE2];
+shared uint sh_rbp[BQ * BK * 2u];
+shared uvec4 sh_q[BQ][3][16];
+shared float sh_r[BQ][3][16];
 
 float dot8(uvec4 q, uint k0, uint k1, uint k2, uint k3) {
     f16vec2 a = fma(unpackFloat2x16(q.y), unpackFloat2x16(k1), unpackFloat2x16(q.x) * unpackFloat2x16(k0));
@@ -110,9 +101,9 @@ float dot8(uvec4 q, uint k0, uint k1, uint k2, uint k3) {
 
 void main(void) {
     uint kvh = gl_WorkGroupID.x;
-    uint t0 = gl_WorkGroupID.y * 8u;
+    uint t0 = gl_WorkGroupID.y * BQ;
     uint tid = gl_LocalInvocationID.x;
-    uint hw = tid >> 5u;       /* 0..7: query token within tile */
+    uint hw = tid >> 5u;       /* 0..15: query token within tile */
     uint lane = tid & 31u;     /* key within tile (scores) / 4 output dims (P.V) */
     uint t = t0 + hw;
     bool active_t = (t < pc.n_tok);
@@ -121,12 +112,10 @@ void main(void) {
     uint q_pos = pc.pos0 + t;
     float q_scale = pc.scale * LOG2E;
 
-    /* Stage Q (f16, pre-scaled) and R for this half-wave's token. */
     [[unroll]] for (uint hh = 0u; hh < 3u; hh++) {
         vec4 qv = active_t ? q_buf[(t * pc.n_head + h0 + hh) * 32u + lane] * q_scale : vec4(0.0);
         uint w0 = packFloat2x16(f16vec2(qv.xy));
         uint w1 = packFloat2x16(f16vec2(qv.zw));
-        /* lane L holds dims 4L..4L+3 = words 2L, 2L+1 = uvec4 L/2, half (L&1) */
         if ((lane & 1u) == 0u) { sh_q[hw][hh][lane >> 1u].x = w0; sh_q[hw][hh][lane >> 1u].y = w1; }
         else                   { sh_q[hw][hh][lane >> 1u].z = w0; sh_q[hw][hh][lane >> 1u].w = w1; }
         if (lane < 16u)
@@ -143,7 +132,7 @@ void main(void) {
     vec4 o1 = vec4(0.0);
     vec4 o2 = vec4(0.0);
 
-    uint t_last = min(t0 + 7u, pc.n_tok - 1u);
+    uint t_last = min(t0 + BQ - 1u, pc.n_tok - 1u);
     uint k_end_tile = pc.pos0 + t_last + 1u;
     uint k_min_tile = (pc.is_swa != 0u && (pc.pos0 + t0) >= pc.rel_extent)
                     ? (pc.pos0 + t0 - pc.rel_extent + 1u) : 0u;
@@ -152,56 +141,61 @@ void main(void) {
     uint mask = pc.kv_cap - 1u;
     uint q_pos0 = pc.pos0 + t0;
 
-    /* K/V of the next tile are fetched into registers while the current one is computed,
-     * so the global-load latency (DRAM at long context) overlaps the math. */
-    KV_RAW pk[4], pv[4];
+    KV_RAW pk[ROWS_PER_HW], pv[ROWS_PER_HW];
 #define FETCH_TILE(KB) \
-    [[unroll]] for (uint r = 0u; r < 4u; r++) { \
-        uint k_idx = (KB) + hw + r * 8u; \
-        pk[r] = KV_RAW_ZERO; pv[r] = KV_RAW_ZERO; \
-        if (k_idx < k_end_tile) { \
-            if (pc.is_swa != 0u && k_idx >= pc.pos0) { \
-                uint kv_base = KV_HEAD(k_idx - pc.pos0); \
-                pk[r] = LOAD_RAW(new_k, kv_base); \
-                pv[r] = LOAD_RAW(new_v, kv_base); \
-            } else { \
-                uint slot = (pc.is_swa != 0u) ? (k_idx & mask) : k_idx; \
-                uint kv_base = KV_HEAD(slot); \
+    if (pc.is_swa == 0u) { \
+        uint blk_base = (((KB) >> 5u) * pc.n_head_kv + kvh) * 32u * KV_WORDS; \
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) { \
+            uint row = hw + r * BQ; \
+            uint k_idx = (KB) + row; \
+            pk[r] = KV_RAW_ZERO; pv[r] = KV_RAW_ZERO; \
+            if (k_idx < k_end_tile) { \
+                uint kv_base = blk_base + row * KV_WORDS; \
                 pk[r] = LOAD_RAW(cache_k, kv_base); \
                 pv[r] = LOAD_RAW(cache_v, kv_base); \
+            } \
+        } \
+    } else { \
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) { \
+            uint k_idx = (KB) + hw + r * BQ; \
+            pk[r] = KV_RAW_ZERO; pv[r] = KV_RAW_ZERO; \
+            if (k_idx < k_end_tile) { \
+                if (k_idx >= pc.pos0) { \
+                    uint kv_base = ((k_idx - pc.pos0) * pc.n_head_kv + kvh) * KV_WORDS; \
+                    pk[r] = LOAD_RAW(new_k, kv_base); \
+                    pv[r] = LOAD_RAW(new_v, kv_base); \
+                } else { \
+                    uint slot = k_idx & mask; \
+                    uint kv_base = (slot * pc.n_head_kv + kvh) * KV_WORDS; \
+                    pk[r] = LOAD_RAW(cache_k, kv_base); \
+                    pv[r] = LOAD_RAW(cache_v, kv_base); \
+                } \
             } \
         } \
     }
     FETCH_TILE(k_min_tile)
 
     for (uint kb = k_min_tile; kb < k_end_tile; kb += BK) {
-        /* Stage K into sh_kv and pre-decode current tile's V into packed f16 registers
-         * before prefetching the next tile, keeping the QK->PV barrier gap write-only. */
-        uvec2 dv[4];
-        [[unroll]] for (uint r = 0u; r < 4u; r++) {
-            uint row = hw + r * 8u;
-            vec4 kv = DECODE_RAW(pk[r]);
-            vec4 vv = DECODE_RAW(pv[r]);
-            dv[r] = uvec2(packFloat2x16(f16vec2(vv.xy)), packFloat2x16(f16vec2(vv.zw)));
-            sh_kv[row * K_STRIDE2 + lane] = uvec2(packFloat2x16(f16vec2(kv.xy)), packFloat2x16(f16vec2(kv.zw)));
+        uvec2 dv[ROWS_PER_HW];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) {
+            uint row = hw + r * BQ;
+            dv[r] = DECODE_U2(pv[r]);
+            sh_kv[row * K_STRIDE2 + lane] = DECODE_U2(pk[r]);
         }
         if (kb + BK < k_end_tile) FETCH_TILE(kb + BK)
         uint d_base = (q_pos0 >= kb + 31u) ? (q_pos0 - kb - 31u) : 0u;
-        /* Workgroup-uniform: every (query, key) pair of this tile is >= rel_extent apart, so
-         * every rel_bias row is 0 and the bias FMAs would add exact zeros -- skip both
-         * (full-attention layers at long context: almost every tile). */
         bool far_tile = d_base >= pc.rel_extent;
-        if (!far_tile)
-        for (uint idx = tid; idx < RB_ROWS * 16u; idx += 256u) {
-            uint rr = idx >> 4u;
-            uint cc = idx & 15u;
-            uint d = d_base + rr;
-            sh_rbp[rr * RB_STRIDE + cc] = floatBitsToUint((d < pc.rel_extent) ? rel_bias[d * 16u + cc] : 0.0);
+        if (!far_tile) {
+            for (uint idx = tid; idx < RB_ROWS * 16u; idx += WG_SIZE) {
+                uint rr = idx >> 4u;
+                uint cc = idx & 15u;
+                uint d = d_base + rr;
+                sh_rbp[rr * RB_STRIDE + cc] = floatBitsToUint((d < pc.rel_extent) ? rel_bias[d * 16u + cc] : 0.0);
+            }
         }
         barrier();
 
-        {   /* Uniform per wave64 (inactive tokens: m = NEG, p = 0) so the cluster ops stay legal. */
-            /* Scores: lane = key kb + lane. */
+        {
             uint key = kb + lane;
             bool valid = active_t && key >= my_k_start && key <= q_pos && key < k_end_tile;
             float s0 = NEG, s1 = NEG, s2 = NEG;
@@ -215,18 +209,18 @@ void main(void) {
                     a1 += dot8(sh_q[hw][1][c], ka.x, ka.y, kb2.x, kb2.y);
                     a2 += dot8(sh_q[hw][2][c], ka.x, ka.y, kb2.x, kb2.y);
                 }
-                uint rbr = (q_pos - key - d_base) * RB_STRIDE;
-                if (!far_tile)
-                [[unroll]] for (uint c = 0u; c < 16u; c++) {
-                    float rb = uintBitsToFloat(sh_rbp[rbr + c]);
-                    a0 = fma(sh_r[hw][0][c], rb, a0);
-                    a1 = fma(sh_r[hw][1][c], rb, a1);
-                    a2 = fma(sh_r[hw][2][c], rb, a2);
+                if (!far_tile) {
+                    uint rbr = (q_pos - key - d_base) * RB_STRIDE;
+                    [[unroll]] for (uint c = 0u; c < 16u; c++) {
+                        float rb = uintBitsToFloat(sh_rbp[rbr + c]);
+                        a0 = fma(sh_r[hw][0][c], rb, a0);
+                        a1 = fma(sh_r[hw][1][c], rb, a1);
+                        a2 = fma(sh_r[hw][2][c], rb, a2);
+                    }
                 }
                 s0 = a0; s1 = a1; s2 = a2;
             }
 
-            /* Online softmax once per tile (cluster = this half-wave). */
             float mn0 = max(m0, subgroupClusteredMax(s0, 32u));
             float mn1 = max(m1, subgroupClusteredMax(s1, 32u));
             float mn2 = max(m2, subgroupClusteredMax(s2, 32u));
@@ -239,19 +233,16 @@ void main(void) {
             l2 = fma(l2, al2, subgroupClusteredAdd(p2, 32u));
             m0 = mn0; m1 = mn1; m2 = mn2;
             o0 *= al0; o1 *= al1; o2 *= al2;
-            /* Wait for all half-waves to finish reading K and rel_bias before reusing LDS for V and P. */
+
             barrier();
-            [[unroll]] for (uint r = 0u; r < 4u; r++) {
-                uint row = hw + r * 8u;
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) {
+                uint row = hw + r * BQ;
                 sh_kv[row * 32u + lane] = dv[r];
             }
             sh_rbp[(hw * BK + lane) * 2u + 0u] = packFloat2x16(f16vec2(float16_t(p0), float16_t(p1)));
             sh_rbp[(hw * BK + lane) * 2u + 1u] = packFloat2x16(f16vec2(float16_t(p2), float16_t(0.0)));
             barrier();
 
-            /* P.V: packed-f16 in 8-key chunks (v_pk_fma_f16), flushed to f32 o0/o1/o2.
-             * Out-of-bounds keys have p == 0 and v == 0, so a fixed BK unroll removes all
-             * 32 per-key branches and serialized lgkmcnt(0) waits. */
             [[unroll]] for (uint jb = 0u; jb < BK; jb += 8u) {
                 f16vec4 pa0 = f16vec4(0.0), pa1 = f16vec4(0.0), pa2 = f16vec4(0.0);
                 [[unroll]] for (uint jj = 0u; jj < 8u; jj++) {

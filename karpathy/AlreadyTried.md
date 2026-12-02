@@ -5076,3 +5076,21 @@ At 32k context under `Q4_1` KV, `inkling2_attn_decode_q4.spv` (`160.6 ms` / 64 t
   - `D4_16lane` (`16` lanes/key, `8` dims/lane, DPP-only `sum16`): `89.40 ms` at 16k (vs `84.10 ms` `d3c_blk32 w64`; 1-key-at-a-time triggered `s > m` rescale 2× more often with 8-dim `o *= a` + 2,860-instr 6-barrier epilogue).
   - `D3e_vskip` (4-key `K`-first + zero-ULP `-24` `V`-skip): `80.71 ms` at 16k (vs `79.56 ms` `d3c_blk32 w32`; moving `cache_v` behind `[[branch]]` serialized `K` and `V` DRAM latency).
 * **Evidence:** `karpathy/evidence/raw/ink-attn-dec-blk32-20261202/` (`ab-32k-base75-vs-blk32.csv`, `prof-32k-blk32.txt`).
+
+## 2026-12-02 Inkling-2-Mini long-context prefill attention: `BQ=16` (`512` threads, `64 VGPRs`, `1,024t/CU`, `kvq4_u2`) (−7.2..−9.1% kernel, +1.2% 32k prefill, +7.9% 64k decode combined) — ACCEPTED
+
+At 32k+ prefill, `inkling2_attn_prefill_q4.spv` (`BQ=8`, `256` threads, `84 VGPRs`, `18.9 KB` LDS, `3 WGs/CU = 768t/CU`) re-read and re-decoded the entire KV cache `128` times per 1024-token chunk (`25.8%` of 32k GPU time).
+
+* **Change (`vulkan/inkling2_attn_prefill.comp`, `src/vulkan/vk_14_inkling2.inc:926`).**
+  - Doubled query tile **`BQ = 8 → 16`** (`local_size_x = 512` = 16 half-waves, dispatch `(n_head_kv, (n_tok + 15) / 16, 1)`), halving KV DRAM passes (`128 → 64`), `FETCH_TILE` rows (`4 → 2`), and `DECODE_RAW` work.
+  - Halving prefetch registers (`pk[2], pv[2], dv[2]`) dropped **`VGPRs 84 → 64`** (`Subgroups/SIMD 12 → 16`, zero spills across `q4`/`q8`/`f16`), while keeping `sh_r` in **`28.2 KB` LDS** (`<= 32 KB` → **`2 WGs/CU = 1,024 threads/CU`**, `+33%` threads/CU).
+  - Added direct IEEE-754 `0x64006400` `kvq4_u2` packed-f16 unpack (eliminating `f32` convert + repack) and direct contiguous `blk32` `FETCH_TILE` for full-attention layers; kept exact `dot8 + pv8` math.
+* **Kernel (`P36_VK_PROF_KERNEL=1`, `gen=0`, clock-normalized against `inkling2_moe_down_gemm_iq4nl_split.spv`):**
+  - 16k: `BQ=8` `4,063.3 / 4,295.8 = 0.9459` → `BQ=16` `3,859.9 / 4,488.1 = 0.8600` (**−9.1%**; raw −5.0% even while hot).
+  - 32k: `BQ=8` `14,429.5 / 9,381.7 = 1.5381` → `BQ=16` `14,353.1 / 10,058.8 = 1.4269` (**−7.2%**).
+* **A/B (no-profiler, `gen=128`, `75ccafb` baseline vs `Lever D + Lever A`):**
+  - 32k thermally settled (`ab-32k-base75-vs-bq16.csv`): `base75` `542.95 / 543.22 t/s` prefill, `68.00 / 67.90 t/s` decode → `bq16` **`549.63 / 573.72 t/s` prefill (+1.2..+5.6%)**, **`70.86 / 70.90 t/s` decode (+4.3%)**.
+  - 64k (`ctx=65536`, `ab-64k-base75-vs-bq16.csv`): `base75` `448.04 t/s` prefill / `59.36 t/s` decode → `new` **`453.04 t/s` prefill (+1.1%)** / **`64.06 t/s` decode (+7.9%)**.
+* **Quality & tests:** Real 8k–16k 17-frontier NLL (`p3stats.py` + `nonfinite.py`): `Q4_1` **`mean_nll = 1.9616`** (vs `2.0108` `BQ=8`, `med dNLL -0.0000`, `9/17` better, `0` non-finite); `Q8` `2.0172` (`17/17` top-1, `0` non-finite; symmetric jitter from 8-key SWA tile-boundary shift reassociating `pv8`); `F16` smoke pass; `make check` passed.
+* **Rejected prototype:** `BQ=32` (`local_size_x = 1024`, `41.5 KB` LDS = `1 WG/CU`): `4,329.2 / 4,580.0 = 0.9452` at 16k (neutral vs `BQ=8`, slower than `BQ=16` due to single-WG/CU barrier stalls).
+* **Evidence:** `karpathy/evidence/raw/ink-attn-pf-bq16-20261202/` (`ab-32k-base75-vs-bq16.csv`, `ab-64k-base75-vs-bq16.csv`, `prof-32k-bq16.txt`).
