@@ -1967,9 +1967,24 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * diagnostic only: P36_VK_MOE_ACT_STATS=1. */
     if (ok && gemm && down8 && getenv("P36_VK_MOE_ACT_STATS") &&
         getenv("P36_VK_MOE_ACT_STATS")[0] == '1') {
-        const float *hx = p36_vk_tensor_contents_labeled((p36_gpu_tensor *)x, "submit_wait_moe_act_stats");
-        const float *hm = hx ? p36_vk_tensor_contents_labeled(mid8, "submit_wait_moe_act_stats") : NULL;
-        const float *hd = hm ? p36_vk_tensor_contents_labeled(down8, "submit_wait_moe_act_stats") : NULL;
+        /* The scratch tensors are private device memory: stage each one
+         * through a host-visible tensor with a GPU copy, then read it. */
+        const p36_gpu_tensor *srcs[3] = { x, mid8, down8 };
+        const uint64_t lens[3] = { (uint64_t)n_tok * in_dim * sizeof(float),
+                                   n_slot * mid_dim * sizeof(float),
+                                   n_slot * out_dim * sizeof(float) };
+        float *host[3] = { NULL, NULL, NULL };
+        for (int i = 0; i < 3; i++) {
+            p36_gpu_tensor *st = p36_gpu_tensor_alloc(lens[i]);
+            host[i] = malloc((size_t)lens[i]);
+            if (!st || !host[i] || !p36_gpu_tensor_copy(st, 0, srcs[i], 0, lens[i]) ||
+                !p36_gpu_tensor_read(st, 0, host[i], lens[i])) {
+                free(host[i]);
+                host[i] = NULL;
+            }
+            p36_gpu_tensor_free(st);
+        }
+        float *hx = host[0], *hm = host[1], *hd = host[2];
         float mx = 0.0f, mm = 0.0f, md = 0.0f;
         uint64_t nonfinite = 0;
         for (uint64_t i = 0; hx && i < (uint64_t)n_tok * in_dim; i++) mx = fmaxf(mx, fabsf(hx[i]));
@@ -1983,6 +1998,10 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         }
         fprintf(stderr, "p36: moe_act_stats layer=%u n_tok=%u gate=%u up=%u down=%u max|x|=%.4g max|mid|=%.4g max|down|=%.4g nonfinite=%" PRIu64 "\n",
                 layer, n_tok, gate->type, up->type, down->type, (double)mx, (double)mm, (double)md, nonfinite);
+        if (!hx || !hm || !hd) fprintf(stderr, "p36: moe_act_stats layer=%u read failed\n", layer);
+        free(hx);
+        free(hm);
+        free(hd);
     }
 
     if (ok && !down_sum_decode) {
