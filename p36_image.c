@@ -400,29 +400,40 @@ void p36_image_patches_free(p36_image_patches *patches) {
 int p36_image_preprocess_qwen3vl(
         p36_image_patches *out,
         const p36_image *image,
-        uint32_t max_patches,
+        uint32_t max_tokens,
         char *error,
         size_t error_cap) {
+    /* Matches the mtmd qwen3vl preprocessor (smart_resize) so both engines see
+     * the same patch grid: factor-32 alignment with round-half-even, an
+     * 8-token pixel floor that upscales tiny images, and a max_tokens*1024
+     * pixel ceiling that downscales large ones.  Budgets are in merged image
+     * tokens: one token is a 2x2 group of 16px patches = 1024 pixels. */
     const uint32_t factor = 32;
+    const uint64_t min_pixels = 8ull * factor * factor;
+    const uint64_t max_pixels = (uint64_t)max_tokens * factor * factor;
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
     if (!image || !image->rgb || !image->width || !image->height ||
-        max_patches < 4 || max_patches > 4096) {
+        max_tokens < 8 || max_tokens > 4096) {
         p36_image_error(error, error_cap, "invalid Qwen3-VL image parameters");
         return 0;
     }
 
-    uint32_t width = (uint32_t)lround((double)image->width / factor) * factor;
-    uint32_t height = (uint32_t)lround((double)image->height / factor) * factor;
+    /* nearbyint rounds half to even, as Python round() and the reference do. */
+    uint32_t width = (uint32_t)nearbyint((double)image->width / factor) * factor;
+    uint32_t height = (uint32_t)nearbyint((double)image->height / factor) * factor;
     if (width < factor) width = factor;
     if (height < factor) height = factor;
-    if ((uint64_t)width * height > (uint64_t)max_patches * 16u * 16u) {
-        double beta = sqrt((double)image->width * image->height /
-                           ((double)max_patches * 16.0 * 16.0));
-        width = (uint32_t)floor(image->width / beta / factor) * factor;
-        height = (uint32_t)floor(image->height / beta / factor) * factor;
+    if ((uint64_t)width * height > max_pixels) {
+        double beta = sqrt((double)image->width * image->height / (double)max_pixels);
+        width = (uint32_t)floor((double)image->width / beta / factor) * factor;
+        height = (uint32_t)floor((double)image->height / beta / factor) * factor;
         if (width < factor) width = factor;
         if (height < factor) height = factor;
+    } else if ((uint64_t)width * height < min_pixels) {
+        double beta = sqrt((double)min_pixels / ((double)image->width * image->height));
+        width = (uint32_t)ceil((double)image->width * beta / factor) * factor;
+        height = (uint32_t)ceil((double)image->height * beta / factor) * factor;
     }
 
     size_t canvas_values = (size_t)width * height * 3u;

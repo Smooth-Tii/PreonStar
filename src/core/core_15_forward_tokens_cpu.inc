@@ -1318,14 +1318,21 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
 /* Embedding -> 40 layers -> output head mixer, leaving the final hidden rows
  * in rt->norm for the shared logits projection. */
 static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
+                                    const float *embeddings,
                                     const uint32_t *positions, uint32_t n_tok, uint32_t pos0) {
     p36_engine *e = s->engine;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const p36_qwen4_weights *q = &g_p36_qwen4;
     p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
     rt->embed_flip ^= 1u;
-    /* the residual starts as 4 copies of the token embedding */
-    if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage) ||
+    /* the residual starts as 4 copies of the token embedding; vision rows hand
+     * us the merger output instead, while the PLE below still reads the real
+     * prompt ids (image rows carry image_pad), exactly as in training */
+    bool emb_ok = embeddings
+        ? p36_gpu_tensor_write(stage, 0, embeddings,
+                               (uint64_t)n_tok * P36_N_EMBD * sizeof(*embeddings))
+        : p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage);
+    if (!emb_ok ||
         !p36_gpu_copy_f32_tensor(rt->hidden, stage, n_tok * P36_N_EMBD) ||
         !p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, NULL, n_tok)) {
         fprintf(stderr, "p36: qwen4 embed failed at pos=%u\n", pos0);
@@ -1378,7 +1385,7 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
     if (n_tok > rt->prefill_cap) return false;
     p36_gpu_stream_expert_cache_note_tokens(n_tok);
     if (e->variant == P36_VARIANT_QWEN4EXP) {
-        if (embeddings || !p36_qwen4_layers_vulkan(s, tokens, positions, n_tok, pos0)) return false;
+        if (!p36_qwen4_layers_vulkan(s, tokens, embeddings, positions, n_tok, pos0)) return false;
         goto logits;   /* shares the output projection below */
     }
     /* Embed into the host-only stage, then a queued device copy into the

@@ -35,7 +35,7 @@ void p36_image_free(p36_image *image);
 
 int p36_image_preprocess_qwen3vl(p36_image_patches *out,
                                  const p36_image *image,
-                                 uint32_t max_patches,
+                                 uint32_t max_tokens,
                                  char *error, size_t error_cap);
 int p36_image_preprocess_inkling2v(p36_image_patches *out,
                                    const p36_image *image,

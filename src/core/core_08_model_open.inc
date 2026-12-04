@@ -962,7 +962,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
     float *x = NULL, *norm = NULL, *qkv = NULL, *work = NULL, *wide = NULL;
     int ok = 0;
     if (!e->vision_ready || !p36_image_preprocess_qwen3vl(
-            &patches, image, 1024u, err, errlen)) return 0;
+            &patches, image, 4096u, err, errlen)) return 0;
     uint32_t rows = patches.patch_count;
     uint32_t merged = rows / 4u;
     uint64_t base_values = (uint64_t)rows * 1152u;
