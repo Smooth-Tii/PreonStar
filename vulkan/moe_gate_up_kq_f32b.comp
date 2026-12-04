@@ -24,8 +24,9 @@ layout(set = 0, binding = 3) readonly buffer Selected { uint selected[]; };
 layout(set = 0, binding = 4) readonly buffer GateScales { float gate_scales[]; };
 layout(set = 0, binding = 5) readonly buffer UpScales { float up_scales[]; };
 layout(set = 0, binding = 6) writeonly buffer Output { float y[]; };
-#if defined(P36_MOE_IQ3S_GU)
-/* iq3s_grid at word 2592 of the runtime IQ tables (moe_matvec.comp layout). */
+#if defined(P36_MOE_IQ3S_GU) || defined(P36_MOE_IQ2XS) || defined(P36_MOE_IQ1S)
+/* Runtime IQ tables (moe_matvec.comp layout): ksigns at word 512, iq3s_grid
+ * 2592, iq1s_grid 3360, iq2xs_grid 7456. */
 layout(set = 0, binding = 7) readonly buffer Tables { uint tables[]; };
 const uint TAB_IQ3S_GRID = 2592u;
 #endif
@@ -47,6 +48,14 @@ const uint KQ_BYTES = 210u;
 const uint KQ_BYTES = 136u;
 #elif defined(P36_MOE_IQ3S_GU)
 const uint KQ_BYTES = 110u;
+#elif defined(P36_MOE_Q2K)
+const uint KQ_BYTES = 84u;
+#elif defined(P36_MOE_IQ4NL)
+const uint KQ_BYTES = 144u;
+#elif defined(P36_MOE_IQ2XS)
+const uint KQ_BYTES = 74u;
+#elif defined(P36_MOE_IQ1S)
+const uint KQ_BYTES = 50u;
 #else
 #error "build with -DP36_MOE_Q5K, -DP36_MOE_Q6K, -DP36_MOE_IQ4XS or -DP36_MOE_IQ3S_GU"
 #endif
@@ -111,6 +120,50 @@ void kq_dequant8(bool up, uint bb, uint g, uint sub, out vec4 w0, out vec4 w1) {
     g1 = mix(g1, -g1, bvec4((signs & 16u) != 0u, (signs & 32u) != 0u, (signs & 64u) != 0u, (signs & 128u) != 0u));
     w0 = g0 * d1;
     w1 = g1 * d1;
+#elif defined(P36_MOE_Q2K)
+    /* Q2_K 84 B [16 scale|min bytes][64 qs][d][dmin]. */
+    vec2 dm = unpackHalf2x16(kq_u32(up, bb + 80u));
+    uint scw = kq_u8(up, bb + 2u * g + (sub >> 1u));
+    float d1 = dm.x * float(scw & 15u);
+    float m1 = dm.y * float(scw >> 4u);
+    uint qo = bb + 16u + 32u * (g >> 2u) + 8u * sub;
+    uint sh = 2u * (g & 3u);
+    w0 = vec4(unpack8((kq_u32(up, qo) >> sh) & 0x03030303u)) * d1 - m1;
+    w1 = vec4(unpack8((kq_u32(up, qo + 4u) >> sh) & 0x03030303u)) * d1 - m1;
+#elif defined(P36_MOE_IQ4NL)
+    /* IQ4_NL: eight 18 B blocks [d][16 qs] per 256 values, kvalues_iq4nl. */
+    uint ob = bb + 18u * g;
+    float d1 = unpackHalf2x16(kq_u16(up, ob >> 1u)).x;
+    uint qo = ob + 2u + 8u * (sub & 1u);
+    uint nsh = 4u * (sub >> 1u);
+    uint a = kq_u32(up, qo) >> nsh;
+    uint b = kq_u32(up, qo + 4u) >> nsh;
+    w0 = vec4(KV_IQ4NL[a & 15u], KV_IQ4NL[(a >> 8u) & 15u],
+              KV_IQ4NL[(a >> 16u) & 15u], KV_IQ4NL[(a >> 24u) & 15u]) * d1;
+    w1 = vec4(KV_IQ4NL[b & 15u], KV_IQ4NL[(b >> 8u) & 15u],
+              KV_IQ4NL[(b >> 16u) & 15u], KV_IQ4NL[(b >> 24u) & 15u]) * d1;
+#elif defined(P36_MOE_IQ2XS)
+    /* IQ2_XS 74 B [d][32 u16 grid|sign index][8 scale bytes]. */
+    uint qs = kq_u16(up, (bb + 2u + 8u * g + 2u * sub) >> 1u);
+    uint scb = kq_u8(up, bb + 66u + g);
+    float d1 = unpackHalf2x16(kq_u16(up, bb >> 1u)).x *
+               (0.5 + float(sub < 2u ? (scb & 15u) : (scb >> 4u))) * 0.25;
+    uint si = qs >> 9u;
+    uint signs = (tables[512u + (si >> 2u)] >> (8u * (si & 3u))) & 255u;
+    vec4 g0 = vec4(unpack8(tables[7456u + (qs & 511u) * 2u]));
+    vec4 g1 = vec4(unpack8(tables[7456u + (qs & 511u) * 2u + 1u]));
+    g0 = mix(g0, -g0, bvec4((signs & 1u) != 0u, (signs & 2u) != 0u, (signs & 4u) != 0u, (signs & 8u) != 0u));
+    g1 = mix(g1, -g1, bvec4((signs & 16u) != 0u, (signs & 32u) != 0u, (signs & 64u) != 0u, (signs & 128u) != 0u));
+    w0 = g0 * d1;
+    w1 = g1 * d1;
+#elif defined(P36_MOE_IQ1S)
+    /* IQ1_S 50 B [d][32 qs][8 u16 qh]: value = d*(2s+1)*(grid +- 1/8). */
+    uint qh = kq_u16(up, (bb + 34u + 2u * g) >> 1u);
+    uint entry = kq_u8(up, bb + 2u + 4u * g + sub) | (((qh >> (3u * sub)) & 7u) << 8u);
+    float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+    float d1 = unpackHalf2x16(kq_u16(up, bb >> 1u)).x * float(2u * ((qh >> 12u) & 7u) + 1u);
+    w0 = (vec4(unpack8(int(tables[3360u + entry * 2u]))) + delta) * d1;
+    w1 = (vec4(unpack8(int(tables[3360u + entry * 2u + 1u]))) + delta) * d1;
 #else
     float d = unpackHalf2x16(kq_u16(up, bb >> 1u)).x;
     uint shh = kq_u16(up, (bb + 2u) >> 1u);

@@ -1289,13 +1289,15 @@ int p36_gpu_moe_ffn_q8_tensor(p36_gpu_tensor *out,
 static bool p36_vk_moe_kq_down_type(uint32_t type) {
     return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
            type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
-           type == P36_VK_TENSOR_Q8_0;
+           type == P36_VK_TENSOR_Q8_0 || type == P36_VK_TENSOR_IQ4_NL ||
+           type == P36_VK_TENSOR_IQ2_XS || type == P36_VK_TENSOR_IQ1_S;
 }
 
 /* IQ3_S gate/up is not in this list: it takes the existing IQ3_S gate/up GEMM
  * (moe_gate_up_gemm_iq3s, slab-stride aware) through gu_iq3s below. */
 static bool p36_vk_moe_kq_gu_type(uint32_t type) {
-    return p36_vk_moe_kq_down_type(type);
+    /* Q2_K down keeps the original moe_down_gemm (its default build). */
+    return p36_vk_moe_kq_down_type(type) || type == P36_VK_TENSOR_Q2_K;
 }
 
 static p36_vk_kernel *p36_vk_moe_kq_gate_up_gemm(uint32_t type, bool t16) {
@@ -1305,6 +1307,10 @@ static p36_vk_kernel *p36_vk_moe_kq_gate_up_gemm(uint32_t type, bool t16) {
     case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_gate_up_gemm_q6k_t16 : &p36_vk.moe_gate_up_gemm_q6k;
     case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_gate_up_gemm_iq4xs_t16 : &p36_vk.moe_gate_up_gemm_iq4xs;
     case P36_VK_TENSOR_Q8_0: return t16 ? &p36_vk.moe_gate_up_gemm_q80_t16 : &p36_vk.moe_gate_up_gemm_q80;
+    case P36_VK_TENSOR_Q2_K: return t16 ? &p36_vk.moe_gate_up_gemm_q2k_t16 : &p36_vk.moe_gate_up_gemm_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return t16 ? &p36_vk.moe_gate_up_gemm_iq4nl_t16 : &p36_vk.moe_gate_up_gemm_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return t16 ? &p36_vk.moe_gate_up_gemm_iq2xs_t16 : &p36_vk.moe_gate_up_gemm_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return t16 ? &p36_vk.moe_gate_up_gemm_iq1s_t16 : &p36_vk.moe_gate_up_gemm_iq1s;
     default: return NULL;
     }
 }
@@ -1316,6 +1322,9 @@ static p36_vk_kernel *p36_vk_moe_kq_down_gemm(uint32_t type, bool t16) {
     case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_down_gemm_q6k_t16 : &p36_vk.moe_down_gemm_q6k;
     case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_down_gemm_iq4xs_t16 : &p36_vk.moe_down_gemm_iq4xs;
     case P36_VK_TENSOR_Q8_0: return t16 ? &p36_vk.moe_down_gemm_q80_t16 : &p36_vk.moe_down_gemm_q80;
+    case P36_VK_TENSOR_IQ4_NL: return t16 ? &p36_vk.moe_down_gemm_iq4nl_t16 : &p36_vk.moe_down_gemm_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return t16 ? &p36_vk.moe_down_gemm_iq2xs_t16 : &p36_vk.moe_down_gemm_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return t16 ? &p36_vk.moe_down_gemm_iq1s_t16 : &p36_vk.moe_down_gemm_iq1s;
     default: return NULL;
     }
 }
@@ -1326,6 +1335,10 @@ static const char *p36_vk_moe_kq_name(uint32_t type, bool gate_up) {
     case P36_VK_TENSOR_Q5_K: return gate_up ? "moe_q5k_gate_up_gemm" : "moe_q5k_down_gemm";
     case P36_VK_TENSOR_Q6_K: return gate_up ? "moe_q6k_gate_up_gemm" : "moe_q6k_down_gemm";
     case P36_VK_TENSOR_Q8_0: return gate_up ? "moe_q80_gate_up_gemm" : "moe_q80_down_gemm";
+    case P36_VK_TENSOR_Q2_K: return "moe_q2k_gate_up_gemm";
+    case P36_VK_TENSOR_IQ4_NL: return gate_up ? "moe_iq4nl_gate_up_gemm" : "moe_iq4nl_down_gemm";
+    case P36_VK_TENSOR_IQ2_XS: return gate_up ? "moe_iq2xs_gate_up_gemm" : "moe_iq2xs_down_gemm";
+    case P36_VK_TENSOR_IQ1_S: return gate_up ? "moe_iq1s_gate_up_gemm" : "moe_iq1s_down_gemm";
     default: return gate_up ? "moe_iq4xs_gate_up_gemm" : "moe_iq4xs_down_gemm";
     }
 }
@@ -1334,7 +1347,9 @@ static const char *p36_vk_moe_kq_name(uint32_t type, bool gate_up) {
  * other K-quant-like types the moe_*_kq_* builds. */
 static bool p36_vk_moe_dec_type(uint32_t type) {
     return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
-           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS;
+           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
+           type == P36_VK_TENSOR_Q2_K || type == P36_VK_TENSOR_IQ4_NL ||
+           type == P36_VK_TENSOR_IQ2_XS || type == P36_VK_TENSOR_IQ1_S;
 }
 
 static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type) {
@@ -1343,6 +1358,10 @@ static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type) {
     case P36_VK_TENSOR_Q5_K: return &p36_vk.moe_gate_up_f32b_q5k;
     case P36_VK_TENSOR_Q6_K: return &p36_vk.moe_gate_up_f32b_q6k;
     case P36_VK_TENSOR_IQ3_S: return &p36_vk.moe_gate_up_f32b_iq3s;
+    case P36_VK_TENSOR_Q2_K: return &p36_vk.moe_gate_up_f32b_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return &p36_vk.moe_gate_up_f32b_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return &p36_vk.moe_gate_up_f32b_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return &p36_vk.moe_gate_up_f32b_iq1s;
     default: return &p36_vk.moe_gate_up_f32b_iq4xs;
     }
 }
@@ -1352,6 +1371,10 @@ static p36_vk_kernel *p36_vk_moe_dec_down(uint32_t type) {
     case P36_VK_TENSOR_Q4_K: return &p36_vk.moe_down_q4k_sum_decode;
     case P36_VK_TENSOR_Q5_K: return &p36_vk.moe_down_sum_decode_q5k;
     case P36_VK_TENSOR_Q6_K: return &p36_vk.moe_down_sum_decode_q6k;
+    case P36_VK_TENSOR_Q2_K: return &p36_vk.moe_down_sum_decode_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return &p36_vk.moe_down_sum_decode_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return &p36_vk.moe_down_sum_decode_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return &p36_vk.moe_down_sum_decode_iq1s;
     default: return &p36_vk.moe_down_sum_decode_iq4xs;
     }
 }

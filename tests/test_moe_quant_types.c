@@ -135,6 +135,9 @@ static void fill_block(uint32_t t, uint8_t *b, int mode, float dscale) {
     case T_Q8_0:
         for (uint32_t ib = 0; ib < 8u; ib++) put_f16(b + 34u * ib, dscale * (0.5f + rndf()));
         break;
+    case T_IQ4_NL:
+        for (uint32_t ib = 0; ib < 8u; ib++) put_f16(b + 18u * ib, dscale * (0.5f + rndf()));
+        break;
     case T_IQ4_XS:
         put_f16(b + 0, d);
         if (mode) memset(b + 2, mode == 1 ? 0xff : 0x00, 6); /* scales_h + scales_l */
@@ -464,6 +467,13 @@ static void suite(void) {
         { T_IQ3_XXS, T_IQ3_S },
         { T_Q8_0, T_Q8_0 },
         { T_Q4_K, T_Q8_0 },
+        /* priority 2 */
+        { T_Q2_K, T_Q3_K },
+        { T_Q2_K, T_Q4_K },
+        { T_IQ4_NL, T_IQ4_NL },
+        { T_IQ2_XS, T_IQ2_XS },
+        { T_IQ2_XS, T_Q4_K },
+        { T_IQ1_S, T_IQ1_S },
     };
     const uint32_t n_pairs = sizeof(pairs) / sizeof(pairs[0]);
     for (uint32_t p = 0; p < n_pairs; p++) {
@@ -591,6 +601,7 @@ static void bench_decode(void) {
         { T_Q4_K, T_Q4_K }, { T_Q5_K, T_Q5_K }, { T_Q5_K, T_Q6_K }, { T_Q6_K, T_Q6_K },
         { T_IQ4_XS, T_IQ4_XS }, { T_Q4_K, T_Q6_K }, { T_IQ3_XXS, T_IQ3_XXS },
         { T_IQ3_XXS, T_IQ3_S }, { T_IQ4_XS, T_Q4_K }, { T_IQ3_S, T_IQ4_XS },
+        { T_Q2_K, T_Q4_K }, { T_IQ4_NL, T_IQ4_NL }, { T_IQ2_XS, T_IQ2_XS }, { T_IQ1_S, T_IQ1_S },
     };
     for (int r = 0; r < 5; r++) {
         printf("round %d\n", r);

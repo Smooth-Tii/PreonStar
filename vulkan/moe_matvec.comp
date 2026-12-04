@@ -82,6 +82,11 @@ const uint IQ3_S = 21u;
 const uint IQ2_S = 22u;
 const uint IQ4_XS = 23u;
 const uint Q8_0 = 8u;
+const uint IQ4_NL = 20u;
+const uint IQ2_XS = 17u;
+const uint IQ1_S = 19u;
+const uint TAB_IQ1S_GRID = 3360u;
+const uint TAB_IQ2XS_GRID = 7456u;
 
 /* kvalues_iq4nl (ggml-common.h), shared by IQ4_NL and IQ4_XS. */
 const int KV_IQ4NL[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
@@ -589,6 +594,70 @@ void main(void) {
                         int s4 = i8_at(qw, 0u) * i8_at(q8w, 0u) + i8_at(qw, 8u) * i8_at(q8w, 8u)
                                + i8_at(qw, 16u) * i8_at(q8w, 16u) + i8_at(qw, 24u) * i8_at(q8w, 24u);
                         lane[u] = fma32(bd * yd[u], float(s4), lane[u]);
+                    }
+                }
+            } else if (pc.type == IQ4_NL) {
+                /* 18-byte blocks [d][16 qs], kvalues_iq4nl; one fma per block. */
+                uint nib = (k >> 2u) * 4u;
+                for (uint ib = 0u; ib < 8u; ib++) {
+                    uint ob = base + 18u * ib;
+                    float bd = load_f16(ob);
+                    uint qw = load_u32(ob + 2u + 4u * (k & 3u));
+                    int qv0 = KV_IQ4NL[(qw >> nib) & 15u];
+                    int qv1 = KV_IQ4NL[(qw >> (8u + nib)) & 15u];
+                    int qv2 = KV_IQ4NL[(qw >> (16u + nib)) & 15u];
+                    int qv3 = KV_IQ4NL[(qw >> (24u + nib)) & 15u];
+                    uint e = 32u * ib + 4u * k;
+                    for (uint u = 0u; u < PAIR_TILE; u++) {
+                        if (!pair_live[u]) continue;
+                        uint q8w = sh_q8[u * Q8K_WORDS + 2u + (e >> 2u)];
+                        int s4 = qv0 * i8_at(q8w, 0u) + qv1 * i8_at(q8w, 8u)
+                               + qv2 * i8_at(q8w, 16u) + qv3 * i8_at(q8w, 24u);
+                        lane[u] = fma32(bd * yd[u], float(s4), lane[u]);
+                    }
+                }
+            } else if (pc.type == IQ2_XS) {
+                /* 74 B [d][32 u16: 9-bit grid index + 7-bit sign index][8 scale bytes]. */
+                uint l = k >> 1u;
+                uint part = k & 1u;
+                for (uint ib = 0u; ib < 8u; ib++) {
+                    uint qs = load_u16(base + 2u + 8u * ib + 2u * l);
+                    uint scb = load_u8(base + 66u + ib);
+                    float bd = wd * (0.5 + float(l < 2u ? (scb & 15u) : (scb >> 4u))) * 0.25;
+                    uint sgn = tab_u8(TAB_KSIGNS, qs >> 9u);
+                    uint gw = tables[TAB_IQ2XS_GRID + (qs & 511u) * 2u + part];
+                    int g0 = int(gw & 255u) * (((sgn >> (4u * part + 0u)) & 1u) != 0u ? -1 : 1);
+                    int g1 = int((gw >> 8u) & 255u) * (((sgn >> (4u * part + 1u)) & 1u) != 0u ? -1 : 1);
+                    int g2 = int((gw >> 16u) & 255u) * (((sgn >> (4u * part + 2u)) & 1u) != 0u ? -1 : 1);
+                    int g3 = int(gw >> 24u) * (((sgn >> (4u * part + 3u)) & 1u) != 0u ? -1 : 1);
+                    uint e = 32u * ib + 4u * k;
+                    for (uint u = 0u; u < PAIR_TILE; u++) {
+                        if (!pair_live[u]) continue;
+                        uint q8w = sh_q8[u * Q8K_WORDS + 2u + (e >> 2u)];
+                        int s4 = g0 * i8_at(q8w, 0u) + g1 * i8_at(q8w, 8u)
+                               + g2 * i8_at(q8w, 16u) + g3 * i8_at(q8w, 24u);
+                        lane[u] = fma32(bd * yd[u], float(s4), lane[u]);
+                    }
+                }
+            } else if (pc.type == IQ1_S) {
+                /* 50 B [d][32 qs][8 u16 qh]: grid entry 8+3 bits, scale 3 bits,
+                 * delta sign bit; value = d*(2s+1)*(grid +- 1/8). */
+                uint l = k >> 1u;
+                uint part = k & 1u;
+                for (uint ib = 0u; ib < 8u; ib++) {
+                    uint qh = load_u16(base + 34u + 2u * ib);
+                    uint entry = load_u8(base + 2u + 4u * ib + l) | (((qh >> (3u * l)) & 7u) << 8u);
+                    float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+                    float bd = wd * float(2u * ((qh >> 12u) & 7u) + 1u);
+                    uint gw = tables[TAB_IQ1S_GRID + entry * 2u + part];
+                    int g0 = i8_at(gw, 0u), g1 = i8_at(gw, 8u), g2 = i8_at(gw, 16u), g3 = i8_at(gw, 24u);
+                    uint e = 32u * ib + 4u * k;
+                    for (uint u = 0u; u < PAIR_TILE; u++) {
+                        if (!pair_live[u]) continue;
+                        uint q8w = sh_q8[u * Q8K_WORDS + 2u + (e >> 2u)];
+                        int a0 = i8_at(q8w, 0u), a1 = i8_at(q8w, 8u), a2 = i8_at(q8w, 16u), a3 = i8_at(q8w, 24u);
+                        int s4 = g0 * a0 + g1 * a1 + g2 * a2 + g3 * a3;
+                        lane[u] = fma32(bd * yd[u], float(s4) + delta * float(a0 + a1 + a2 + a3), lane[u]);
                     }
                 }
             } else if (pc.type == IQ4_XS) {
