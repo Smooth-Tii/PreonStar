@@ -279,6 +279,7 @@ typedef struct {
     p36_vk_kernel moe_down_q2k_sum_decode_q3kr4;
     p36_vk_kernel moe_gate_up_q4k_f32b;
     p36_vk_kernel moe_down_q4k_sum_decode;
+    p36_vk_kernel moe_gate_up_f32b_iq3s;
     p36_vk_kernel moe_gate_up_f32b_q5k;
     p36_vk_kernel moe_down_sum_decode_q5k;
     p36_vk_kernel moe_gate_up_f32b_q6k;

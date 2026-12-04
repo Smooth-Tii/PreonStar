@@ -461,6 +461,7 @@ static void suite(void) {
         { T_IQ3_S, T_IQ3_S },
         { T_IQ3_S, T_IQ4_XS },
         { T_IQ3_S, T_Q4_K },
+        { T_IQ3_XXS, T_IQ3_S },
         { T_Q8_0, T_Q8_0 },
         { T_Q4_K, T_Q8_0 },
     };
@@ -589,6 +590,7 @@ static void bench_decode(void) {
     static const uint32_t pairs[][2] = {
         { T_Q4_K, T_Q4_K }, { T_Q5_K, T_Q5_K }, { T_Q5_K, T_Q6_K }, { T_Q6_K, T_Q6_K },
         { T_IQ4_XS, T_IQ4_XS }, { T_Q4_K, T_Q6_K }, { T_IQ3_XXS, T_IQ3_XXS },
+        { T_IQ3_XXS, T_IQ3_S }, { T_IQ4_XS, T_Q4_K }, { T_IQ3_S, T_IQ4_XS },
     };
     for (int r = 0; r < 5; r++) {
         printf("round %d\n", r);

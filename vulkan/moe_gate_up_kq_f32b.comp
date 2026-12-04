@@ -24,6 +24,11 @@ layout(set = 0, binding = 3) readonly buffer Selected { uint selected[]; };
 layout(set = 0, binding = 4) readonly buffer GateScales { float gate_scales[]; };
 layout(set = 0, binding = 5) readonly buffer UpScales { float up_scales[]; };
 layout(set = 0, binding = 6) writeonly buffer Output { float y[]; };
+#if defined(P36_MOE_IQ3S_GU)
+/* iq3s_grid at word 2592 of the runtime IQ tables (moe_matvec.comp layout). */
+layout(set = 0, binding = 7) readonly buffer Tables { uint tables[]; };
+const uint TAB_IQ3S_GRID = 2592u;
+#endif
 
 layout(push_constant) uniform Push {
     uint mid_dim;
@@ -40,8 +45,10 @@ const uint KQ_BYTES = 176u;
 const uint KQ_BYTES = 210u;
 #elif defined(P36_MOE_IQ4XS)
 const uint KQ_BYTES = 136u;
+#elif defined(P36_MOE_IQ3S_GU)
+const uint KQ_BYTES = 110u;
 #else
-#error "build with -DP36_MOE_Q5K, -DP36_MOE_Q6K or -DP36_MOE_IQ4XS"
+#error "build with -DP36_MOE_Q5K, -DP36_MOE_Q6K, -DP36_MOE_IQ4XS or -DP36_MOE_IQ3S_GU"
 #endif
 const float KV_IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
                                      1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
@@ -89,6 +96,21 @@ void kq_dequant8(bool up, uint bb, uint g, uint sub, out vec4 w0, out vec4 w1) {
     float d1 = unpackHalf2x16(kq_u16(up, (bb + 208u) >> 1u)).x * float(scv);
     w0 = (vec4(unpack8(a)) - 32.0) * d1;
     w1 = (vec4(unpack8(b)) - 32.0) * d1;
+#elif defined(P36_MOE_IQ3S_GU)
+    uint qh = kq_u8(up, bb + 66u + g);
+    uint e01 = kq_u16(up, (bb + 2u + 8u * g + 2u * sub) >> 1u);
+    uint e0 = (e01 & 255u) | (((qh >> (2u * sub)) & 1u) << 8u);
+    uint e1 = (e01 >> 8u) | (((qh >> (2u * sub + 1u)) & 1u) << 8u);
+    vec4 g0 = vec4(unpack8(tables[TAB_IQ3S_GRID + e0]));
+    vec4 g1 = vec4(unpack8(tables[TAB_IQ3S_GRID + e1]));
+    uint signs = kq_u8(up, bb + 74u + 4u * g + sub);
+    uint scb = kq_u8(up, bb + 106u + (g >> 1u));
+    uint nib = (g & 1u) != 0u ? (scb >> 4u) : (scb & 15u);
+    float d1 = unpackHalf2x16(kq_u16(up, bb >> 1u)).x * float(2u * nib + 1u);
+    g0 = mix(g0, -g0, bvec4((signs & 1u) != 0u, (signs & 2u) != 0u, (signs & 4u) != 0u, (signs & 8u) != 0u));
+    g1 = mix(g1, -g1, bvec4((signs & 16u) != 0u, (signs & 32u) != 0u, (signs & 64u) != 0u, (signs & 128u) != 0u));
+    w0 = g0 * d1;
+    w1 = g1 * d1;
 #else
     float d = unpackHalf2x16(kq_u16(up, bb >> 1u)).x;
     uint shh = kq_u16(up, (bb + 2u) >> 1u);

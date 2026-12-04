@@ -1342,6 +1342,7 @@ static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type) {
     case P36_VK_TENSOR_Q4_K: return &p36_vk.moe_gate_up_q4k_f32b;
     case P36_VK_TENSOR_Q5_K: return &p36_vk.moe_gate_up_f32b_q5k;
     case P36_VK_TENSOR_Q6_K: return &p36_vk.moe_gate_up_f32b_q6k;
+    case P36_VK_TENSOR_IQ3_S: return &p36_vk.moe_gate_up_f32b_iq3s;
     default: return &p36_vk.moe_gate_up_f32b_iq4xs;
     }
 }
@@ -1424,7 +1425,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * all-Q4_K, with per-type kernels.  Same guards as the Q4_K pair;
      * P36_VK_MOE_KQ_F32B=0 restores the q8 matvec decode. */
     const bool kq_dec = !q4k && n_tok == 1u && gate->type == up->type &&
-                        p36_vk_moe_dec_type(gate->type) && p36_vk_moe_dec_type(down->type) &&
+                        (p36_vk_moe_dec_type(gate->type) || gate->type == P36_VK_TENSOR_IQ3_S) &&
+                        p36_vk_moe_dec_type(down->type) &&
                         !(p36_vk_stream.enabled && layer >= p36_vk_stream.full_layers) &&
                         p36_vk_use_moe_down_sum_decode() &&
                         p36_vk_env_default_on("P36_VK_MOE_KQ_F32B");
@@ -1476,8 +1478,16 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool apex_q3k = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
                     gu_q3k && down_q3k &&
                     p36_vk_env_default_on("P36_VK_MOE_APEX_Q3K");
+    /* IQ3_XXS gate/up over an IQ3_S down (Qwen4 unsloth UD-IQ3_XXS layers
+     * 0-23): every kernel already exists (IQ3_XXS gate/up GEMM and identity
+     * decode, IQ3_S down GEMM and sum-decode from the IQ2_M recipe); only the
+     * pairing was missing, so these layers ran the q8 route.  Same schedule
+     * as apex_iq3xxs.  P36_VK_MOE_APEX_IQ3XXS_IQ3S=0 restores the q8 route. */
+    bool apex_iq3xxs_iq3s = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
+                            gu_iq3xxs && down_iq3s &&
+                            p36_vk_env_default_on("P36_VK_MOE_APEX_IQ3XXS_IQ3S");
     bool apex = apex_iq3xxs_q3k || apex_iq2s_iq3xxs || apex_iq2s_iq2xxs_iq3xxs ||
-                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs || apex_iq3s;
+                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs || apex_iq3s || apex_iq3xxs_iq3s;
     /* A 2..4-row verifier is too small for the q8 pair tile to amortize the
      * expert weights.  The identity pair kernels already beat it per row, so
      * run them once per row.  Default on: the logit dump showed the only
@@ -1487,7 +1497,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool row_pair = selected && weights && p36_vk_moe_pair_decode() &&
         ((gu_q3k && down_q3k) || (gu_iq3xxs && down_iq3xxs) || (gu_iq3s && down_iq3s) ||
          (gu_iq3xxs && down_q3k) || (gu_iq2s && down_iq3xxs) ||
-         (gu_iq2s_iq2xxs && down_iq3xxs) || (gu_iq2xxs && down_q2k));
+         (gu_iq2s_iq2xxs && down_iq3xxs) || (gu_iq2xxs && down_q2k) ||
+         (gu_iq3xxs && down_iq3s));
     if (row_pair && rows_on && p36_vk_micro_batch && n_tok > 1u && n_tok <= 4u && !multi_rows) {
         p36_gpu_tensor *vx[4] = {0}, *vs[4] = {0}, *vw[4] = {0}, *vo[4] = {0};
         p36_gpu_tensor *vsh[4] = {0}, *vsc[4] = {0};
@@ -1560,7 +1571,9 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool overflow = false;
     bool streamed = p36_vk_stream.enabled && layer >= p36_vk_stream.full_layers;
     /* Kernels that read the expert slot stride from a push constant. */
-    const bool gate_aware = gu_iq3xxs || gu_iq3s;
+    /* The fused K-quant decode pair (kq_dec, IQ3_S gate/up over a K-quant
+     * down) has a 24-byte push and runs resident layers only. */
+    const bool gate_aware = (gu_iq3xxs || gu_iq3s) && !kq_dec;
     const bool down_aware = down_iq3xxs || down_iq3s;
     int ok = 0;
 
@@ -1779,11 +1792,13 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 mid8, tables,
             };
             if (f32dec) {
-                const p36_gpu_tensor *qgb[7] = {
+                /* Binding 7 (IQ tables) is read by the IQ3_S build only;
+                 * the 7-binding kernels ignore it. */
+                const p36_gpu_tensor *qgb[8] = {
                     gate_bank, up_bank, x, sel_slots ? sel_slots : selected,
                     gate_scales ? gate_scales : gate_bank,
                     up_scales ? up_scales : up_bank,
-                    mid8,
+                    mid8, tables,
                 };
                 if (p36_vk.prof_kernel)
                     p36_vk_prof_next_bytes = (gate_stride + up_stride) * n_used;

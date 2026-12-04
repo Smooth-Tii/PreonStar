@@ -158,6 +158,7 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_q2k_sum_decode.spv \
 	vulkan/moe_gate_up_q4k_f32b.spv \
 	vulkan/moe_down_q4k_sum_decode.spv \
+	vulkan/moe_gate_up_f32b_iq3s.spv \
 	vulkan/moe_gate_up_f32b_q5k.spv \
 	vulkan/moe_down_sum_decode_q5k.spv \
 	vulkan/moe_gate_up_f32b_q6k.spv \
@@ -1926,6 +1927,9 @@ vulkan/moe_down_gemm_q3k_t16.spv: vulkan/moe_down_gemm.comp
 
 
 # Fused f32 decode pair for routed Q5_K / Q6_K / IQ4_XS (siblings of the Q4_K pair).
+vulkan/moe_gate_up_f32b_iq3s.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S_GU -o $@ $<
+
 vulkan/moe_gate_up_f32b_q5k.spv: vulkan/moe_gate_up_kq_f32b.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -o $@ $<
 
