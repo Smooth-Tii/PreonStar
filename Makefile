@@ -144,11 +144,13 @@ VULKAN_SHADERS := \
 	vulkan/moe_gate_up_decode_iq2s_r4.spv \
 	vulkan/moe_gate_up_decode_iq3xxs.spv \
 	vulkan/moe_gate_up_decode_iq3s.spv \
+	vulkan/moe_gate_up_decode_iq3xxs_r4.spv \
 	vulkan/moe_gate_up_decode_q3k.spv \
 	vulkan/moe_gate_up_decode_iq2s_iq2xxs.spv \
 	vulkan/moe_gate_up_decode_iq2s_iq2xxs_r4.spv \
 	vulkan/moe_down_q2k_sum_decode_iq2s.spv \
 	vulkan/moe_down_q2k_sum_decode_iq3s.spv \
+	vulkan/moe_down_q2k_sum_decode_iq3s_r4.spv \
 	vulkan/moe_down_q2k_sum_decode_iq3xxs.spv \
 	vulkan/moe_down_q2k_sum_decode_iq3xxs4.spv \
 	vulkan/moe_down_q2k_sum_decode_iq3xxs4r4.spv \
@@ -157,7 +159,9 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_q2k_f32b.spv \
 	vulkan/moe_down_q2k_sum_decode.spv \
 	vulkan/moe_gate_up_q4k_f32b.spv \
+	vulkan/moe_gate_up_q4k_f32b_r4.spv \
 	vulkan/moe_down_q4k_sum_decode.spv \
+	vulkan/moe_down_q4k_sum_decode_split_r4.spv \
 	vulkan/moe_gate_up_gemm_q2k.spv \
 	vulkan/moe_gate_up_gemm_q2k_t16.spv \
 	vulkan/moe_gate_up_f32b_q2k.spv \
@@ -187,6 +191,21 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_sum_decode_q6k.spv \
 	vulkan/moe_gate_up_f32b_iq4xs.spv \
 	vulkan/moe_down_sum_decode_iq4xs.spv \
+	vulkan/moe_gate_up_f32b_iq3s_r4.spv \
+	vulkan/moe_gate_up_f32b_q5k_r4.spv \
+	vulkan/moe_down_sum_decode_q5k_split_r4.spv \
+	vulkan/moe_gate_up_f32b_q6k_r4.spv \
+	vulkan/moe_down_sum_decode_q6k_split_r4.spv \
+	vulkan/moe_gate_up_f32b_iq4xs_r4.spv \
+	vulkan/moe_down_sum_decode_iq4xs_split_r4.spv \
+	vulkan/moe_gate_up_f32b_q2k_r4.spv \
+	vulkan/moe_down_sum_decode_q2k_split_r4.spv \
+	vulkan/moe_gate_up_f32b_iq4nl_r4.spv \
+	vulkan/moe_down_sum_decode_iq4nl_split_r4.spv \
+	vulkan/moe_gate_up_f32b_iq2xs_r4.spv \
+	vulkan/moe_down_sum_decode_iq2xs_split_r4.spv \
+	vulkan/moe_gate_up_f32b_iq1s_r4.spv \
+	vulkan/moe_down_sum_decode_iq1s_split_r4.spv \
 	vulkan/moe_gate_up_gemm.spv \
 	vulkan/moe_gate_up_gemm_iq2s.spv \
 	vulkan/moe_gate_up_gemm_iq3xxs.spv \
@@ -1154,6 +1173,9 @@ vulkan/moe_gate_up_decode_iq3xxs.spv: vulkan/moe_gate_up_decode.comp
 vulkan/moe_gate_up_decode_iq3s.spv: vulkan/moe_gate_up_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S -o $@ $<
 
+vulkan/moe_gate_up_decode_iq3xxs_r4.spv: vulkan/moe_gate_up_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3XXS -DP36_GU_ROWS=4u -o $@ $<
+
 vulkan/moe_gate_up_decode_q3k.spv: vulkan/moe_gate_up_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -o $@ $<
 
@@ -1170,6 +1192,9 @@ vulkan/moe_down_q2k_sum_decode_iq2s.spv: vulkan/moe_down_q2k_sum_decode.comp
 # under IQ2_S gate/up).  Same sources as the Q2_K/IQ2_S variants.
 vulkan/moe_down_q2k_sum_decode_iq3s.spv: vulkan/moe_down_q2k_sum_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S -o $@ $<
+
+vulkan/moe_down_q2k_sum_decode_iq3s_r4.spv: vulkan/moe_down_q2k_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S -DP36_DOWN_ROWS=4u -o $@ $<
 
 vulkan/moe_down_q2k_sum_decode_iq3xxs.spv: vulkan/moe_down_q2k_sum_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3XXS -o $@ $<
@@ -1195,8 +1220,14 @@ vulkan/moe_down_q2k_sum_decode.spv: vulkan/moe_down_q2k_sum_decode.comp
 vulkan/moe_gate_up_q4k_f32b.spv: vulkan/moe_gate_up_q4k_f32b.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
+vulkan/moe_gate_up_q4k_f32b_r4.spv: vulkan/moe_gate_up_q4k_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_GU_ROWS=4u -o $@ $<
+
 vulkan/moe_down_q4k_sum_decode.spv: vulkan/moe_down_q4k_sum_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/moe_down_q4k_sum_decode_split_r4.spv: vulkan/moe_down_q4k_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
 
 vulkan/moe_gate_up_gemm.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
@@ -2045,6 +2076,51 @@ vulkan/moe_gate_up_f32b_iq4xs.spv: vulkan/moe_gate_up_kq_f32b.comp
 
 vulkan/moe_down_sum_decode_iq4xs.spv: vulkan/moe_down_kq_sum_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -o $@ $<
+
+vulkan/moe_gate_up_f32b_iq3s_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S_GU -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_q5k_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_q5k_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_q6k_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_q6k_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_iq4xs_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_iq4xs_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_q2k_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q2K -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_q2k_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q2K -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_iq4nl_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4NL -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_iq4nl_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4NL -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_iq2xs_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ2XS -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_iq2xs_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ2XS -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_iq1s_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ1S -DP36_GU_ROWS=4u -o $@ $<
+
+vulkan/moe_down_sum_decode_iq1s_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ1S -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
 
 # Routed K-quant / IQ4_XS prefill GEMMs (32- and 16-slot expert tiles).
 vulkan/moe_gate_up_gemm_q80.spv: vulkan/moe_gate_up_gemm.comp

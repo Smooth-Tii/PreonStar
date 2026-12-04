@@ -1352,30 +1352,48 @@ static bool p36_vk_moe_dec_type(uint32_t type) {
            type == P36_VK_TENSOR_IQ2_XS || type == P36_VK_TENSOR_IQ1_S;
 }
 
-static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type) {
+static uint32_t p36_vk_moe_gu_rows_env(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("P36_VK_MOE_GU_ROWS");
+        cached = e && e[0] == '1' ? 1 : 4;
+    }
+    return (uint32_t)cached;
+}
+
+static uint32_t p36_vk_moe_down_rows_env(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("P36_VK_MOE_DOWN_ROWS");
+        cached = e && e[0] == '1' ? 1 : 4;
+    }
+    return (uint32_t)cached;
+}
+
+static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type, bool r4) {
     switch (type) {
-    case P36_VK_TENSOR_Q4_K: return &p36_vk.moe_gate_up_q4k_f32b;
-    case P36_VK_TENSOR_Q5_K: return &p36_vk.moe_gate_up_f32b_q5k;
-    case P36_VK_TENSOR_Q6_K: return &p36_vk.moe_gate_up_f32b_q6k;
-    case P36_VK_TENSOR_IQ3_S: return &p36_vk.moe_gate_up_f32b_iq3s;
-    case P36_VK_TENSOR_Q2_K: return &p36_vk.moe_gate_up_f32b_q2k;
-    case P36_VK_TENSOR_IQ4_NL: return &p36_vk.moe_gate_up_f32b_iq4nl;
-    case P36_VK_TENSOR_IQ2_XS: return &p36_vk.moe_gate_up_f32b_iq2xs;
-    case P36_VK_TENSOR_IQ1_S: return &p36_vk.moe_gate_up_f32b_iq1s;
-    default: return &p36_vk.moe_gate_up_f32b_iq4xs;
+    case P36_VK_TENSOR_Q4_K: return r4 ? &p36_vk.moe_gate_up_q4k_f32b_r4 : &p36_vk.moe_gate_up_q4k_f32b;
+    case P36_VK_TENSOR_Q5_K: return r4 ? &p36_vk.moe_gate_up_f32b_q5k_r4 : &p36_vk.moe_gate_up_f32b_q5k;
+    case P36_VK_TENSOR_Q6_K: return r4 ? &p36_vk.moe_gate_up_f32b_q6k_r4 : &p36_vk.moe_gate_up_f32b_q6k;
+    case P36_VK_TENSOR_IQ3_S: return r4 ? &p36_vk.moe_gate_up_f32b_iq3s_r4 : &p36_vk.moe_gate_up_f32b_iq3s;
+    case P36_VK_TENSOR_Q2_K: return r4 ? &p36_vk.moe_gate_up_f32b_q2k_r4 : &p36_vk.moe_gate_up_f32b_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return r4 ? &p36_vk.moe_gate_up_f32b_iq4nl_r4 : &p36_vk.moe_gate_up_f32b_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return r4 ? &p36_vk.moe_gate_up_f32b_iq2xs_r4 : &p36_vk.moe_gate_up_f32b_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return r4 ? &p36_vk.moe_gate_up_f32b_iq1s_r4 : &p36_vk.moe_gate_up_f32b_iq1s;
+    default: return r4 ? &p36_vk.moe_gate_up_f32b_iq4xs_r4 : &p36_vk.moe_gate_up_f32b_iq4xs;
     }
 }
 
-static p36_vk_kernel *p36_vk_moe_dec_down(uint32_t type) {
+static p36_vk_kernel *p36_vk_moe_dec_down(uint32_t type, bool split_r4) {
     switch (type) {
-    case P36_VK_TENSOR_Q4_K: return &p36_vk.moe_down_q4k_sum_decode;
-    case P36_VK_TENSOR_Q5_K: return &p36_vk.moe_down_sum_decode_q5k;
-    case P36_VK_TENSOR_Q6_K: return &p36_vk.moe_down_sum_decode_q6k;
-    case P36_VK_TENSOR_Q2_K: return &p36_vk.moe_down_sum_decode_q2k;
-    case P36_VK_TENSOR_IQ4_NL: return &p36_vk.moe_down_sum_decode_iq4nl;
-    case P36_VK_TENSOR_IQ2_XS: return &p36_vk.moe_down_sum_decode_iq2xs;
-    case P36_VK_TENSOR_IQ1_S: return &p36_vk.moe_down_sum_decode_iq1s;
-    default: return &p36_vk.moe_down_sum_decode_iq4xs;
+    case P36_VK_TENSOR_Q4_K: return split_r4 ? &p36_vk.moe_down_q4k_sum_decode_split_r4 : &p36_vk.moe_down_q4k_sum_decode;
+    case P36_VK_TENSOR_Q5_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q5k_split_r4 : &p36_vk.moe_down_sum_decode_q5k;
+    case P36_VK_TENSOR_Q6_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q6k_split_r4 : &p36_vk.moe_down_sum_decode_q6k;
+    case P36_VK_TENSOR_Q2_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q2k_split_r4 : &p36_vk.moe_down_sum_decode_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return split_r4 ? &p36_vk.moe_down_sum_decode_iq4nl_split_r4 : &p36_vk.moe_down_sum_decode_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return split_r4 ? &p36_vk.moe_down_sum_decode_iq2xs_split_r4 : &p36_vk.moe_down_sum_decode_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return split_r4 ? &p36_vk.moe_down_sum_decode_iq1s_split_r4 : &p36_vk.moe_down_sum_decode_iq1s;
+    default: return split_r4 ? &p36_vk.moe_down_sum_decode_iq4xs_split_r4 : &p36_vk.moe_down_sum_decode_iq4xs;
     }
 }
 
@@ -1735,9 +1753,12 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         tile_count = p36_vk_moe_tile_bound((uint32_t)n_slot, n_expert, pair_tile);
     }
     mid8 = p36_gpu_tensor_alloc_scratch(n_slot * mid_dim * sizeof(float));
-    /* The down sum (every type but Q4_K) writes one partial row per routed
-     * slot into down8 and reduces it per token afterwards. */
-    bool down_split = down_sum_decode && !f32dec;
+    /* The down sum writes one partial row per routed slot into down8 and
+     * reduces it per token afterwards when split mode is active. */
+    bool f32dec_split = f32dec && (out_dim % 4u) == 0u &&
+                        p36_vk_moe_down_rows_env() == 4u &&
+                        p36_vk_env_default_on("P36_VK_MOE_F32DEC_SPLIT");
+    bool down_split = down_sum_decode && (!f32dec || f32dec_split);
     if (!down_sum_decode || down_split)
         down8 = p36_gpu_tensor_alloc_scratch(n_slot * out_dim * sizeof(float));
     if (!mid8 || ((!down_sum_decode || down_split) && !down8)) goto done;
@@ -1825,21 +1846,18 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 };
                 if (p36_vk.prof_kernel)
                     p36_vk_prof_next_bytes = (gate_stride + up_stride) * n_used;
+                const uint32_t gu_rows = (mid_dim % p36_vk_moe_gu_rows_env()) == 0u ? p36_vk_moe_gu_rows_env() : 1u;
                 ok = p36_vk_run_unlocked(q4k ? "moe_q4k_gate_up" : "moe_kq_gate_up_f32b",
-                                         p36_vk_moe_dec_gate_up(gate->type), qgb, &gpush, gpush_bytes,
-                                         mid_dim, wave_tile_count, 1);
+                                         p36_vk_moe_dec_gate_up(gate->type, gu_rows == 4u),
+                                         qgb, &gpush, gpush_bytes,
+                                         mid_dim / gu_rows, wave_tile_count, 1);
             } else {
-                /* Identity decode, IQ2 gate/up: 4 rows of one pair per workgroup share the
-                 * IQ2_XXS grid fill and the lane's activations: kernel 1.247 -> 1.062
-                 * ms/token on Axion, bit-identical (2 rows 1.13).  P36_VK_MOE_GU_ROWS=1
+                /* Identity decode: 4 rows of one pair per workgroup share the
+                 * grid fill and the lane's activations.  P36_VK_MOE_GU_ROWS=1
                  * restores one row per workgroup. */
-                static int gu_rows_env = -1;
-                if (gu_rows_env < 0) {
-                    const char *e = getenv("P36_VK_MOE_GU_ROWS");
-                    gu_rows_env = e && e[0] == '1' ? 1 : 4;
-                }
-                const uint32_t gu_rows = !gemm && identity && (gu_iq2s_iq2xxs || gu_iq2s) &&
-                                         (mid_dim % (uint32_t)gu_rows_env) == 0u ? (uint32_t)gu_rows_env : 1u;
+                const uint32_t gu_rows_env = p36_vk_moe_gu_rows_env();
+                const uint32_t gu_rows = !gemm && identity && (gu_iq2s_iq2xxs || gu_iq2s || gu_iq3xxs) &&
+                                         (mid_dim % gu_rows_env) == 0u ? gu_rows_env : 1u;
                 if (p36_vk.prof_kernel)
                     p36_vk_prof_next_bytes = (gate_stride + up_stride) * (gemm ? unique : n_used);
                 p36_vk_kernel *kq_gu = gemm && gu_kq ? p36_vk_moe_kq_gate_up_gemm(gate->type, t16) : NULL;
@@ -1870,7 +1888,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                                                 (gu_iq2s ? "moe_iq2s_gate_up_decode" : "moe_iq2_gate_up_decode")))
                                                          : (gu_iq2s ? "moe_iq2s_gate_up_f32b" : "moe_iq2_gate_up"),
                                                 identity ? (gu_q3k ? &p36_vk.moe_gate_up_decode_q3k :
-                                                            gu_iq3xxs ? &p36_vk.moe_gate_up_decode_iq3xxs :
+                                                            gu_iq3xxs ? (gu_rows == 4u ? &p36_vk.moe_gate_up_decode_iq3xxs_r4
+                                                                                       : &p36_vk.moe_gate_up_decode_iq3xxs) :
                                                             gu_iq3s ? &p36_vk.moe_gate_up_decode_iq3s :
                                                             (gu_iq2s_iq2xxs ? (gu_rows == 4u ? &p36_vk.moe_gate_up_decode_iq2s_iq2xxs_r4
                                                                                              : &p36_vk.moe_gate_up_decode_iq2s_iq2xxs) :
@@ -1907,13 +1926,10 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                  * Axion, bit-identical to the 1-row build (2 rows 0.73, 8 rows
                  * 0.70).  Q3_K does the same with its 8 activation pairs.
                  * P36_VK_MOE_DOWN_ROWS=1 restores one row per group. */
-                static int rows_env = -1;
-                if (rows_env < 0) {
-                    const char *e = getenv("P36_VK_MOE_DOWN_ROWS");
-                    rows_env = e && e[0] == '1' ? 1 : 4;
-                }
-                const uint32_t down_rows = !f32dec && (down_q3k || (down_iq3xxs && p36_vk_moe_down_iq3xxs4())) &&
-                                           (out_dim % (uint32_t)rows_env) == 0u ? (uint32_t)rows_env : 1u;
+                const uint32_t rows_env = p36_vk_moe_down_rows_env();
+                const uint32_t down_rows = (f32dec ? f32dec_split :
+                                            (down_q3k || down_iq3s || (down_iq3xxs && p36_vk_moe_down_iq3xxs4()))) &&
+                                           (out_dim % rows_env) == 0u ? rows_env : 1u;
                 const char *dname = q4k ? "moe_q4k_down_sum_decode" :
                                     kq_dec ? "moe_kq_down_sum_decode" :
                                     down_q3k ? "moe_q3k_down_sum_decode" :
@@ -1921,15 +1937,15 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                                                            : "moe_iq3xxs_down_sum_decode") :
                                     down_iq3s ? "moe_iq3s_down_sum_decode" :
                                     down_iq2s ? "moe_iq2s_down_sum_decode" : "moe_q2k_down_sum_decode";
-                p36_vk_kernel *dkernel = q4k ? &p36_vk.moe_down_q4k_sum_decode :
-                                          kq_dec ? p36_vk_moe_dec_down(down->type) :
+                p36_vk_kernel *dkernel = (q4k || kq_dec) ? p36_vk_moe_dec_down(down->type, down_split && down_rows == 4u) :
                                           down_q3k ? (down_rows == 4u ? &p36_vk.moe_down_q2k_sum_decode_q3kr4
                                                                       : &p36_vk.moe_down_q2k_sum_decode_q3k) :
                                           down_iq3xxs ? (p36_vk_moe_down_iq3xxs4()
                                                          ? (down_rows == 4u ? &p36_vk.moe_down_q2k_sum_decode_iq3xxs4r4
                                                                             : &p36_vk.moe_down_q2k_sum_decode_iq3xxs4)
                                                          : &p36_vk.moe_down_q2k_sum_decode_iq3xxs) :
-                                          down_iq3s ? &p36_vk.moe_down_q2k_sum_decode_iq3s :
+                                          down_iq3s ? (down_rows == 4u ? &p36_vk.moe_down_q2k_sum_decode_iq3s_r4
+                                                                       : &p36_vk.moe_down_q2k_sum_decode_iq3s) :
                                           down_iq2s ? &p36_vk.moe_down_q2k_sum_decode_iq2s :
                                                        &p36_vk.moe_down_q2k_sum_decode;
                 if (p36_vk.prof_kernel)

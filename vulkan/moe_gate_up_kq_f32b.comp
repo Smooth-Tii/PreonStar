@@ -4,6 +4,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 /* Decode-only routed gate/up/SwiGLU for Q5_K, Q6_K and IQ4_XS experts
  * (-DP36_MOE_Q5K / -DP36_MOE_Q6K / -DP36_MOE_IQ4XS) against raw f32
@@ -191,48 +192,66 @@ float lane_dot(bool up, uint bb, uint itid, vec4 x0, vec4 x1, vec4 x2, vec4 x3) 
     return dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
 }
 
-shared float sh_red[2][2];
+#ifndef P36_GU_ROWS
+#define P36_GU_ROWS 1u
+#endif
+const uint GR = P36_GU_ROWS;
+
+shared float sh_red[2][2u * P36_GU_ROWS];
 
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x;
+    uint row0 = gl_WorkGroupID.x * GR;
     uint slot = gl_WorkGroupID.y;
     uint expert = selected[slot];
     uint x4 = (slot / pc.n_used) * pc.blocks * 64u;
     uint itid = tid & 15u;
     uint ix = tid >> 4u;
     uint row_bytes = pc.blocks * KQ_BYTES;
-    uint base = (expert * pc.mid_dim + row) * row_bytes;
 
-    float lg = 0.0, lu = 0.0;
+    float lg[GR], lu[GR];
+    [[unroll]] for (uint r = 0u; r < GR; r++) {
+        lg[r] = 0.0;
+        lu[r] = 0.0;
+    }
     for (uint i = ix; i < pc.blocks; i += 4u) {
-        uint bb = base + i * KQ_BYTES;
         uint xb = x4 + i * 64u + itid * 4u;
         vec4 x0 = xv[xb], x1 = xv[xb + 1u], x2 = xv[xb + 2u], x3 = xv[xb + 3u];
-        lg += lane_dot(false, bb, itid, x0, x1, x2, x3);
-        lu += lane_dot(true, bb, itid, x0, x1, x2, x3);
+        [[unroll]] for (uint r = 0u; r < GR; r++) {
+            uint bb = (expert * pc.mid_dim + row0 + r) * row_bytes + i * KQ_BYTES;
+            lg[r] += lane_dot(false, bb, itid, x0, x1, x2, x3);
+            lu[r] += lane_dot(true, bb, itid, x0, x1, x2, x3);
+        }
     }
 
-    lg = subgroupAdd(lg);
-    lu = subgroupAdd(lu);
+    [[unroll]] for (uint r = 0u; r < GR; r++) {
+        lg[r] = subgroupAdd(lg[r]);
+        lu[r] = subgroupAdd(lu[r]);
+    }
     if (gl_NumSubgroups > 1u) {
         if (subgroupElect()) {
-            sh_red[gl_SubgroupID][0] = lg;
-            sh_red[gl_SubgroupID][1] = lu;
+            [[unroll]] for (uint r = 0u; r < GR; r++) {
+                sh_red[gl_SubgroupID][2u * r + 0u] = lg[r];
+                sh_red[gl_SubgroupID][2u * r + 1u] = lu[r];
+            }
         }
         barrier();
         if (tid == 0u) {
             for (uint i = 1u; i < gl_NumSubgroups; i++) {
-                lg += sh_red[i][0];
-                lu += sh_red[i][1];
+                [[unroll]] for (uint r = 0u; r < GR; r++) {
+                    lg[r] += sh_red[i][2u * r + 0u];
+                    lu[r] += sh_red[i][2u * r + 1u];
+                }
             }
         }
     }
     if (tid == 0u) {
         float gsc = pc.has_gate_scales != 0u ? gate_scales[expert] : 1.0;
         float usc = pc.has_up_scales != 0u ? up_scales[expert] : 1.0;
-        float g = lg * gsc;
-        float v = lu * usc;
-        y[slot * pc.mid_dim + row] = (g / (1.0f + exp(-g))) * v;
+        [[unroll]] for (uint r = 0u; r < GR; r++) {
+            float g = lg[r] * gsc;
+            float v = lu[r] * usc;
+            y[slot * pc.mid_dim + row0 + r] = (g / (1.0f + exp(-g))) * v;
+        }
     }
 }

@@ -105,8 +105,8 @@ shared float sh_gate[2];
 shared float sh_up[2];
 
 #ifdef P36_GU_ROWS
-#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_MIX_IQ2S_IQ2XXS)
-#error "P36_GU_ROWS covers the IQ2_S and IQ2_S/IQ2_XXS builds only"
+#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_MIX_IQ2S_IQ2XXS) && !defined(P36_MOE_IQ3XXS)
+#error "P36_GU_ROWS covers the IQ2_S, IQ2_S/IQ2_XXS and IQ3_XXS builds only"
 #endif
 /* P36_GU_ROWS rows of one routed pair per workgroup: the IQ2_XXS grid fill
  * into LDS and the lane's 16 activations per block (4 vec4) are paid once
@@ -194,6 +194,45 @@ void main(void) {
                 up_acc[r] = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc[r]);
             }
 #endif
+#elif defined(P36_MOE_IQ3XXS)
+            uint row_bytes = pc.blocks * IQ3XXS_BYTES;
+            uint base_bytes = expert * pc.expert_stride + row * row_bytes;
+            uint bb = base_bytes + i * IQ3XXS_BYTES;
+            uint g32 = itid >> 1u;
+            uint half16 = itid & 1u;
+            uint gaux = g_u8(bb + 66u + 4u * g32) |
+                        (g_u8(bb + 67u + 4u * g32) << 8u) |
+                        (g_u8(bb + 68u + 4u * g32) << 16u) |
+                        (g_u8(bb + 69u + 4u * g32) << 24u);
+            uint uaux = u_u8(bb + 66u + 4u * g32) |
+                        (u_u8(bb + 67u + 4u * g32) << 8u) |
+                        (u_u8(bb + 68u + 4u * g32) << 16u) |
+                        (u_u8(bb + 69u + 4u * g32) << 24u);
+            float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x * 0.25 * float(2u * (gaux >> 28u) + 1u);
+            float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x * 0.25 * float(2u * (uaux >> 28u) + 1u);
+            for (uint l = 0u; l < 4u; l++) {
+                uint k = 4u * half16 + l;
+                uint gentry = g_u8(bb + 2u + 8u * g32 + k);
+                uint uentry = u_u8(bb + 2u + 8u * g32 + k);
+                uint gsi = (gaux >> (7u * (k >> 1u))) & 127u;
+                uint usi = (uaux >> (7u * (k >> 1u))) & 127u;
+                uint gsign = (tables[TAB_KSIGNS + (gsi >> 2u)] >> (8u * (gsi & 3u))) & 255u;
+                uint usign = (tables[TAB_KSIGNS + (usi >> 2u)] >> (8u * (usi & 3u))) & 255u;
+                vec4 gv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + gentry]));
+                vec4 uv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + uentry]));
+                uint ss = 4u * (k & 1u);
+                gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
+                                        ((gsign >> (ss + 1u)) & 1u) != 0u,
+                                        ((gsign >> (ss + 2u)) & 1u) != 0u,
+                                        ((gsign >> (ss + 3u)) & 1u) != 0u));
+                uv = mix(uv, -uv, bvec4(((usign >> (ss + 0u)) & 1u) != 0u,
+                                        ((usign >> (ss + 1u)) & 1u) != 0u,
+                                        ((usign >> (ss + 2u)) & 1u) != 0u,
+                                        ((usign >> (ss + 3u)) & 1u) != 0u));
+                vec4 bv = a[l];
+                gate_acc[r] = fma(gd, dot(bv, gv), gate_acc[r]);
+                up_acc[r] = fma(ud, dot(bv, uv), up_acc[r]);
+            }
 #else
             uint row_bytes = pc.blocks * IQ2S_BYTES;
             uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
