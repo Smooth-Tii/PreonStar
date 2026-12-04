@@ -81,6 +81,7 @@ const uint IQ3_XXS = 18u;
 const uint IQ3_S = 21u;
 const uint IQ2_S = 22u;
 const uint IQ4_XS = 23u;
+const uint Q8_0 = 8u;
 
 /* kvalues_iq4nl (ggml-common.h), shared by IQ4_NL and IQ4_XS. */
 const int KV_IQ4NL[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
@@ -573,6 +574,22 @@ void main(void) {
                 }
                 for (uint u = 0u; u < PAIR_TILE; u++) {
                     if (pair_live[u]) lane[u] = fma32(wd * yd[u], float(lk[u]), lane[u]);
+                }
+            } else if (pc.type == Q8_0) {
+                /* Eight 34-byte blocks per 256 values, one f16 scale each: lane k
+                 * takes elements 4k..4k+3 of every block, one fma per block. */
+                for (uint ib = 0u; ib < 8u; ib++) {
+                    uint ob = base + 34u * ib;
+                    float bd = load_f16(ob);
+                    uint qw = load_u16(ob + 2u + 4u * k) | (load_u16(ob + 4u + 4u * k) << 16u);
+                    uint e = 32u * ib + 4u * k;
+                    for (uint u = 0u; u < PAIR_TILE; u++) {
+                        if (!pair_live[u]) continue;
+                        uint q8w = sh_q8[u * Q8K_WORDS + 2u + (e >> 2u)];
+                        int s4 = i8_at(qw, 0u) * i8_at(q8w, 0u) + i8_at(qw, 8u) * i8_at(q8w, 8u)
+                               + i8_at(qw, 16u) * i8_at(q8w, 16u) + i8_at(qw, 24u) * i8_at(q8w, 24u);
+                        lane[u] = fma32(bd * yd[u], float(s4), lane[u]);
+                    }
                 }
             } else if (pc.type == IQ4_XS) {
                 /* ggml_vec_dot_iq4_xs_q8_K AVX2: int32 lane k of a 32-wide

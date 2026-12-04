@@ -1283,11 +1283,19 @@ int p36_gpu_moe_ffn_q8_tensor(p36_gpu_tensor *out,
  * per lane, vec4 activations): -29.6% kernel time, +4.70% Axion decode, logits
  * reordered only (frontier NLL median +0.0000, top-1 25/25).  Default on;
  * P36_VK_MOE_DOWN_IQ3XXS4=0 restores the 2-weight-stride kernel for parity. */
-/* Routed expert types served by the K-quant / IQ4_XS tiled prefill GEMMs
- * (moe_gate_up_gemm.comp / moe_down_gemm.comp built with -DP36_MOE_<T>). */
-static bool p36_vk_moe_kq_type(uint32_t type) {
+/* Routed expert types served by the K-quant / IQ4_XS / IQ3_S / Q8_0 tiled
+ * prefill GEMMs (moe_gate_up_gemm.comp / moe_down_gemm.comp built with
+ * -DP36_MOE_<T>).  IQ3_S down already has its own GEMM (down_iq3s). */
+static bool p36_vk_moe_kq_down_type(uint32_t type) {
     return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
-           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS;
+           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
+           type == P36_VK_TENSOR_Q8_0;
+}
+
+/* IQ3_S gate/up is not in this list: it takes the existing IQ3_S gate/up GEMM
+ * (moe_gate_up_gemm_iq3s, slab-stride aware) through gu_iq3s below. */
+static bool p36_vk_moe_kq_gu_type(uint32_t type) {
+    return p36_vk_moe_kq_down_type(type);
 }
 
 static p36_vk_kernel *p36_vk_moe_kq_gate_up_gemm(uint32_t type, bool t16) {
@@ -1296,6 +1304,7 @@ static p36_vk_kernel *p36_vk_moe_kq_gate_up_gemm(uint32_t type, bool t16) {
     case P36_VK_TENSOR_Q5_K: return t16 ? &p36_vk.moe_gate_up_gemm_q5k_t16 : &p36_vk.moe_gate_up_gemm_q5k;
     case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_gate_up_gemm_q6k_t16 : &p36_vk.moe_gate_up_gemm_q6k;
     case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_gate_up_gemm_iq4xs_t16 : &p36_vk.moe_gate_up_gemm_iq4xs;
+    case P36_VK_TENSOR_Q8_0: return t16 ? &p36_vk.moe_gate_up_gemm_q80_t16 : &p36_vk.moe_gate_up_gemm_q80;
     default: return NULL;
     }
 }
@@ -1306,6 +1315,7 @@ static p36_vk_kernel *p36_vk_moe_kq_down_gemm(uint32_t type, bool t16) {
     case P36_VK_TENSOR_Q5_K: return t16 ? &p36_vk.moe_down_gemm_q5k_t16 : &p36_vk.moe_down_gemm_q5k;
     case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_down_gemm_q6k_t16 : &p36_vk.moe_down_gemm_q6k;
     case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_down_gemm_iq4xs_t16 : &p36_vk.moe_down_gemm_iq4xs;
+    case P36_VK_TENSOR_Q8_0: return t16 ? &p36_vk.moe_down_gemm_q80_t16 : &p36_vk.moe_down_gemm_q80;
     default: return NULL;
     }
 }
@@ -1315,6 +1325,7 @@ static const char *p36_vk_moe_kq_name(uint32_t type, bool gate_up) {
     case P36_VK_TENSOR_Q4_K: return gate_up ? "moe_q4k_gate_up_gemm" : "moe_q4k_down_gemm";
     case P36_VK_TENSOR_Q5_K: return gate_up ? "moe_q5k_gate_up_gemm" : "moe_q5k_down_gemm";
     case P36_VK_TENSOR_Q6_K: return gate_up ? "moe_q6k_gate_up_gemm" : "moe_q6k_down_gemm";
+    case P36_VK_TENSOR_Q8_0: return gate_up ? "moe_q80_gate_up_gemm" : "moe_q80_down_gemm";
     default: return gate_up ? "moe_iq4xs_gate_up_gemm" : "moe_iq4xs_down_gemm";
     }
 }
@@ -1375,9 +1386,9 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * and small batches keep their existing routes (Q4_K f32 decode pair,
      * otherwise the q8 matvec), so no existing recipe changes below the
      * GEMM threshold.  P36_VK_MOE_KQ_GEMM=0 restores the q8 prefill route. */
-    const bool gu_kq = gate->type == up->type && p36_vk_moe_kq_type(gate->type);
-    const bool down_kq = p36_vk_moe_kq_type(down->type);
-    const bool gu_gemm_ok = gu_kq || gu_iq2s || gu_iq3xxs || gu_q3k || gu_iq2s_iq2xxs || gu_iq2xxs;
+    const bool gu_kq = gate->type == up->type && p36_vk_moe_kq_gu_type(gate->type);
+    const bool down_kq = p36_vk_moe_kq_down_type(down->type);
+    const bool gu_gemm_ok = gu_kq || gu_iq2s || gu_iq3xxs || gu_iq3s || gu_q3k || gu_iq2s_iq2xxs || gu_iq2xxs;
     const bool down_gemm_ok = down_kq || down_q2k || down_iq2s || down_iq3s || down_iq3xxs || down_q3k;
     const bool kq_gemm = (gu_kq || down_kq) && gu_gemm_ok && down_gemm_ok && n_tok > 1u &&
                          p36_vk_env_default_on("P36_VK_MOE_KQ_GEMM");

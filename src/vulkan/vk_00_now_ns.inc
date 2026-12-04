@@ -25,6 +25,7 @@ enum {
     P36_VK_TENSOR_F32     = 0,
     P36_VK_TENSOR_F16     = 1,
     P36_VK_TENSOR_Q5_0    = 6,
+    P36_VK_TENSOR_Q8_0    = 8,
     P36_VK_TENSOR_Q2_K    = 10,
     P36_VK_TENSOR_Q3_K    = 11,
     P36_VK_TENSOR_Q4_K    = 12,
@@ -316,6 +317,10 @@ typedef struct {
     p36_vk_kernel moe_gate_up_gemm_iq4xs_t16;
     p36_vk_kernel moe_down_gemm_iq4xs;
     p36_vk_kernel moe_down_gemm_iq4xs_t16;
+    p36_vk_kernel moe_gate_up_gemm_q80;
+    p36_vk_kernel moe_gate_up_gemm_q80_t16;
+    p36_vk_kernel moe_down_gemm_q80;
+    p36_vk_kernel moe_down_gemm_q80_t16;
     p36_vk_kernel moe_matvec;
     p36_vk_kernel moe_matvec_fast;
     p36_vk_kernel dense_iq3_xxs_decode;

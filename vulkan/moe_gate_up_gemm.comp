@@ -111,7 +111,8 @@ const uint IQ3XXS_BYTES = 98u;
 const uint TAB_KSIGNS = 512u;
 const uint TAB_IQ3XXS_GRID = 3104u;
 #endif
-#if defined(P36_MOE_Q4K) || defined(P36_MOE_Q5K) || defined(P36_MOE_Q6K) || defined(P36_MOE_IQ4XS)
+#if defined(P36_MOE_Q4K) || defined(P36_MOE_Q5K) || defined(P36_MOE_Q6K) || defined(P36_MOE_IQ4XS) || \
+    defined(P36_MOE_Q80)
 #define P36_MOE_KQ 1
 #endif
 #ifdef P36_MOE_KQ
@@ -130,6 +131,9 @@ const uint KQ_BYTES = 144u;
 const uint KQ_BYTES = 176u;
 #elif defined(P36_MOE_Q6K)
 const uint KQ_BYTES = 210u;
+#elif defined(P36_MOE_Q80)
+/* Q8_0: eight 34 B blocks [d][32 int8] per 256 values. */
+const uint KQ_BYTES = 272u;
 #else
 const uint KQ_BYTES = 136u;
 #endif
@@ -186,6 +190,11 @@ void kq_dequant8(bool up, uint bb, uint g, uint sub, out vec4 w0, out vec4 w1) {
     float d1 = unpackHalf2x16(kq_u16(up, (bb + 208u) >> 1u)).x * float(scv);
     w0 = (vec4(unpack8(a)) - 32.0) * d1;
     w1 = (vec4(unpack8(b)) - 32.0) * d1;
+#elif defined(P36_MOE_Q80)
+    uint ob = bb + 34u * g;
+    float d1 = unpackHalf2x16(kq_u16(up, ob >> 1u)).x;
+    w0 = vec4(unpack8(int(kq_u32(up, ob + 2u + 8u * sub)))) * d1;
+    w1 = vec4(unpack8(int(kq_u32(up, ob + 6u + 8u * sub)))) * d1;
 #else
     float d = unpackHalf2x16(kq_u16(up, bb >> 1u)).x;
     uint shh = kq_u16(up, (bb + 2u) >> 1u);

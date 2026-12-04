@@ -52,6 +52,7 @@ typedef struct {
 
 static uint32_t block_bytes(uint32_t t) {
     switch (t) {
+    case T_Q8_0: return 272; /* 8 x 34 B per 256 values */
     case T_Q2_K: return 84;
     case T_Q3_K: return 110;
     case T_Q4_K: return 144;
@@ -72,6 +73,7 @@ static uint32_t block_bytes(uint32_t t) {
 
 static const char *type_name(uint32_t t) {
     switch (t) {
+    case T_Q8_0: return "Q8_0";
     case T_Q2_K: return "Q2_K";
     case T_Q3_K: return "Q3_K";
     case T_Q4_K: return "Q4_K";
@@ -130,6 +132,9 @@ static void fill_block(uint32_t t, uint8_t *b, int mode, float dscale) {
         put_f16(b + 108, d);
         if (mode) memset(b + 96, mode == 1 ? 0xff : 0x00, 12);
         break;
+    case T_Q8_0:
+        for (uint32_t ib = 0; ib < 8u; ib++) put_f16(b + 34u * ib, dscale * (0.5f + rndf()));
+        break;
     case T_IQ4_XS:
         put_f16(b + 0, d);
         if (mode) memset(b + 2, mode == 1 ? 0xff : 0x00, 6); /* scales_h + scales_l */
@@ -159,6 +164,7 @@ static float type_dscale(uint32_t t, uint32_t in_dim) {
     case T_Q2_K: return base / 3.0f / 8.0f;
     case T_IQ4_XS: return base / 64.0f / 16.0f;
     case T_IQ4_NL: return base / 64.0f;
+    case T_Q8_0: return base / 64.0f;
     default: return base / 8.0f;
     }
 }
@@ -453,6 +459,10 @@ static void suite(void) {
         { T_Q4_K, T_Q5_K },
         { T_IQ3_XXS, T_IQ3_XXS },
         { T_IQ3_S, T_IQ3_S },
+        { T_IQ3_S, T_IQ4_XS },
+        { T_IQ3_S, T_Q4_K },
+        { T_Q8_0, T_Q8_0 },
+        { T_Q4_K, T_Q8_0 },
     };
     const uint32_t n_pairs = sizeof(pairs) / sizeof(pairs[0]);
     for (uint32_t p = 0; p < n_pairs; p++) {
@@ -554,6 +564,9 @@ static void bench(bool quick) {
         { T_Q5_K, T_Q5_K },
         { T_Q5_K, T_Q6_K },
         { T_Q6_K, T_Q6_K },
+        { T_Q4_K, T_Q6_K },
+        { T_IQ3_S, T_IQ3_S },
+        { T_Q8_0, T_Q8_0 },
     };
     uint32_t n_pairs = quick ? 2u : (uint32_t)(sizeof(pairs) / sizeof(pairs[0]));
     uint32_t toks[] = { 1, 256, 1024 };
@@ -570,11 +583,107 @@ static void bench(bool quick) {
     }
 }
 
+/* ------------------------------------------------------------------ dense */
+
+enum { T_F32 = 0, T_F16 = 1, T_BF16 = 30 };
+
+/* Dense matmul through the engine's per-type entry points (the switch in
+ * p36_gpu_tensor_matmul_scaled), against p36_quant_dequantize + double dots
+ * on f32 activations.  Covers the dense roles of the Qwen4 / Ornith files
+ * (attention, ssm, shared expert, lm head: Q4_K..Q8_0, IQ4_NL, IQ4_XS;
+ * hyper-connection / indexer tensors: F16, BF16). */
+static void dense_one(uint32_t type, uint32_t in_dim, uint32_t out_dim, uint32_t n_tok) {
+    uint64_t row_bytes;
+    if (type == T_F16 || type == T_BF16) row_bytes = (uint64_t)in_dim * 2u;
+    else if (type == T_Q8_0) row_bytes = (uint64_t)in_dim / 32u * 34u;
+    else row_bytes = (uint64_t)in_dim / QK * block_bytes(type);
+    uint64_t bytes = row_bytes * out_dim;
+    uint64_t alloc = (bytes + 4095u) & ~(uint64_t)4095u;
+    void *mp = NULL;
+    if (posix_memalign(&mp, 4096, alloc) != 0) { failures++; return; }
+    uint8_t *w = mp;
+    memset(w, 0, alloc);
+    float ds = type_dscale(type == T_IQ4_NL ? T_IQ4_NL : type, in_dim);
+    for (uint64_t r = 0; r < out_dim; r++) {
+        uint8_t *row = w + r * row_bytes;
+        if (type == T_F16 || type == T_BF16) {
+            for (uint32_t i = 0; i < in_dim; i++) {
+                float v = (2.0f * rndf() - 1.0f) / sqrtf((float)in_dim) * 2.0f;
+                uint16_t h;
+                if (type == T_F16) h = p36_quant_f32_to_f16(v);
+                else { uint32_t u; memcpy(&u, &v, 4); h = (uint16_t)(u >> 16); }
+                memcpy(row + 2u * i, &h, 2);
+            }
+        } else if (type == T_IQ4_NL) {
+            for (uint32_t b = 0; b < in_dim / 32u; b++) {
+                for (uint32_t i = 0; i < 18u; i++) row[18u * b + i] = (uint8_t)rnd();
+                put_f16(row + 18u * b, ds * (0.5f + rndf()));
+            }
+        } else {
+            for (uint32_t b = 0; b < in_dim / QK; b++) fill_block(type, row + b * block_bytes(type), 0, ds);
+        }
+    }
+    float *x = malloc((size_t)n_tok * in_dim * 4u);
+    float *want = calloc((size_t)n_tok * out_dim, 4u);
+    float *got = malloc((size_t)n_tok * out_dim * 4u);
+    float *wr = malloc((size_t)in_dim * 4u);
+    for (uint64_t i = 0; i < (uint64_t)n_tok * in_dim; i++) x[i] = 2.0f * rndf() - 1.0f;
+    bool ref_ok = true;
+    for (uint32_t r = 0; r < out_dim && ref_ok; r++) {
+        ref_ok = p36_quant_dequantize(type, w + r * row_bytes, wr, in_dim);
+        for (uint32_t t = 0; t < n_tok; t++) {
+            double acc = 0.0;
+            for (uint32_t i = 0; i < in_dim; i++) acc += (double)wr[i] * x[(uint64_t)t * in_dim + i];
+            want[(uint64_t)t * out_dim + r] = (float)acc;
+        }
+    }
+    p36_gpu_tensor *x_t = p36_gpu_tensor_alloc((uint64_t)n_tok * in_dim * 4u);
+    p36_gpu_tensor *o_t = p36_gpu_tensor_alloc((uint64_t)n_tok * out_dim * 4u);
+    p36_gpu_set_model_map(w, alloc);
+    p36_gpu_tensor_write(x_t, 0, x, (uint64_t)n_tok * in_dim * 4u);
+    int ok = 0;
+    switch (type) {
+    case T_F16: ok = p36_gpu_matmul_f16_tensor(o_t, w, alloc, 0, in_dim, out_dim, x_t, n_tok); break;
+    case T_BF16: ok = p36_gpu_matmul_bf16_scaled_tensor(o_t, w, alloc, 0, in_dim, out_dim, x_t, n_tok, 1.0f); break;
+    case T_Q8_0: ok = p36_gpu_matmul_q8_0_scaled_tensor(o_t, w, alloc, 0, in_dim, out_dim, x_t, n_tok, 1.0f); break;
+    case T_Q4_K: case T_Q5_K: case T_Q6_K:
+        ok = p36_gpu_matmul_k_quant_scaled_tensor(o_t, w, alloc, 0, type, in_dim, out_dim, x_t, n_tok, 1.0f); break;
+    default:
+        ok = p36_gpu_matmul_iq_quant_scaled_tensor(o_t, w, alloc, 0, type, in_dim, out_dim, x_t, n_tok, 1.0f); break;
+    }
+    p36_gpu_tensor_read(o_t, 0, got, (uint64_t)n_tok * out_dim * 4u);
+    double mw = 0.0, me = 0.0;
+    for (uint64_t i = 0; i < (uint64_t)n_tok * out_dim; i++) {
+        mw = fmax(mw, fabs((double)want[i]));
+        me = fmax(me, fabs((double)got[i] - (double)want[i]));
+        if (!isfinite(got[i])) me = INFINITY;
+    }
+    double rel = mw > 0.0 ? me / mw : me;
+    bool pass = ok && ref_ok && rel < 2.0e-2;
+    if (!pass) failures++;
+    printf("%s dense type=%-6s in=%u out=%u tok=%u ok=%d max_err=%.3e max|want|=%.3e rel=%.3e\n",
+           pass ? "PASS" : "FAIL", type == T_F16 ? "F16" : type == T_BF16 ? "BF16" : type_name(type),
+           in_dim, out_dim, n_tok, ok, me, mw, rel);
+    fflush(stdout);
+    p36_gpu_tensor_free(x_t); p36_gpu_tensor_free(o_t);
+    free(x); free(want); free(got); free(wr); free(mp);
+}
+
+static void dense_suite(void) {
+    const uint32_t types[] = { T_F16, T_BF16, T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_NL, T_IQ4_XS };
+    const uint32_t toks[] = { 1, 2, 64, 256 };
+    for (uint32_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        for (uint32_t t = 0; t < 4; t++) dense_one(types[i], 2048, 512, toks[t]);
+        dense_one(types[i], 512, 131, 3);
+    }
+}
+
 int main(int argc, char **argv) {
     bool do_bench = argc > 1 && strncmp(argv[1], "--bench", 7) == 0;
     bool quick = argc > 1 && strcmp(argv[1], "--bench-quick") == 0;
-    if (argc > 1 && !do_bench) {
-        fprintf(stderr, "usage: %s [--bench|--bench-quick]\n", argv[0]);
+    bool dense = argc > 1 && strcmp(argv[1], "--dense") == 0;
+    if (argc > 1 && !do_bench && !dense) {
+        fprintf(stderr, "usage: %s [--bench|--bench-quick|--dense]\n", argv[0]);
         return 2;
     }
     if (!p36_gpu_init()) {
@@ -582,6 +691,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (do_bench) bench(quick);
+    else if (dense) dense_suite();
     else suite();
     p36_gpu_cleanup();
     if (!do_bench) printf("summary: %d failure(s)\n", failures);

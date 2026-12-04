@@ -176,6 +176,8 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_gemm_q6k.spv \
 	vulkan/moe_gate_up_gemm_iq4xs.spv \
 	vulkan/moe_down_gemm_iq4xs.spv \
+	vulkan/moe_gate_up_gemm_q80.spv \
+	vulkan/moe_down_gemm_q80.spv \
 	vulkan/moe_down_gemm.spv \
 	vulkan/moe_matvec.spv \
 	vulkan/moe_matvec_fast.spv \
@@ -258,6 +260,8 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_gemm_q6k_t16.spv \
 	vulkan/moe_gate_up_gemm_iq4xs_t16.spv \
 	vulkan/moe_down_gemm_iq4xs_t16.spv \
+	vulkan/moe_gate_up_gemm_q80_t16.spv \
+	vulkan/moe_down_gemm_q80_t16.spv \
 	vulkan/moe_down_route_reduce.spv \
 	vulkan/moe_down_route_reduce_tail.spv \
 	vulkan/ffn_tail.spv \
@@ -1915,6 +1919,18 @@ vulkan/moe_down_gemm_q3k_t16.spv: vulkan/moe_down_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -DP36_SLOT_TILE=16u -o $@ $<
 
 # Routed K-quant / IQ4_XS prefill GEMMs (32- and 16-slot expert tiles).
+vulkan/moe_gate_up_gemm_q80.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q80 -o $@ $<
+
+vulkan/moe_gate_up_gemm_q80_t16.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q80 -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_down_gemm_q80.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q80 -o $@ $<
+
+vulkan/moe_down_gemm_q80_t16.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q80 -DP36_SLOT_TILE=16u -o $@ $<
+
 vulkan/moe_gate_up_gemm_q4k.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q4K -o $@ $<
 
