@@ -883,7 +883,8 @@ int p36_gpu_recurrent_norm_gate_tensor(
     int ok = wt != NULL;
     if (ok) {
         const p36_gpu_tensor *bindings[3] = { state, gate, wt };
-        ok = p36_vk_run_unlocked("recurrent_norm_gate", &p36_vk.recur_norm_gate,
+        ok = p36_vk_run_unlocked("recurrent_norm_gate",
+                                 p36_vk_gate_sigmoid ? &p36_vk_recur_norm_gate_sig : &p36_vk.recur_norm_gate,
                                  bindings, &push, sizeof(push), rows, 1, 1);
     }
     pthread_mutex_unlock(&p36_vk_mu);
@@ -916,7 +917,8 @@ int p36_gpu_recurrent_norm_gate_q8_k_tensor(
     if (ok) {
         const p36_gpu_tensor *bindings[4] = { state, gate, wt, q8 };
         ok = p36_vk_run_unlocked(
-            "recurrent_norm_gate_q8_k", &p36_vk.recur_norm_gate_q8_k,
+            "recurrent_norm_gate_q8_k",
+            p36_vk_gate_sigmoid ? &p36_vk_recur_norm_gate_q8_k_sig : &p36_vk.recur_norm_gate_q8_k,
             bindings, &push, sizeof(push), rows / 2u, 1, 1);
     }
     pthread_mutex_unlock(&p36_vk_mu);

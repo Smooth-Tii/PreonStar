@@ -1328,6 +1328,11 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                             p36_vk_env_default_on("P36_VK_MOE_APEX_IQ2S_IQ3XXS");
     bool apex_iq2s_iq2xxs_iq3xxs = gu_iq2s_iq2xxs && down_iq3xxs &&
                                    p36_vk_env_default_on("P36_VK_MOE_APEX_MIXED");
+    /* Qwen4-35B-A3B APEX V3: IQ2_S gate, IQ2_XXS up, IQ2_S down.  Same
+     * mixed gate/up kernels plus the IQ2_S down kernels; no other file in
+     * the zoo carries this triple, so existing models are untouched. */
+    bool apex_iq2s_iq2xxs_iq2s = gu_iq2s_iq2xxs && down_iq2s &&
+                                 p36_vk_env_default_on("P36_VK_MOE_APEX_MIXED_IQ2S");
     /* Prefill batches only: the f32-activation GEMM is what makes IQ3_XXS/Q3_K
      * prefill ~4x faster, but it moves logits against the q8 route (~0.4-1.0
      * at decode), so decode and small batches keep the q8 route. */
@@ -1360,7 +1365,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool apex_q3k = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
                     gu_q3k && down_q3k &&
                     p36_vk_env_default_on("P36_VK_MOE_APEX_Q3K");
-    bool apex = apex_iq3xxs_q3k || apex_iq2s_iq3xxs || apex_iq2s_iq2xxs_iq3xxs || apex_q3k || apex_iq3xxs;
+    bool apex = apex_iq3xxs_q3k || apex_iq2s_iq3xxs || apex_iq2s_iq2xxs_iq3xxs ||
+                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs;
     /* A 2..4-row verifier is too small for the q8 pair tile to amortize the
      * expert weights.  The identity pair kernels already beat it per row, so
      * run them once per row.  Default on: the logit dump showed the only

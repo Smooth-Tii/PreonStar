@@ -227,6 +227,15 @@ static void config_validate_model(const p36_model *m) {
         g_p36_shape = P36_SHAPE_CLOVER_35B_A3B;
     } else if (p36_streq(arch, P36_SHAPE_27B.arch)) {
         g_p36_shape = P36_SHAPE_27B;
+    } else if (p36_streq(arch, P36_SHAPE_QWEN4EXP.arch)) {
+        /* Shard 1 of 2 (backbone); the n-gram table shard is opened by
+         * p36_qwen4_open_ple.  Its pre-tokenizer is the qwen35 regex. */
+        uint32_t split_no = 0;
+        g_p36_shape = P36_SHAPE_QWEN4EXP;
+        if (model_get_u16(m, "split.no", &split_no) && split_no != 0) {
+            fprintf(stderr, "p36: qwen4exp: pass the -00001-of-00002 shard as the model\n");
+            exit(1);
+        }
     } else if (p36_streq(arch, P36_SHAPE_INKLING2_MINI.arch) || p36_streq(arch, "inkling2")) {
         uint32_t unpadded = 0;
         g_p36_shape = P36_SHAPE_INKLING2_MINI;
@@ -253,7 +262,8 @@ static void config_validate_model(const p36_model *m) {
     config_expect_string("tokenizer.ggml.model", tok_model, "gpt2");
     /* Some converters label the identical Qwen3.5 vocab/merges "qwen2"; the
      * engine's pre-tokenizer is the qwen35 one either way. */
-    if (!p36_streq(tok_pre, "qwen2"))
+    if (!p36_streq(tok_pre, "qwen2") &&
+        !(g_p36_shape.variant == P36_VARIANT_QWEN4EXP && p36_streq(tok_pre, "qwen4")))
         config_expect_string("tokenizer.ggml.pre", tok_pre, "qwen35");
 #define P36_META_KEY(suffix) snprintf(key, sizeof(key), "%s.%s", prefix, suffix)
 #define P36_EXPECT_U32(suffix, expected) do { \
@@ -334,6 +344,7 @@ static void model_summary(const p36_model *m) {
     model_get_string(m, "general.architecture", &arch);
     if (!model_get_u64_compat(m, "qwen35moe.context_length", &ctx_train) &&
         !model_get_u64_compat(m, "clover_moe.context_length", &ctx_train) &&
+        !model_get_u64_compat(m, "qwen4exp.context_length", &ctx_train) &&
         !model_get_u64_compat(m, "inkling2_loop.context_length", &ctx_train) &&
         !model_get_u64_compat(m, "inkling2.context_length", &ctx_train))
         model_get_u64_compat(m, "qwen35.context_length", &ctx_train);

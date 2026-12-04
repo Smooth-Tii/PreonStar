@@ -96,6 +96,7 @@ typedef enum {
     P36_VARIANT_27B,
     P36_VARIANT_CLOVER_35B_A3B,
     P36_VARIANT_INKLING2_LOOP,
+    P36_VARIANT_QWEN4EXP,
 } p36_variant;
 
 typedef struct {
@@ -160,6 +161,35 @@ static const p36_shape P36_SHAPE_CLOVER_35B_A3B = {
     .n_vocab = 248320,
     .n_tensor = 853,
     .ctx_train = 131072,
+    .n_head = 16,
+    .n_head_kv = 2,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_ff_exp = 512,
+    .n_ff_shared = 512,
+    .n_ssm_conv = 4,
+    .n_ssm_state = 128,
+    .n_ssm_group = 16,
+    .n_ssm_dt_rank = 32,
+    .n_ssm_inner = 4096,
+    .full_attention_interval = 4,
+};
+
+/* Qwen4-35B-A3B: the qwen35moe trunk (same GDN/attention/MoE shapes) plus
+ * 4-stream hyper-connections and a layer-1 n-gram PLE.  n_tensor counts the
+ * backbone shard only; the n-gram table is the lone tensor of shard 2. */
+static const p36_shape P36_SHAPE_QWEN4EXP = {
+    .name = "Qwen4 35B A3B",
+    .arch = "qwen4exp",
+    .variant = P36_VARIANT_QWEN4EXP,
+    .n_layer = 40,
+    .n_embd = 2048,
+    .n_vocab = 248320,
+    .n_tensor = 881,
+    .ctx_train = 1048576,
     .n_head = 16,
     .n_head_kv = 2,
     .n_head_dim = 256,
@@ -659,6 +689,45 @@ typedef struct {
     p36_layer_weights layer[P36_MAX_LAYER];
 } p36_weights;
 
+/* Qwen4 (qwen4exp) tensors with no qwen35moe counterpart.  The residual is
+ * 4 streams of n_embd; each block reads a mix of them (hc_*_norm/down/up) and
+ * writes back through 4 inject gates; math in src/vulkan/vk_15_qwen4.inc. */
+enum {
+    P36_Q4_HC = 4,            /* hyper-connection streams */
+    P36_Q4_HC_LOW_RANK = 256,
+    P36_Q4_PLE_NGRAM = 3,
+    P36_Q4_PLE_HEADS = 16,    /* (ngram-1) * heads_per_ngram */
+    P36_Q4_PLE_DIM = 128,     /* per-head row width of the n-gram table */
+    P36_Q4_PLE_LAYER = 1,
+};
+
+typedef struct {
+    p36_tensor *hc_attn_norm, *hc_attn_down_inject, *hc_attn_up;
+    p36_tensor *hc_ffn_norm, *hc_ffn_down_inject, *hc_ffn_up;
+    /* Sparse-attention indexer (full-attention layers).  Below top_k*4
+     * context it keeps every block, so dense attention is exact there. */
+    p36_tensor *idx_q_proj, *idx_k_proj, *idx_q_norm, *idx_k_norm;
+    /* Row-slice views of the fused recurrent projections; the standard
+     * attn_qkv/attn_gate/ssm_beta/ssm_alpha pointers point into these. */
+    p36_tensor qkv, z, beta, alpha;
+} p36_qwen4_layer;
+
+typedef struct {
+    p36_model ple_model;      /* shard 2: n-gram table, CPU mmap only (10.7 GiB) */
+    const p36_tensor *ple_table;
+    p36_tensor *ple_key, *ple_value, *ple_conv1d;
+    p36_tensor *ple_norm_key, *ple_norm_query, *ple_norm_conv;
+    p36_tensor *output_hc_norm, *output_hc_down, *output_hc_up;
+    uint64_t ple_mult[P36_Q4_PLE_NGRAM];
+    uint64_t ple_offset[P36_Q4_PLE_HEADS];
+    uint64_t ple_vocab[P36_Q4_PLE_HEADS];
+    uint32_t ple_eos_id, ple_image_id;
+    p36_qwen4_layer layer[P36_MAX_LAYER];
+} p36_qwen4_weights;
+
+/* One model per process (instance lock), like g_p36_shape. */
+static p36_qwen4_weights g_p36_qwen4;
+
 typedef struct {
     p36_tensor *token_embd;
     p36_tensor *output_norm;
@@ -973,6 +1042,14 @@ typedef struct {
     p36_gpu_tensor *mtp_logits;
     bool mtp_enabled;
     void *ink;
+    /* qwen4exp only (NULL otherwise).  q4_x is the 4-stream residual
+     * [cap][4][n_embd]; xn/gate are the mixer's normalised streams and
+     * sigmoid gates (PLE reuses them for gated/key).  q4_ple_state is the
+     * PLE conv's 9-row history: per-session state like the GDN conv. */
+    p36_gpu_tensor *q4_x, *q4_xn, *q4_gate, *q4_li, *q4_lo, *q4_inj;
+    p36_gpu_tensor *q4_v, *q4_seq, *q4_ple_state;
+    p36_gpu_tensor *q4_e_stage[2];
+    uint32_t q4_e_flip;
 } p36_vulkan_runtime;
 #endif
 

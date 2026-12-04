@@ -304,6 +304,7 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
         if (rt->recurrent[il].state && !p36_gpu_tensor_zero(rt->recurrent[il].state)) return false;
         if (rt->recurrent[il].state && p36_gpu_tensor_bytes(rt->recurrent[il].state) != state_bytes) return false;
     }
+    if (rt->q4_ple_state && !p36_gpu_tensor_zero(rt->q4_ple_state)) return false;
     return true;
 }
 
@@ -375,6 +376,9 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->mtp_next);
     p36_gpu_tensor_free(rt->mtp_head);
     p36_gpu_tensor_free(rt->mtp_logits);
+    p36_gpu_tensor *q4[] = {rt->q4_x, rt->q4_xn, rt->q4_gate, rt->q4_li, rt->q4_lo, rt->q4_inj,
+                            rt->q4_v, rt->q4_seq, rt->q4_ple_state, rt->q4_e_stage[0], rt->q4_e_stage[1]};
+    for (size_t i = 0; i < sizeof(q4) / sizeof(q4[0]); i++) p36_gpu_tensor_free(q4[i]);
     free(rt);
 }
 
@@ -553,6 +557,22 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_mid, P36_N_FF_SHARED);
         P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_out, P36_N_EMBD);
         P36_GPU_ALLOC_SCRATCH_F32(ffn_scalar, 1);
+    }
+    if (g_p36_shape.variant == P36_VARIANT_QWEN4EXP) {
+        const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
+        P36_GPU_ALLOC_F32(q4_x, hc_dim);
+        P36_GPU_ALLOC_SCRATCH_F32(q4_xn, hc_dim);
+        P36_GPU_ALLOC_SCRATCH_F32(q4_gate, hc_dim);
+        P36_GPU_ALLOC_F32(q4_li, P36_Q4_HC_LOW_RANK + P36_Q4_HC);
+        P36_GPU_ALLOC_F32(q4_lo, P36_Q4_HC_LOW_RANK);
+        P36_GPU_ALLOC_F32(q4_inj, P36_Q4_HC);
+        P36_GPU_ALLOC_F32(q4_v, P36_N_EMBD);
+        P36_GPU_ALLOC_F32(q4_e_stage[0], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
+        P36_GPU_ALLOC_F32(q4_e_stage[1], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
+        /* conv history (9 rows, (kernel-1) * dilation 3) + this chunk */
+        rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
+        rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
+        if (!rt->q4_seq || !rt->q4_ple_state || !p36_gpu_tensor_zero(rt->q4_ple_state)) goto fail;
     }
     /* The fused attention path never touches the scores scratch; skipping it
      * saves ctx_size * n_head * prefill_cap floats (128 MiB at ctx 32k). */

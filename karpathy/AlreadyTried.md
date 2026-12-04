@@ -5094,3 +5094,16 @@ At 32k+ prefill, `inkling2_attn_prefill_q4.spv` (`BQ=8`, `256` threads, `84 VGPR
 * **Quality & tests:** Real 8k–16k 17-frontier NLL (`p3stats.py` + `nonfinite.py`): `Q4_1` **`mean_nll = 1.9616`** (vs `2.0108` `BQ=8`, `med dNLL -0.0000`, `9/17` better, `0` non-finite); `Q8` `2.0172` (`17/17` top-1, `0` non-finite; symmetric jitter from 8-key SWA tile-boundary shift reassociating `pv8`); `F16` smoke pass; `make check` passed.
 * **Rejected prototype:** `BQ=32` (`local_size_x = 1024`, `41.5 KB` LDS = `1 WG/CU`): `4,329.2 / 4,580.0 = 0.9452` at 16k (neutral vs `BQ=8`, slower than `BQ=16` due to single-WG/CU barrier stalls).
 * **Evidence:** `karpathy/evidence/raw/ink-attn-pf-bq16-20261202/` (`ab-32k-base75-vs-bq16.csv`, `ab-64k-base75-vs-bq16.csv`, `prof-32k-bq16.txt`).
+
+## 2026-12-04 Qwen4-35B-A3B (`qwen4exp`) bring-up + MoE/PLE speedups — ACCEPTED
+
+BC-250, governor active, `p36-bench` pp1536 / tg128, 3 reps (run log `q36-runs/qwen4-a3b/PLAN.md`).
+
+| Step | Prefill t/s | Decode t/s | Verdict |
+|---|---|---|---|
+| Port baseline | 146.7 / 147.8 / 152.4 | 49.6 / 49.9 / 49.4 | 32/40 layers (IQ2_S gate, IQ2_XXS up, IQ2_S down) fell back to generic `moe_matvec` (80% of GPU) |
+| f32 MoE path for that triple (`P36_VK_MOE_APEX_MIXED_IQ2S`, existing kernels) | 282 / 234 / 275 | 74.8 / 74.9 / 75.1 | ACCEPTED |
+| PLE n-gram fetch on the CPU pool | 572 / 523 / 594 | 74.8 / 76.9 / 75.4 | ACCEPTED (serial page faults were ~470 ms / 1024 tok) |
+| Hash first, `MADV_WILLNEED` every row page, then dequant | 631 / 604 / 604 | 85.8 / 85.6 / 88.4 | ACCEPTED (decode fetch 2.5 -> 0.3 ms/token) |
+
+Sage (Qwen3.6) hex top-5 logprobs bit-identical to `466248a` (chunk 0 and 1) after every step; Qwen4 greedy parity vs llama.cpp unchanged (divergences are llama.cpp q8_1 near-ties; p36 HC inject matches a float64 reference exactly). Remaining Qwen4-only GPU cost per 1024 tokens: HC Q8_0 matmuls 267 ms, `hc_*` ops 105 ms, BF16 PLE/beta-alpha 75 ms.

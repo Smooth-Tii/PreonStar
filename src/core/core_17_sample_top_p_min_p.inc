@@ -410,6 +410,10 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     }
     vocab_load(&e->vocab, &e->model);
     weights_bind(&e->weights, &e->model);
+    if (e->variant == P36_VARIANT_QWEN4EXP && !p36_qwen4_open_ple(&e->model, opt->model_path)) {
+        p36_engine_close(e);
+        return 1;
+    }
     if (P36_MODEL_DENSE && getenv("P36_DUMP_DENSE_TYPES")) {
         uint64_t iq4_xs_tensors = 0;
         uint64_t iq4_xs_bytes = 0;
@@ -525,6 +529,7 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     if (p36_backend_uses_graph(opt->backend)) {
         p36_gpu_set_quality(opt->quality);
         p36_gpu_set_dense_model(P36_MODEL_DENSE);
+        p36_gpu_set_recurrent_gate_sigmoid(e->variant == P36_VARIANT_QWEN4EXP);
         p36_gpu_set_ssd_streaming(e->ssd_streaming);
         if (!p36_engine_configure_streaming_auto_cache(e)) {
             p36_engine_close(e);
@@ -629,6 +634,7 @@ void p36_engine_close(p36_engine *e) {
     model_close(&e->vision_model);
     model_close(&e->mtp_model);
     model_close(&e->model);
+    model_close(&g_p36_qwen4.ple_model);
     free(e->directional_steering_file);
     free(e->chat_template);
     free(e->ink_hparams);

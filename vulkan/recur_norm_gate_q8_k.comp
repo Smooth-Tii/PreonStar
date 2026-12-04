@@ -1,5 +1,14 @@
 #version 460
 
+/* Output gate: SiLU(g) for Qwen3.5/3.6; Qwen4 (qwen4exp) builds a second
+ * .spv with -DP36_GATE_SIGMOID because its GatedDeltaNet gates with sigmoid(g). */
+#ifdef P36_GATE_SIGMOID
+#define P36_GATE(g) (1.0 / (1.0 + exp(-(g))))
+#else
+#define P36_GATE(g) ((g) / (1.0 + exp(-(g))))
+#endif
+
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) buffer State { float state[]; };
@@ -51,7 +60,7 @@ void main(void) {
     uint root = lid & 128u;
     float scale = inversesqrt(float(sh_sum[root] / 128.0) + pc.eps);
     float g = gatev[off];
-    v = (g / (1.0 + exp(-g))) * ((v * scale) * weight[col]);
+    v = P36_GATE(g) * ((v * scale) * weight[col]);
     state[off] = v;
     sh_val[lid] = v;
     sh_abs[lid] = abs(v);

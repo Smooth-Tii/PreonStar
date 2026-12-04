@@ -1541,4 +1541,28 @@ int p36_gpu_inkling2_f32_gemm_tensor(
         uint32_t              out_dim,
         uint32_t              n_tok);
 
+
+/* ---- Qwen4-35B-A3B (qwen4exp): hyper-connections, PLE, sigmoid GDN gate ----
+ * Residual x is 4 streams per token, [n_tok][4][2048] f32.  See
+ * src/vulkan/vk_15_qwen4.inc for the math of each step. */
+void p36_gpu_set_recurrent_gate_sigmoid(int on);
+int p36_gpu_qwen4_hc_norm_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                                 const void *model_map, uint64_t model_size,
+                                 uint64_t gamma_offset, uint32_t n_tok, float eps);
+int p36_gpu_qwen4_hc_lo_tensor(p36_gpu_tensor *lo, p36_gpu_tensor *inject,
+                               const p36_gpu_tensor *li, uint32_t ld, uint32_t n_tok);
+int p36_gpu_qwen4_hc_mean_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *xn,
+                                 const p36_gpu_tensor *gate, uint32_t n_tok);
+int p36_gpu_qwen4_hc_combine_tensor(p36_gpu_tensor *x, const p36_gpu_tensor *b,
+                                    const p36_gpu_tensor *inject, uint32_t n_tok);
+int p36_gpu_qwen4_sigmoid_mul_tensor(p36_gpu_tensor *y, const p36_gpu_tensor *x,
+                                     const p36_gpu_tensor *g, uint32_t n);
+int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
+                             const p36_gpu_tensor *key, const p36_gpu_tensor *value,
+                             p36_gpu_tensor *gated, p36_gpu_tensor *seq, p36_gpu_tensor *state,
+                             const void *model_map, uint64_t model_size,
+                             uint64_t norm_key_off, uint64_t norm_query_off,
+                             uint64_t norm_conv_off, uint64_t conv_w_off,
+                             uint32_t n_tok, float eps);
+
 #endif

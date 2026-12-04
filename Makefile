@@ -316,7 +316,44 @@ VULKAN_SHADERS := \
 	vulkan/inkling2_qkv_rel_q4k_decode_n4.spv \
 	vulkan/matmul_q8_0_f32b_pair_n2.spv \
 	vulkan/matmul_q8_0_f32b_pair_n3.spv \
-	vulkan/matmul_q8_0_f32b_pair_n4.spv
+	vulkan/matmul_q8_0_f32b_pair_n4.spv \
+	vulkan/qwen4_hc_norm.spv \
+	vulkan/qwen4_hc_lo.spv \
+	vulkan/qwen4_hc_mean.spv \
+	vulkan/qwen4_hc_combine.spv \
+	vulkan/qwen4_sigmoid_mul.spv \
+	vulkan/qwen4_ple_gate.spv \
+	vulkan/qwen4_ple_conv.spv \
+	vulkan/recur_norm_gate_sigmoid.spv \
+	vulkan/recur_norm_gate_q8_k_sigmoid.spv
+
+# Qwen4 (qwen4exp) kernels; the *_sigmoid gates are the GatedDeltaNet output gate variant.
+vulkan/qwen4_hc_norm.spv: vulkan/qwen4_hc_norm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qwen4_hc_lo.spv: vulkan/qwen4_hc_lo.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qwen4_hc_mean.spv: vulkan/qwen4_hc_mean.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qwen4_hc_combine.spv: vulkan/qwen4_hc_combine.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qwen4_sigmoid_mul.spv: vulkan/qwen4_sigmoid_mul.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qwen4_ple_gate.spv: vulkan/qwen4_ple_gate.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qwen4_ple_conv.spv: vulkan/qwen4_ple_conv.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/recur_norm_gate_sigmoid.spv: vulkan/recur_norm_gate.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_GATE_SIGMOID -o $@ $<
+
+vulkan/recur_norm_gate_q8_k_sigmoid.spv: vulkan/recur_norm_gate_q8_k.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_GATE_SIGMOID -o $@ $<
 
 vulkan/inkling2_mix.spv: vulkan/inkling2_mix.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -999,6 +1036,10 @@ p36-eval: p36_eval.o p36_eval_cases.o p36_help.o p36_ssd.o p36_prompt_prefix.o $
 p36-perplexity: p36_perplexity.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_perplexity.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
+# Qwen4 greedy parity probe against the llama.cpp reference (tests/qwen4_parity.py).
+tests/qwen4_parity: tests/qwen4_parity.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/qwen4_parity.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+
 p36_test: p36_test.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_test.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
@@ -1072,6 +1113,12 @@ tests/test_inkling2_batch_kernels.o: tests/test_inkling2_batch_kernels.c p36_gpu
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
 tests/test_inkling2_batch_kernels: tests/test_inkling2_batch_kernels.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
+tests/test_qwen4_kernels.o: tests/test_qwen4_kernels.c p36_gpu.h p36_cli_args.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+tests/test_qwen4_kernels: tests/test_qwen4_kernels.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
 tests/test_moe_down.o: tests/test_moe_down.c p36_gpu.h p36_cli_args.h
@@ -1317,9 +1364,10 @@ test-qwen27b-vulkan-parity: p36_test
 test-qwen27b-llama-parity: p36_llama_test
 	./p36_llama_test --llama-parity-seq --model $(QWEN27B_MODEL) --case short
 
-test-vulkan: p36_test tests/test_inkling2_batch_kernels
+test-vulkan: p36_test tests/test_inkling2_batch_kernels tests/test_qwen4_kernels
 	./p36_test --vulkan-kernels
 	./tests/test_inkling2_batch_kernels
+	./tests/test_qwen4_kernels
 
 test-streaming: p36_test
 	./p36_test --ssd-streaming-parity

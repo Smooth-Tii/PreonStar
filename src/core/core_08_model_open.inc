@@ -1413,15 +1413,18 @@ static void weights_validate_layout(const p36_weights *w, bool mixed_moe_quants)
      * of these matrix types are handled by the generic CPU/Vulkan dispatch. */
     tensor_expect_moe_matrix(w->token_embd, mixed_moe_quants,
                              P36_TENSOR_Q4_K, false, P36_N_EMBD, P36_N_VOCAB);
-    tensor_expect_layout(w->output_norm, P36_TENSOR_F32, 1, P36_N_EMBD, 0, 0);
+    if (g_p36_shape.variant != P36_VARIANT_QWEN4EXP)   /* qwen4exp: output_hc_* */
+        tensor_expect_layout(w->output_norm, P36_TENSOR_F32, 1, P36_N_EMBD, 0, 0);
     tensor_expect_moe_matrix(w->output, mixed_moe_quants,
                              P36_TENSOR_Q4_K, true, P36_N_EMBD, P36_N_VOCAB);
     tensor_expect_optional_plain(w->output_scale, 1, 1, 0, 0);
 
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         const p36_layer_weights *l = &w->layer[il];
-        tensor_expect_layout(l->attn_norm, P36_TENSOR_F32, 1, P36_N_EMBD, 0, 0);
-        tensor_expect_layout(l->post_attention_norm, P36_TENSOR_F32, 1, P36_N_EMBD, 0, 0);
+        if (g_p36_shape.variant != P36_VARIANT_QWEN4EXP) {   /* qwen4exp: norms live in hc_* */
+            tensor_expect_layout(l->attn_norm, P36_TENSOR_F32, 1, P36_N_EMBD, 0, 0);
+            tensor_expect_layout(l->post_attention_norm, P36_TENSOR_F32, 1, P36_N_EMBD, 0, 0);
+        }
 
         if (l->kind == P36_LAYER_FULL_ATTN) {
             tensor_expect_moe_matrix(l->attn_q, mixed_moe_quants,

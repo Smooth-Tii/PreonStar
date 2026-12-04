@@ -1142,14 +1142,19 @@ recurrent_update:
             rt->recur_proj, rt->recur_z, e->model.map, e->model.size,
             l->ssm_norm->abs_offset, P36_N_SSM_STATE,
             n_tok * P36_N_SSM_DT_RANK, P36_RMS_EPS));
+    /* qwen4exp gates the GDN output with sigmoid(z), qwen35 with silu(z);
+     * the fused kernels follow p36_gpu_set_recurrent_gate_sigmoid. */
     if (!norm_gate_fused &&
         (!p36_gpu_rms_norm_weight_rows_tensor(
              rt->recur_proj, rt->recur_proj,
              e->model.map, e->model.size, l->ssm_norm->abs_offset,
              P36_N_SSM_STATE, n_tok * P36_N_SSM_DT_RANK, P36_RMS_EPS) ||
-         !p36_gpu_swiglu_tensor(
+         !(e->variant == P36_VARIANT_QWEN4EXP ?
+           p36_gpu_qwen4_sigmoid_mul_tensor(rt->recur_proj, rt->recur_proj, rt->recur_z,
+                                            n_tok * P36_N_SSM_INNER) :
+           p36_gpu_swiglu_tensor(
              rt->recur_proj, rt->recur_z, rt->recur_proj,
-             n_tok * P36_N_SSM_INNER, 0.0f, 1.0f))) {
+             n_tok * P36_N_SSM_INNER, 0.0f, 1.0f)))) {
         return false;
     }
     if (e->quality && !p36_gpu_tensor_all_finite(rt->recur_proj, n_tok * P36_N_SSM_INNER)) {
@@ -1184,6 +1189,173 @@ recurrent_update:
  * Each token runs the exact arithmetic of the single-token path; batching
  * only widens the matmul dispatches and lets the host parity ops process
  * the whole chunk per GPU round-trip, which is where prefill time went. */
+/* ---- qwen4exp (Qwen4-35B-A3B) -------------------------------------------
+ * The residual is 4 streams (rt->q4_x).  Each block reads a gated mean of the
+ * normalised streams (the "mix", which replaces attn_norm/post_attention_norm)
+ * and its output is added back to every stream with a learned per-stream
+ * weight (the "combine").  The GDN, attention and MoE blocks are the qwen35moe
+ * ones, reading rt->norm and writing a pure block output.  Math reference:
+ * llama-inkling2 src/models/qwen4exp.cpp (build_hc_mix / build_hc_combine /
+ * build_ple); kernels in src/vulkan/vk_15_qwen4.inc. */
+
+/* mix: rt->norm = block input; rt->q4_inj = per-stream combine weights
+ * (down_inject's last 4 rows), absent for the output head mixer. */
+static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
+                                 const p36_tensor *norm_w, const p36_tensor *down,
+                                 const p36_tensor *up, uint32_t n_tok) {
+    const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
+    const uint32_t ld = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
+    rt->inp_q8_valid = false;
+    return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
+                                        norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
+           p36_gpu_tensor_matmul_scaled(&e->model, down, rt->q4_xn, rt->q4_li,
+                                        hc_dim, ld, n_tok, 1.0f) &&
+           p36_gpu_qwen4_hc_lo_tensor(rt->q4_lo, ld > P36_Q4_HC_LOW_RANK ? rt->q4_inj : NULL,
+                                      rt->q4_li, ld, n_tok) &&
+           p36_gpu_tensor_matmul_scaled(&e->model, up, rt->q4_lo, rt->q4_gate,
+                                        P36_Q4_HC_LOW_RANK, hc_dim, n_tok, 1.0f) &&
+           p36_gpu_qwen4_hc_mean_tensor(rt->norm, rt->q4_xn, rt->q4_gate, n_tok);
+}
+
+/* PLE n-gram rows for token t (0..n_tok-1 of this chunk at pos0): the
+ * 2- and 3-gram ending at t, hashed into 8 heads each.  A predecessor that
+ * is missing or EOS, and everything older, reads as EOS; t's own EOS does
+ * not cut its context (llm_graph_input_qwen4exp_ple::set_input). */
+static void p36_qwen4_ple_rows(const p36_session *s, const int *tokens, uint32_t t,
+                               uint32_t pos0, uint64_t rows[P36_Q4_PLE_HEADS]) {
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    uint64_t ctx[P36_Q4_PLE_NGRAM];
+    bool cut = false;
+    ctx[0] = (uint64_t)(uint32_t)tokens[t];
+    for (uint32_t k = 1; k < P36_Q4_PLE_NGRAM; k++) {
+        int64_t tok = -1;
+        if (k <= t) tok = tokens[t - k];
+        else if (pos0 + t >= k && pos0 + t - k < (uint32_t)s->checkpoint.len)
+            tok = s->checkpoint.v[pos0 + t - k];
+        cut = cut || tok < 0 || tok == (int64_t)q->ple_eos_id;
+        ctx[k] = cut ? q->ple_eos_id : (uint64_t)tok;
+    }
+    const uint32_t per_gram = P36_Q4_PLE_HEADS / (P36_Q4_PLE_NGRAM - 1u);
+    for (uint32_t n = 2; n <= P36_Q4_PLE_NGRAM; n++) {
+        uint64_t mixed = ctx[0] * q->ple_mult[0];          /* u64 wraparound, as the reference */
+        for (uint32_t j = 1; j < n; j++) mixed ^= ctx[j] * q->ple_mult[j];
+        for (uint32_t g = 0; g < per_gram; g++) {
+            uint32_t h = (n - 2u) * per_gram + g;
+            rows[h] = mixed % q->ple_vocab[h] + q->ple_offset[h];
+        }
+    }
+}
+
+/* Layer-1 PLE: gather 16 table rows per token on the CPU (the 10.7 GiB table
+ * never leaves the page cache), project to key/value on the GPU, then the
+ * gate + dilated conv kernel adds into every residual stream. */
+typedef struct {
+    const uint64_t *rows;
+    float *emb;
+} p36_qwen4_ple_fetch_ctx;
+
+/* IQ4_NL dequant of the hashed n-gram rows for tokens [t0, t1). */
+static void p36_qwen4_ple_fetch_worker(void *vctx, uint64_t t0, uint64_t t1) {
+    const p36_qwen4_ple_fetch_ctx *c = vctx;
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    const p36_tensor *tab = q->ple_table;
+    const uint64_t row_bytes = tab->bytes / tab->dim[1];
+    const uint32_t e_dim = P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM;
+    for (uint64_t t = t0; t < t1; t++) {
+        const uint64_t *rows = c->rows + t * P36_Q4_PLE_HEADS;
+        for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
+            const p36_block_iq4_nl *blk = (const p36_block_iq4_nl *)
+                (q->ple_model.map + tab->abs_offset + rows[h] * row_bytes);
+            p36_dequantize_row_iq4_nl(blk, c->emb + t * e_dim + h * P36_Q4_PLE_DIM,
+                                      P36_Q4_PLE_DIM);
+        }
+    }
+}
+
+static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
+                                 const int *tokens, uint32_t n_tok, uint32_t pos0) {
+    p36_engine *e = s->engine;
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    const uint32_t e_dim = P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM;
+    p36_gpu_tensor *stage = rt->q4_e_stage[rt->q4_e_flip & 1u];
+    rt->q4_e_flip ^= 1u;
+    float *emb = xmalloc((size_t)n_tok * e_dim * sizeof(float));
+    uint64_t *rows = xmalloc((size_t)n_tok * P36_Q4_PLE_HEADS * sizeof(uint64_t));
+    /* Each row is a random page of the 10.7 GiB mmap that memory pressure
+     * keeps evicting, so the fetch is disk-latency bound.  Hash every row
+     * first and ask for all the pages at once (async readahead, deep queue)
+     * instead of faulting them in one by one: decode 2.5 -> ~0.3 ms/token. */
+    const p36_tensor *tab = q->ple_table;
+    const uint64_t row_bytes = tab->bytes / tab->dim[1];
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (uint32_t t = 0; t < n_tok; t++) {
+        p36_qwen4_ple_rows(s, tokens, t, pos0, rows + (uint64_t)t * P36_Q4_PLE_HEADS);
+        for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
+            uintptr_t a = (uintptr_t)(q->ple_model.map + tab->abs_offset +
+                                      rows[(uint64_t)t * P36_Q4_PLE_HEADS + h] * row_bytes);
+            uintptr_t a0 = a & ~(page - 1u);
+            madvise((void *)a0, (a + row_bytes) - a0, MADV_WILLNEED);
+        }
+    }
+    p36_qwen4_ple_fetch_ctx fctx = { rows, emb };
+    p36_parallel_for_rows(n_tok, 8, e->n_threads, p36_qwen4_ple_fetch_worker, &fctx);
+    free(rows);
+    bool ok = p36_gpu_tensor_write(stage, 0, emb, (uint64_t)n_tok * e_dim * sizeof(float));
+    free(emb);
+    /* key -> q4_gate and gated -> q4_xn: both are free until the next mix. */
+    return ok &&
+           p36_gpu_tensor_matmul_scaled(&e->model, q->ple_key, stage, rt->q4_gate,
+                                        e_dim, P36_Q4_HC * P36_N_EMBD, n_tok, 1.0f) &&
+           p36_gpu_tensor_matmul_scaled(&e->model, q->ple_value, stage, rt->q4_v,
+                                        e_dim, P36_N_EMBD, n_tok, 1.0f) &&
+           p36_gpu_qwen4_ple_tensor(rt->q4_x, rt->q4_gate, rt->q4_v, rt->q4_xn, rt->q4_seq,
+                                    rt->q4_ple_state, e->model.map, e->model.size,
+                                    q->ple_norm_key->abs_offset, q->ple_norm_query->abs_offset,
+                                    q->ple_norm_conv->abs_offset, q->ple_conv1d->abs_offset,
+                                    n_tok, P36_RMS_EPS);
+}
+
+/* Embedding -> 40 layers -> output head mixer, leaving the final hidden rows
+ * in rt->norm for the shared logits projection. */
+static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
+                                    const uint32_t *positions, uint32_t n_tok, uint32_t pos0) {
+    p36_engine *e = s->engine;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
+    rt->embed_flip ^= 1u;
+    /* the residual starts as 4 copies of the token embedding */
+    if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage) ||
+        !p36_gpu_copy_f32_tensor(rt->hidden, stage, n_tok * P36_N_EMBD) ||
+        !p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, NULL, n_tok)) {
+        fprintf(stderr, "p36: qwen4 embed failed at pos=%u\n", pos0);
+        return false;
+    }
+    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        const p36_layer_weights *l = &e->weights.layer[il];
+        const p36_qwen4_layer *ql = &q->layer[il];
+        bool ok = (il != P36_Q4_PLE_LAYER || p36_qwen4_ple_vulkan(s, rt, tokens, n_tok, pos0)) &&
+                  p36_qwen4_mix_vulkan(e, rt, ql->hc_attn_norm, ql->hc_attn_down_inject,
+                                       ql->hc_attn_up, n_tok) &&
+                  (l->kind == P36_LAYER_FULL_ATTN
+                       ? p36_forward_full_attn_vulkan(s, l, il, pos0, positions, n_tok,
+                                                      rt->norm, rt->next_hidden)
+                       : p36_forward_recurrent_vulkan(s, l, il, n_tok, rt->norm, rt->next_hidden)) &&
+                  p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->next_hidden, rt->q4_inj, n_tok) &&
+                  p36_qwen4_mix_vulkan(e, rt, ql->hc_ffn_norm, ql->hc_ffn_down_inject,
+                                       ql->hc_ffn_up, n_tok) &&
+                  p36_forward_ffn_vulkan(s, l, il, n_tok, rt->norm, rt->hidden, NULL) &&
+                  p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, rt->q4_inj, n_tok);
+        if (!ok) {
+            fprintf(stderr, "p36: qwen4 layer %u failed at pos=%u\n", il, pos0);
+            return false;
+        }
+    }
+    /* the head mixer is the output norm: there is no separate one */
+    return p36_qwen4_mix_vulkan(e, rt, q->output_hc_norm, q->output_hc_down,
+                                q->output_hc_up, n_tok);
+}
+
 static bool p36_forward_tokens_vulkan_into(p36_session *s,
                                            const int *tokens,
                                            const float *embeddings,
@@ -1205,6 +1377,10 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
     }
     if (n_tok > rt->prefill_cap) return false;
     p36_gpu_stream_expert_cache_note_tokens(n_tok);
+    if (e->variant == P36_VARIANT_QWEN4EXP) {
+        if (embeddings || !p36_qwen4_layers_vulkan(s, tokens, positions, n_tok, pos0)) return false;
+        goto logits;   /* shares the output projection below */
+    }
     /* Embed into the host-only stage, then a queued device copy into the
      * GPU-written hidden tensor: mapping hidden here would wait out the
      * previous chunk's whole in-flight batch. */
@@ -1480,6 +1656,7 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
             }
         }
     }
+logits:
     if (e->quality && !p36_gpu_tensor_all_finite(rt->norm, n_tok * P36_N_EMBD)) {
         fprintf(stderr, "p36: non-finite output norm at pos=%u\n", pos0);
         return false;

@@ -75,3 +75,10 @@ files only with memory headroom.
 - [x] `dense_kquant_mmq` transposed `buf_b` (`B_STRIDE=64`) + swizzled `f16vec4 buf_a` + `uvec4 b16` + aligned Q4_K word loads — VGPRs 120→96, LDS 15.9→14.8 KB, `dense_kquant_mmq` −8.5% (Q4_K −8.9%, Q6_K −4.3%), Axion 4k chunk-1024 prefill **1052.55 → 1079.75 t/s (+2.58%**, 4/5 pairs positive, bit-identical on Axion c1024/c64 + Qwen3.6)
 - [x] `recur_conv_silu_decode` hoisted `k[4]` + 32-token Y-tiled prefill (`gy=(n_tok+31)/32`) + `cache_conv` copy — kernel **83.0 → 22.4 ms (−73.2%)**, Axion 4k chunk-1024 prefill **1073.18 → 1090.86 t/s (+1.65%**, 4/5 pairs positive, bit-identical on Axion + Qwen3.6)
 - [x] `recur_norm_gate` single-wave64 zero-barrier + single `state[]` load (`width==128`) — kernel **53.6 → 16.8 ms (−68.7%)**, Axion 4k chunk-1024 prefill **1082.29 → 1092.63 t/s (+0.96%**, bit-identical on Axion + Qwen3.6)
+
+## Qwen4-35B-A3B (`qwen4exp`) — run log `q36-runs/qwen4-a3b/PLAN.md`
+
+- [x] Load + run on Vulkan: 4-stream hyper-connections, layer-1 n-gram PLE (table stays CPU mmap), sigmoid GDN gate, `output_hc` head; greedy parity vs llama.cpp (`tests/qwen4_parity.py`), Qwen3.6 bit-identical
+- [x] MoE f32 path for IQ2_S/IQ2_XXS/IQ2_S experts + parallel, `MADV_WILLNEED`-prefetched PLE fetch — pp1536 **148 → 604–631 t/s**, tg128 **49.6 → 86–88 t/s** (llama.cpp 842 / 68)
+- [ ] int8-dot HC matmuls (267 ms / 1024 tok), fuse `hc_norm`/`hc_mean`/`hc_combine` (105 ms), overlap PLE fetch with layer-0 GPU work
+- [ ] PLE state in spec rollback and KV disk save; vision path; QSA sparse attention past 2048 tokens

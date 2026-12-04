@@ -293,6 +293,9 @@ int p36_gpu_init(void) {
     p36_vk.recur_norm_gate = P36_VK_KERNEL("vulkan/recur_norm_gate.spv", 3, 12, 1u << 0);
     p36_vk.recur_norm_gate_q8_k = P36_VK_KERNEL(
         "vulkan/recur_norm_gate_q8_k.spv", 4, 8, (1u << 0) | (1u << 3));
+    p36_vk_recur_norm_gate_sig = P36_VK_KERNEL("vulkan/recur_norm_gate_sigmoid.spv", 3, 12, 1u << 0);
+    p36_vk_recur_norm_gate_q8_k_sig = P36_VK_KERNEL(
+        "vulkan/recur_norm_gate_q8_k_sigmoid.spv", 4, 8, (1u << 0) | (1u << 3));
     p36_vk.delta_qk = P36_VK_KERNEL("vulkan/delta_qk.spv", 3, 24, (1u << 1) | (1u << 2));
     p36_vk.delta_qkv = P36_VK_KERNEL("vulkan/delta_qkv.spv", 4, 24,
                                      (1u << 1) | (1u << 2) | (1u << 3));

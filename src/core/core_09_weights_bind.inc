@@ -1,5 +1,72 @@
+/* View rows [row0, row0 + rows) of a 2-D matrix: same type and row layout,
+ * so every matvec kernel serves it unchanged.  Used for qwen4exp's fused
+ * projections (attn_qkv_gate = qkv|z, ssm_beta_alpha = beta|alpha); the
+ * split points are 128 KiB multiples, so GPU views stay aligned. */
+static void tensor_row_slice(p36_tensor *dst, const p36_tensor *src,
+                             uint64_t row0, uint64_t rows) {
+    if (src->ndim != 2 || src->dim[1] == 0 || row0 + rows > src->dim[1] ||
+        src->bytes % src->dim[1] != 0) {
+        fprintf(stderr, "p36: cannot row-slice tensor %.*s\n", (int)src->name.len, src->name.ptr);
+        exit(1);
+    }
+    uint64_t row_bytes = src->bytes / src->dim[1];
+    *dst = *src;
+    dst->dim[1] = rows;
+    dst->elements = src->dim[0] * rows;
+    dst->bytes = row_bytes * rows;
+    dst->rel_offset += row0 * row_bytes;
+    dst->abs_offset += row0 * row_bytes;
+}
+
+/* qwen4exp tensors outside p36_layer_weights; called from weights_bind. */
+static void weights_bind_qwen4(const p36_model *m) {
+    p36_qwen4_weights *q = &g_p36_qwen4;
+    q->output_hc_norm = required_tensor(m, "output_hc_norm.weight");
+    q->output_hc_down = required_tensor(m, "output_hc_down.weight");
+    q->output_hc_up = required_tensor(m, "output_hc_up.weight");
+    tensor_expect_layout(q->output_hc_norm, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+    tensor_expect_cpu_matrix(q->output_hc_down, P36_Q4_HC * P36_N_EMBD, P36_Q4_HC_LOW_RANK);
+    tensor_expect_cpu_matrix(q->output_hc_up, P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD);
+    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        p36_qwen4_layer *ql = &q->layer[il];
+        ql->hc_attn_norm = required_tensorf(m, "blk.%u.hc_attn_norm.weight", il);
+        ql->hc_attn_down_inject = required_tensorf(m, "blk.%u.hc_attn_down_inject.weight", il);
+        ql->hc_attn_up = required_tensorf(m, "blk.%u.hc_attn_up.weight", il);
+        ql->hc_ffn_norm = required_tensorf(m, "blk.%u.hc_ffn_norm.weight", il);
+        ql->hc_ffn_down_inject = required_tensorf(m, "blk.%u.hc_ffn_down_inject.weight", il);
+        ql->hc_ffn_up = required_tensorf(m, "blk.%u.hc_ffn_up.weight", il);
+        /* down_inject emits low_rank mixer inputs then one inject gate per stream. */
+        tensor_expect_layout(ql->hc_attn_norm, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+        tensor_expect_layout(ql->hc_ffn_norm, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+        tensor_expect_cpu_matrix(ql->hc_attn_down_inject, P36_Q4_HC * P36_N_EMBD, P36_Q4_HC_LOW_RANK + P36_Q4_HC);
+        tensor_expect_cpu_matrix(ql->hc_ffn_down_inject, P36_Q4_HC * P36_N_EMBD, P36_Q4_HC_LOW_RANK + P36_Q4_HC);
+        tensor_expect_cpu_matrix(ql->hc_attn_up, P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD);
+        tensor_expect_cpu_matrix(ql->hc_ffn_up, P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD);
+        if (p36_layer_is_full_attention(il)) {
+            ql->idx_q_proj = required_tensorf(m, "blk.%u.indexer.q_proj.weight", il);
+            ql->idx_k_proj = required_tensorf(m, "blk.%u.indexer.k_proj.weight", il);
+            ql->idx_q_norm = required_tensorf(m, "blk.%u.indexer.q_norm.weight", il);
+            ql->idx_k_norm = required_tensorf(m, "blk.%u.indexer.k_norm.weight", il);
+        }
+    }
+    q->ple_key = required_tensorf(m, "blk.%u.ple_key.weight", P36_Q4_PLE_LAYER);
+    q->ple_value = required_tensorf(m, "blk.%u.ple_value.weight", P36_Q4_PLE_LAYER);
+    q->ple_conv1d = required_tensorf(m, "blk.%u.ple_conv1d.weight", P36_Q4_PLE_LAYER);
+    q->ple_norm_key = required_tensorf(m, "blk.%u.ple_norm_key.weight", P36_Q4_PLE_LAYER);
+    q->ple_norm_query = required_tensorf(m, "blk.%u.ple_norm_query.weight", P36_Q4_PLE_LAYER);
+    q->ple_norm_conv = required_tensorf(m, "blk.%u.ple_norm_conv.weight", P36_Q4_PLE_LAYER);
+    tensor_expect_cpu_matrix(q->ple_key, P36_N_EMBD, P36_Q4_HC * P36_N_EMBD);
+    tensor_expect_cpu_matrix(q->ple_value, P36_N_EMBD, P36_N_EMBD);
+    /* The PLE conv and its kernels (vk_15) read these as bf16 / f32. */
+    tensor_expect_layout(q->ple_conv1d, P36_TENSOR_BF16, 2, P36_N_SSM_CONV, P36_Q4_HC * P36_N_EMBD, 0);
+    tensor_expect_layout(q->ple_norm_key, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+    tensor_expect_layout(q->ple_norm_query, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+    tensor_expect_layout(q->ple_norm_conv, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+}
+
 static void weights_bind(p36_weights *w, const p36_model *m) {
     memset(w, 0, sizeof(*w));
+    const bool qwen4 = g_p36_shape.variant == P36_VARIANT_QWEN4EXP;
     if (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) {
         w->token_embd = required_tensor(m, "token_embd.weight");
         w->output_norm = required_tensor(m, "output_norm.weight");
@@ -7,15 +74,19 @@ static void weights_bind(p36_weights *w, const p36_model *m) {
         return;
     }
     w->token_embd = required_tensor(m, "token_embd.weight");
-    w->output_norm = required_tensor(m, "output_norm.weight");
+    /* qwen4exp has no plain norms: the hyper-connection mixers carry them. */
+    w->output_norm = qwen4 ? NULL : required_tensor(m, "output_norm.weight");
     w->output = required_tensor(m, "output.weight");
     w->output_scale = model_find_tensor(m, "output.scale");
+    if (qwen4) weights_bind_qwen4(m);
 
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         p36_layer_weights *l = &w->layer[il];
         l->kind = p36_layer_is_full_attention(il) ? P36_LAYER_FULL_ATTN : P36_LAYER_RECURRENT;
-        l->attn_norm = required_tensorf(m, "blk.%u.attn_norm.weight", il);
-        l->post_attention_norm = required_tensorf(m, "blk.%u.post_attention_norm.weight", il);
+        if (!qwen4) {
+            l->attn_norm = required_tensorf(m, "blk.%u.attn_norm.weight", il);
+            l->post_attention_norm = required_tensorf(m, "blk.%u.post_attention_norm.weight", il);
+        }
         if (l->kind == P36_LAYER_FULL_ATTN) {
             l->attn_q = required_tensorf(m, "blk.%u.attn_q.weight", il);
             l->attn_q_norm = required_tensorf(m, "blk.%u.attn_q_norm.weight", il);
@@ -28,6 +99,27 @@ static void weights_bind(p36_weights *w, const p36_model *m) {
             l->attn_k_scale = tensor_by_namef(m, "blk.%u.attn_k.scale", il);
             l->attn_v_scale = tensor_by_namef(m, "blk.%u.attn_v.scale", il);
             l->attn_output_scale = tensor_by_namef(m, "blk.%u.attn_output.scale", il);
+        } else if (qwen4) {
+            /* Fused rows: qkv (conv_dim) then z (inner); beta (dt_rank)
+             * then alpha (dt_rank).  Same as llama.cpp's create_merged. */
+            p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];
+            const p36_tensor *qkvz = required_tensorf(m, "blk.%u.attn_qkv_gate.weight", il);
+            const p36_tensor *ba = required_tensorf(m, "blk.%u.ssm_beta_alpha.weight", il);
+            tensor_expect_cpu_matrix(qkvz, P36_N_EMBD, P36_N_SSM_CONV_DIM + P36_N_SSM_INNER);
+            tensor_expect_cpu_matrix(ba, P36_N_EMBD, 2u * P36_N_SSM_DT_RANK);
+            tensor_row_slice(&ql->qkv, qkvz, 0, P36_N_SSM_CONV_DIM);
+            tensor_row_slice(&ql->z, qkvz, P36_N_SSM_CONV_DIM, P36_N_SSM_INNER);
+            tensor_row_slice(&ql->beta, ba, 0, P36_N_SSM_DT_RANK);
+            tensor_row_slice(&ql->alpha, ba, P36_N_SSM_DT_RANK, P36_N_SSM_DT_RANK);
+            l->attn_qkv = &ql->qkv;
+            l->attn_gate = &ql->z;
+            l->ssm_beta = &ql->beta;
+            l->ssm_alpha = &ql->alpha;
+            l->ssm_a = required_tensorf(m, "blk.%u.ssm_a", il);
+            l->ssm_conv1d = required_tensorf(m, "blk.%u.ssm_conv1d.weight", il);
+            l->ssm_dt = required_tensorf(m, "blk.%u.ssm_dt.bias", il);
+            l->ssm_norm = required_tensorf(m, "blk.%u.ssm_norm.weight", il);
+            l->ssm_out = required_tensorf(m, "blk.%u.ssm_out.weight", il);
         } else {
             l->attn_gate = required_tensorf(m, "blk.%u.attn_gate.weight", il);
             l->attn_qkv = required_tensorf(m, "blk.%u.attn_qkv.weight", il);
@@ -74,6 +166,94 @@ static void weights_bind(p36_weights *w, const p36_model *m) {
      * tensors without carrying the 20-tensor embedded NextN block, so tensor
      * count is not a valid proxy for a mixed recipe. */
     weights_validate_layout(w, !P36_MODEL_DENSE);
+}
+
+/* GGUF split.* keys are u16 (llama.cpp gguf-split). */
+static bool model_get_u16(const p36_model *m, const char *key, uint32_t *out) {
+    p36_kv *kv = model_find_kv(m, key);
+    uint16_t v;
+    if (!kv || kv->type != GGUF_VALUE_UINT16) return false;
+    p36_cursor c = cursor_at(m, kv->value_pos);
+    if (!cursor_read(&c, &v, sizeof(v))) return false;
+    *out = v;
+    return true;
+}
+
+static void qwen4_u64_array(const p36_model *m, const char *key, uint64_t *out, uint64_t n) {
+    p36_array_ref arr;
+    if (!model_get_array(m, key, &arr) || arr.type != GGUF_VALUE_UINT64 || arr.len != n) {
+        fprintf(stderr, "p36: qwen4exp: metadata %s must be %" PRIu64 " x u64\n", key, n);
+        exit(1);
+    }
+    p36_cursor c = cursor_at(m, arr.data_pos);
+    for (uint64_t i = 0; i < n; i++)
+        if (!cursor_u64(&c, &out[i])) p36_die(c.error);
+}
+
+/* Reads the PLE hyperparameters and maps the n-gram table from shard 2
+ * (<name>-00002-of-00002.gguf next to the backbone).  The table is 10.7 GiB
+ * and each token reads 16 random 72-byte rows, so it stays a private
+ * read-only file mapping on the CPU: never uploaded, never copied to anon
+ * memory (llama.cpp's CPU repack did that and OOMed this box). */
+static bool p36_qwen4_open_ple(const p36_model *m, const char *model_path) {
+    p36_qwen4_weights *q = &g_p36_qwen4;
+    uint32_t split_count = 0, hc = 0, rank = 0, ngram = 0, heads = 0, conv = 0, dim = 0;
+    model_get_u16(m, "split.count", &split_count);
+    model_get_u32(m, "qwen4exp.hyper_connection.count", &hc);
+    model_get_u32(m, "qwen4exp.hyper_connection.low_rank", &rank);
+    model_get_u32(m, "qwen4exp.ple.ngram_size", &ngram);
+    model_get_u32(m, "qwen4exp.ple.heads_per_ngram", &heads);
+    model_get_u32(m, "qwen4exp.ple.conv_kernel", &conv);
+    model_get_u32(m, "qwen4exp.embedding_length_per_layer_input", &dim);
+    config_expect_u32("split.count", split_count, 2);
+    config_expect_u32("qwen4exp.hyper_connection.count", hc, P36_Q4_HC);
+    config_expect_u32("qwen4exp.hyper_connection.low_rank", rank, P36_Q4_HC_LOW_RANK);
+    config_expect_u32("qwen4exp.ple.ngram_size", ngram, P36_Q4_PLE_NGRAM);
+    config_expect_u32("qwen4exp.ple.heads_per_ngram", heads, P36_Q4_PLE_HEADS / (P36_Q4_PLE_NGRAM - 1));
+    config_expect_u32("qwen4exp.ple.conv_kernel", conv, P36_N_SSM_CONV);
+    config_expect_u32("qwen4exp.embedding_length_per_layer_input", dim, P36_Q4_PLE_DIM);
+    {
+        static const uint32_t ple_layers[1] = {P36_Q4_PLE_LAYER};
+        config_expect_u32_array(m, "qwen4exp.ple.layers", ple_layers, 1);
+    }
+    q->ple_eos_id = required_u32(m, "qwen4exp.ple.eos_token_id");
+    q->ple_image_id = required_u32(m, "qwen4exp.ple.image_token_id");
+    qwen4_u64_array(m, "qwen4exp.ple.layer_multipliers", q->ple_mult, P36_Q4_PLE_NGRAM);
+    qwen4_u64_array(m, "qwen4exp.ple.head_offsets", q->ple_offset, P36_Q4_PLE_HEADS);
+    qwen4_u64_array(m, "qwen4exp.ple.head_vocab_sizes", q->ple_vocab, P36_Q4_PLE_HEADS);
+
+    const char *tag = strstr(model_path, "-00001-of-00002");
+    if (!tag) {
+        fprintf(stderr, "p36: qwen4exp: model path must name the -00001-of-00002 shard\n");
+        return false;
+    }
+    char *path2 = p36_strdup(model_path);
+    memcpy(path2 + (tag - model_path), "-00002", 6);
+    model_open(&q->ple_model, path2, false);
+    free(path2);
+    uint32_t split_no = 0;
+    if (!model_get_u16(&q->ple_model, "split.no", &split_no)) split_no = UINT32_MAX;
+    config_expect_u32("shard 2 split.no", split_no, 1);
+    q->ple_table = required_tensor(&q->ple_model, "per_layer_token_embd.weight");
+    /* Every head's rows must fall inside the table. */
+    uint64_t rows_needed = 0;
+    for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
+        if (q->ple_vocab[h] == 0) p36_die("qwen4exp: zero PLE head vocab size");
+        if (q->ple_offset[h] + q->ple_vocab[h] > rows_needed)
+            rows_needed = q->ple_offset[h] + q->ple_vocab[h];
+    }
+    tensor_expect_layout(q->ple_table, P36_TENSOR_IQ4_NL, 2, P36_Q4_PLE_DIM, q->ple_table->dim[1], 0);
+    if (q->ple_table->dim[1] < rows_needed) {
+        fprintf(stderr, "p36: qwen4exp: n-gram table has %" PRIu64 " rows, heads need %" PRIu64 "\n",
+                q->ple_table->dim[1], rows_needed);
+        return false;
+    }
+#ifdef MADV_RANDOM
+    madvise((void *)q->ple_model.map, (size_t)q->ple_model.file_size, MADV_RANDOM);
+#endif
+    fprintf(stderr, "p36: qwen4exp n-gram table mapped: %" PRIu64 " rows (%.2f GiB, CPU mmap)\n",
+            q->ple_table->dim[1], (double)q->ple_table->bytes / 1073741824.0);
+    return true;
 }
 
 #ifndef P36_NO_GPU
