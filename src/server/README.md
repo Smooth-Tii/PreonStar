@@ -25,9 +25,10 @@ made in earlier ones.
 | `server_11_tool_memory_link_head.inc` | 539 | `tool_memory_link_head` |
 | `server_12_kv_cache_text_sha.inc` | 527 | `kv_cache_text_sha` |
 | `server_13_kv_cache_open.inc` | 938 | `kv_cache_open` |
-| `server_14_trace_event.inc` | 946 | `trace_event` |
-| `server_15_generate_job.inc` | 940 | `generate_job` |
-| `server_16_read_http_request.inc` | 936 | `read_http_request` |
-| `server_17_parse_options.inc` | 4487 | `parse_options` |
+| `server_14_telemetry.inc` | - | `telemetry` |
+| `server_15_trace_event.inc` | 946 | `trace_event` |
+| `server_16_generate_job.inc` | 940 | `generate_job` |
+| `server_17_read_http_request.inc` | 936 | `read_http_request` |
+| `server_18_parse_options.inc` | 4487 | `parse_options` |
 
-Total: 18 fragments, 16473 lines.
+Total: 19 fragments.

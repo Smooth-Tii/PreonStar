@@ -545,7 +545,8 @@ static void append_tool_call_deltas_json(buf *b, const tool_calls *calls, const 
     buf_putc(b, ']');
 }
 
-static bool http_response(int fd, int code, const char *type, const char *body) {
+static bool http_response_ex(int fd, int code, const char *type,
+                             const char *body, const char *extra_headers) {
     const char *reason = code == 200 ? "OK" :
                          code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" :
@@ -566,10 +567,15 @@ static bool http_response(int fd, int code, const char *type, const char *body) 
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Access-Control-Allow-Headers: *\r\n");
     }
+    if (extra_headers && extra_headers[0]) buf_puts(&h, extra_headers);
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len) && send_all(fd, body, strlen(body));
     buf_free(&h);
     return ok;
+}
+
+static bool http_response(int fd, int code, const char *type, const char *body) {
+    return http_response_ex(fd, code, type, body, NULL);
 }
 
 static bool http_error(int fd, int code, const char *msg) {
@@ -584,5 +590,23 @@ static bool http_error(int fd, int code, const char *msg) {
     bool ok = http_response(fd, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;
+}
+
+/* llama.cpp telemetry errors carry an explicit code and type. Keep this
+ * separate from http_error so existing endpoint error shapes are unchanged. */
+static bool http_error_typed(int fd, int code, const char *type, const char *msg) {
+    buf b = {0};
+    buf_printf(&b, "{\"error\":{\"code\":%d,\"message\":", code);
+    json_escape(&b, msg);
+    buf_puts(&b, ",\"type\":");
+    json_escape(&b, type ? type : "server_error");
+    buf_puts(&b, "}}\n");
+    bool ok = http_response(fd, code, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
+static bool http_error_not_supported(int fd, const char *msg) {
+    return http_error_typed(fd, 501, "not_supported_error", msg);
 }
 

@@ -97,6 +97,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
+    telemetry_begin_request(s, slot, &j->req, prompt_tokens, cached);
     const double t0 = now_sec();
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
@@ -263,6 +264,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (max_tokens < 0) max_tokens = 0;
     if (max_tokens > room) max_tokens = room;
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
+    telemetry_mark_decoding(s, slot);
     const double decode_t0 = now_sec();
     double last_decode_log_t = decode_t0;
     int last_decode_log_completion = 0;
@@ -744,6 +746,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     j->req.reasoning_tokens = thinking_tokens;
     j->req.prefill_s = decode_t0 - t0;
     j->req.decode_s = now_sec() - decode_t0;
+    telemetry_record_request(s, slot, &j->req, prompt_tokens, completion);
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
@@ -1019,6 +1022,7 @@ static void dispatch_jobs_locked(server *s) {
         chosen->next = NULL;
         chosen_slot->assigned = chosen;
         chosen_slot->busy = true;
+        s->active_requests++;
         pthread_cond_broadcast(&s->cv);
     }
 }
@@ -1061,7 +1065,14 @@ static void *worker_main(void *arg) {
     for (;;) {
         job *j = dequeue(s);
         if (!j) break;
+        pthread_mutex_lock(&s->mu);
+        s->active_requests++;
+        pthread_mutex_unlock(&s->mu);
         generate_job(s, &s->slots[0], j);
+        telemetry_finish_request(s, &s->slots[0]);
+        pthread_mutex_lock(&s->mu);
+        if (s->active_requests > 0) s->active_requests--;
+        pthread_mutex_unlock(&s->mu);
         pthread_mutex_lock(&j->mu);
         j->done = true;
         pthread_cond_signal(&j->cv);
@@ -1086,12 +1097,14 @@ static void *slot_worker_main(void *arg) {
         pthread_mutex_unlock(&s->mu);
 
         generate_job(s, slot, j);
+        telemetry_finish_request(s, slot);
         pthread_mutex_lock(&j->mu);
         j->done = true;
         pthread_cond_signal(&j->cv);
         pthread_mutex_unlock(&j->mu);
 
         pthread_mutex_lock(&s->mu);
+        if (s->active_requests > 0) s->active_requests--;
         slot->busy = false;
         dispatch_jobs_locked(s);
         pthread_mutex_unlock(&s->mu);
@@ -1102,6 +1115,7 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char query[256];
     char *body;
     size_t body_len;
     bool chunked;   /* Transfer-Encoding: chunked seen; body left unread */

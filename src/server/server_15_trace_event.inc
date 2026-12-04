@@ -289,6 +289,7 @@ static int server_session_sync(server *s, server_slot *slot,
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
         int rc = p36_session_sync(slot->session, prompt, err, errlen);
+        telemetry_note_decode(s, 1);
         server_prefill_leave(s);
         return rc;
     }
@@ -306,6 +307,7 @@ static int server_session_sync(server *s, server_slot *slot,
         prefix.len = target;
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
         int rc = p36_session_sync(slot->session, &prefix, err, errlen);
+        telemetry_note_decode(s, 1);
         if (rc == 0) done = p36_session_pos(slot->session);
         server_prefill_leave(s);
         called = true;
@@ -354,6 +356,7 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
         int rc = n ? p36_session_sync_vision(slot->session, &prefix, images, n, err, errlen) :
                      p36_session_sync(slot->session, &prefix, err, errlen);
+        telemetry_note_decode(s, 1);
         if (!rc) done = p36_session_pos(slot->session);
         server_prefill_leave(s);
         called = true;
@@ -388,6 +391,7 @@ static int server_eval_token(server *s, server_slot *slot, int token,
     if (!s->batched_mode) {
         pthread_mutex_lock(&s->inference_mu);
         int rc = p36_session_eval(slot->session, token, err, errlen);
+        telemetry_note_decode(s, 1);
         pthread_mutex_unlock(&s->inference_mu);
         return rc;
     }
@@ -495,6 +499,7 @@ static void *decode_worker_main(void *arg) {
         double t0 = now_sec();
         pthread_mutex_lock(&s->inference_mu);
         int rc = p36_sessions_eval_batch(items, count, batch_err, sizeof(batch_err));
+        telemetry_note_decode(s, count);
         pthread_mutex_unlock(&s->inference_mu);
         if (getenv("P36_SERVER_BATCH_LOG")) {
             server_log(P36_LOG_DEFAULT,
