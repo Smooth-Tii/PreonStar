@@ -302,51 +302,6 @@ static int test_gates(void) {
     return ok;
 }
 
-/* ---- HC down: the 4 inject rows outside the 128-row tiles ---- */
-static int test_hc_down(void) {
-    enum { NT = 64u, IN = 64u, BLOCKS = IN / 32u, ROWS = 260u };
-    const size_t row_bytes = (size_t)BLOCKS * 34u;
-    const size_t map_bytes = row_bytes * ROWS;
-    unsigned char *map = malloc(map_bytes);
-    for (uint32_t r = 0; r < ROWS; r++) {
-        unsigned char *row = map + (size_t)r * row_bytes;
-        for (uint32_t b = 0; b < BLOCKS; b++, row += 34u) {
-            uint16_t d = (uint16_t)(0x2400u + (rng & 0x7Fu));   /* f16 ~0.015 */
-            memcpy(row, &d, sizeof d);
-            for (uint32_t i = 0; i < 32u; i++) row[2u + i] = (unsigned char)(rng >> 24);
-        }
-    }
-    /* the split only happens on the prefill f16 GEMM path; force it */
-    setenv("P36_VK_Q8_MM_F16", "1", 1);
-    setenv("P36_VK_Q8_0_F32B", "1", 1);
-    setenv("P36_VK_Q8_0_GPU", "1", 1);
-
-    float *x = rand_vec((size_t)NT * IN, 1.0f, 0.0f);
-    p36_gpu_tensor *gx = up(x, (size_t)NT * IN);
-    p36_gpu_tensor *gre = p36_gpu_tensor_alloc((size_t)NT * ROWS * 4u);
-    p36_gpu_tensor *gli = p36_gpu_tensor_alloc((size_t)NT * ROWS * 4u);
-    p36_gpu_tensor *ginj = p36_gpu_tensor_alloc((size_t)NT * 4u * 4u);
-    int ok = p36_gpu_matmul_q8_0_scaled_tensor(gre, map, map_bytes, 0, IN, ROWS, gx, NT, 1.0f);
-    uint32_t ld = 0;
-    ok &= p36_gpu_qwen4_hc_down_tensor(gx, gli, ginj, map, map_bytes, 0, IN, NT, &ld);
-    printf("hc_down n_tok=%u                 ld=%u (want 256)\n", NT, ld);
-    ok &= ld == 256u;
-    float *re = down(gre, (size_t)NT * ROWS);
-    float *li = down(gli, (size_t)NT * ROWS);
-    float *inj = down(ginj, (size_t)NT * 4u);
-    int same = 1;
-    for (uint32_t t = 0; t < NT; t++) {
-        same &= memcmp(li + (size_t)t * 256u, re + (size_t)t * ROWS, 256u * 4u) == 0;
-        same &= memcmp(inj + (size_t)t * 4u, re + (size_t)t * ROWS + 256u, 4u * 4u) == 0;
-    }
-    printf("hc_down vs 260-row tile          bit-identical=%s\n", same ? "yes" : "NO");
-    ok &= same;
-    free(x); free(re); free(li); free(inj); free(map);
-    p36_gpu_tensor_free(gx); p36_gpu_tensor_free(gre);
-    p36_gpu_tensor_free(gli); p36_gpu_tensor_free(ginj);
-    return ok;
-}
-
 int main(int argc, char **argv) {
     int cli_rc = p36_cli_require_no_arguments(argc, argv, "test_qwen4_kernels");
     if (cli_rc) return cli_rc;
@@ -366,7 +321,6 @@ int main(int argc, char **argv) {
     memcpy(pw->map + pw->off_w, pw->wbf, sizeof(pw->wbf));
     ok &= test_ple(pw);
     ok &= test_gates();
-    ok &= test_hc_down();
 
     printf(ok ? "ALL QWEN4 KERNEL TESTS PASSED\n" : "QWEN4 KERNEL TESTS FAILED\n");
     free(gamma); free(pw->map); free(pw);

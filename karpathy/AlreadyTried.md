@@ -5108,19 +5108,23 @@ BC-250, governor active, `p36-bench` pp1536 / tg128, 3 reps (run log `q36-runs/q
 
 Sage (Qwen3.6) hex top-5 logprobs bit-identical to `466248a` (chunk 0 and 1) after every step; Qwen4 greedy parity vs llama.cpp unchanged (divergences are llama.cpp q8_1 near-ties; p36 HC inject matches a float64 reference exactly). Remaining Qwen4-only GPU cost per 1024 tokens: HC Q8_0 matmuls 267 ms, `hc_*` ops 105 ms, BF16 PLE/beta-alpha 75 ms.
 
-## 2026-12-04 Qwen4 HC combine folded into the following norm — IMPLEMENTED, A/B PENDING
+## 2026-12-04 Qwen4 HC combine folded into the following norm — ACCEPTED (bit-identical, −14.6 ms per 1536-token chunk GPU)
 
 The hyper-connection residual is combined into each block input (`x[s] += b * 2*sigmoid(inject[s])`) and the next mix immediately grouped-RMS-normalises the same 4-stream buffer. Those were two dispatches and a full re-read of `x` (4 x 2048 floats per token per pair, 2 pairs per layer).
 
 * **Change:** `vulkan/qwen4_hc_combine_norm.comp` + `p36_gpu_qwen4_hc_combine_norm_tensor` (`src/vulkan/vk_15_qwen4.inc`). The pipeline folds the pending combine into the next mix's norm (`src/core/core_15_forward_tokens_cpu.inc`); the layer-1 pending combine is still a separate dispatch because PLE reads `x` before its mix. `mode == 1` keeps the residual-init copy.
 * **Numerics:** same expressions and lane arithmetic as `qwen4_hc_combine` then `qwen4_hc_norm`, merged into one 4-stream workgroup. `tests/test_qwen4_kernels` compares the fused path bit-for-bit against the two-dispatch GPU path (`memcmp` on both `x` and the norm output) at n_tok 1/3/64 for add and init modes: **bit-identical = yes**, and both still match the float64 reference (`rel <= 1.6e-7`).
-* **Pending:** whole-model `p36-bench` A/B and the Qwen4/Sage hex top-5 gate (main session; this implementer is told not to run full models).
+* **Whole-model gate (`f7292b5` vs the fused HEAD):** complete frontier logits (`--dump-frontier-logits-dir`) **md5-identical** on Qwen4-35B-A3B (frontiers 512 and 1536) and on Sage / Qwen3.6 (512 and 1536) — `q36-runs/qwen4-a3b/logits/md5.txt`.
+* **GPU time (`P36_VK_PROF_KERNEL=1`, prefill chunk 1536, 2 runs per arm, `-n 0`):** `hc_combine` + `hc_norm` **52.0 → 37.4 ms** per chunk (base 31.8+20.2 and 31.7+20.1; fused 37.0+0.7 and 36.6+0.6), i.e. **−9.7 ms / 1024 tokens**. Same in the decode window (ctx 512 + 32 tokens): **15.9 → 13.2 us** per combine+norm pair. Prefill wall gain is ~0.6%, below this box's run-to-run spread.
+* **Wall A/B caveat:** pp1536 / tg128 with 3 interleaved pairs is not decisive here: two runs of the same binary drifted 535 → 734 t/s (SSD/page-cache state), while the new arm went 525 → 745. Decode separated by arm once (89.3 vs 87.9) and did not reproduce, and every GPU counter favours the fused path, so the kernel timings above are the gate.
 
-## 2026-12-04 Qwen4 HC down: 4 inject rows out of the padded 128-row tile — IMPLEMENTED, A/B PENDING
 
-The hyper-connection down projection is 260 Q8_0 rows: 256 low-rank into `li`, then 4 per-stream inject rows. At prefill the packed-f16 GEMM tiles 128 rows, so `out_dim=260` paid for three tiles (384 rows) to get 4 real rows — one third of that GEMM.
+## 2026-12-04 Qwen4 HC down: 4 inject rows out of the padded 128-row tile — REJECTED, reverted (`ac7eb39`)
 
-* **Change:** `vulkan/qwen4_hc_inject.comp` + `p36_gpu_qwen4_hc_down_tensor` (`src/vulkan/vk_15_qwen4.inc`, `src/core/core_15_forward_tokens_cpu.inc`). Above 32 tokens the 256 rows go through the unchanged GEMM (two tiles) and the 4 inject rows through a 4-row kernel; below that the old 260-row path (matvec) stays. `hc_lo` gets `ld = 256` plus the inject buffer.
-* **Numerics:** the kernel reproduces the f16 tile's per-output arithmetic exactly — `f16(q*d)` weights, `f16(x)` activations, same k order (elements 1,0,3,2 in each group of four), f16 accumulator, `float(acc)` output — and leaves the 0.25 scale to `hc_lo`. `tests/test_qwen4_kernels` (`hc_down n_tok=64`) compares the split output bit-for-bit against the 260-row GEMM for all 260 rows: **bit-identical = yes**.
-* **Cost:** one extra 272 B weight upload per layer, one extra dispatch per mix; both inside the saved third tile.
-* **Pending:** whole-model `p36-bench` A/B (PLAN estimate ~-45 ms / 1024 tok) and the hex top-5 gate, run by the main session.
+The hyper-connection down projection is 260 Q8_0 rows (256 low-rank + 4 inject). At prefill the packed-f16 GEMM tiles 128 rows, so `out_dim=260` runs three tiles and the third has 4 useful rows. Dropping it looked like ~-45 ms / 1024 tokens, so the 4 rows were moved to a dedicated `qwen4_hc_inject` kernel plus a 256-row GEMM.
+
+* **Numerics were fine:** `tests/test_qwen4_kernels` showed the split output bit-identical to the 260-row GEMM for all 260 rows at n_tok=64.
+* **But the kernel is bandwidth-wrong:** it is one thread per (row, token), so it re-reads the whole 8192-float activation vector for each of 4 rows and re-reads the 4 weight rows for every token — no token tiling. At a 512-token chunk that is ~5.4 GB of DRAM. Measured `P36_VK_PROF_KERNEL=1`, ctx 512, `-n 0`: **`qwen4_hc_inject` 69.7 ms per chunk** on top of `dense_q8_0_p_hc_down` (62.8 -> 79.2 ms, the second window lost its L2-resident weights).
+* **The tile it replaced is nearly free at this size:** 81 down dispatches at 512 tokens are 24 workgroups (3 tiles x 8 token tiles) on 40 CUs, so the 4-row third tile overlaps the other two. Only past ~1300 tokens (72 WGs) does it cost waves.
+* **Wall A/B** (3 interleaved pairs, pp1536 / tg128): prefill 535 / 669 / 734 t/s base vs 525 / 548 / 499 t/s with the split — consistent loss, reverted.
+* **If retried:** tile the 4-row kernel over 64-token blocks exactly like `matmul_q8_0_mm_f16` (activations and the 4 weight rows staged once per block), and only for token counts where `gx*gy > CUs`.

@@ -1568,14 +1568,6 @@ int p36_gpu_qwen4_hc_combine_norm_tensor(p36_gpu_tensor *x, p36_gpu_tensor *out,
                                          const p36_gpu_tensor *b, const p36_gpu_tensor *inject,
                                          const void *model_map, uint64_t model_size,
                                          uint64_t gamma_offset, uint32_t n_tok, float eps);
-/* 260-row HC down (Q8_0), 256 low-rank rows plus 4 inject rows: returns ld
- * 260 when the rows share one GEMM, or 256 when the inject rows were computed
- * separately (still bit-identical, see the wrapper). */
-int p36_gpu_qwen4_hc_down_tensor(const p36_gpu_tensor *x, p36_gpu_tensor *li,
-                                 p36_gpu_tensor *inject,
-                                 const void *model_map, uint64_t model_size,
-                                 uint64_t weight_offset, uint32_t in_dim, uint32_t n_tok,
-                                 uint32_t *ld);
 int p36_gpu_qwen4_sigmoid_mul_tensor(p36_gpu_tensor *y, const p36_gpu_tensor *x,
                                      const p36_gpu_tensor *g, uint32_t n);
 int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,

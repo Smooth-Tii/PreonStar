@@ -23,7 +23,6 @@ static p36_vk_kernel p36_vk_q4_hc_lo;
 static p36_vk_kernel p36_vk_q4_hc_mean;
 static p36_vk_kernel p36_vk_q4_hc_combine;
 static p36_vk_kernel p36_vk_q4_hc_combine_norm;
-static p36_vk_kernel p36_vk_q4_hc_inject;
 static p36_vk_kernel p36_vk_q4_sigmoid_mul;
 static p36_vk_kernel p36_vk_q4_ple_gate;
 static p36_vk_kernel p36_vk_q4_ple_conv;
@@ -37,7 +36,6 @@ static void p36_vk_qwen4_init_kernels_unlocked(void) {
     p36_vk_q4_hc_combine  = P36_VK_KERNEL("vulkan/qwen4_hc_combine.spv", 3, 8, 1u << 0);
     p36_vk_q4_hc_combine_norm = P36_VK_KERNEL("vulkan/qwen4_hc_combine_norm.spv", 5, 12,
                                               (1u << 0) | (1u << 4));
-    p36_vk_q4_hc_inject  = P36_VK_KERNEL("vulkan/qwen4_hc_inject.spv", 3, 8, 1u << 2);
     p36_vk_q4_sigmoid_mul = P36_VK_KERNEL("vulkan/qwen4_sigmoid_mul.spv", 3, 4, 1u << 2);
     p36_vk_q4_ple_gate    = P36_VK_KERNEL("vulkan/qwen4_ple_gate.spv", 8, 12, (1u << 6) | (1u << 7));
     p36_vk_q4_ple_conv    = P36_VK_KERNEL("vulkan/qwen4_ple_conv.spv", 4, 12, 1u << 3);
@@ -51,7 +49,6 @@ static void p36_vk_qwen4_cleanup_unlocked(void) {
     p36_vk_kernel_destroy(&p36_vk_q4_hc_mean);
     p36_vk_kernel_destroy(&p36_vk_q4_hc_combine);
     p36_vk_kernel_destroy(&p36_vk_q4_hc_combine_norm);
-    p36_vk_kernel_destroy(&p36_vk_q4_hc_inject);
     p36_vk_kernel_destroy(&p36_vk_q4_sigmoid_mul);
     p36_vk_kernel_destroy(&p36_vk_q4_ple_gate);
     p36_vk_kernel_destroy(&p36_vk_q4_ple_conv);
@@ -177,55 +174,6 @@ int p36_gpu_qwen4_hc_combine_norm_tensor(p36_gpu_tensor *x, p36_gpu_tensor *out,
     }
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;
-}
-
-/* The 260-row HC down is 256 low-rank rows plus 4 inject rows.  At prefill
- * sizes the generic Q8_0 path uses the 128-row f16 tile, so the last 4 rows
- * would pay for a full third tile.  Run the 256 rows through that same GEMM
- * and the 4 inject rows through qwen4_hc_inject, whose per-dot arithmetic
- * matches the tile it replaces (tests/test_qwen4_kernels checks bit-identity).
- * The head mixer has no inject rows and does not come here. */
-int p36_gpu_qwen4_hc_down_tensor(const p36_gpu_tensor *x, p36_gpu_tensor *li,
-                                 p36_gpu_tensor *inject,
-                                 const void *model_map, uint64_t model_size,
-                                 uint64_t weight_offset, uint32_t in_dim, uint32_t n_tok,
-                                 uint32_t *ld) {
-    if (!x || !li || !inject || !ld || !n_tok || in_dim == 0u || (in_dim % 32u) != 0u) return 0;
-    uint64_t blocks = in_dim / 32u;
-    uint64_t row_bytes = blocks * 34u;
-    uint64_t out_rows = 260u;
-    if (!p36_gpu_tensor_range_ok(li, 0, (uint64_t)n_tok * out_rows * sizeof(float)) ||
-        !p36_gpu_tensor_range_ok(x, 0, (uint64_t)n_tok * in_dim * sizeof(float)) ||
-        !p36_gpu_tensor_range_ok(inject, 0, (uint64_t)n_tok * 4u * sizeof(float))) return 0;
-    int split = n_tok >= 32u && !p36_gpu_quality &&
-                p36_vk_use_q8_0_f32b() && p36_vk_use_q8_0_gpu() && p36_vk_use_q8_mm_f16();
-    if (!split) {
-        if (!p36_gpu_matmul_q8_0_scaled_tensor(li, model_map, model_size, weight_offset,
-                                               in_dim, out_rows, x, n_tok, 1.0f)) return 0;
-        *ld = (uint32_t)out_rows;
-        return 1;
-    }
-    if (!p36_gpu_matmul_q8_0_scaled_tensor(li, model_map, model_size, weight_offset,
-                                           in_dim, 256u, x, n_tok, 1.0f)) return 0;
-    const unsigned char *w = p36_gpu_weight_bytes(model_map, model_size,
-                                                  weight_offset + row_bytes * 256u,
-                                                  row_bytes * 4u);
-    if (!w) return 0;
-    /* hc_lo applies the 0.25 inject scale, so store the raw dot here. */
-    struct { uint32_t n_tok, blocks; } pc = { n_tok, (uint32_t)blocks };
-    pthread_mutex_lock(&p36_vk_mu);
-    int ok = p36_vk_q4_ready_unlocked();
-    p36_gpu_tensor *weights = ok ? p36_vk_weight_get_unlocked(w, row_bytes * 4u) : NULL;
-    ok = weights != NULL;
-    if (ok) {
-        const p36_gpu_tensor *b[3] = { weights, x, inject };
-        ok = p36_vk_run_unlocked("qwen4_hc_inject", &p36_vk_q4_hc_inject, b, &pc, sizeof(pc),
-                                 (n_tok + 63u) / 64u, 1, 1);
-    }
-    pthread_mutex_unlock(&p36_vk_mu);
-    if (!ok) return 0;
-    *ld = 256u;
-    return 1;
 }
 
 int p36_gpu_qwen4_sigmoid_mul_tensor(p36_gpu_tensor *y, const p36_gpu_tensor *x,
