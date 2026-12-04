@@ -322,7 +322,6 @@ VULKAN_SHADERS := \
 	vulkan/qwen4_hc_lo.spv \
 	vulkan/qwen4_hc_mean.spv \
 	vulkan/qwen4_hc_combine.spv \
-	vulkan/qwen4_hc_combine_norm.spv \
 	vulkan/qwen4_sigmoid_mul.spv \
 	vulkan/qwen4_ple_gate.spv \
 	vulkan/qwen4_ple_conv.spv \
@@ -340,9 +339,6 @@ vulkan/qwen4_hc_mean.spv: vulkan/qwen4_hc_mean.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/qwen4_hc_combine.spv: vulkan/qwen4_hc_combine.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
-
-vulkan/qwen4_hc_combine_norm.spv: vulkan/qwen4_hc_combine_norm.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/qwen4_sigmoid_mul.spv: vulkan/qwen4_sigmoid_mul.comp

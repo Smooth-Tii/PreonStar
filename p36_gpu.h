@@ -1562,12 +1562,6 @@ int p36_gpu_qwen4_hc_mean_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *xn,
                                  const p36_gpu_tensor *gate, uint32_t n_tok);
 int p36_gpu_qwen4_hc_combine_tensor(p36_gpu_tensor *x, const p36_gpu_tensor *b,
                                     const p36_gpu_tensor *inject, uint32_t n_tok);
-/* b != NULL: fused combine-then-norm (inject NULL copies b, the residual init).
- * b == NULL: plain grouped RMSNorm of x. */
-int p36_gpu_qwen4_hc_combine_norm_tensor(p36_gpu_tensor *x, p36_gpu_tensor *out,
-                                         const p36_gpu_tensor *b, const p36_gpu_tensor *inject,
-                                         const void *model_map, uint64_t model_size,
-                                         uint64_t gamma_offset, uint32_t n_tok, float eps);
 int p36_gpu_qwen4_sigmoid_mul_tensor(p36_gpu_tensor *y, const p36_gpu_tensor *x,
                                      const p36_gpu_tensor *g, uint32_t n);
 int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,

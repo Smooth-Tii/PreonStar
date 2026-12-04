@@ -1199,24 +1199,15 @@ recurrent_update:
  * build_ple); kernels in src/vulkan/vk_15_qwen4.inc. */
 
 /* mix: rt->norm = block input; rt->q4_inj = per-stream combine weights
- * (down_inject's last 4 rows), absent for the output head mixer.
- * combine_b != NULL folds the pending residual combine into the norm:
- * combine and norm are back-to-back, so one pass produces both. */
+ * (down_inject's last 4 rows), absent for the output head mixer. */
 static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
                                  const p36_tensor *norm_w, const p36_tensor *down,
-                                 const p36_tensor *up, uint32_t n_tok,
-                                 const p36_gpu_tensor *combine_b,
-                                 const p36_gpu_tensor *combine_inject) {
+                                 const p36_tensor *up, uint32_t n_tok) {
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     const uint32_t ld = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
     rt->inp_q8_valid = false;
-    bool norm_ok = combine_b
-        ? p36_gpu_qwen4_hc_combine_norm_tensor(rt->q4_x, rt->q4_xn, combine_b, combine_inject,
-                                               e->model.map, e->model.size,
-                                               norm_w->abs_offset, n_tok, P36_RMS_EPS)
-        : p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
-                                       norm_w->abs_offset, n_tok, P36_RMS_EPS);
-    return norm_ok &&
+    return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
+                                        norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
            p36_gpu_tensor_matmul_scaled(&e->model, down, rt->q4_xn, rt->q4_li,
                                         hc_dim, ld, n_tok, 1.0f) &&
            p36_gpu_qwen4_hc_lo_tensor(rt->q4_lo, ld > P36_Q4_HC_LOW_RANK ? rt->q4_inj : NULL,
@@ -1341,44 +1332,35 @@ static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
         ? p36_gpu_tensor_write(stage, 0, embeddings,
                                (uint64_t)n_tok * P36_N_EMBD * sizeof(*embeddings))
         : p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage);
-    if (!emb_ok || !p36_gpu_copy_f32_tensor(rt->hidden, stage, n_tok * P36_N_EMBD)) {
+    if (!emb_ok ||
+        !p36_gpu_copy_f32_tensor(rt->hidden, stage, n_tok * P36_N_EMBD) ||
+        !p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, NULL, n_tok)) {
         fprintf(stderr, "p36: qwen4 embed failed at pos=%u\n", pos0);
         return false;
     }
-    /* each block output is combined into the streams just before the next
-     * mix reads them, so the combine folds into that mix's norm.  PLE (layer
-     * 1) reads the residual itself, so its pending combine is flushed first. */
-    const p36_gpu_tensor *pend_b = rt->hidden;
-    const p36_gpu_tensor *pend_inj = NULL;   /* NULL inject = init: x = b */
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         const p36_layer_weights *l = &e->weights.layer[il];
         const p36_qwen4_layer *ql = &q->layer[il];
-        bool flush = il == P36_Q4_PLE_LAYER;
-        if (flush && !p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, pend_b, pend_inj, n_tok)) {
-            fprintf(stderr, "p36: qwen4 combine failed at layer %u\n", il);
-            return false;
-        }
-        bool ok = (!flush || p36_qwen4_ple_vulkan(s, rt, tokens, n_tok, pos0)) &&
+        bool ok = (il != P36_Q4_PLE_LAYER || p36_qwen4_ple_vulkan(s, rt, tokens, n_tok, pos0)) &&
                   p36_qwen4_mix_vulkan(e, rt, ql->hc_attn_norm, ql->hc_attn_down_inject,
-                                       ql->hc_attn_up, n_tok,
-                                       flush ? NULL : pend_b, flush ? NULL : pend_inj) &&
+                                       ql->hc_attn_up, n_tok) &&
                   (l->kind == P36_LAYER_FULL_ATTN
                        ? p36_forward_full_attn_vulkan(s, l, il, pos0, positions, n_tok,
                                                       rt->norm, rt->next_hidden)
                        : p36_forward_recurrent_vulkan(s, l, il, n_tok, rt->norm, rt->next_hidden)) &&
+                  p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->next_hidden, rt->q4_inj, n_tok) &&
                   p36_qwen4_mix_vulkan(e, rt, ql->hc_ffn_norm, ql->hc_ffn_down_inject,
-                                       ql->hc_ffn_up, n_tok, rt->next_hidden, rt->q4_inj) &&
-                  p36_forward_ffn_vulkan(s, l, il, n_tok, rt->norm, rt->hidden, NULL);
+                                       ql->hc_ffn_up, n_tok) &&
+                  p36_forward_ffn_vulkan(s, l, il, n_tok, rt->norm, rt->hidden, NULL) &&
+                  p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, rt->q4_inj, n_tok);
         if (!ok) {
             fprintf(stderr, "p36: qwen4 layer %u failed at pos=%u\n", il, pos0);
             return false;
         }
-        pend_b = rt->hidden;
-        pend_inj = rt->q4_inj;
     }
     /* the head mixer is the output norm: there is no separate one */
     return p36_qwen4_mix_vulkan(e, rt, q->output_hc_norm, q->output_hc_down,
-                                q->output_hc_up, n_tok, pend_b, pend_inj);
+                                q->output_hc_up, n_tok);
 }
 
 static bool p36_forward_tokens_vulkan_into(p36_session *s,

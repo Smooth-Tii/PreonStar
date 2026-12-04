@@ -22,7 +22,6 @@ static p36_vk_kernel p36_vk_q4_hc_norm;
 static p36_vk_kernel p36_vk_q4_hc_lo;
 static p36_vk_kernel p36_vk_q4_hc_mean;
 static p36_vk_kernel p36_vk_q4_hc_combine;
-static p36_vk_kernel p36_vk_q4_hc_combine_norm;
 static p36_vk_kernel p36_vk_q4_sigmoid_mul;
 static p36_vk_kernel p36_vk_q4_ple_gate;
 static p36_vk_kernel p36_vk_q4_ple_conv;
@@ -34,8 +33,6 @@ static void p36_vk_qwen4_init_kernels_unlocked(void) {
     p36_vk_q4_hc_lo       = P36_VK_KERNEL("vulkan/qwen4_hc_lo.spv", 3, 8, (1u << 1) | (1u << 2));
     p36_vk_q4_hc_mean     = P36_VK_KERNEL("vulkan/qwen4_hc_mean.spv", 3, 4, 1u << 2);
     p36_vk_q4_hc_combine  = P36_VK_KERNEL("vulkan/qwen4_hc_combine.spv", 3, 8, 1u << 0);
-    p36_vk_q4_hc_combine_norm = P36_VK_KERNEL("vulkan/qwen4_hc_combine_norm.spv", 5, 12,
-                                              (1u << 0) | (1u << 4));
     p36_vk_q4_sigmoid_mul = P36_VK_KERNEL("vulkan/qwen4_sigmoid_mul.spv", 3, 4, 1u << 2);
     p36_vk_q4_ple_gate    = P36_VK_KERNEL("vulkan/qwen4_ple_gate.spv", 8, 12, (1u << 6) | (1u << 7));
     p36_vk_q4_ple_conv    = P36_VK_KERNEL("vulkan/qwen4_ple_conv.spv", 4, 12, 1u << 3);
@@ -48,7 +45,6 @@ static void p36_vk_qwen4_cleanup_unlocked(void) {
     p36_vk_kernel_destroy(&p36_vk_q4_hc_lo);
     p36_vk_kernel_destroy(&p36_vk_q4_hc_mean);
     p36_vk_kernel_destroy(&p36_vk_q4_hc_combine);
-    p36_vk_kernel_destroy(&p36_vk_q4_hc_combine_norm);
     p36_vk_kernel_destroy(&p36_vk_q4_sigmoid_mul);
     p36_vk_kernel_destroy(&p36_vk_q4_ple_gate);
     p36_vk_kernel_destroy(&p36_vk_q4_ple_conv);
@@ -144,33 +140,6 @@ int p36_gpu_qwen4_hc_combine_tensor(p36_gpu_tensor *x, const p36_gpu_tensor *b,
         const p36_gpu_tensor *bb[3] = { x, b, inject ? inject : b };
         ok = p36_vk_run_unlocked("qwen4_hc_combine", &p36_vk_q4_hc_combine, bb, &pc, sizeof(pc),
                                  P36_QWEN4_EMBD / 256u, n_tok, P36_QWEN4_HC);
-    }
-    pthread_mutex_unlock(&p36_vk_mu);
-    return ok;
-}
-
-/* Fused qwen4_hc_combine -> qwen4_hc_norm in one pass: same arithmetic as the
- * two dispatches, without re-reading the 4-stream residual between them.
- * inject == NULL selects the residual init (x = four copies of b). */
-int p36_gpu_qwen4_hc_combine_norm_tensor(p36_gpu_tensor *x, p36_gpu_tensor *out,
-                                         const p36_gpu_tensor *b, const p36_gpu_tensor *inject,
-                                         const void *model_map, uint64_t model_size,
-                                         uint64_t gamma_offset, uint32_t n_tok, float eps) {
-    uint64_t wide = (uint64_t)n_tok * P36_QWEN4_HC_DIM * sizeof(float);
-    if (!n_tok || !b || !p36_gpu_tensor_range_ok(x, 0, wide) ||
-        !p36_gpu_tensor_range_ok(out, 0, wide) ||
-        !p36_gpu_tensor_range_ok(b, 0, (uint64_t)n_tok * P36_QWEN4_EMBD * sizeof(float)) ||
-        (inject && !p36_gpu_tensor_range_ok(inject, 0, (uint64_t)n_tok * 4u * sizeof(float)))) return 0;
-    struct { uint32_t n_tok, mode; float eps; } pc = { n_tok, inject ? 0u : 1u, eps };
-    pthread_mutex_lock(&p36_vk_mu);
-    int ok = p36_vk_q4_ready_unlocked();
-    p36_gpu_tensor *g = ok ? p36_vk_q4_weight_unlocked(model_map, model_size, gamma_offset,
-                                                       P36_QWEN4_HC_DIM * sizeof(float)) : NULL;
-    ok = g != NULL;
-    if (ok) {
-        const p36_gpu_tensor *b5[5] = { x, b, inject ? inject : b, g, out };
-        ok = p36_vk_run_unlocked("qwen4_hc_combine_norm", &p36_vk_q4_hc_combine_norm, b5,
-                                 &pc, sizeof(pc), P36_QWEN4_HC, n_tok, 1);
     }
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;
