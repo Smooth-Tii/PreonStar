@@ -272,6 +272,16 @@ static bool p36_vision_mm_gpu(p36_engine *e, const p36_tensor *weight,
                                               gx, rows) != 0;
     }
     if (weight->type == P36_TENSOR_F16) {
+        /* The 4304-wide FFN down matrices are F16 in the sidecar (4304 is not
+         * Q8_0-blockable); read them from the resident buffer instead of
+         * pread-ing the file into the stream buffer on every call. */
+        if (e->vision_gpu_buf && e->vision_gpu_offsets) {
+            p36_gpu_tensor *wv = p36_vision_resident_view(e, weight);
+            if (!wv) return false;
+            int ok = p36_gpu_vision_matmul_f16_tensor(gy, wv, in_dim, out_dim, gx, rows);
+            p36_gpu_tensor_free(wv);
+            return ok != 0;
+        }
         return p36_gpu_vision_matmul_f16_disk(gy, m->fd, weight->abs_offset,
                                               in_dim, out_dim, gx, rows) != 0;
     }
@@ -976,6 +986,139 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         goto done;
     }
 
+#if !defined(P36_NO_GPU)
+    /* GPU-resident fast path: the whole ViT + spatial merge + projector runs
+     * on the device with the sidecar weights uploaded once into a resident
+     * buffer, so no weight streams from disk and no activation makes a host
+     * round trip before the final embedding. Falls through to the staged
+     * host path below when the resident or activation allocations do not
+     * fit, so a tight-memory launch keeps working, just slower. */
+    if (e->backend == P36_BACKEND_VULKAN && p36_vision_ensure_resident_gpu(e)) {
+        p36_gpu_tensor *gpatch = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * 768u * sizeof(float));
+        p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
+        p36_gpu_tensor *gnorm = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
+        p36_gpu_tensor *gqkv = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * 3456u * sizeof(float));
+        p36_gpu_tensor *gwork = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
+        p36_gpu_tensor *gwide = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * 4304u * sizeof(float));
+        p36_gpu_tensor *gmerg = p36_gpu_tensor_alloc_uninitialized((uint64_t)merged * 4608u * sizeof(float));
+        p36_gpu_tensor *gout = p36_gpu_tensor_alloc_uninitialized((uint64_t)merged * P36_N_EMBD * sizeof(float));
+        const uint32_t gx_e = (uint32_t)((base_values + 255u) / 256u);
+        const uint32_t gx_f = (uint32_t)(((uint64_t)rows * 4304u + 255u) / 256u);
+        const uint32_t gx_q = (uint32_t)(((uint64_t)rows * 3456u + 255u) / 256u);
+        const uint32_t gx_m = (uint32_t)(((uint64_t)merged * 4608u + 255u) / 256u);
+        int gpu_ok = gpatch && gx && gnorm && gqkv && gwork && gwide && gmerg && gout &&
+                     p36_gpu_tensor_write(gpatch, 0, patches.patches,
+                                          (uint64_t)rows * 768u * sizeof(float));
+        bool batched = false;
+        if (gpu_ok) {
+            batched = p36_gpu_begin_commands() != 0;
+            p36_gpu_tensor *pbias = p36_vision_resident_view(e, model_find_tensor(m, "v.patch_embd.bias"));
+            p36_gpu_tensor *pos = p36_vision_resident_view(e, model_find_tensor(m, "v.position_embd.weight"));
+            gpu_ok = pbias && pos &&
+                     p36_vision_mm_gpu(e, model_find_tensor(m, "v.patch_embd.weight"),
+                                       gpatch, gx, rows, 768u, 1152u) &&
+                     p36_vision_mm_gpu(e, model_find_tensor(m, "v.patch_embd.weight.1"),
+                                       gpatch, gnorm, rows, 768u, 1152u) &&
+                     /* x = patch0 + patch1 (op 7: B + D, no bias) */
+                     p36_gpu_vision_op(7u, gx, gnorm, NULL, gx, rows, 1152u,
+                                       1u, 0u, 0u, 0.0f, gx_e) &&
+                     /* x += align-corners bilinear position embedding + patch bias */
+                     p36_gpu_vision_op(9u, gx, gx, pos, pbias, rows, 1152u,
+                                       48u, patches.grid_width, 0u, 0.0f, gx_e);
+            p36_gpu_tensor_free(pbias);
+            p36_gpu_tensor_free(pos);
+        }
+        for (uint32_t il = 0; gpu_ok && il < 27u; il++) {
+            p36_gpu_tensor *ln1w = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "ln1.weight"));
+            p36_gpu_tensor *ln1b = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "ln1.bias"));
+            p36_gpu_tensor *qkvb = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "attn_qkv.bias"));
+            p36_gpu_tensor *outb = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "attn_out.bias"));
+            p36_gpu_tensor *ln2w = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "ln2.weight"));
+            p36_gpu_tensor *ln2b = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "ln2.bias"));
+            p36_gpu_tensor *upb = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "ffn_up.bias"));
+            p36_gpu_tensor *downb = p36_vision_resident_view(e, p36_vision_tensorf(m, il, "ffn_down.bias"));
+            gpu_ok = ln1w && ln1b && qkvb && outb && ln2w && ln2b && upb && downb &&
+                     p36_gpu_vision_op(0u, gnorm, gx, ln1w, ln1b, rows, 1152u,
+                                       0u, 0u, 0u, 1.0e-6f, rows) &&
+                     p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "attn_qkv.weight"),
+                                       gnorm, gqkv, rows, 1152u, 3456u) &&
+                     /* fused qkv bias + split-half 4-section M-RoPE in place */
+                     p36_gpu_vision_op(6u, gqkv, gqkv, qkvb, NULL, rows, 1152u,
+                                       0u, patches.grid_width, 0u, 0.0f, gx_q) &&
+                     p36_gpu_vision_attention_ex(gwork, gqkv, rows, 16u, 72u) &&
+                     p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "attn_out.weight"),
+                                       gwork, gnorm, rows, 1152u, 1152u) &&
+                     /* x = attn_out + bias + x (op 7: B + C + D) */
+                     p36_gpu_vision_op(7u, gx, gnorm, outb, gx, rows, 1152u,
+                                       3u, 0u, 0u, 0.0f, gx_e) &&
+                     p36_gpu_vision_op(0u, gnorm, gx, ln2w, ln2b, rows, 1152u,
+                                       0u, 0u, 0u, 1.0e-6f, rows) &&
+                     p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "ffn_up.weight"),
+                                       gnorm, gwide, rows, 1152u, 4304u) &&
+                     p36_gpu_vision_op(3u, gwide, NULL, upb, NULL, rows, 4304u,
+                                       1u, 0u, 0u, 0.0f, gx_f) &&
+                     p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "ffn_down.weight"),
+                                       gwide, gnorm, rows, 4304u, 1152u) &&
+                     p36_gpu_vision_op(7u, gx, gnorm, downb, gx, rows, 1152u,
+                                       3u, 0u, 0u, 0.0f, gx_e);
+            p36_gpu_tensor_free(ln1w); p36_gpu_tensor_free(ln1b);
+            p36_gpu_tensor_free(qkvb); p36_gpu_tensor_free(outb);
+            p36_gpu_tensor_free(ln2w); p36_gpu_tensor_free(ln2b);
+            p36_gpu_tensor_free(upb);  p36_gpu_tensor_free(downb);
+        }
+        if (gpu_ok) {
+            p36_gpu_tensor *postw = p36_vision_resident_view(e, model_find_tensor(m, "v.post_ln.weight"));
+            p36_gpu_tensor *postb = p36_vision_resident_view(e, model_find_tensor(m, "v.post_ln.bias"));
+            p36_gpu_tensor *mm0b = p36_vision_resident_view(e, model_find_tensor(m, "mm.0.bias"));
+            gpu_ok = postw && postb && mm0b &&
+                     p36_gpu_vision_op(0u, gnorm, gx, postw, postb, rows, 1152u,
+                                       0u, 0u, 0u, 1.0e-6f, rows) &&
+                     p36_gpu_vision_op(8u, gmerg, gnorm, NULL, NULL, merged, 4608u,
+                                       patches.grid_width, 2u, 1152u, 0.0f, gx_m) &&
+                     p36_vision_mm_gpu(e, model_find_tensor(m, "mm.0.weight"),
+                                       gmerg, gwide, merged, 4608u, 4608u) &&
+                     p36_gpu_vision_op(3u, gwide, NULL, mm0b, NULL, merged, 4608u,
+                                       1u, 0u, 0u, 0.0f, gx_m) &&
+                     p36_vision_mm_gpu(e, model_find_tensor(m, "mm.2.weight"),
+                                       gwide, gout, merged, 4608u, P36_N_EMBD);
+            p36_gpu_tensor_free(postw); p36_gpu_tensor_free(postb);
+            p36_gpu_tensor_free(mm0b);
+        }
+        if (batched) {
+            if (!p36_gpu_end_commands()) gpu_ok = 0;
+            batched = false;
+        }
+        if (gpu_ok) {
+            const float *mm2b = p36_vision_f32(m, model_find_tensor(m, "mm.2.bias"), P36_N_EMBD);
+            out->data = malloc((uint64_t)merged * P36_N_EMBD * sizeof(*out->data));
+            if (out->data && mm2b &&
+                p36_gpu_tensor_read(gout, 0, out->data,
+                                    (uint64_t)merged * P36_N_EMBD * sizeof(float))) {
+                p36_vision_bias_residual(out->data, mm2b, NULL, merged, P36_N_EMBD);
+                out->token_count = merged;
+                out->grid_width = patches.grid_width / 2u;
+                out->grid_height = patches.grid_height / 2u;
+                out->width = image->width;
+                out->height = image->height;
+                memcpy(out->fingerprint, image->fingerprint, sizeof(out->fingerprint));
+                ok = 1;
+            } else {
+                free(out->data);
+                memset(out, 0, sizeof(*out));
+                if (err && errlen) snprintf(err, errlen, "Qwen3-VL GPU vision readback failed");
+            }
+        } else if (err && errlen) {
+            snprintf(err, errlen, "Qwen3-VL GPU vision encoder failed");
+        }
+        p36_gpu_tensor_free(gpatch); p36_gpu_tensor_free(gx);
+        p36_gpu_tensor_free(gnorm);  p36_gpu_tensor_free(gqkv);
+        p36_gpu_tensor_free(gwork);  p36_gpu_tensor_free(gwide);
+        p36_gpu_tensor_free(gmerg);  p36_gpu_tensor_free(gout);
+        if (ok) goto done;
+        /* fall through: the staged host path below is the memory-tight fallback */
+    }
+#endif
+
     p36_tensor *patch0 = model_find_tensor(m, "v.patch_embd.weight");
     p36_tensor *patch1 = model_find_tensor(m, "v.patch_embd.weight.1");
     p36_tensor *patch_bias_t = model_find_tensor(m, "v.patch_embd.bias");
@@ -1007,6 +1150,21 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         }
     }
 
+    /* P36_VISION_TIME phase accumulators (diagnostic switch): one line per
+     * encode with the wall time spent in each stage of the ViT. */
+    const bool vtimed = getenv("P36_VISION_TIME") != NULL;
+    double vphase[6] = {0};
+    struct timespec vt0, vt1;
+#define P36_VPHASE_BEGIN() \
+    do { if (vtimed) clock_gettime(CLOCK_MONOTONIC, &vt0); } while (0)
+#define P36_VPHASE_END(idx) \
+    do { \
+        if (vtimed) { \
+            clock_gettime(CLOCK_MONOTONIC, &vt1); \
+            vphase[idx] += (double)(vt1.tv_sec - vt0.tv_sec) + \
+                           (double)(vt1.tv_nsec - vt0.tv_nsec) / 1e9; \
+        } \
+    } while (0)
     for (uint32_t il = 0; il < 27u; il++) {
         p36_tensor *ln1w = p36_vision_tensorf(m, il, "ln1.weight");
         p36_tensor *ln1b = p36_vision_tensorf(m, il, "ln1.bias");
@@ -1033,20 +1191,42 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
             if (err && errlen) snprintf(err, errlen, "invalid vision block %u", il);
             goto done;
         }
+        P36_VPHASE_BEGIN();
         p36_vision_layer_norm(norm, x, ln1wp, ln1bp, rows, 1152u);
+        P36_VPHASE_END(0);
+        P36_VPHASE_BEGIN();
         if (!p36_vision_mm(e, qkvw, norm, qkv, rows, 1152u, 3456u, false)) goto bad_mm;
+        P36_VPHASE_END(1);
+        P36_VPHASE_BEGIN();
         p36_vision_bias_residual(qkv, qkvbp, NULL, rows, 3456u);
         p36_vision_rope(qkv, rows, patches.grid_width);
+        P36_VPHASE_END(2);
+        P36_VPHASE_BEGIN();
         if (!p36_vision_attention(e, qkv, work, rows)) goto bad_mm;
+        P36_VPHASE_END(3);
+        P36_VPHASE_BEGIN();
         if (!p36_vision_mm(e, outw, work, norm, rows, 1152u, 1152u, false)) goto bad_mm;
+        P36_VPHASE_END(1);
+        P36_VPHASE_BEGIN();
         p36_vision_bias_residual(norm, outbp, x, rows, 1152u);
         memcpy(x, norm, base_values * sizeof(*x));
+        P36_VPHASE_END(2);
+        P36_VPHASE_BEGIN();
         p36_vision_layer_norm(norm, x, ln2wp, ln2bp, rows, 1152u);
+        P36_VPHASE_END(0);
+        P36_VPHASE_BEGIN();
         if (!p36_vision_mm(e, upw, norm, wide, rows, 1152u, 4304u, false)) goto bad_mm;
+        P36_VPHASE_END(1);
+        P36_VPHASE_BEGIN();
         p36_vision_gelu_bias(wide, upbp, rows, 4304u);
+        P36_VPHASE_END(2);
+        P36_VPHASE_BEGIN();
         if (!p36_vision_mm(e, downw, wide, norm, rows, 4304u, 1152u, false)) goto bad_mm;
+        P36_VPHASE_END(1);
+        P36_VPHASE_BEGIN();
         p36_vision_bias_residual(norm, downbp, x, rows, 1152u);
         memcpy(x, norm, base_values * sizeof(*x));
+        P36_VPHASE_END(2);
         continue;
 bad_mm:
         if (err && errlen) snprintf(err, errlen, "invalid vision matmul in block %u", il);
@@ -1067,6 +1247,12 @@ bad_mm:
         }
         p36_vision_layer_norm(norm, x, postw, postb, rows, 1152u);
         memcpy(merged_in, norm, base_values * sizeof(*norm));
+        if (vtimed) {
+            fprintf(stderr,
+                    "p36: vision vit phases (27 layers, %u rows): "
+                    "ln=%.2f mm=%.2f bias_rope_gelu=%.2f attn=%.2f\n",
+                    rows, vphase[0], vphase[1], vphase[2], vphase[3]);
+        }
         if (!p36_vision_mm(e, mm0, merged_in, wide, merged, 4608u, 4608u, false)) goto merger_bad;
         p36_vision_gelu_bias(wide, mm0b, merged, 4608u);
         out->data = malloc((uint64_t)merged * P36_N_EMBD * sizeof(*out->data));

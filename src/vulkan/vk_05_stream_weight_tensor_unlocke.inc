@@ -256,6 +256,7 @@ int p36_gpu_init(void) {
     p36_vk.vision_matmul_f16 = P36_VK_KERNEL("vulkan/vision_matmul_f16.spv", 3, 16, 1u << 2);
     p36_vk.vision_attention = P36_VK_KERNEL("vulkan/vision_attention.spv", 2, 16, 1u << 1);
     p36_vk.vision_attention_hd64 = P36_VK_KERNEL("vulkan/vision_attention_hd64.spv", 2, 12, 1u << 1);
+    p36_vk.vision_attention_hd72 = P36_VK_KERNEL("vulkan/vision_attention_hd72.spv", 2, 12, 1u << 1);
     p36_vk.vision_ops = P36_VK_KERNEL("vulkan/vision_ops.spv", 4, 32, 1u << 0);
     p36_vk.matmul_f32 = P36_VK_KERNEL("vulkan/matmul_f32.spv", 3, 16, 1u << 2);
     p36_vk.matmul_f32_fast = P36_VK_KERNEL("vulkan/matmul_f32_fast.spv", 3, 16, 1u << 2);

@@ -382,6 +382,32 @@ static int p36_vk_vision_matmul_dispatch(p36_gpu_tensor *out,
                                          const p36_gpu_tensor *x,
                                          uint64_t n_tok);
 
+/* F16 vision matmul straight from a resident weight tensor: no stream
+ * buffer, no pread, no upload per call. */
+int p36_gpu_vision_matmul_f16_tensor(p36_gpu_tensor *out,
+                                     const p36_gpu_tensor *weights,
+                                     uint64_t in_dim, uint64_t out_dim,
+                                     const p36_gpu_tensor *x,
+                                     uint64_t n_tok) {
+    if (!out || !weights || !x || !in_dim || !out_dim || !n_tok ||
+        weights->bytes < in_dim * out_dim * sizeof(uint16_t))
+        return 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    struct {
+        uint32_t in_dim;
+        uint32_t out_dim;
+        uint32_t n_tok;
+        float scale;
+    } push = {(uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, 1.0f};
+    const p36_gpu_tensor *bindings[3] = {weights, x, out};
+    int ok = p36_vk_run_unlocked("vision_f16", &p36_vk.vision_matmul_f16,
+                                 bindings, &push, sizeof(push),
+                                 ((uint32_t)out_dim + 15u) / 16u,
+                                 ((uint32_t)n_tok + 15u) / 16u, 1);
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
 int p36_gpu_vision_matmul_f16_fill(p36_gpu_tensor *out,
                                    p36_gpu_vision_fill_fn fill, void *ctx,
                                    uint64_t in_dim, uint64_t out_dim,
@@ -546,6 +572,14 @@ int p36_gpu_vision_attention_ex(p36_gpu_tensor *out,
             float scale;
         } push = {rows, n_heads, 1.0f / 8.0f};
         ok = p36_vk_run_unlocked("vision_attention_hd64", &p36_vk.vision_attention_hd64,
+                                 bindings, &push, sizeof(push), (rows + 15u) / 16u, n_heads, 1u);
+    } else if (head_dim == 72u && p36_vk.subgroup_size == 64u) {
+        struct {
+            uint32_t rows;
+            uint32_t n_heads;
+            float scale;
+        } push = {rows, n_heads, 1.0f / sqrtf(72.0f)};
+        ok = p36_vk_run_unlocked("vision_attention_hd72", &p36_vk.vision_attention_hd72,
                                  bindings, &push, sizeof(push), (rows + 15u) / 16u, n_heads, 1u);
     } else {
         struct {

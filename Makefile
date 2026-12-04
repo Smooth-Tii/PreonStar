@@ -44,6 +44,7 @@ VULKAN_SHADERS := \
 	vulkan/vision_matmul_f16.spv \
 	vulkan/vision_attention.spv \
 	vulkan/vision_attention_hd64.spv \
+	vulkan/vision_attention_hd72.spv \
 	vulkan/vision_ops.spv \
 	vulkan/matmul_f32.spv \
 	vulkan/matmul_f32_fast.spv \
@@ -359,6 +360,9 @@ vulkan/inkling2_mix.spv: vulkan/inkling2_mix.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/vision_attention_hd64.spv: vulkan/vision_attention_hd64.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/vision_attention_hd72.spv: vulkan/vision_attention_hd72.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/vision_ops.spv: vulkan/vision_ops.comp

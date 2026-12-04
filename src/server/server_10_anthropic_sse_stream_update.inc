@@ -491,9 +491,22 @@ static bool server_encode_image(server *s, const server_image_input *input,
         server_log(P36_LOG_KVCACHE, "p36-server: vision embedding cache hit");
         return true;
     }
+    /* P36_VISION_TIME: diagnostic switch that isolates the ViT+merger encode
+     * wall time from the request prefill total (usage.prefill_ms). */
+    const bool timed = getenv("P36_VISION_TIME") != NULL;
+    struct timespec t0;
+    if (timed) clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!p36_engine_vision_encode_memory(s->engine, input->encoded,
                                          input->encoded_len, out, err, errlen))
         return false;
+    if (timed) {
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, "p36-server: vision encode %.3f s (%ux%u grid, %u tokens)\n",
+                (double)(t1.tv_sec - t0.tv_sec) +
+                    (double)(t1.tv_nsec - t0.tv_nsec) / 1e9,
+                out->grid_width, out->grid_height, out->token_count);
+    }
     server_image_cache_put(&s->image_cache, input, out,
                             (uint32_t)p36_engine_embd_dim(s->engine),
                             SERVER_IMAGE_CACHE_BYTES);

@@ -74,6 +74,13 @@ int p36_gpu_vision_matmul_q8_0_tensor(p36_gpu_tensor *out,
                                       uint64_t in_dim, uint64_t out_dim,
                                       const p36_gpu_tensor *x,
                                       uint64_t n_tok);
+/* F16 vision matmul reading the weights directly from a resident GPU tensor
+ * (no per-call stream buffer or disk read). */
+int p36_gpu_vision_matmul_f16_tensor(p36_gpu_tensor *out,
+                                     const p36_gpu_tensor *weights,
+                                     uint64_t in_dim, uint64_t out_dim,
+                                     const p36_gpu_tensor *x,
+                                     uint64_t n_tok);
 int p36_gpu_vision_has_hd64(void);
 int p36_gpu_vision_op(uint32_t op,
                       p36_gpu_tensor *a,
