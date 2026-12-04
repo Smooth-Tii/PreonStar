@@ -578,6 +578,12 @@ static void bench(bool quick) {
         { T_Q4_K, T_Q6_K },
         { T_IQ3_S, T_IQ3_S },
         { T_Q8_0, T_Q8_0 },
+        { T_IQ3_XXS, T_IQ3_S },
+        { T_IQ3_S, T_IQ4_XS },
+        { T_Q2_K, T_Q3_K },
+        { T_IQ4_NL, T_IQ4_NL },
+        { T_IQ2_XS, T_IQ2_XS },
+        { T_IQ1_S, T_IQ1_S },
     };
     uint32_t n_pairs = quick ? 2u : (uint32_t)(sizeof(pairs) / sizeof(pairs[0]));
     uint32_t toks[] = { 1, 256, 1024 };
