@@ -779,6 +779,8 @@ static const char *p36_vk_q8_0_op_name(uint64_t out_dim, uint64_t blocks, uint64
     if (out_dim == 512 && in_dim == 2048) return "dense_q8_0_p_512x2048";
     if (out_dim == 8192 && in_dim == 2048) return "dense_q8_0_p_8192x2048";
     if (in_dim == 2048 && out_dim > 100000) return "dense_q8_0_p_vocabx2048";
+    if (in_dim == 8192 && out_dim <= 260) return "dense_q8_0_p_hc_down";
+    if (in_dim == 256 && out_dim == 8192) return "dense_q8_0_p_hc_up";
     return "dense_q8_0_p_other";
 }
 

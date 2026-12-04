@@ -14,6 +14,7 @@ int main(int argc, char **argv) {
     opt.backend = P36_BACKEND_VULKAN;
     opt.context_size = 2048;
     if (argc > 3) opt.prefill_chunk = (uint32_t)atoi(argv[3]);
+    opt.quality = getenv("P36_PARITY_QUALITY") != NULL;
     p36_engine *e = NULL;
     if (p36_engine_open(&e, &opt) != 0) return 1;
     FILE *fp = fopen(argv[2], "r");
