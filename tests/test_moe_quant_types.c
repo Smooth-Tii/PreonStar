@@ -685,7 +685,61 @@ static void dense_one(uint32_t type, uint32_t in_dim, uint32_t out_dim, uint32_t
     free(x); free(want); free(got); free(wr); free(mp);
 }
 
+/* GPU embedding-row lookup (embed_row.comp) for Q8_0, Q4_K and IQ4_NL tables
+ * against p36_quant_dequantize.  The device table is cached by offset, so
+ * the three tables live at distinct offsets of one model buffer. */
+static void embed_suite(void) {
+    const uint32_t n_embd = 2048, rows = 64;
+    const uint32_t types[3] = { T_Q8_0, T_Q4_K, T_IQ4_NL };
+    uint64_t rb[3], off[3], total = 0;
+    for (int k = 0; k < 3; k++) {
+        rb[k] = types[k] == T_Q8_0 ? n_embd / 32u * 34u : types[k] == T_IQ4_NL ? n_embd / 32u * 18u
+                                                                                : n_embd / QK * 144u;
+        off[k] = total;
+        total += (rb[k] * rows + 4095u) & ~(uint64_t)4095u;
+    }
+    void *mp = NULL;
+    if (posix_memalign(&mp, 4096, total) != 0) { failures++; return; }
+    uint8_t *m = mp;
+    for (uint64_t i = 0; i < total; i++) m[i] = (uint8_t)rnd();
+    for (int k = 0; k < 3; k++) {
+        for (uint32_t r = 0; r < rows; r++) {
+            uint8_t *row = m + off[k] + r * rb[k];
+            if (types[k] == T_Q4_K) {
+                for (uint32_t b = 0; b < n_embd / QK; b++) fill_block(T_Q4_K, row + 144u * b, 0, 0.01f);
+            } else {
+                uint32_t bs = types[k] == T_Q8_0 ? 34u : 18u;
+                for (uint32_t b = 0; b < n_embd / 32u; b++) put_f16(row + bs * b, 0.01f * (0.5f + rndf()));
+            }
+        }
+    }
+    p36_gpu_set_model_map(m, total);
+    p36_gpu_tensor *o_t = p36_gpu_tensor_alloc((uint64_t)n_embd * 4u);
+    float *got = malloc((size_t)n_embd * 4u), *want = malloc((size_t)n_embd * 4u);
+    for (int k = 0; k < 3; k++) {
+        double me = 0.0, mw = 0.0;
+        int ok = 1;
+        const uint32_t test_rows[4] = { 0, 1, 37, rows - 1 };
+        for (int t = 0; t < 4; t++) {
+            ok = ok && p36_gpu_embed_row_tensor(o_t, m, total, off[k], rb[k] * rows, n_embd, types[k], NULL, test_rows[t]);
+            ok = ok && p36_gpu_tensor_read(o_t, 0, got, (uint64_t)n_embd * 4u);
+            ok = ok && p36_quant_dequantize(types[k], m + off[k] + test_rows[t] * rb[k], want, n_embd);
+            for (uint32_t i = 0; ok && i < n_embd; i++) {
+                mw = fmax(mw, fabs((double)want[i]));
+                me = fmax(me, fabs((double)got[i] - (double)want[i]));
+            }
+        }
+        double rel = mw > 0.0 ? me / mw : me;
+        bool pass = ok && rel < 1.0e-5;
+        if (!pass) failures++;
+        printf("%s embed_row type=%-6s rows=0,1,37,63 ok=%d max_err=%.3e max|want|=%.3e rel=%.3e\n",
+               pass ? "PASS" : "FAIL", type_name(types[k]), ok, me, mw, rel);
+    }
+    free(got); free(want); p36_gpu_tensor_free(o_t); free(mp);
+}
+
 static void dense_suite(void) {
+    embed_suite();
     const uint32_t types[] = { T_F16, T_BF16, T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_NL, T_IQ4_XS };
     const uint32_t toks[] = { 1, 2, 64, 256 };
     for (uint32_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
