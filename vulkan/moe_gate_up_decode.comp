@@ -200,20 +200,22 @@ void main(void) {
             uint bb = base_bytes + i * IQ3XXS_BYTES;
             uint g32 = itid >> 1u;
             uint half16 = itid & 1u;
-            uint gaux = g_u8(bb + 66u + 4u * g32) |
-                        (g_u8(bb + 67u + 4u * g32) << 8u) |
-                        (g_u8(bb + 68u + 4u * g32) << 16u) |
-                        (g_u8(bb + 69u + 4u * g32) << 24u);
-            uint uaux = u_u8(bb + 66u + 4u * g32) |
-                        (u_u8(bb + 67u + 4u * g32) << 8u) |
-                        (u_u8(bb + 68u + 4u * g32) << 16u) |
-                        (u_u8(bb + 69u + 4u * g32) << 24u);
+            /* The aux word (bytes 66+4*g32..) and the lane's 4 grid-index bytes
+             * (2+8*g32+4*half16..) sit at even offsets (98-byte blocks), so
+             * each is read as two 16-bit words instead of four byte reads:
+             * same bytes, same values, same fma order (bit-identical). */
+            uint ao = (bb + 66u + 4u * g32) >> 1u;
+            uint gaux = uint(gw[ao]) | (uint(gw[ao + 1u]) << 16u);
+            uint uaux = uint(uw[ao]) | (uint(uw[ao + 1u]) << 16u);
+            uint eo = (bb + 2u + 8u * g32 + 4u * half16) >> 1u;
+            uint gent4 = uint(gw[eo]) | (uint(gw[eo + 1u]) << 16u);
+            uint uent4 = uint(uw[eo]) | (uint(uw[eo + 1u]) << 16u);
             float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x * 0.25 * float(2u * (gaux >> 28u) + 1u);
             float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x * 0.25 * float(2u * (uaux >> 28u) + 1u);
-            for (uint l = 0u; l < 4u; l++) {
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
                 uint k = 4u * half16 + l;
-                uint gentry = g_u8(bb + 2u + 8u * g32 + k);
-                uint uentry = u_u8(bb + 2u + 8u * g32 + k);
+                uint gentry = (gent4 >> (8u * l)) & 255u;
+                uint uentry = (uent4 >> (8u * l)) & 255u;
                 uint gsi = (gaux >> (7u * (k >> 1u))) & 127u;
                 uint usi = (uaux >> (7u * (k >> 1u))) & 127u;
                 uint gsign = (tables[TAB_KSIGNS + (gsi >> 2u)] >> (8u * (gsi & 3u))) & 255u;
