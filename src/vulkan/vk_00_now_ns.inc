@@ -369,6 +369,8 @@ typedef struct {
     p36_vk_kernel dense_extra_mmq_ptq1_0;
     p36_vk_kernel dense_extra_mmq_iq2s;
     p36_vk_kernel dense_kquant_mmq;
+    p36_vk_kernel dense_q4k_mmq;
+    p36_vk_kernel dense_q5k_mmq;
     p36_vk_kernel dense_q6k_mmq;
     p36_vk_kernel predequant_b16;
     p36_vk_kernel dense_kquant_decode;

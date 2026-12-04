@@ -274,6 +274,12 @@ int p36_gpu_matmul_k_quant_q8_scaled_tensor(p36_gpu_tensor *out,
                 weight_type, (uint32_t)n_tok, (uint32_t)in_dim,
                 (uint32_t)out_dim, mmq_op);
             p36_vk_kernel *mmq_kernel =
+                (weight_type == P36_VK_TENSOR_Q4_K &&
+                 p36_vk_env_default_on("P36_VK_DENSE_Q4K_MMQ"))
+                    ? &p36_vk.dense_q4k_mmq :
+                (weight_type == P36_VK_TENSOR_Q5_K &&
+                 p36_vk_env_default_on("P36_VK_DENSE_Q5K_MMQ"))
+                    ? &p36_vk.dense_q5k_mmq :
                 (weight_type == P36_VK_TENSOR_Q6_K &&
                  p36_vk_env_default_on("P36_VK_DENSE_Q6K_MMQ"))
                     ? &p36_vk.dense_q6k_mmq
