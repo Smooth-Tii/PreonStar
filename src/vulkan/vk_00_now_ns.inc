@@ -609,6 +609,10 @@ static uint32_t p36_vk_retired_n;
  * submission order).  A root whose last_use_seq is <= completed_seq has
  * no pending GPU references and can retire without draining anything. */
 static uint64_t p36_vk_submit_seq;
+/* Source of write generations: every recorded write takes the next value, so a generation is never reused,
+ * not even by a different tensor struct that malloc places at a freed root's address (the b16 panel cache
+ * keys on root pointer + generation and returned a stale panel on such an ABA match). */
+static uint64_t p36_vk_write_gen_next;
 static uint64_t p36_vk_completed_seq;
 
 /* P36_VK_PROF=1 wall-clock accounting: where a forward pass actually waits.

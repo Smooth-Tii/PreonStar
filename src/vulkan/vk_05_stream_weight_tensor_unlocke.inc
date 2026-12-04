@@ -212,7 +212,7 @@ static int p36_vk_run_unlocked(
         roots[i]->last_use_seq = p36_vk_submit_seq + 1;
         if ((kernel->write_mask >> i) & 1u) {
             roots[i]->gpu_written = true;
-            roots[i]->write_gen++;
+            roots[i]->write_gen = ++p36_vk_write_gen_next;
             p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, roots[i], r_offs[i], r_ends[i]);
             p36_vk_note_written_tensor((p36_gpu_tensor *)bindings[i]);
         } else {
