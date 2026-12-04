@@ -1,0 +1,163 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Decode-only routed gate/up/SwiGLU for Q5_K, Q6_K and IQ4_XS experts
+ * (-DP36_MOE_Q5K / -DP36_MOE_Q6K / -DP36_MOE_IQ4XS) against raw f32
+ * activations: the sibling of moe_gate_up_q4k_f32b.comp with the same
+ * identity schedule (one workgroup = one mid row of one routed slot), the
+ * same 16-lanes-per-superblock x 4-superblocks-in-flight thread map and the
+ * same subgroup reduction.  Each lane dequantizes its 16 consecutive weights
+ * fully in f32 (the 8-element decode is the one in moe_gate_up_gemm.comp)
+ * and dots them with its 16 activations.  Weights bind as uint16 because
+ * Q6_K superblocks (210 B) are only 2-byte aligned. */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer GateWeights { uint16_t gw[]; };
+layout(set = 0, binding = 1) readonly buffer UpWeights { uint16_t uw[]; };
+layout(set = 0, binding = 2) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 3) readonly buffer Selected { uint selected[]; };
+layout(set = 0, binding = 4) readonly buffer GateScales { float gate_scales[]; };
+layout(set = 0, binding = 5) readonly buffer UpScales { float up_scales[]; };
+layout(set = 0, binding = 6) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint mid_dim;
+    uint blocks;
+    uint n_used;
+    uint has_gate_scales;
+    uint has_up_scales;
+    uint identity;
+} pc;
+
+#if defined(P36_MOE_Q5K)
+const uint KQ_BYTES = 176u;
+#elif defined(P36_MOE_Q6K)
+const uint KQ_BYTES = 210u;
+#elif defined(P36_MOE_IQ4XS)
+const uint KQ_BYTES = 136u;
+#else
+#error "build with -DP36_MOE_Q5K, -DP36_MOE_Q6K or -DP36_MOE_IQ4XS"
+#endif
+const float KV_IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+                                     1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+
+uint kq_u16(bool up, uint off2) { return up ? uint(uw[off2]) : uint(gw[off2]); }
+uint kq_u8(bool up, uint off) { return (kq_u16(up, off >> 1u) >> (8u * (off & 1u))) & 255u; }
+uint kq_u32(bool up, uint off) { return kq_u16(up, off >> 1u) | (kq_u16(up, (off >> 1u) + 1u) << 16u); }
+
+/* Elements 8*sub .. 8*sub+7 of 32-element group g of the superblock at byte bb
+ * (ggml-common.h layouts; same decode as moe_gate_up_gemm.comp). */
+void kq_dequant8(bool up, uint bb, uint g, uint sub, out vec4 w0, out vec4 w1) {
+#if defined(P36_MOE_Q5K)
+    vec2 dm = unpackHalf2x16(kq_u32(up, bb));
+    uint s0 = kq_u8(up, bb + 4u + g);
+    uint sc, mn;
+    if (g < 4u) {
+        sc = s0 & 63u;
+        mn = kq_u8(up, bb + 8u + g) & 63u;
+    } else {
+        uint sj4 = kq_u8(up, bb + 8u + g);
+        uint sjm4 = kq_u8(up, bb + g);
+        sc = (sj4 & 15u) | ((sjm4 >> 6u) << 4u);
+        mn = (sj4 >> 4u) | ((s0 >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(mn);
+    uint qo = bb + 48u + 32u * (g >> 1u) + 8u * sub;
+    uint sh = 4u * (g & 1u);
+    uint ho = bb + 16u + 8u * sub;
+    uint a = ((kq_u32(up, qo) >> sh) & 0x0F0F0F0Fu) | (((kq_u32(up, ho) >> g) & 0x01010101u) << 4u);
+    uint b = ((kq_u32(up, qo + 4u) >> sh) & 0x0F0F0F0Fu) | (((kq_u32(up, ho + 4u) >> g) & 0x01010101u) << 4u);
+    w0 = vec4(unpack8(a)) * d1 - m1;
+    w1 = vec4(unpack8(b)) * d1 - m1;
+#elif defined(P36_MOE_Q6K)
+    uint hb = g >> 2u;
+    uint sel = g & 3u;
+    uint lo = bb + 64u * hb + 32u * (sel & 1u) + 8u * sub;
+    uint ho = bb + 128u + 32u * hb + 8u * sub;
+    uint nsh = 4u * (sel >> 1u);
+    uint hsh = 2u * sel;
+    uint a = ((kq_u32(up, lo) >> nsh) & 0x0F0F0F0Fu) | (((kq_u32(up, ho) >> hsh) & 0x03030303u) << 4u);
+    uint b = ((kq_u32(up, lo + 4u) >> nsh) & 0x0F0F0F0Fu) | (((kq_u32(up, ho + 4u) >> hsh) & 0x03030303u) << 4u);
+    int scv = int(kq_u8(up, bb + 192u + 2u * g + (sub >> 1u)));
+    scv = scv >= 128 ? scv - 256 : scv;
+    float d1 = unpackHalf2x16(kq_u16(up, (bb + 208u) >> 1u)).x * float(scv);
+    w0 = (vec4(unpack8(a)) - 32.0) * d1;
+    w1 = (vec4(unpack8(b)) - 32.0) * d1;
+#else
+    float d = unpackHalf2x16(kq_u16(up, bb >> 1u)).x;
+    uint shh = kq_u16(up, (bb + 2u) >> 1u);
+    uint sl = (kq_u8(up, bb + 4u + (g >> 1u)) >> (4u * (g & 1u))) & 15u;
+    float d1 = d * float(int(sl | (((shh >> (2u * g)) & 3u) << 4u)) - 32);
+    uint qo = bb + 8u + 16u * g + 8u * (sub & 1u);
+    uint nsh = 4u * (sub >> 1u);
+    uint a = kq_u32(up, qo) >> nsh;
+    uint b = kq_u32(up, qo + 4u) >> nsh;
+    w0 = vec4(KV_IQ4NL[a & 15u], KV_IQ4NL[(a >> 8u) & 15u],
+              KV_IQ4NL[(a >> 16u) & 15u], KV_IQ4NL[(a >> 24u) & 15u]) * d1;
+    w1 = vec4(KV_IQ4NL[b & 15u], KV_IQ4NL[(b >> 8u) & 15u],
+              KV_IQ4NL[(b >> 16u) & 15u], KV_IQ4NL[(b >> 24u) & 15u]) * d1;
+#endif
+}
+
+/* This lane's 16 weights (elements 16*itid .. +15 = group itid>>1, subs
+ * 2*(itid&1) and +1) dotted with its 16 activations. */
+float lane_dot(bool up, uint bb, uint itid, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    uint g = itid >> 1u;
+    uint s = 2u * (itid & 1u);
+    vec4 w0, w1, w2, w3;
+    kq_dequant8(up, bb, g, s, w0, w1);
+    kq_dequant8(up, bb, g, s + 1u, w2, w3);
+    return dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
+}
+
+shared float sh_red[2][2];
+
+void main(void) {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint expert = selected[slot];
+    uint x4 = (slot / pc.n_used) * pc.blocks * 64u;
+    uint itid = tid & 15u;
+    uint ix = tid >> 4u;
+    uint row_bytes = pc.blocks * KQ_BYTES;
+    uint base = (expert * pc.mid_dim + row) * row_bytes;
+
+    float lg = 0.0, lu = 0.0;
+    for (uint i = ix; i < pc.blocks; i += 4u) {
+        uint bb = base + i * KQ_BYTES;
+        uint xb = x4 + i * 64u + itid * 4u;
+        vec4 x0 = xv[xb], x1 = xv[xb + 1u], x2 = xv[xb + 2u], x3 = xv[xb + 3u];
+        lg += lane_dot(false, bb, itid, x0, x1, x2, x3);
+        lu += lane_dot(true, bb, itid, x0, x1, x2, x3);
+    }
+
+    lg = subgroupAdd(lg);
+    lu = subgroupAdd(lu);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            sh_red[gl_SubgroupID][0] = lg;
+            sh_red[gl_SubgroupID][1] = lu;
+        }
+        barrier();
+        if (tid == 0u) {
+            for (uint i = 1u; i < gl_NumSubgroups; i++) {
+                lg += sh_red[i][0];
+                lu += sh_red[i][1];
+            }
+        }
+    }
+    if (tid == 0u) {
+        float gsc = pc.has_gate_scales != 0u ? gate_scales[expert] : 1.0;
+        float usc = pc.has_up_scales != 0u ? up_scales[expert] : 1.0;
+        float g = lg * gsc;
+        float v = lu * usc;
+        y[slot * pc.mid_dim + row] = (g / (1.0f + exp(-g))) * v;
+    }
+}

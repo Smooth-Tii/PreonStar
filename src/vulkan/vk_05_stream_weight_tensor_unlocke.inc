@@ -396,6 +396,12 @@ int p36_gpu_init(void) {
     p36_vk.moe_down_q2k_sum_decode_q3kr4 = P36_VK_KERNEL("vulkan/moe_down_q2k_sum_decode_q3kr4.spv", 6, 24, 1u << 5);
     p36_vk.moe_gate_up_q4k_f32b = P36_VK_KERNEL("vulkan/moe_gate_up_q4k_f32b.spv", 7, 24, 1u << 6);
     p36_vk.moe_down_q4k_sum_decode = P36_VK_KERNEL("vulkan/moe_down_q4k_sum_decode.spv", 6, 24, 1u << 5);
+    p36_vk.moe_gate_up_f32b_q5k = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_q5k.spv", 7, 24, 1u << 6);
+    p36_vk.moe_down_sum_decode_q5k = P36_VK_KERNEL("vulkan/moe_down_sum_decode_q5k.spv", 6, 24, 1u << 5);
+    p36_vk.moe_gate_up_f32b_q6k = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_q6k.spv", 7, 24, 1u << 6);
+    p36_vk.moe_down_sum_decode_q6k = P36_VK_KERNEL("vulkan/moe_down_sum_decode_q6k.spv", 6, 24, 1u << 5);
+    p36_vk.moe_gate_up_f32b_iq4xs = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_iq4xs.spv", 7, 24, 1u << 6);
+    p36_vk.moe_down_sum_decode_iq4xs = P36_VK_KERNEL("vulkan/moe_down_sum_decode_iq4xs.spv", 6, 24, 1u << 5);
     p36_vk.moe_gate_up_gemm = P36_VK_KERNEL("vulkan/moe_gate_up_gemm.spv", 8, 24, 1u << 6);
     p36_vk.moe_gate_up_gemm_iq2s = P36_VK_KERNEL("vulkan/moe_gate_up_gemm_iq2s.spv", 8, 24, 1u << 6);
     p36_vk.moe_gate_up_gemm_iq3xxs = P36_VK_KERNEL("vulkan/moe_gate_up_gemm_iq3xxs.spv", 8, 28, 1u << 6);

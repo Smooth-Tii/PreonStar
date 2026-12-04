@@ -1,0 +1,149 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+/* Decode-only routed down projection + routing-weighted sum for Q5_K, Q6_K
+ * and IQ4_XS experts (-DP36_MOE_Q5K / Q6K / IQ4XS): the sibling of
+ * moe_down_q4k_sum_decode.comp.  One workgroup owns one output row and
+ * visits the n_used experts in order, accumulating with a correctly rounded
+ * fma so the expert order fixes the result.  Each lane dequantizes 16
+ * consecutive weights in f32 (decode shared with moe_gate_up_kq_f32b.comp). */
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wb[]; };
+layout(set = 0, binding = 1) readonly buffer Mid { vec4 mid[]; };
+layout(set = 0, binding = 2) readonly buffer Selected { uint selected[]; };
+layout(set = 0, binding = 3) readonly buffer Scales { float scales[]; };
+layout(set = 0, binding = 4) readonly buffer RouteWeights { float route[]; };
+layout(set = 0, binding = 5) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint out_dim;
+    uint in_dim;
+    uint blocks;
+    uint n_used;
+    uint has_scales;
+    uint pad;
+} pc;
+
+#if defined(P36_MOE_Q5K)
+const uint KQ_BYTES = 176u;
+#elif defined(P36_MOE_Q6K)
+const uint KQ_BYTES = 210u;
+#elif defined(P36_MOE_IQ4XS)
+const uint KQ_BYTES = 136u;
+#else
+#error "build with -DP36_MOE_Q5K, -DP36_MOE_Q6K or -DP36_MOE_IQ4XS"
+#endif
+const float KV_IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+                                     1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+
+uint kq_u16(uint off2) { return uint(wb[off2]); }
+uint kq_u8(uint off) { return (kq_u16(off >> 1u) >> (8u * (off & 1u))) & 255u; }
+uint kq_u32(uint off) { return kq_u16(off >> 1u) | (kq_u16((off >> 1u) + 1u) << 16u); }
+
+void kq_dequant8(uint bb, uint g, uint sub, out vec4 w0, out vec4 w1) {
+#if defined(P36_MOE_Q5K)
+    vec2 dm = unpackHalf2x16(kq_u32(bb));
+    uint s0 = kq_u8(bb + 4u + g);
+    uint sc, mn;
+    if (g < 4u) {
+        sc = s0 & 63u;
+        mn = kq_u8(bb + 8u + g) & 63u;
+    } else {
+        uint sj4 = kq_u8(bb + 8u + g);
+        uint sjm4 = kq_u8(bb + g);
+        sc = (sj4 & 15u) | ((sjm4 >> 6u) << 4u);
+        mn = (sj4 >> 4u) | ((s0 >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(mn);
+    uint qo = bb + 48u + 32u * (g >> 1u) + 8u * sub;
+    uint sh = 4u * (g & 1u);
+    uint ho = bb + 16u + 8u * sub;
+    uint a = ((kq_u32(qo) >> sh) & 0x0F0F0F0Fu) | (((kq_u32(ho) >> g) & 0x01010101u) << 4u);
+    uint b = ((kq_u32(qo + 4u) >> sh) & 0x0F0F0F0Fu) | (((kq_u32(ho + 4u) >> g) & 0x01010101u) << 4u);
+    w0 = vec4(unpack8(a)) * d1 - m1;
+    w1 = vec4(unpack8(b)) * d1 - m1;
+#elif defined(P36_MOE_Q6K)
+    uint hb = g >> 2u;
+    uint sel = g & 3u;
+    uint lo = bb + 64u * hb + 32u * (sel & 1u) + 8u * sub;
+    uint ho = bb + 128u + 32u * hb + 8u * sub;
+    uint nsh = 4u * (sel >> 1u);
+    uint hsh = 2u * sel;
+    uint a = ((kq_u32(lo) >> nsh) & 0x0F0F0F0Fu) | (((kq_u32(ho) >> hsh) & 0x03030303u) << 4u);
+    uint b = ((kq_u32(lo + 4u) >> nsh) & 0x0F0F0F0Fu) | (((kq_u32(ho + 4u) >> hsh) & 0x03030303u) << 4u);
+    int scv = int(kq_u8(bb + 192u + 2u * g + (sub >> 1u)));
+    scv = scv >= 128 ? scv - 256 : scv;
+    float d1 = unpackHalf2x16(kq_u16((bb + 208u) >> 1u)).x * float(scv);
+    w0 = (vec4(unpack8(a)) - 32.0) * d1;
+    w1 = (vec4(unpack8(b)) - 32.0) * d1;
+#else
+    float d = unpackHalf2x16(kq_u16(bb >> 1u)).x;
+    uint shh = kq_u16((bb + 2u) >> 1u);
+    uint sl = (kq_u8(bb + 4u + (g >> 1u)) >> (4u * (g & 1u))) & 15u;
+    float d1 = d * float(int(sl | (((shh >> (2u * g)) & 3u) << 4u)) - 32);
+    uint qo = bb + 8u + 16u * g + 8u * (sub & 1u);
+    uint nsh = 4u * (sub >> 1u);
+    uint a = kq_u32(qo) >> nsh;
+    uint b = kq_u32(qo + 4u) >> nsh;
+    w0 = vec4(KV_IQ4NL[a & 15u], KV_IQ4NL[(a >> 8u) & 15u],
+              KV_IQ4NL[(a >> 16u) & 15u], KV_IQ4NL[(a >> 24u) & 15u]) * d1;
+    w1 = vec4(KV_IQ4NL[b & 15u], KV_IQ4NL[(b >> 8u) & 15u],
+              KV_IQ4NL[(b >> 16u) & 15u], KV_IQ4NL[(b >> 24u) & 15u]) * d1;
+#endif
+}
+
+float fma32(float a, float b, float c) {
+    double p = double(a) * double(b);
+    double s = p + double(c);
+    double bv = s - p;
+    double e = (p - (s - bv)) + (double(c) - bv);
+    if (e != 0.0LF) {
+        uint64_t bits = doubleBitsToUint64(s);
+        if ((bits & 1UL) == 0UL) {
+            if (s > 0.0LF) bits += (e > 0.0LF) ? 1UL : -1UL;
+            else if (s < 0.0LF) bits += (e < 0.0LF) ? 1UL : -1UL;
+            s = uint64BitsToDouble(bits);
+        }
+    }
+    return float(s);
+}
+
+void main(void) {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint itid = tid & 15u;
+    uint ix = tid >> 4u;
+    uint g = itid >> 1u;
+    uint s = 2u * (itid & 1u);
+    uint row_bytes = pc.blocks * KQ_BYTES;
+    float sum = 0.0;
+
+    for (uint u = 0u; u < pc.n_used; u++) {
+        uint expert = selected[u];
+        uint base = (expert * pc.out_dim + row) * row_bytes;
+        uint m4 = u * pc.in_dim / 4u;
+        float acc = 0.0;
+        for (uint i = ix; i < pc.blocks; i += 2u) {
+            uint bb = base + i * KQ_BYTES;
+            uint xb = m4 + i * 64u + itid * 4u;
+            vec4 w0, w1, w2, w3;
+            kq_dequant8(bb, g, s, w0, w1);
+            kq_dequant8(bb, g, s + 1u, w2, w3);
+            acc += dot(w0, mid[xb]) + dot(w1, mid[xb + 1u]) + dot(w2, mid[xb + 2u]) + dot(w3, mid[xb + 3u]);
+        }
+        acc = subgroupAdd(acc);
+        if (tid == 0u) {
+            float sc = pc.has_scales != 0u ? scales[expert] : 1.0;
+            sum = fma32(acc * sc, route[u], sum);
+        }
+    }
+    if (tid == 0u) y[row] = sum;
+}

@@ -583,6 +583,20 @@ static void bench(bool quick) {
     }
 }
 
+/* Decode only, all pairs round-robin per round so clock drift hits every
+ * pair alike (BC-250 numbers drift run to run). */
+static void bench_decode(void) {
+    static const uint32_t pairs[][2] = {
+        { T_Q4_K, T_Q4_K }, { T_Q5_K, T_Q5_K }, { T_Q5_K, T_Q6_K }, { T_Q6_K, T_Q6_K },
+        { T_IQ4_XS, T_IQ4_XS }, { T_Q4_K, T_Q6_K }, { T_IQ3_XXS, T_IQ3_XXS },
+    };
+    for (int r = 0; r < 5; r++) {
+        printf("round %d\n", r);
+        for (uint32_t p = 0; p < sizeof(pairs) / sizeof(pairs[0]); p++)
+            bench_one(pairs[p][0], pairs[p][1], 1, false, 200);
+    }
+}
+
 /* ------------------------------------------------------------------ dense */
 
 enum { T_F32 = 0, T_F16 = 1, T_BF16 = 30 };
@@ -690,7 +704,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "p36_gpu_init failed\n");
         return 1;
     }
-    if (do_bench) bench(quick);
+    if (argc > 1 && strcmp(argv[1], "--bench-decode") == 0) bench_decode();
+    else if (do_bench) bench(quick);
     else if (dense) dense_suite();
     else suite();
     p36_gpu_cleanup();
