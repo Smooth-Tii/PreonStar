@@ -1,7 +1,7 @@
 #version 460
 #extension GL_ARB_gpu_shader_int64 : require
 
-/* Routed-expert matvec for Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ2_XXS / IQ3_XXS / IQ2_S / IQ3_S expert quants against
+/* Routed-expert matvec for Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ2_XXS / IQ3_XXS / IQ2_S / IQ3_S / IQ4_XS expert quants against
  * q8_K-quantized activations, bit-exact replica of the ggml AVX2 vec_dot
  * kernels the CPU engine links (ggml_vec_dot_iq2_*_q8_K / iq3_s in
  * ggml-cpu/arch/x86/quants.c).  One workgroup owns one expert-major routed
@@ -80,6 +80,11 @@ const uint IQ2_XXS = 16u;
 const uint IQ3_XXS = 18u;
 const uint IQ3_S = 21u;
 const uint IQ2_S = 22u;
+const uint IQ4_XS = 23u;
+
+/* kvalues_iq4nl (ggml-common.h), shared by IQ4_NL and IQ4_XS. */
+const int KV_IQ4NL[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
+                                 1, 13, 25, 38, 53, 69, 89, 113);
 
 const uint TAB_XXS_GRID = 0u;
 const uint TAB_KSIGNS = 512u;
@@ -563,6 +568,35 @@ void main(void) {
                             int prod = int((word >> (8u * j)) & 255u) * q8_i8(u, ib * 32u + 4u * k + j);
                             s4 += ((sgn >> ((k & 1u) * 4u + j)) & 1u) != 0u ? -prod : prod;
                         }
+                        lk[u] += ls * s4;
+                    }
+                }
+                for (uint u = 0u; u < PAIR_TILE; u++) {
+                    if (pair_live[u]) lane[u] = fma32(wd * yd[u], float(lk[u]), lane[u]);
+                }
+            } else if (pc.type == IQ4_XS) {
+                /* ggml_vec_dot_iq4_xs_q8_K AVX2: int32 lane k of a 32-wide
+                 * sub-block ib holds ls_ib * sum of elements 4k..4k+3 (bytes
+                 * 0..15 are the low nibbles of qs[16ib..], 16..31 the high
+                 * nibbles), summed exactly over ib, one fma per superblock. */
+                uint sh = load_u16(base + 2u);
+                uint nib = (k >> 2u) * 4u;
+                int lk[PAIR_TILE];
+                for (uint u = 0u; u < PAIR_TILE; u++) lk[u] = 0;
+                for (uint ib = 0u; ib < 8u; ib++) {
+                    uint sl = (load_u8(base + 4u + (ib >> 1u)) >> ((ib & 1u) * 4u)) & 15u;
+                    int ls = int(sl | (((sh >> (2u * ib)) & 3u) << 4u)) - 32;
+                    uint qw = load_u32(base + 8u + 16u * ib + 4u * (k & 3u));
+                    int qv0 = KV_IQ4NL[(qw >> nib) & 15u];
+                    int qv1 = KV_IQ4NL[(qw >> (8u + nib)) & 15u];
+                    int qv2 = KV_IQ4NL[(qw >> (16u + nib)) & 15u];
+                    int qv3 = KV_IQ4NL[(qw >> (24u + nib)) & 15u];
+                    uint e = 32u * ib + 4u * k;
+                    for (uint u = 0u; u < PAIR_TILE; u++) {
+                        if (!pair_live[u]) continue;
+                        uint q8w = sh_q8[u * Q8K_WORDS + 2u + (e >> 2u)];
+                        int s4 = qv0 * i8_at(q8w, 0u) + qv1 * i8_at(q8w, 8u)
+                               + qv2 * i8_at(q8w, 16u) + qv3 * i8_at(q8w, 24u);
                         lk[u] += ls * s4;
                     }
                 }
