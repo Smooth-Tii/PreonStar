@@ -264,7 +264,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (max_tokens < 0) max_tokens = 0;
     if (max_tokens > room) max_tokens = room;
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
-    telemetry_mark_decoding(s, slot);
     const double decode_t0 = now_sec();
     double last_decode_log_t = decode_t0;
     int last_decode_log_completion = 0;
@@ -1067,10 +1066,12 @@ static void *worker_main(void *arg) {
         if (!j) break;
         pthread_mutex_lock(&s->mu);
         s->active_requests++;
+        s->slots[0].busy = true;
         pthread_mutex_unlock(&s->mu);
         generate_job(s, &s->slots[0], j);
         telemetry_finish_request(s, &s->slots[0]);
         pthread_mutex_lock(&s->mu);
+        s->slots[0].busy = false;
         if (s->active_requests > 0) s->active_requests--;
         pthread_mutex_unlock(&s->mu);
         pthread_mutex_lock(&j->mu);

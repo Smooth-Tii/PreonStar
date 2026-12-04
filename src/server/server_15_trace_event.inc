@@ -356,7 +356,6 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
         int rc = n ? p36_session_sync_vision(slot->session, &prefix, images, n, err, errlen) :
                      p36_session_sync(slot->session, &prefix, err, errlen);
-        telemetry_note_decode(s, 1);
         if (!rc) done = p36_session_pos(slot->session);
         server_prefill_leave(s);
         called = true;

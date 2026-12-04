@@ -11,7 +11,6 @@ typedef struct {
      * task_prev behavior. */
     bool has_snapshot;
     bool is_processing;
-    bool decoding;
     bool has_next_token;
     bool has_new_line;
     int id;
@@ -158,7 +157,6 @@ static void telemetry_begin_request(server *s, server_slot *slot,
     memset(ts, 0, sizeof(*ts));
     ts->has_snapshot = true;
     ts->is_processing = true;
-    ts->decoding = false;
     ts->has_next_token = true;
     ts->has_new_line = false;
     ts->id = slot->id;
@@ -184,15 +182,6 @@ static void telemetry_begin_request(server *s, server_slot *slot,
     ts->counted_processed = 0;
     ts->counted_generated = 0;
     ts->last_pos = pos;
-    pthread_mutex_unlock(&t->mu);
-}
-
-static void telemetry_mark_decoding(server *s, server_slot *slot) {
-    if (!s || !s->telemetry || !slot) return;
-    server_telemetry *t = s->telemetry;
-    if (slot->id < 0 || slot->id >= t->slot_count) return;
-    pthread_mutex_lock(&t->mu);
-    t->slots[slot->id].decoding = true;
     pthread_mutex_unlock(&t->mu);
 }
 
@@ -243,7 +232,6 @@ static void telemetry_record_request(server *s, server_slot *slot,
             t->window_predict_tokens += (uint64_t)delta_generated;
         }
         ts->is_processing = false;
-        ts->decoding = false;
         ts->has_next_token = false;
         ts->n_prompt_tokens_processed = processed;
         ts->n_decoded = completion;
@@ -261,7 +249,6 @@ static void telemetry_finish_request(server *s, server_slot *slot) {
     pthread_mutex_lock(&t->mu);
     telemetry_slot *ts = &t->slots[slot->id];
     ts->is_processing = false;
-    ts->decoding = false;
     ts->has_next_token = false;
     pthread_mutex_unlock(&t->mu);
 }
