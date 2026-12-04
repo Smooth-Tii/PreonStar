@@ -213,7 +213,7 @@ void p36_gpu_print_memory_report(const char *label) {
             arena_max_slack,
             p36_vk_private_bytes,
             p36_vk_private_peak,
-            (uint64_t)P36_VK_PRIVATE_LIMIT,
+            (uint64_t)p36_vk_private_limit(),
             p36_gpu_model_fd,
             p36_gpu_quality ? "high" : "fast",
             p36_vk_stream.enabled ? "on" : "off",

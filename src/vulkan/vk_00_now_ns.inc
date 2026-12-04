@@ -547,6 +547,7 @@ enum {
     P36_VK_POOL_CAP = 256,
     P36_VK_POOL_MAX_BYTES = 1u << 20,
     P36_VK_PRIVATE_POOL_CAP = 64,
+    /* device-local scratch budget, process-wide (P36_VK_PRIVATE_LIMIT_MB overrides) */
     P36_VK_PRIVATE_LIMIT = 512u << 20,
     P36_VK_MAX_THREADS = 32,
 };

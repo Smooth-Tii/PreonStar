@@ -87,6 +87,18 @@ static bool p36_vk_pools_drain_unlocked(void) {
     return any;
 }
 
+/* Device-local ("private") scratch budget, process-wide. P36_VK_PRIVATE_LIMIT_MB overrides the
+ * P36_VK_PRIVATE_LIMIT default. Above it, scratch falls back to host-cached memory, which decode pays for at every barrier. */
+static uint64_t p36_vk_private_limit(void) {
+    static uint64_t lim = 0;
+    if (!lim) {
+        const char *v = getenv("P36_VK_PRIVATE_LIMIT_MB");
+        long mb = v && v[0] ? strtol(v, NULL, 10) : 0;
+        lim = mb > 0 ? (uint64_t)mb << 20 : (uint64_t)P36_VK_PRIVATE_LIMIT;
+    }
+    return lim;
+}
+
 static p36_gpu_tensor *p36_vk_tensor_alloc_scratch_unlocked(uint64_t bytes) {
     const uint64_t alloc_bytes = bytes ? p36_round_up_u64(bytes, 4) : 4;
     if (p36_gpu_quality) return p36_vk_tensor_alloc_kind_unlocked(bytes, false, true);
@@ -113,9 +125,9 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_scratch_unlocked(uint64_t bytes) {
     uint64_t pooled = 0;
     for (uint32_t i = 0; i < p36_vk_private_pool_n; i++)
         pooled += p36_vk_private_pool[i]->private_charge;
-    if (need <= P36_VK_PRIVATE_LIMIT &&
-        p36_vk_private_bytes - pooled <= P36_VK_PRIVATE_LIMIT - need) {
-        while (p36_vk_private_pool_n && p36_vk_private_bytes > P36_VK_PRIVATE_LIMIT - need) {
+    if (need <= p36_vk_private_limit() &&
+        p36_vk_private_bytes - pooled <= p36_vk_private_limit() - need) {
+        while (p36_vk_private_pool_n && p36_vk_private_bytes > p36_vk_private_limit() - need) {
             uint32_t big = 0;
             for (uint32_t i = 1; i < p36_vk_private_pool_n; i++)
                 if (p36_vk_private_pool[i]->private_charge > p36_vk_private_pool[big]->private_charge)
@@ -125,11 +137,11 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_scratch_unlocked(uint64_t bytes) {
             p36_vk_tensor_free_unlocked(victim);
         }
     }
-    if (p36_vk_private_bytes <= P36_VK_PRIVATE_LIMIT &&
-        alloc_bytes <= P36_VK_PRIVATE_LIMIT - p36_vk_private_bytes) {
+    if (p36_vk_private_bytes <= p36_vk_private_limit() &&
+        alloc_bytes <= p36_vk_private_limit() - p36_vk_private_bytes) {
         p36_gpu_tensor *tensor = p36_vk_tensor_alloc_dl_unlocked(bytes);
         if (tensor && tensor->private_charge <=
-                      P36_VK_PRIVATE_LIMIT - p36_vk_private_bytes) {
+                      p36_vk_private_limit() - p36_vk_private_bytes) {
             tensor->private_scratch = true;
             p36_vk_private_bytes += tensor->private_charge;
             if (p36_vk_private_bytes > p36_vk_private_peak)
@@ -137,6 +149,15 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_scratch_unlocked(uint64_t bytes) {
             return tensor;
         }
         p36_vk_tensor_free_unlocked(tensor);
+    }
+    {
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            fprintf(stderr, "p36: scratch device-local budget used up (%llu of %llu MiB): further scratch (first %llu KiB) goes to host-cached memory\n",
+                    (unsigned long long)(p36_vk_private_bytes >> 20), (unsigned long long)(p36_vk_private_limit() >> 20),
+                    (unsigned long long)(bytes >> 10));
+        }
     }
     p36_gpu_tensor *t = p36_vk_tensor_alloc_kind_unlocked(bytes, false, true);
     if (!t && p36_vk_pools_drain_unlocked())
