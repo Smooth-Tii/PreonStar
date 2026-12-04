@@ -4,6 +4,10 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef P36_WAVE32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_wg_reduce.glsl"
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -633,7 +637,11 @@ void main(void) {
     for (uint r = 0u; r < ROWS; r++) {
         uint row = first_row + r;
         for (uint t = 0u; t < TOK; t++) {
+#ifdef P36_WAVE32
+            float total = p36_wg_add(acc[r][t]);
+#else
             float total = subgroupAdd(acc[r][t]);
+#endif
             if (lid == 0u
 #if P36_BOUNDS
                 && row < pc.out_dim
