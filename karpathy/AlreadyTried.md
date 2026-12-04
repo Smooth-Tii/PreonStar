@@ -5115,3 +5115,12 @@ The hyper-connection residual is combined into each block input (`x[s] += b * 2*
 * **Change:** `vulkan/qwen4_hc_combine_norm.comp` + `p36_gpu_qwen4_hc_combine_norm_tensor` (`src/vulkan/vk_15_qwen4.inc`). The pipeline folds the pending combine into the next mix's norm (`src/core/core_15_forward_tokens_cpu.inc`); the layer-1 pending combine is still a separate dispatch because PLE reads `x` before its mix. `mode == 1` keeps the residual-init copy.
 * **Numerics:** same expressions and lane arithmetic as `qwen4_hc_combine` then `qwen4_hc_norm`, merged into one 4-stream workgroup. `tests/test_qwen4_kernels` compares the fused path bit-for-bit against the two-dispatch GPU path (`memcmp` on both `x` and the norm output) at n_tok 1/3/64 for add and init modes: **bit-identical = yes**, and both still match the float64 reference (`rel <= 1.6e-7`).
 * **Pending:** whole-model `p36-bench` A/B and the Qwen4/Sage hex top-5 gate (main session; this implementer is told not to run full models).
+
+## 2026-12-04 Qwen4 HC down: 4 inject rows out of the padded 128-row tile — IMPLEMENTED, A/B PENDING
+
+The hyper-connection down projection is 260 Q8_0 rows: 256 low-rank into `li`, then 4 per-stream inject rows. At prefill the packed-f16 GEMM tiles 128 rows, so `out_dim=260` paid for three tiles (384 rows) to get 4 real rows — one third of that GEMM.
+
+* **Change:** `vulkan/qwen4_hc_inject.comp` + `p36_gpu_qwen4_hc_down_tensor` (`src/vulkan/vk_15_qwen4.inc`, `src/core/core_15_forward_tokens_cpu.inc`). Above 32 tokens the 256 rows go through the unchanged GEMM (two tiles) and the 4 inject rows through a 4-row kernel; below that the old 260-row path (matvec) stays. `hc_lo` gets `ld = 256` plus the inject buffer.
+* **Numerics:** the kernel reproduces the f16 tile's per-output arithmetic exactly — `f16(q*d)` weights, `f16(x)` activations, same k order (elements 1,0,3,2 in each group of four), f16 accumulator, `float(acc)` output — and leaves the 0.25 scale to `hc_lo`. `tests/test_qwen4_kernels` (`hc_down n_tok=64`) compares the split output bit-for-bit against the 260-row GEMM for all 260 rows: **bit-identical = yes**.
+* **Cost:** one extra 272 B weight upload per layer, one extra dispatch per mix; both inside the saved third tile.
+* **Pending:** whole-model `p36-bench` A/B (PLAN estimate ~-45 ms / 1024 tok) and the hex top-5 gate, run by the main session.

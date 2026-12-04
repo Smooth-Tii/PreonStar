@@ -1208,7 +1208,7 @@ static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
                                  const p36_gpu_tensor *combine_b,
                                  const p36_gpu_tensor *combine_inject) {
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
-    const uint32_t ld = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
+    const uint32_t out_dim = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
     rt->inp_q8_valid = false;
     bool norm_ok = combine_b
         ? p36_gpu_qwen4_hc_combine_norm_tensor(rt->q4_x, rt->q4_xn, combine_b, combine_inject,
@@ -1216,10 +1216,23 @@ static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
                                                norm_w->abs_offset, n_tok, P36_RMS_EPS)
         : p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
                                        norm_w->abs_offset, n_tok, P36_RMS_EPS);
-    return norm_ok &&
-           p36_gpu_tensor_matmul_scaled(&e->model, down, rt->q4_xn, rt->q4_li,
-                                        hc_dim, ld, n_tok, 1.0f) &&
-           p36_gpu_qwen4_hc_lo_tensor(rt->q4_lo, ld > P36_Q4_HC_LOW_RANK ? rt->q4_inj : NULL,
+    /* the 260-row down has 4 inject rows beyond the low-rank 256; at prefill
+     * sizes they go through the dedicated 4-row kernel instead of padding a
+     * third 128-row tile (same arithmetic, see p36_gpu_qwen4_hc_down_tensor) */
+    bool has_inject = out_dim > P36_Q4_HC_LOW_RANK;
+    bool down_ok;
+    uint32_t ld;
+    if (down->type == P36_TENSOR_Q8_0 && has_inject) {
+        down_ok = p36_gpu_qwen4_hc_down_tensor(rt->q4_xn, rt->q4_li, rt->q4_inj,
+                                               e->model.map, e->model.size,
+                                               down->abs_offset, hc_dim, n_tok, &ld);
+    } else {
+        ld = out_dim;
+        down_ok = p36_gpu_tensor_matmul_scaled(&e->model, down, rt->q4_xn, rt->q4_li,
+                                               hc_dim, ld, n_tok, 1.0f);
+    }
+    return norm_ok && down_ok &&
+           p36_gpu_qwen4_hc_lo_tensor(rt->q4_lo, has_inject ? rt->q4_inj : NULL,
                                       rt->q4_li, ld, n_tok) &&
            p36_gpu_tensor_matmul_scaled(&e->model, up, rt->q4_lo, rt->q4_gate,
                                         P36_Q4_HC_LOW_RANK, hc_dim, n_tok, 1.0f) &&
