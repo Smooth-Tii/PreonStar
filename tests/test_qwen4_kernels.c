@@ -145,6 +145,31 @@ static int test_hc(uint32_t n_tok, const float *gamma) {
     snprintf(nm, sizeof nm, "hc_init n_tok=%u", n_tok);
     ok &= check(nm, gin, ref, nw, 0.0);
 
+    /* the fused combine->norm is one pass; it must be bit-identical to the
+     * two-dispatch path for both the add and the residual init mode */
+    for (uint32_t mode = 0; mode < 2u; mode++) {
+        p36_gpu_tensor *ga = up(x, nw), *gbn = up(x, nw);
+        p36_gpu_tensor *gan = p36_gpu_tensor_alloc(nw * 4u), *gbn2 = p36_gpu_tensor_alloc(nw * 4u);
+        const p36_gpu_tensor *inj = mode == 0u ? gi : NULL;
+        ok &= p36_gpu_qwen4_hc_combine_tensor(ga, gb, inj, n_tok);
+        ok &= p36_gpu_qwen4_hc_norm_tensor(gan, ga, gamma, HCD * sizeof(float), 0, n_tok, EPS);
+        ok &= p36_gpu_qwen4_hc_combine_norm_tensor(gbn, gbn2, gb, inj, gamma,
+                                                   HCD * sizeof(float), 0, n_tok, EPS);
+        float *xa = down(ga, nw), *xb = down(gbn, nw);
+        float *na = down(gan, nw), *nb = down(gbn2, nw);
+        int same = memcmp(xa, xb, nw * sizeof(float)) == 0 &&
+                   memcmp(na, nb, nw * sizeof(float)) == 0;
+        snprintf(nm, sizeof nm, "hc_combine_norm mode=%u n_tok=%u", mode, n_tok);
+        printf("%-34s bit-identical=%s\n", nm, same ? "yes" : "NO");
+        ok &= same;
+        ref_hc_norm(ref, xb, gamma, n_tok);
+        snprintf(nm, sizeof nm, "  fused norm vs double mode=%u", mode);
+        ok &= check(nm, nb, ref, nw, 1e-5);
+        free(xa); free(xb); free(na); free(nb);
+        p36_gpu_tensor_free(ga); p36_gpu_tensor_free(gbn);
+        p36_gpu_tensor_free(gan); p36_gpu_tensor_free(gbn2);
+    }
+
     free(x); free(gate); free(li); free(b); free(ref); free(got); free(gmv); free(rm); free(gc); free(gin);
     p36_gpu_tensor_free(gx); p36_gpu_tensor_free(gxn); p36_gpu_tensor_free(gg); p36_gpu_tensor_free(gm);
     p36_gpu_tensor_free(gb); p36_gpu_tensor_free(gi);

@@ -5107,3 +5107,11 @@ BC-250, governor active, `p36-bench` pp1536 / tg128, 3 reps (run log `q36-runs/q
 | Hash first, `MADV_WILLNEED` every row page, then dequant | 631 / 604 / 604 | 85.8 / 85.6 / 88.4 | ACCEPTED (decode fetch 2.5 -> 0.3 ms/token) |
 
 Sage (Qwen3.6) hex top-5 logprobs bit-identical to `466248a` (chunk 0 and 1) after every step; Qwen4 greedy parity vs llama.cpp unchanged (divergences are llama.cpp q8_1 near-ties; p36 HC inject matches a float64 reference exactly). Remaining Qwen4-only GPU cost per 1024 tokens: HC Q8_0 matmuls 267 ms, `hc_*` ops 105 ms, BF16 PLE/beta-alpha 75 ms.
+
+## 2026-12-04 Qwen4 HC combine folded into the following norm — IMPLEMENTED, A/B PENDING
+
+The hyper-connection residual is combined into each block input (`x[s] += b * 2*sigmoid(inject[s])`) and the next mix immediately grouped-RMS-normalises the same 4-stream buffer. Those were two dispatches and a full re-read of `x` (4 x 2048 floats per token per pair, 2 pairs per layer).
+
+* **Change:** `vulkan/qwen4_hc_combine_norm.comp` + `p36_gpu_qwen4_hc_combine_norm_tensor` (`src/vulkan/vk_15_qwen4.inc`). The pipeline folds the pending combine into the next mix's norm (`src/core/core_15_forward_tokens_cpu.inc`); the layer-1 pending combine is still a separate dispatch because PLE reads `x` before its mix. `mode == 1` keeps the residual-init copy.
+* **Numerics:** same expressions and lane arithmetic as `qwen4_hc_combine` then `qwen4_hc_norm`, merged into one 4-stream workgroup. `tests/test_qwen4_kernels` compares the fused path bit-for-bit against the two-dispatch GPU path (`memcmp` on both `x` and the norm output) at n_tok 1/3/64 for add and init modes: **bit-identical = yes**, and both still match the float64 reference (`rel <= 1.6e-7`).
+* **Pending:** whole-model `p36-bench` A/B and the Qwen4/Sage hex top-5 gate (main session; this implementer is told not to run full models).
