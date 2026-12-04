@@ -223,6 +223,18 @@ static p36_gpu_tensor *p36_gpu_tensor_root(const p36_gpu_tensor *tensor, uint64_
  * first one also prints one stderr line, so a log shows if the path ran. */
 static uint64_t p36_vk_q8k_staged_calls;
 
+/* The host quantizer writes q8_K bytes through the host mapping.  Like
+ * p36_gpu_tensor_write, that write must take a new write generation, or the
+ * b16 panel cache (keyed on root + write_gen) can return the panel of the
+ * previous contents of a reused scratch buffer. */
+static void p36_vk_q8k_host_written(p36_gpu_tensor *t) {
+    p36_gpu_tensor *root = p36_gpu_tensor_root(t, NULL);
+    if (!root) return;
+    pthread_mutex_lock(&p36_vk_mu);
+    root->write_gen = ++p36_vk_write_gen_next;
+    pthread_mutex_unlock(&p36_vk_mu);
+}
+
 /* Host q8_K quantizer for an x and/or out without a host mapping (stage is
  * a P36_Q8K_STAGE_* mask).  x is copied to a host-visible buffer by the
  * GPU, quantized on the host into a host-visible buffer, and that buffer
@@ -259,6 +271,7 @@ static int p36_vk_quantize_q8_k_host_staged(p36_gpu_tensor *out,
         p36_vk_block_q8_K *q8_host = p36_vk_tensor_contents_labeled(q_dst, "submit_wait_q8k_quant_out");
         if (!x_host || !q8_host) goto done;
         p36_vk_quantize_q8_k_host(q8_host, x_host, n_tok, in_dim);
+        p36_vk_q8k_host_written(q_dst);
     }
     if (q_stage && !p36_gpu_tensor_copy(out, 0, q_stage, 0, q8_bytes)) goto done;
     ok = 1;
@@ -320,6 +333,7 @@ int p36_gpu_quantize_q8_k_tensor(p36_gpu_tensor *out,
     p36_vk_block_q8_K *q8_host = p36_vk_tensor_contents_labeled(out, "submit_wait_q8k_quant_out");
     if (!x_host || !q8_host) return 0;
     p36_vk_quantize_q8_k_host(q8_host, x_host, n_tok, in_dim);
+    p36_vk_q8k_host_written(out);
     return 1;
 }
 
