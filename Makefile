@@ -168,6 +168,14 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_gemm_iq3s.spv \
 	vulkan/moe_down_gemm_iq3xxs.spv \
 	vulkan/moe_down_gemm_q3k.spv \
+	vulkan/moe_gate_up_gemm_q4k.spv \
+	vulkan/moe_down_gemm_q4k.spv \
+	vulkan/moe_gate_up_gemm_q5k.spv \
+	vulkan/moe_down_gemm_q5k.spv \
+	vulkan/moe_gate_up_gemm_q6k.spv \
+	vulkan/moe_down_gemm_q6k.spv \
+	vulkan/moe_gate_up_gemm_iq4xs.spv \
+	vulkan/moe_down_gemm_iq4xs.spv \
 	vulkan/moe_down_gemm.spv \
 	vulkan/moe_matvec.spv \
 	vulkan/moe_matvec_fast.spv \
@@ -242,6 +250,14 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_gemm_iq3s_t16.spv \
 	vulkan/moe_down_gemm_iq3xxs_t16.spv \
 	vulkan/moe_down_gemm_q3k_t16.spv \
+	vulkan/moe_gate_up_gemm_q4k_t16.spv \
+	vulkan/moe_down_gemm_q4k_t16.spv \
+	vulkan/moe_gate_up_gemm_q5k_t16.spv \
+	vulkan/moe_down_gemm_q5k_t16.spv \
+	vulkan/moe_gate_up_gemm_q6k_t16.spv \
+	vulkan/moe_down_gemm_q6k_t16.spv \
+	vulkan/moe_gate_up_gemm_iq4xs_t16.spv \
+	vulkan/moe_down_gemm_iq4xs_t16.spv \
 	vulkan/moe_down_route_reduce.spv \
 	vulkan/moe_down_route_reduce_tail.spv \
 	vulkan/ffn_tail.spv \
@@ -1396,6 +1412,16 @@ tests/test_moe_down.o: tests/test_moe_down.c p36_gpu.h p36_cli_args.h
 $(MOE_DOWN_TEST): tests/test_moe_down.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
+# Routed-expert quant types: CPU-reference parity per (gate/up, down) type
+# pair and a throughput bench (--bench).  Needs a Vulkan device.
+MOE_QUANT_TYPES_TEST := tests/test_moe_quant_types
+
+tests/test_moe_quant_types.o: tests/test_moe_quant_types.c p36_gpu.h p36_quant.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+$(MOE_QUANT_TYPES_TEST): tests/test_moe_quant_types.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
 IQ3XXS_NX_TEST := tests/test_dense_iq3xxs_nx
 
 tests/test_dense_iq3xxs_nx.o: tests/test_dense_iq3xxs_nx.c p36_gpu.h p36_cli_args.h
@@ -1887,3 +1913,53 @@ vulkan/moe_down_gemm_iq3xxs_t16.spv: vulkan/moe_down_gemm.comp
 
 vulkan/moe_down_gemm_q3k_t16.spv: vulkan/moe_down_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -DP36_SLOT_TILE=16u -o $@ $<
+
+# Routed K-quant / IQ4_XS prefill GEMMs (32- and 16-slot expert tiles).
+vulkan/moe_gate_up_gemm_q4k.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q4K -o $@ $<
+
+vulkan/moe_gate_up_gemm_q4k_t16.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q4K -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_down_gemm_q4k.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q4K -o $@ $<
+
+vulkan/moe_down_gemm_q4k_t16.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q4K -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_gate_up_gemm_q5k.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -o $@ $<
+
+vulkan/moe_gate_up_gemm_q5k_t16.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_down_gemm_q5k.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -o $@ $<
+
+vulkan/moe_down_gemm_q5k_t16.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_gate_up_gemm_q6k.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -o $@ $<
+
+vulkan/moe_gate_up_gemm_q6k_t16.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_down_gemm_q6k.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -o $@ $<
+
+vulkan/moe_down_gemm_q6k_t16.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_gate_up_gemm_iq4xs.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -o $@ $<
+
+vulkan/moe_gate_up_gemm_iq4xs_t16.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_down_gemm_iq4xs.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -o $@ $<
+
+vulkan/moe_down_gemm_iq4xs_t16.spv: vulkan/moe_down_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -DP36_SLOT_TILE=16u -o $@ $<
+

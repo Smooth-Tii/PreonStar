@@ -1283,6 +1283,42 @@ int p36_gpu_moe_ffn_q8_tensor(p36_gpu_tensor *out,
  * per lane, vec4 activations): -29.6% kernel time, +4.70% Axion decode, logits
  * reordered only (frontier NLL median +0.0000, top-1 25/25).  Default on;
  * P36_VK_MOE_DOWN_IQ3XXS4=0 restores the 2-weight-stride kernel for parity. */
+/* Routed expert types served by the K-quant / IQ4_XS tiled prefill GEMMs
+ * (moe_gate_up_gemm.comp / moe_down_gemm.comp built with -DP36_MOE_<T>). */
+static bool p36_vk_moe_kq_type(uint32_t type) {
+    return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
+           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS;
+}
+
+static p36_vk_kernel *p36_vk_moe_kq_gate_up_gemm(uint32_t type, bool t16) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return t16 ? &p36_vk.moe_gate_up_gemm_q4k_t16 : &p36_vk.moe_gate_up_gemm_q4k;
+    case P36_VK_TENSOR_Q5_K: return t16 ? &p36_vk.moe_gate_up_gemm_q5k_t16 : &p36_vk.moe_gate_up_gemm_q5k;
+    case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_gate_up_gemm_q6k_t16 : &p36_vk.moe_gate_up_gemm_q6k;
+    case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_gate_up_gemm_iq4xs_t16 : &p36_vk.moe_gate_up_gemm_iq4xs;
+    default: return NULL;
+    }
+}
+
+static p36_vk_kernel *p36_vk_moe_kq_down_gemm(uint32_t type, bool t16) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return t16 ? &p36_vk.moe_down_gemm_q4k_t16 : &p36_vk.moe_down_gemm_q4k;
+    case P36_VK_TENSOR_Q5_K: return t16 ? &p36_vk.moe_down_gemm_q5k_t16 : &p36_vk.moe_down_gemm_q5k;
+    case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_down_gemm_q6k_t16 : &p36_vk.moe_down_gemm_q6k;
+    case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_down_gemm_iq4xs_t16 : &p36_vk.moe_down_gemm_iq4xs;
+    default: return NULL;
+    }
+}
+
+static const char *p36_vk_moe_kq_name(uint32_t type, bool gate_up) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return gate_up ? "moe_q4k_gate_up_gemm" : "moe_q4k_down_gemm";
+    case P36_VK_TENSOR_Q5_K: return gate_up ? "moe_q5k_gate_up_gemm" : "moe_q5k_down_gemm";
+    case P36_VK_TENSOR_Q6_K: return gate_up ? "moe_q6k_gate_up_gemm" : "moe_q6k_down_gemm";
+    default: return gate_up ? "moe_iq4xs_gate_up_gemm" : "moe_iq4xs_down_gemm";
+    }
+}
+
 static bool p36_vk_moe_down_iq3xxs4(void) {
     static int cached = -1;
     if (cached < 0) cached = p36_vk_env_default_on("P36_VK_MOE_DOWN_IQ3XXS4") ? 1 : 0;
@@ -1333,6 +1369,20 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool down_q3k = down->type == P36_VK_TENSOR_Q3_K;
     bool down_q2k = down->type == P36_VK_TENSOR_Q2_K;
     bool iq2s = gu_iq2s && (down_iq2s || down_iq3s);
+    /* K-quant / IQ4_XS experts (Qwen4 unsloth UD quants, Ornith Q4_K/Q5_K
+     * layers): prefill batches take the tiled GEMMs whenever either side is
+     * one of these types and the other side has a GEMM kernel too.  Decode
+     * and small batches keep their existing routes (Q4_K f32 decode pair,
+     * otherwise the q8 matvec), so no existing recipe changes below the
+     * GEMM threshold.  P36_VK_MOE_KQ_GEMM=0 restores the q8 prefill route. */
+    const bool gu_kq = gate->type == up->type && p36_vk_moe_kq_type(gate->type);
+    const bool down_kq = p36_vk_moe_kq_type(down->type);
+    const bool gu_gemm_ok = gu_kq || gu_iq2s || gu_iq3xxs || gu_q3k || gu_iq2s_iq2xxs || gu_iq2xxs;
+    const bool down_gemm_ok = down_kq || down_q2k || down_iq2s || down_iq3s || down_iq3xxs || down_q3k;
+    const bool kq_gemm = (gu_kq || down_kq) && gu_gemm_ok && down_gemm_ok && n_tok > 1u &&
+                         p36_vk_env_default_on("P36_VK_MOE_KQ_GEMM");
+    /* The Q4_K f32 pair is decode-only (n_tok == 1); a Q4_K batch is a GEMM. */
+    if (kq_gemm) q4k = false;
     bool apex_iq3xxs_q3k = gu_iq3xxs && down_q3k &&
                            p36_vk_env_default_on("P36_VK_MOE_APEX_IQ3XXS_Q3K");
     bool apex_iq2s_iq3xxs = gu_iq2s && down_iq3xxs &&
@@ -1440,10 +1490,15 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     uint32_t up_block_bytes = q4k ? 144u : up->type == P36_VK_TENSOR_IQ2_S ? 82u :
                               up->type == P36_VK_TENSOR_IQ3_XXS ? 98u :
                               up->type == P36_VK_TENSOR_IQ3_S || up->type == P36_VK_TENSOR_Q3_K ? 110u : 66u;
+    if (kq_gemm) {
+        gate_block_bytes = (uint32_t)p36_vk_iq_block_bytes(gate->type);
+        up_block_bytes = (uint32_t)p36_vk_iq_block_bytes(up->type);
+    }
     uint64_t gate_stride = (uint64_t)(in_dim / P36_VK_QK_K) * gate_block_bytes * mid_dim;
     uint64_t up_stride = (uint64_t)(in_dim / P36_VK_QK_K) * up_block_bytes * mid_dim;
     uint64_t down_stride = (uint64_t)(mid_dim / P36_VK_QK_K) *
-                           (q4k ? 144u : down_iq2s ? 82u : down_iq3s || down_q3k ? 110u :
+                           (kq_gemm ? (uint32_t)p36_vk_iq_block_bytes(down->type) :
+                            q4k ? 144u : down_iq2s ? 82u : down_iq3s || down_q3k ? 110u :
                             down_iq3xxs ? 98u : 84u) * out_dim;
     uint64_t scale_bytes = (uint64_t)n_expert * sizeof(float);
     uint64_t n_slot = (uint64_t)n_tok * n_used;
@@ -1467,7 +1522,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         n_tok == 0 || n_used == 0 || n_used > 8u || n_slot > 8192u) return 0;
     if (!p36_vk_env_default_on("P36_VK_MOE_F32B")) return 0;
     if (!streamed && !p36_vk_moe_bank_cache) return 0;
-    if (!q4k && !iq2s && !apex &&
+    if (!q4k && !iq2s && !apex && !kq_gemm &&
         (gate->type != P36_VK_TENSOR_IQ2_XXS || up->type != P36_VK_TENSOR_IQ2_XXS ||
          down->type != P36_VK_TENSOR_Q2_K)) return 0;
     /* Q4_K rides the same identity-schedule decode kernels; batches and
@@ -1582,6 +1637,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * routed batches retain the generic path until their f32 pair kernels
      * are selected below as well. */
     if (apex && !(gemm || (identity && down_sum_decode))) return 0;
+    /* K-quant / IQ4_XS sides only have GEMM kernels here. */
+    if (kq_gemm && !gemm) return 0;
     /* Short GEMM batches (<= 64 tokens: chunk tails, short turns) give an
      * expert a few slots, so they use 16-slot expert tiles (*_t16 builds):
      * +1.7% at chunk 64; full 256-token chunks keep 32-slot tiles, where the
@@ -1698,7 +1755,11 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                          (mid_dim % (uint32_t)gu_rows_env) == 0u ? (uint32_t)gu_rows_env : 1u;
                 if (p36_vk.prof_kernel)
                     p36_vk_prof_next_bytes = (gate_stride + up_stride) * (gemm ? unique : n_used);
-                ok = gemm ? p36_vk_run_unlocked(gu_q3k ? "moe_q3k_gate_up_gemm" :
+                p36_vk_kernel *kq_gu = gemm && gu_kq ? p36_vk_moe_kq_gate_up_gemm(gate->type, t16) : NULL;
+                ok = kq_gu ? p36_vk_run_unlocked(p36_vk_moe_kq_name(gate->type, true), kq_gu,
+                                                 gb, &gpush, gpush_bytes,
+                                                 (mid_dim + 63u) / 64u, wave_tile_count, 1) :
+                     gemm ? p36_vk_run_unlocked(gu_q3k ? "moe_q3k_gate_up_gemm" :
                                                 gu_iq3xxs ? "moe_iq3xxs_gate_up_gemm" :
                                                 gu_iq3s ? "moe_iq3s_gate_up_gemm" :
                                                 (gu_iq2s_iq2xxs ? "moe_iq2s_iq2xxs_gate_up_gemm" :
@@ -1831,6 +1892,10 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                           down_iq3xxs ? &p36_vk.moe_down_gemm_iq3xxs :
                                           down_iq3s ? &p36_vk.moe_down_gemm_iq3s :
                                           down_iq2s ? &p36_vk.moe_down_gemm_iq2s : &p36_vk.moe_down_gemm;
+                if (gemm && down_kq) {
+                    dname = p36_vk_moe_kq_name(down->type, false);
+                    dkernel = p36_vk_moe_kq_down_gemm(down->type, t16);
+                }
                 ok = gemm ? p36_vk_run_unlocked(dname, dkernel, db, &dpush, dpush_bytes,
                                                 (out_dim + 127u) / 128u, wave_tile_count, 1)
                           : p36_vk_run_unlocked(down_iq2s ? "moe_iq2s_down_f32b" : "moe_q2k_down",

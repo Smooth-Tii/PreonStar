@@ -50,6 +50,7 @@ TODO.md
 /tests/test_matmul_q8
 /tests/test_moe_gate_up
 /tests/test_moe_down
+/tests/test_moe_quant_types
 /Karpathy
 /karpathy/__pycache__/
 /.karpathy/

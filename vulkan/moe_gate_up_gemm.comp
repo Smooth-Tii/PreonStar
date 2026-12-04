@@ -111,6 +111,97 @@ const uint IQ3XXS_BYTES = 98u;
 const uint TAB_KSIGNS = 512u;
 const uint TAB_IQ3XXS_GRID = 3104u;
 #endif
+#if defined(P36_MOE_Q4K) || defined(P36_MOE_Q5K) || defined(P36_MOE_Q6K) || defined(P36_MOE_IQ4XS)
+#define P36_MOE_KQ 1
+#endif
+#ifdef P36_MOE_KQ
+/* K-quant / IQ4_XS gate+up (ggml block layouts, ggml-common.h):
+ *   Q4_K 144 B [d][dmin][12 scale bytes][128 qs]
+ *   Q5_K 176 B [d][dmin][12 scale bytes][32 qh][128 qs]
+ *   Q6_K 210 B [128 ql][64 qh][16 int8 scales][d]
+ *   IQ4_XS 136 B [d][scales_h u16][4 scales_l][128 qs], kvalues_iq4nl
+ * Each thread dequantizes its 8 elements of the 32-element group fully to
+ * f16 (scale and min applied), like moe_down_gemm.comp stages its weights,
+ * so the group fold multiplies by 1.  Every byte offset used below is even,
+ * which the uint16 views need. */
+#if defined(P36_MOE_Q4K)
+const uint KQ_BYTES = 144u;
+#elif defined(P36_MOE_Q5K)
+const uint KQ_BYTES = 176u;
+#elif defined(P36_MOE_Q6K)
+const uint KQ_BYTES = 210u;
+#else
+const uint KQ_BYTES = 136u;
+#endif
+const float KV_IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+                                     1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+
+uint kq_u16(bool up, uint off2) { return up ? uint(uw[off2]) : uint(gw[off2]); }
+uint kq_u8(bool up, uint off) { return (kq_u16(up, off >> 1u) >> (8u * (off & 1u))) & 255u; }
+uint kq_u32(bool up, uint off) { return kq_u16(up, off >> 1u) | (kq_u16(up, (off >> 1u) + 1u) << 16u); }
+
+/* Elements 8*sub .. 8*sub+7 of 32-element group g of the superblock at byte bb. */
+void kq_dequant8(bool up, uint bb, uint g, uint sub, out vec4 w0, out vec4 w1) {
+#if defined(P36_MOE_Q4K) || defined(P36_MOE_Q5K)
+    vec2 dm = unpackHalf2x16(kq_u32(up, bb));
+    uint s0 = kq_u8(up, bb + 4u + g);
+    uint sc, mn;
+    if (g < 4u) {
+        sc = s0 & 63u;
+        mn = kq_u8(up, bb + 8u + g) & 63u;
+    } else {
+        uint sj4 = kq_u8(up, bb + 8u + g);
+        uint sjm4 = kq_u8(up, bb + g);
+        sc = (sj4 & 15u) | ((sjm4 >> 6u) << 4u);
+        mn = (sj4 >> 4u) | ((s0 >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(mn);
+#if defined(P36_MOE_Q4K)
+    uint qo = bb + 16u + 32u * (g >> 1u) + 8u * sub;
+#else
+    uint qo = bb + 48u + 32u * (g >> 1u) + 8u * sub;
+#endif
+    uint sh = 4u * (g & 1u);
+    uint a = (kq_u32(up, qo) >> sh) & 0x0F0F0F0Fu;
+    uint b = (kq_u32(up, qo + 4u) >> sh) & 0x0F0F0F0Fu;
+#if defined(P36_MOE_Q5K)
+    uint ho = bb + 16u + 8u * sub;
+    a |= ((kq_u32(up, ho) >> g) & 0x01010101u) << 4u;
+    b |= ((kq_u32(up, ho + 4u) >> g) & 0x01010101u) << 4u;
+#endif
+    w0 = vec4(unpack8(a)) * d1 - m1;
+    w1 = vec4(unpack8(b)) * d1 - m1;
+#elif defined(P36_MOE_Q6K)
+    uint hb = g >> 2u;
+    uint sel = g & 3u;
+    uint lo = bb + 64u * hb + 32u * (sel & 1u) + 8u * sub;
+    uint ho = bb + 128u + 32u * hb + 8u * sub;
+    uint nsh = 4u * (sel >> 1u);
+    uint hsh = 2u * sel;
+    uint a = ((kq_u32(up, lo) >> nsh) & 0x0F0F0F0Fu) | (((kq_u32(up, ho) >> hsh) & 0x03030303u) << 4u);
+    uint b = ((kq_u32(up, lo + 4u) >> nsh) & 0x0F0F0F0Fu) | (((kq_u32(up, ho + 4u) >> hsh) & 0x03030303u) << 4u);
+    int scv = int(kq_u8(up, bb + 192u + 2u * g + (sub >> 1u)));
+    scv = scv >= 128 ? scv - 256 : scv;
+    float d1 = unpackHalf2x16(kq_u16(up, (bb + 208u) >> 1u)).x * float(scv);
+    w0 = (vec4(unpack8(a)) - 32.0) * d1;
+    w1 = (vec4(unpack8(b)) - 32.0) * d1;
+#else
+    float d = unpackHalf2x16(kq_u16(up, bb >> 1u)).x;
+    uint shh = kq_u16(up, (bb + 2u) >> 1u);
+    uint sl = (kq_u8(up, bb + 4u + (g >> 1u)) >> (4u * (g & 1u))) & 15u;
+    float d1 = d * float(int(sl | (((shh >> (2u * g)) & 3u) << 4u)) - 32);
+    uint qo = bb + 8u + 16u * g + 8u * (sub & 1u);
+    uint nsh = 4u * (sub >> 1u);
+    uint a = kq_u32(up, qo) >> nsh;
+    uint b = kq_u32(up, qo + 4u) >> nsh;
+    w0 = vec4(KV_IQ4NL[a & 15u], KV_IQ4NL[(a >> 8u) & 15u],
+              KV_IQ4NL[(a >> 16u) & 15u], KV_IQ4NL[(a >> 24u) & 15u]) * d1;
+    w1 = vec4(KV_IQ4NL[b & 15u], KV_IQ4NL[(b >> 8u) & 15u],
+              KV_IQ4NL[(b >> 16u) & 15u], KV_IQ4NL[(b >> 24u) & 15u]) * d1;
+#endif
+}
+#endif
 
 shared uint sh_grid[512];
 /* [m][kk] f16vec4 lanes, k XOR-swizzled by the row/slot index.  The pad slot
@@ -144,7 +235,8 @@ void main(void) {
         sh_slot[tid] = slot;
         sh_x4[tid] = (slot != INVALID ? slot / pc.n_used : 0u) * pc.blocks * 64u;
     }
-#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_IQ3XXS) && !defined(P36_MOE_IQ3S) && !defined(P36_MOE_Q3K)
+#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_IQ3XXS) && !defined(P36_MOE_IQ3S) && !defined(P36_MOE_Q3K) && \
+    !defined(P36_MOE_KQ)
     for (uint w = tid; w < 512u; w += 256u) sh_grid[w] = tables[w];
 #endif
 
@@ -159,6 +251,8 @@ void main(void) {
     uint row_bytes = pc.blocks * IQ3S_BYTES;
 #elif defined(P36_MOE_Q3K)
     uint row_bytes = pc.blocks * Q3K_BYTES;
+#elif defined(P36_MOE_KQ)
+    uint row_bytes = pc.blocks * KQ_BYTES;
 #else
     uint row_u16 = pc.blocks * IQ2_U16;
 #endif
@@ -167,7 +261,7 @@ void main(void) {
     uint row = row0 + ar;
 #if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
     uint base_bytes = expert * pc.expert_stride + (row < pc.mid_dim ? row : 0u) * row_bytes;
-#elif defined(P36_MOE_IQ2S) || defined(P36_MOE_Q3K)
+#elif defined(P36_MOE_IQ2S) || defined(P36_MOE_Q3K) || defined(P36_MOE_KQ)
     uint base_bytes = (expert * pc.mid_dim + (row < pc.mid_dim ? row : 0u)) * row_bytes;
 #elif defined(P36_MOE_MIX_IQ2S_IQ2XXS)
     uint gbase_bytes = (expert * pc.mid_dim + (row < pc.mid_dim ? row : 0u)) * grow_bytes;
@@ -224,7 +318,19 @@ void main(void) {
         uint ib32 = kb & 7u;
         /* Stage gate and up: 64 rows x one 32-element scale group, one
          * 8-element grid word per thread. */
-#if defined(P36_MOE_Q3K)
+#if defined(P36_MOE_KQ)
+        {
+            uint bb = base_bytes + sb * KQ_BYTES;
+            vec4 w0, w1;
+            kq_dequant8(false, bb, ib32, sub, w0, w1);
+            Ag[ar][a_k0] = f16vec4(w0);
+            Ag[ar][a_k1] = f16vec4(w1);
+            kq_dequant8(true, bb, ib32, sub, w0, w1);
+            Au[ar][a_k0] = f16vec4(w0);
+            Au[ar][a_k1] = f16vec4(w1);
+            if (sub == 0u) { Dg[ar] = 1.0; Du[ar] = 1.0; }
+        }
+#elif defined(P36_MOE_Q3K)
         {
             /* This thread's 8 elements: qs/hmask bytes e = 8*sub..8*sub+7 of
              * the 32-run, shift 2*(ib32&3) and hmask bit 4*(ib32>>2)+(ib32&3). */
