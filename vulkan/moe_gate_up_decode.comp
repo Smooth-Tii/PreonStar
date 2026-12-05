@@ -100,7 +100,20 @@ const uint TAB_KSIGNS = 512u;
 const uint TAB_IQ3XXS_GRID = 3104u;
 #endif
 
+/* LDS grid only where a build reads it (review RISK item: it was declared, and without P36_GU_ROWS filled, for every
+ * build). Readers: the IQ2_XXS grid tables[0..511] in the IQ2_S/IQ2_XXS mix (both layouts) and in the plain IQ2_XXS
+ * per-row build; the 256-word IQ3_XXS grid in the IQ3_XXS row build. */
+#if defined(P36_GU_ROWS)
+#if defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+#define P36_GU_GRID512 1
 shared uint sh_grid[512];
+#elif defined(P36_MOE_IQ3XXS)
+shared uint sh_grid[256];
+#endif
+#elif !defined(P36_MOE_IQ2S) && !defined(P36_MOE_IQ3XXS) && !defined(P36_MOE_Q3K)
+#define P36_GU_GRID512 1
+shared uint sh_grid[512];
+#endif
 shared float sh_gate[2];
 shared float sh_up[2];
 
@@ -336,8 +349,10 @@ void main(void) {
     uint itid = tid & 15u;
     uint ix = tid >> 4u;
 
+#ifdef P36_GU_GRID512
     for (uint w = tid; w < 512u; w += 64u) sh_grid[w] = tables[w];
     barrier();
+#endif
 
 #if defined(P36_MOE_IQ2S)
     uint row_bytes = pc.blocks * IQ2S_BYTES;
