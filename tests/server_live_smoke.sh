@@ -27,6 +27,14 @@ vision_args=
 if [ -n "${P36_TEST_MMPROJ:-}" ]; then
     vision_args="--vision $P36_TEST_MMPROJ"
 fi
+wait_secs=${P36_TEST_SERVER_WAIT:-120}
+case "$wait_secs" in
+    ''|*[!0-9]*|0)
+        echo "P36_TEST_SERVER_WAIT must be a positive integer" >&2
+        exit 2
+        ;;
+esac
+extra_args=${P36_TEST_SERVER_ARGS:-}
 port=${P36_TEST_SERVER_PORT:-$((18000 + $$ % 1000))}
 port2=$((port + 1))
 base=http://127.0.0.1:$port
@@ -51,16 +59,18 @@ wait_ready() {
     p=$2
     log=$3
     out=$4
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 "$wait_secs"); do
         if curl -fsS --max-time 1 "$url/v1/models" >"$out"; then
             return 0
         fi
         if ! kill -0 "$p" 2>/dev/null; then
+            echo "p36-server exited before becoming ready" >&2
             cat "$log" >&2
             return 1
         fi
         sleep 1
     done
+    echo "p36-server did not become ready after ${wait_secs}s; last log:" >&2
     cat "$log" >&2
     return 1
 }
@@ -68,7 +78,7 @@ wait_ready() {
 # stream_args is either empty or two validated CLI options. The cache value is
 # validated again by p36-server.
 ./p36-server -m "$model" "$backend" $stream_args $vision_args --ctx 4096 --tokens 8 \
-    --host 127.0.0.1 --port "$port" --cors --metrics >"$tmp/server.log" 2>&1 &
+    --host 127.0.0.1 --port "$port" --cors --metrics $extra_args >"$tmp/server.log" 2>&1 &
 pid=$!
 wait_ready "$base" "$pid" "$tmp/server.log" "$tmp/models.json" || {
     echo "p36 server did not become ready" >&2
@@ -138,7 +148,7 @@ pid=
 # A second server without telemetry checks the 501 contract and provides the
 # deterministic no-metrics comparison target.
 ./p36-server -m "$model" "$backend" $stream_args $vision_args --ctx 4096 --tokens 8 \
-    --host 127.0.0.1 --port "$port2" --no-slots >"$tmp/server2.log" 2>&1 &
+    --host 127.0.0.1 --port "$port2" --no-slots $extra_args >"$tmp/server2.log" 2>&1 &
 pid2=$!
 wait_ready "$base2" "$pid2" "$tmp/server2.log" "$tmp/models2.json" || {
     echo "p36 server (disabled telemetry) did not become ready" >&2
