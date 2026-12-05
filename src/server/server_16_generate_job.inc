@@ -143,6 +143,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
             trace_event(s, trace_id, "prefill failed: %s", err);
             http_error(j->fd, 500, err);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, sys_len, "system"))
@@ -178,6 +179,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
             trace_event(s, trace_id, "prefill failed: %s", err);
             http_error(j->fd, 500, err);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
@@ -193,6 +195,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
         trace_event(s, trace_id, "prefill failed: %s", err);
         http_error(j->fd, 500, err);
+        telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
         return;
     }
     p36_session_set_progress(slot->session, NULL, NULL);
@@ -225,6 +228,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (!sse_headers(j->fd)) {
             server_log(P36_LOG_GENERATION, "p36-server: %s ctx=%s sse headers failed", j->req.kind == REQ_CHAT ? "chat" : "completion", ctx_span);
             p36_tokens_free(&effective_prompt);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (j->req.api == API_ANTHROPIC &&
@@ -232,12 +236,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                                       prompt_tokens, &anthropic_live)) {
             server_log(P36_LOG_GENERATION, "p36-server: chat ctx=%s anthropic stream start failed", ctx_span);
             p36_tokens_free(&effective_prompt);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (j->req.api == API_OPENAI && j->req.kind == REQ_CHAT &&
             !sse_chunk(j->fd, &j->req, id, NULL, NULL)) {
             server_log(P36_LOG_GENERATION, "p36-server: chat ctx=%s openai role chunk failed", ctx_span);
             p36_tokens_free(&effective_prompt);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (openai_live_chat) openai_stream_start(&j->req, &openai_live);
@@ -1022,6 +1028,7 @@ static void dispatch_jobs_locked(server *s) {
         chosen_slot->assigned = chosen;
         chosen_slot->busy = true;
         s->active_requests++;
+        telemetry_mark_processing(s, chosen_slot, &chosen->req);
         pthread_cond_broadcast(&s->cv);
     }
 }
@@ -1067,6 +1074,7 @@ static void *worker_main(void *arg) {
         pthread_mutex_lock(&s->mu);
         s->active_requests++;
         s->slots[0].busy = true;
+        telemetry_mark_processing(s, &s->slots[0], &j->req);
         pthread_mutex_unlock(&s->mu);
         generate_job(s, &s->slots[0], j);
         telemetry_finish_request(s, &s->slots[0]);

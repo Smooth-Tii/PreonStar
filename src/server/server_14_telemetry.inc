@@ -33,6 +33,9 @@ typedef struct {
     float repeat_penalty;
     bool ignore_eos;
     bool stream;
+    bool task_pending;
+    bool progress_started;
+    bool window_rebase;
     /* Scrape bookkeeping. */
     int counted_processed;
     int counted_generated;
@@ -151,13 +154,16 @@ static void telemetry_begin_request(server *s, server_slot *slot,
 
     pthread_mutex_lock(&t->mu);
     telemetry_slot *ts = &t->slots[slot->id];
+    const bool pending = ts->task_pending;
+    const int id_task = pending ? ts->id_task : 0;
     memset(ts, 0, sizeof(*ts));
     ts->has_snapshot = true;
     ts->is_processing = true;
+    ts->task_pending = true;
     ts->has_next_token = true;
     ts->has_new_line = false;
     ts->id = slot->id;
-    ts->id_task = ++t->next_task_id;
+    ts->id_task = pending ? id_task : ++t->next_task_id;
     ts->n_ctx = p36_session_ctx(slot->session);
     ts->n_prompt_tokens = prompt_tokens;
     ts->n_prompt_tokens_processed = 0;
@@ -177,14 +183,15 @@ static void telemetry_begin_request(server *s, server_slot *slot,
     ts->stream = r->stream;
     const int pos = p36_session_pos(slot->session);
     ts->counted_processed = 0;
-    /* The session still holds the previous request's position. Seed the
-     * generated baseline from it so a scrape before the first sync cannot
-     * attribute stale progress from the old request to the new one; the
-     * rewind rebase in telemetry_snapshot_build() then starts counting from
-     * zero once the session is repositioned. */
-    ts->counted_generated = pos > prompt_tokens ? pos - prompt_tokens : 0;
+    ts->counted_generated = 0;
+    ts->progress_started = false;
     ts->last_pos = pos;
     pthread_mutex_unlock(&t->mu);
+}
+
+static void telemetry_mark_processing(server *s, server_slot *slot,
+                                      const request *r) {
+    telemetry_begin_request(s, slot, r, r ? r->prompt.len : 0, 0);
 }
 
 static void telemetry_record_request(server *s, server_slot *slot,
@@ -217,24 +224,26 @@ static void telemetry_record_request(server *s, server_slot *slot,
     pthread_mutex_lock(&t->mu);
     telemetry_slot *ts = &t->slots[slot->id];
     if (ts->has_snapshot) {
-        if (pos < ts->last_pos) {
-            /* A rebuild rewound the session; the pre-rewind sample was stale. */
-            ts->counted_processed = 0;
-            ts->counted_generated = 0;
-        }
+        const bool rebase = ts->window_rebase || pos < ts->last_pos;
         ts->last_pos = pos;
+        ts->window_rebase = false;
         if (s->telemetry_enabled) {
             /* Account for work done since the last scrape so a request that
-             * finishes between scrapes still contributes to the window rate. */
-            const int delta_processed =
-                processed > ts->counted_processed ? processed - ts->counted_processed : 0;
-            const int delta_generated =
-                completion > ts->counted_generated ? completion - ts->counted_generated : 0;
-            t->window_prompt_tokens += (uint64_t)delta_processed;
-            t->window_predict_tokens += (uint64_t)delta_generated;
+             * finishes between scrapes still contributes to the window rate.
+             * A rebase adopts the new sample without re-adding an interval
+             * that a previous scrape may already have counted. */
+            if (!rebase) {
+                const int delta_processed =
+                    processed > ts->counted_processed ? processed - ts->counted_processed : 0;
+                const int delta_generated =
+                    completion > ts->counted_generated ? completion - ts->counted_generated : 0;
+                t->window_prompt_tokens += (uint64_t)delta_processed;
+                t->window_predict_tokens += (uint64_t)delta_generated;
+            }
         }
         ts->is_processing = false;
         ts->has_next_token = false;
+        ts->task_pending = false;
         ts->n_prompt_tokens_processed = processed;
         ts->n_decoded = completion;
         ts->n_remain = ts->max_tokens > completion ? ts->max_tokens - completion : 0;
@@ -252,7 +261,16 @@ static void telemetry_finish_request(server *s, server_slot *slot) {
     telemetry_slot *ts = &t->slots[slot->id];
     ts->is_processing = false;
     ts->has_next_token = false;
+    ts->task_pending = false;
     pthread_mutex_unlock(&t->mu);
+}
+
+static void telemetry_record_interrupted(server *s, server_slot *slot, request *r,
+                                         int prompt_tokens, double prefill_start) {
+    if (!r) return;
+    r->prefill_s = now_sec() - prefill_start;
+    r->decode_s = 0.0;
+    telemetry_record_request(s, slot, r, prompt_tokens, 0);
 }
 
 static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
@@ -274,8 +292,12 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
     pthread_mutex_unlock(&s->mu);
 
     int *pos = xmalloc((size_t)n * sizeof(*pos));
+    int *ctx = xmalloc((size_t)n * sizeof(*ctx));
     pthread_mutex_lock(&s->inference_mu);
-    for (int i = 0; i < n; i++) pos[i] = p36_session_pos(s->slots[i].session);
+    for (int i = 0; i < n; i++) {
+        pos[i] = p36_session_pos(s->slots[i].session);
+        ctx[i] = p36_session_ctx(s->slots[i].session);
+    }
     pthread_mutex_unlock(&s->inference_mu);
 
     const double now = now_sec();
@@ -286,17 +308,17 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
         telemetry_slot *dst = &out->slots[i];
         *dst = t->slots[i];
         dst->id = i;
-        dst->n_ctx = p36_session_ctx(s->slots[i].session);
-        dst->is_processing = dst->is_processing || slot_busy[i];
+        dst->n_ctx = ctx[i];
+        const bool request_active = dst->is_processing;
+        dst->is_processing = request_active || slot_busy[i];
         if (!dst->has_snapshot) {
             if (!dst->is_processing) out->idle_slots++;
             continue;
         }
-        /* Keep the last completed request's final counters on idle slots.
-         * Session position can keep moving during post-response checkpoint
-         * canonicalization and must not inflate retained stats or window rates. */
-        if (!dst->is_processing) {
-            out->idle_slots++;
+        /* Retain the final counters after record_request while the worker runs
+         * post-response canonicalization; a busy slot is still processing. */
+        if (!request_active) {
+            if (!dst->is_processing) out->idle_slots++;
             continue;
         }
 
@@ -306,12 +328,22 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
         if (cached > prompt) cached = prompt;
         const bool position_changed = pos[i] != dst->last_pos;
         if (pos[i] < dst->last_pos) {
-            /* Prefill rebuilt or rewound the session: rebase the sample so the
-             * new request's progress is counted from zero. */
-            dst->counted_processed = 0;
-            dst->counted_generated = 0;
-            t->slots[i].counted_processed = 0;
-            t->slots[i].counted_generated = 0;
+            dst->window_rebase = true;
+            t->slots[i].window_rebase = true;
+        }
+        if (!dst->progress_started) {
+            if (!position_changed) {
+                /* The session still holds the previous request's position
+                 * until the first sync; report no progress yet. */
+                dst->has_next_token = dst->is_processing;
+                dst->has_new_line = false;
+                dst->n_prompt_tokens_processed = 0;
+                dst->n_decoded = 0;
+                dst->n_remain = dst->max_tokens;
+                continue;
+            }
+            dst->progress_started = true;
+            t->slots[i].progress_started = true;
         }
         int processed = 0;
         int generated = 0;
@@ -329,23 +361,21 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
             t->slots[i].has_next_token = dst->has_next_token;
             t->slots[i].has_new_line = false;
             t->slots[i].last_pos = pos[i];
-
-            if (advance_window) {
+        }
+        if (advance_window) {
+            const bool rebase = dst->window_rebase || pos[i] < dst->last_pos;
+            if (!rebase) {
                 uint64_t delta = telemetry_positive_delta(processed, dst->counted_processed);
                 if (delta) window_prompt += delta;
-                t->slots[i].counted_processed = processed;
                 delta = telemetry_positive_delta(generated, dst->counted_generated);
                 if (delta) window_predict += delta;
-                t->slots[i].counted_generated = generated;
             }
-        } else if (dst->counted_processed == 0 && dst->counted_generated == 0) {
-            /* The session still holds the previous request's position until
-             * the first sync, so a position-derived sample would attribute the
-             * old request's tokens to this one. Report and count nothing until
-             * the position actually moves. */
-            dst->n_prompt_tokens_processed = 0;
-            dst->n_decoded = 0;
-            dst->n_remain = dst->max_tokens;
+            dst->counted_processed = processed;
+            dst->counted_generated = generated;
+            dst->window_rebase = false;
+            t->slots[i].counted_processed = processed;
+            t->slots[i].counted_generated = generated;
+            t->slots[i].window_rebase = false;
         }
     }
 
@@ -385,6 +415,7 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
                        &out->spec_draft_verif_steps_total);
     pthread_mutex_unlock(&t->mu);
 
+    free(ctx);
     free(pos);
     free(slot_busy);
     return true;

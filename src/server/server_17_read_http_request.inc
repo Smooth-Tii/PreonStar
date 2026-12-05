@@ -49,10 +49,6 @@ static bool read_http_request(int fd, http_request *r) {
     if (sscanf(line, "%7s %511s", r->method, raw_path) != 2) goto fail;
     char *q = strchr(raw_path, '?');
     if (q) {
-        if (strlen(q + 1) >= sizeof(r->query)) {
-            r->uri_too_long = true;
-            goto fail;
-        }
         snprintf(r->query, sizeof(r->query), "%s", q + 1);
         *q = '\0';
     }
