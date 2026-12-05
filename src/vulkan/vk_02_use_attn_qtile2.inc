@@ -642,10 +642,13 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
      * subgroupAdd per expert.  At wave64 half of every wave is inactive, which
      * is exactly the shape this kernel shows in the profile: 2048 workgroups,
      * 32 threads each, 56 GB/s against 132 GB/s for its 64-thread sibling
-     * moe_gate_up_decode on the same access pattern.  Env-gated until the
-     * measurement and the logits md5 both clear. */
-    if (!force_wave32 && getenv("P36_VK_WAVE32_MOE_DOWN") &&
-        strstr(k->path, "moe_down_q2k_sum_decode"))
+     * moe_gate_up_decode on the same access pattern.
+     * Default ON since the dispatch audit: every routed decode down kernel
+     * (moe_down_q2k_sum_decode*, moe_down_q4k_sum_decode*, moe_down_sum_decode_* from moe_down_kq_sum_decode) is
+     * local_size_x = 32 with one subgroupAdd and no subgroup-size-dependent index, and ran as half-empty wave64.
+     * P36_VK_WAVE32_MOE_DOWN=0 restores wave64 for A/B. */
+    if (!force_wave32 && p36_vk_env_default_on("P36_VK_WAVE32_MOE_DOWN") &&
+        strstr(k->path, "moe_down_") && strstr(k->path, "sum_decode"))
         force_wave32 = true;
     /* dense_extra_decode_ptq1_0 is the mirror-image trap: it partitions all
      * 128 weights of a PTQ1_0 block across every lane of the 64-wide

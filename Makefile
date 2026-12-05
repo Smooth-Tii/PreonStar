@@ -314,6 +314,8 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_gemm_q80_t16.spv \
 	vulkan/moe_down_route_reduce.spv \
 	vulkan/moe_down_route_reduce_tail.spv \
+	vulkan/moe_down_route_reduce_f64.spv \
+	vulkan/moe_down_route_reduce_tail_f64.spv \
 	vulkan/ffn_tail.spv \
 	vulkan/inkling2_mix.spv \
 	vulkan/inkling2_post_attn_mix.spv \
@@ -1952,6 +1954,12 @@ vulkan/moe_down_route_reduce.spv: vulkan/moe_down_route_reduce.comp
 
 vulkan/moe_down_route_reduce_tail.spv: vulkan/moe_down_route_reduce.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_ROUTE_TAIL -o $@ $<
+
+vulkan/moe_down_route_reduce_f64.spv: vulkan/moe_down_route_reduce.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_RR_LOCAL=256 -o $@ $<
+
+vulkan/moe_down_route_reduce_tail_f64.spv: vulkan/moe_down_route_reduce.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_ROUTE_TAIL -DP36_RR_LOCAL=256 -o $@ $<
 
 vulkan/moe_gate_up_gemm_t16.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_SLOT_TILE=16u -o $@ $<

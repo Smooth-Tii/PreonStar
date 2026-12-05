@@ -436,6 +436,8 @@ typedef struct {
     p36_vk_kernel moe_reduce;
     p36_vk_kernel moe_down_route_reduce;
     p36_vk_kernel moe_down_route_reduce_tail;
+    p36_vk_kernel moe_down_route_reduce_f64;        /* previous build: 256 lanes, f64 fma32 (P36_VK_MOE_RR_OLD=1) */
+    p36_vk_kernel moe_down_route_reduce_tail_f64;
     p36_vk_kernel ffn_tail;
     p36_vk_kernel fwht;
     p36_vk_kernel signs_mul;

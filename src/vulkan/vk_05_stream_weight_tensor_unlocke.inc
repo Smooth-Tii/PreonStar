@@ -556,6 +556,8 @@ int p36_gpu_init(void) {
     p36_vk.moe_reduce = P36_VK_KERNEL("vulkan/moe_reduce.spv", 3, 8, 1u << 2);
     p36_vk.moe_down_route_reduce = P36_VK_KERNEL("vulkan/moe_down_route_reduce.spv", 3, 8, 1u << 2);
     p36_vk.moe_down_route_reduce_tail = P36_VK_KERNEL("vulkan/moe_down_route_reduce_tail.spv", 5, 8, 1u << 2);
+    p36_vk.moe_down_route_reduce_f64 = P36_VK_KERNEL("vulkan/moe_down_route_reduce_f64.spv", 3, 8, 1u << 2);
+    p36_vk.moe_down_route_reduce_tail_f64 = P36_VK_KERNEL("vulkan/moe_down_route_reduce_tail_f64.spv", 5, 8, 1u << 2);
     p36_vk.ffn_tail = P36_VK_KERNEL("vulkan/ffn_tail.spv", 3, 8, 1u << 0);
 
     p36_vk.api_version = VK_API_VERSION_1_0;

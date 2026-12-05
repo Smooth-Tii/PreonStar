@@ -1345,6 +1345,12 @@ static const char *p36_vk_moe_kq_name(uint32_t type, bool gate_up) {
 
 /* Fused f32 decode pair (n_tok == 1): Q4_K has its own kernels, the
  * other K-quant-like types the moe_*_kq_* builds. */
+static bool p36_vk_moe_rr_old(void) {
+    static int cached = -1;
+    if (cached < 0) { const char *e = getenv("P36_VK_MOE_RR_OLD"); cached = e && e[0] == '1'; }
+    return cached != 0;
+}
+
 static bool p36_vk_moe_dec_type(uint32_t type) {
     return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
            type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
@@ -1965,17 +1971,22 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                            p36_vk_moe_route_tail_fuse() &&
                                            p36_gpu_tensor_range_ok(shared, 0, (uint64_t)out_dim * n_tok * sizeof(float)) &&
                                            p36_gpu_tensor_range_ok(scalar, 0, (uint64_t)n_tok * sizeof(float));
+                    /* 64-lane build, hardware fma (review: 8 workgroups on 40 CUs); P36_VK_MOE_RR_OLD=1 = previous build */
+                    const bool rr_old = p36_vk_moe_rr_old();
+                    const uint32_t rr_lanes = rr_old ? 256u : 64u;
                     if (fuse_tail) {
                         const p36_gpu_tensor *rb[5] = { down8, weights, out, shared, scalar };
-                        ok = p36_vk_run_unlocked("moe_down_route_reduce_tail", &p36_vk.moe_down_route_reduce_tail,
+                        ok = p36_vk_run_unlocked("moe_down_route_reduce_tail",
+                                                 rr_old ? &p36_vk.moe_down_route_reduce_tail_f64 : &p36_vk.moe_down_route_reduce_tail,
                                                  rb, &rpush, sizeof(rpush),
-                                                 (out_dim + 255u) / 256u, (uint32_t)n_tok, 1);
+                                                 (out_dim + rr_lanes - 1u) / rr_lanes, (uint32_t)n_tok, 1);
                         if (ok) *tail_done = true;
                     } else {
                         const p36_gpu_tensor *rb[3] = { down8, weights, out };
-                        ok = p36_vk_run_unlocked("moe_down_route_reduce", &p36_vk.moe_down_route_reduce,
+                        ok = p36_vk_run_unlocked("moe_down_route_reduce",
+                                                 rr_old ? &p36_vk.moe_down_route_reduce_f64 : &p36_vk.moe_down_route_reduce,
                                                  rb, &rpush, sizeof(rpush),
-                                                 (out_dim + 255u) / 256u, (uint32_t)n_tok, 1);
+                                                 (out_dim + rr_lanes - 1u) / rr_lanes, (uint32_t)n_tok, 1);
                     }
                 }
             } else {
