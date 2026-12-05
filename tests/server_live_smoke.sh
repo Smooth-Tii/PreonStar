@@ -22,6 +22,11 @@ if [ "$streaming" = "--ssd-streaming" ]; then
     stream_args="--ssd-streaming --ssd-streaming-cache-experts ${P36_TEST_STREAM_CACHE_EXPERTS:-512}"
 fi
 model=${P36_TEST_MODEL:-gguf/Qwen3.6-35B-A3B-AntirezExperts-IQ2XXS-gateup-Q2K-down-Q8rest.gguf}
+model_id=${P36_TEST_MODEL_ID:-qwen3.6-35b-a3b}
+vision_args=
+if [ -n "${P36_TEST_MMPROJ:-}" ]; then
+    vision_args="--vision $P36_TEST_MMPROJ"
+fi
 port=${P36_TEST_SERVER_PORT:-$((18000 + $$ % 1000))}
 port2=$((port + 1))
 base=http://127.0.0.1:$port
@@ -62,7 +67,7 @@ wait_ready() {
 
 # stream_args is either empty or two validated CLI options. The cache value is
 # validated again by p36-server.
-./p36-server -m "$model" "$backend" $stream_args --ctx 4096 --tokens 8 \
+./p36-server -m "$model" "$backend" $stream_args $vision_args --ctx 4096 --tokens 8 \
     --host 127.0.0.1 --port "$port" --cors --metrics >"$tmp/server.log" 2>&1 &
 pid=$!
 wait_ready "$base" "$pid" "$tmp/server.log" "$tmp/models.json" || {
@@ -70,7 +75,7 @@ wait_ready "$base" "$pid" "$tmp/server.log" "$tmp/models.json" || {
     exit 1
 }
 
-grep -q 'qwen3.6-35b-a3b' "$tmp/models.json"
+grep -qF "$model_id" "$tmp/models.json"
 curl -fsS --max-time 5 -D "$tmp/cors.headers" -o /dev/null \
     -X OPTIONS "$base/v1/responses"
 grep -qi '^Access-Control-Allow-Origin: \*' "$tmp/cors.headers"
@@ -108,13 +113,13 @@ curl -fsS --max-time 5 "$base/slots?fail_on_no_slot=1" >/dev/null
 
 curl -fsS --max-time 120 "$base/v1/chat/completions" \
     -H 'Content-Type: application/json' \
-    -d '{"model":"qwen3.6-35b-a3b","messages":[{"role":"user","content":"Reply OK."}],"max_tokens":1,"think":false,"stream":false}' \
+    -d "{\"model\":\"$model_id\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK.\"}],\"max_tokens\":1,\"think\":false,\"stream\":false}" \
     >"$tmp/chat.json"
 grep -q '"object":"chat.completion"' "$tmp/chat.json"
 
 curl -fsS --max-time 120 "$base/v1/responses" \
     -H 'Content-Type: application/json' \
-    -d '{"model":"qwen3.6-35b-a3b","input":"Reply OK.","max_output_tokens":1,"think":false,"stream":true}' \
+    -d "{\"model\":\"$model_id\",\"input\":\"Reply OK.\",\"max_output_tokens\":1,\"think\":false,\"stream\":true}" \
     >"$tmp/responses.sse"
 grep -q '^event: response.created' "$tmp/responses.sse"
 grep -q '^event: response.completed' "$tmp/responses.sse"
@@ -122,7 +127,7 @@ grep -q '^event: response.completed' "$tmp/responses.sse"
 # Capture a deterministic answer from the metrics-enabled server before
 # releasing its model, so the no-metrics comparison does not need two resident
 # copies of the model.
-deterministic='{"model":"qwen3.6-35b-a3b","messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":8,"temperature":0,"seed":1234,"think":false,"stream":false,"cache_prompt":false}'
+deterministic="{\"model\":\"$model_id\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word OK.\"}],\"max_tokens\":8,\"temperature\":0,\"seed\":1234,\"think\":false,\"stream\":false,\"cache_prompt\":false}"
 curl -fsS --max-time 120 "$base/v1/chat/completions" \
     -H 'Content-Type: application/json' -d "$deterministic" >"$tmp/chat_metrics.json"
 
@@ -132,7 +137,7 @@ pid=
 
 # A second server without telemetry checks the 501 contract and provides the
 # deterministic no-metrics comparison target.
-./p36-server -m "$model" "$backend" $stream_args --ctx 4096 --tokens 8 \
+./p36-server -m "$model" "$backend" $stream_args $vision_args --ctx 4096 --tokens 8 \
     --host 127.0.0.1 --port "$port2" --no-slots >"$tmp/server2.log" 2>&1 &
 pid2=$!
 wait_ready "$base2" "$pid2" "$tmp/server2.log" "$tmp/models2.json" || {
