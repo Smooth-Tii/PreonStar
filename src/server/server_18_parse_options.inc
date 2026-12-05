@@ -4580,6 +4580,41 @@ static void test_telemetry_record_and_begin(void) {
     telemetry_free(s.telemetry);
 }
 
+static void test_telemetry_spec_stats(void) {
+    uint64_t d0 = 0, a0 = 0, v0 = 0;
+    uint64_t d1 = 0, a1 = 0, v1 = 0;
+    p36_spec_stats_get(&d0, &a0, &v0);
+
+    p36_spec_stats_note(3, 2);
+    p36_spec_stats_note(1, 0);
+
+    p36_spec_stats_get(&d1, &a1, &v1);
+    TEST_ASSERT(d1 - d0 == 4);
+    TEST_ASSERT(a1 - a0 == 2);
+    TEST_ASSERT(v1 - v0 == 2);
+
+    /* The snapshot the /metrics handler renders must surface the live core
+     * counters, not stale per-telemetry copies. */
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    s.slot_count = 1;
+    s.slots = xmalloc(sizeof(*s.slots));
+    memset(s.slots, 0, sizeof(*s.slots));
+    s.telemetry = telemetry_create(1);
+    telemetry_snapshot snap;
+    TEST_ASSERT(telemetry_snapshot_build(&s, &snap, false));
+    TEST_ASSERT(snap.spec_draft_tokens_total == d1);
+    TEST_ASSERT(snap.spec_draft_accepted_total == a1);
+    TEST_ASSERT(snap.spec_draft_verif_steps_total == v1);
+    telemetry_snapshot_free(&snap);
+    telemetry_free(s.telemetry);
+    free(s.slots);
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
 static void test_telemetry_flags_parse(void) {
     char *default_argv[] = {"p36-server"};
     server_config c = parse_options(1, default_argv);
@@ -5440,6 +5475,7 @@ static void p36_server_unit_tests_run(void) {
     test_telemetry_slots_json();
     test_telemetry_routes();
     test_telemetry_record_and_begin();
+    test_telemetry_spec_stats();
     test_telemetry_flags_parse();
     test_server_streaming_options();
     test_tool_prompt_args_preserve_call_order();

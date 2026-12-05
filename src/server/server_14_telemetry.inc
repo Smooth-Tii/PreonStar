@@ -53,9 +53,6 @@ typedef struct server_telemetry {
     uint64_t n_decode_total;
     uint64_t n_busy_slots_total;
     uint64_t n_tokens_max;
-    uint64_t spec_draft_tokens_total;
-    uint64_t spec_draft_accepted_total;
-    uint64_t spec_draft_verif_steps_total;
     uint64_t window_prompt_tokens;
     uint64_t window_predict_tokens;
     double window_start;
@@ -367,12 +364,9 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
         __atomic_load_n(&t->n_busy_slots_total, __ATOMIC_RELAXED);
     out->n_busy_slots_per_decode =
         out->n_decode_total > 0 ? (double)busy_slots / (double)out->n_decode_total : 0.0;
-    out->spec_draft_tokens_total =
-        __atomic_load_n(&t->spec_draft_tokens_total, __ATOMIC_RELAXED);
-    out->spec_draft_accepted_total =
-        __atomic_load_n(&t->spec_draft_accepted_total, __ATOMIC_RELAXED);
-    out->spec_draft_verif_steps_total =
-        __atomic_load_n(&t->spec_draft_verif_steps_total, __ATOMIC_RELAXED);
+    p36_spec_stats_get(&out->spec_draft_tokens_total,
+                       &out->spec_draft_accepted_total,
+                       &out->spec_draft_verif_steps_total);
     pthread_mutex_unlock(&t->mu);
 
     free(pos);

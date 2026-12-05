@@ -201,7 +201,9 @@ command-line compatibility but does not change the default.
 `text/plain; version=0.0.4` and a `Process-Start-Time-Unix` header. It exposes
 the standard `llamacpp:` counters and gauges: prompt and predicted token totals
 and seconds, cached prompt tokens, `n_decode_total`, `n_tokens_max`, the three
-speculative-decoding counters (zero when inactive), and the prompt/predicted
+speculative-decoding counters (fed by the shared speculative commit path, so
+they cover every model and draft source and stay at zero unless speculative
+decoding is in use), and the prompt/predicted
 throughput, processing, deferred, and busy-slot gauges. Aggregate prefill and
 decode rates are the `llamacpp:prompt_tokens_seconds` and
 `llamacpp:predicted_tokens_seconds` gauges, averaged over the interval since
