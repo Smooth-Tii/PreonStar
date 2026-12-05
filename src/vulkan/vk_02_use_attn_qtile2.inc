@@ -647,8 +647,12 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
      * (moe_down_q2k_sum_decode*, moe_down_q4k_sum_decode*, moe_down_sum_decode_* from moe_down_kq_sum_decode) is
      * local_size_x = 32 with one subgroupAdd and no subgroup-size-dependent index, and ran as half-empty wave64.
      * P36_VK_WAVE32_MOE_DOWN=0 restores wave64 for A/B. */
+    /* Only these three families (all local_size_x = 32): a broader name match also caught QFN's 64-lane TQ down
+     * kernels (moe_down_tq2t/tqk6/tqk7_sum_decode, rpc/qfn-integration), whose wave-agnostic per-subgroup combine
+     * would change its reduction tree, and so its numerics, at wave32. */
     if (!force_wave32 && p36_vk_env_default_on("P36_VK_WAVE32_MOE_DOWN") &&
-        strstr(k->path, "moe_down_") && strstr(k->path, "sum_decode"))
+        (strstr(k->path, "moe_down_q2k_sum_decode") || strstr(k->path, "moe_down_q4k_sum_decode") ||
+         strstr(k->path, "moe_down_sum_decode_")))
         force_wave32 = true;
     /* dense_extra_decode_ptq1_0 is the mirror-image trap: it partitions all
      * 128 weights of a PTQ1_0 block across every lane of the 64-wide
