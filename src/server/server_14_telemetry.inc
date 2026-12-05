@@ -180,7 +180,12 @@ static void telemetry_begin_request(server *s, server_slot *slot,
     ts->stream = r->stream;
     const int pos = p36_session_pos(slot->session);
     ts->counted_processed = 0;
-    ts->counted_generated = 0;
+    /* The session still holds the previous request's position. Seed the
+     * generated baseline from it so a scrape before the first sync cannot
+     * attribute stale progress from the old request to the new one; the
+     * rewind rebase in telemetry_snapshot_build() then starts counting from
+     * zero once the session is repositioned. */
+    ts->counted_generated = pos > prompt_tokens ? pos - prompt_tokens : 0;
     ts->last_pos = pos;
     pthread_mutex_unlock(&t->mu);
 }
