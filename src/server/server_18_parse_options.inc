@@ -309,6 +309,7 @@ int main(int argc, char **argv) {
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.telemetry_enabled = cfg.enable_metrics;
     s.slots_enabled = cfg.enable_slots;
+    p36_spec_stats_set_enabled(cfg.enable_metrics);
     s.last_prefill_slot = slot_count - 1;
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
@@ -4585,6 +4586,7 @@ static void test_telemetry_spec_stats(void) {
     uint64_t d1 = 0, a1 = 0, v1 = 0;
     p36_spec_stats_get(&d0, &a0, &v0);
 
+    p36_spec_stats_set_enabled(true);
     p36_spec_stats_note(3, 2);
     p36_spec_stats_note(1, 0);
 
@@ -4613,6 +4615,7 @@ static void test_telemetry_spec_stats(void) {
     free(s.slots);
     pthread_mutex_destroy(&s.inference_mu);
     pthread_mutex_destroy(&s.mu);
+    p36_spec_stats_set_enabled(false);
 }
 
 static void test_telemetry_flags_parse(void) {

@@ -409,8 +409,10 @@ int p36_engine_lookup_k(p36_engine *e);
 bool p36_engine_spec_enabled(p36_engine *e);
 /* Process-wide speculative-decoding counters for server telemetry.  Fed by the
  * shared speculative commit funnel, so every model and draft source is covered
- * without per-model code.  Zero until speculative decoding actually commits.
- * draft/accepted exclude each step's known pending token (llama.cpp parity). */
+ * without per-model code.  Disabled unless the server turns metrics on, so the
+ * opt-in configuration stays cost-free.  draft/accepted exclude each step's
+ * known pending token (llama.cpp parity). */
+void p36_spec_stats_set_enabled(bool on);
 void p36_spec_stats_note(int draft_tokens, int accepted_tokens);
 void p36_spec_stats_get(uint64_t *draft_tokens, uint64_t *accepted_tokens,
                         uint64_t *verify_steps);

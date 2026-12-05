@@ -304,6 +304,7 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
         int cached = dst->n_prompt_tokens_cache;
         if (cached < 0) cached = 0;
         if (cached > prompt) cached = prompt;
+        const bool position_changed = pos[i] != dst->last_pos;
         if (pos[i] < dst->last_pos) {
             /* Prefill rebuilt or rewound the session: rebase the sample so the
              * new request's progress is counted from zero. */
@@ -316,20 +317,35 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
         int generated = 0;
         telemetry_progress_values(pos[i], prompt, cached, &processed, &generated);
 
-        dst->n_prompt_tokens_processed = processed;
-        dst->n_decoded = generated;
-        dst->n_remain = dst->max_tokens > generated ? dst->max_tokens - generated : 0;
         dst->has_next_token = dst->is_processing;
         dst->has_new_line = false;
-        t->slots[i].last_pos = pos[i];
+        if (position_changed) {
+            dst->n_prompt_tokens_processed = processed;
+            dst->n_decoded = generated;
+            dst->n_remain = dst->max_tokens > generated ? dst->max_tokens - generated : 0;
+            t->slots[i].n_prompt_tokens_processed = dst->n_prompt_tokens_processed;
+            t->slots[i].n_decoded = dst->n_decoded;
+            t->slots[i].n_remain = dst->n_remain;
+            t->slots[i].has_next_token = dst->has_next_token;
+            t->slots[i].has_new_line = false;
+            t->slots[i].last_pos = pos[i];
 
-        if (advance_window) {
-            uint64_t delta = telemetry_positive_delta(processed, dst->counted_processed);
-            if (delta) window_prompt += delta;
-            t->slots[i].counted_processed = processed;
-            delta = telemetry_positive_delta(generated, dst->counted_generated);
-            if (delta) window_predict += delta;
-            t->slots[i].counted_generated = generated;
+            if (advance_window) {
+                uint64_t delta = telemetry_positive_delta(processed, dst->counted_processed);
+                if (delta) window_prompt += delta;
+                t->slots[i].counted_processed = processed;
+                delta = telemetry_positive_delta(generated, dst->counted_generated);
+                if (delta) window_predict += delta;
+                t->slots[i].counted_generated = generated;
+            }
+        } else if (dst->counted_processed == 0 && dst->counted_generated == 0) {
+            /* The session still holds the previous request's position until
+             * the first sync, so a position-derived sample would attribute the
+             * old request's tokens to this one. Report and count nothing until
+             * the position actually moves. */
+            dst->n_prompt_tokens_processed = 0;
+            dst->n_decoded = 0;
+            dst->n_remain = dst->max_tokens;
         }
     }
 
