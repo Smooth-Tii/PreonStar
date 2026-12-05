@@ -17,6 +17,10 @@
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wb[]; };
+#if defined(P36_MOE_IQ4XS) && defined(P36_DOWN_SPLIT)
+layout(set = 0, binding = 0) readonly buffer Weights32 { uint wb32[]; };   /* 136-B blocks: qs runs 4-aligned */
+#define P36_IQ4XS_LANE16 1
+#endif
 layout(set = 0, binding = 1) readonly buffer Mid { vec4 mid[]; };
 layout(set = 0, binding = 2) readonly buffer Selected { uint selected[]; };
 layout(set = 0, binding = 3) readonly buffer Scales { float scales[]; };
@@ -172,6 +176,26 @@ float fma32(float a, float b, float c) {
     return float(s);
 }
 
+#ifdef P36_IQ4XS_LANE16
+/* IQ4_XS split build (round 2): the lane's two kq_dequant8() calls (subs s and
+ * s+1 of group g) share d, the group scale and one 16-byte qs run, read once
+ * as 4 words; the codebook comes from LDS.  Same values: bit-identical. */
+shared float sh_kv[16];
+void iq4xs_lane16(uint bb, uint g, uint s, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
+    float d = unpackHalf2x16(kq_u16(bb >> 1u)).x;
+    uint shh = kq_u16((bb + 2u) >> 1u);
+    uint sl = (kq_u8(bb + 4u + (g >> 1u)) >> (4u * (g & 1u))) & 15u;
+    float d1 = d * float(int(sl | (((shh >> (2u * g)) & 3u) << 4u)) - 32);
+    uint q = (bb + 8u + 16u * g) >> 2u;
+    uint nsh = 4u * (s >> 1u);
+    uint a = wb32[q] >> nsh, b = wb32[q + 1u] >> nsh, c = wb32[q + 2u] >> nsh, e = wb32[q + 3u] >> nsh;
+    w0 = vec4(sh_kv[a & 15u], sh_kv[(a >> 8u) & 15u], sh_kv[(a >> 16u) & 15u], sh_kv[(a >> 24u) & 15u]) * d1;
+    w1 = vec4(sh_kv[b & 15u], sh_kv[(b >> 8u) & 15u], sh_kv[(b >> 16u) & 15u], sh_kv[(b >> 24u) & 15u]) * d1;
+    w2 = vec4(sh_kv[c & 15u], sh_kv[(c >> 8u) & 15u], sh_kv[(c >> 16u) & 15u], sh_kv[(c >> 24u) & 15u]) * d1;
+    w3 = vec4(sh_kv[e & 15u], sh_kv[(e >> 8u) & 15u], sh_kv[(e >> 16u) & 15u], sh_kv[(e >> 24u) & 15u]) * d1;
+}
+#endif
+
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
     uint itid = tid & 15u;
@@ -186,6 +210,10 @@ void main(void) {
 #endif
     const uint DR = P36_DOWN_ROWS;
     uint row0 = gl_WorkGroupID.x * DR;
+#ifdef P36_IQ4XS_LANE16
+    if (tid < 16u) sh_kv[tid] = KV_IQ4NL[tid];
+    barrier();
+#endif
     uint slot = gl_WorkGroupID.y;
     uint expert = selected[slot];
     uint m4 = slot * (pc.in_dim / 4u);
@@ -198,8 +226,12 @@ void main(void) {
         [[unroll]] for (uint r = 0u; r < DR; r++) {
             uint bb = (expert * pc.out_dim + row0 + r) * row_bytes + i * KQ_BYTES;
             vec4 w0, w1, w2, w3;
+#ifdef P36_IQ4XS_LANE16
+            iq4xs_lane16(bb, g, s, w0, w1, w2, w3);
+#else
             kq_dequant8(bb, g, s, w0, w1);
             kq_dequant8(bb, g, s + 1u, w2, w3);
+#endif
             acc[r] += dot(w0, b0) + dot(w1, b1) + dot(w2, b2) + dot(w3, b3);
         }
     }

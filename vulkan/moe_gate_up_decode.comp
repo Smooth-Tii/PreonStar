@@ -132,6 +132,12 @@ void main(void) {
 #if defined(P36_MOE_MIX_IQ2S_IQ2XXS)
     for (uint w = tid; w < 512u; w += 64u) sh_grid[w] = tables[w];
     barrier();
+#elif defined(P36_MOE_IQ3XXS)
+    /* IQ3_XXS grid (256 words) into LDS once per workgroup: each lane then
+     * does 64 grid lookups from LDS instead of the IQ tables buffer.  Same
+     * words, same values (bit-identical). */
+    for (uint w = tid; w < 256u; w += 64u) sh_grid[w] = tables[TAB_IQ3XXS_GRID + w];
+    barrier();
 #endif
 
     uint ib32 = itid >> 1u;
@@ -218,10 +224,11 @@ void main(void) {
                 uint uentry = (uent4 >> (8u * l)) & 255u;
                 uint gsi = (gaux >> (7u * (k >> 1u))) & 127u;
                 uint usi = (uaux >> (7u * (k >> 1u))) & 127u;
-                uint gsign = (tables[TAB_KSIGNS + (gsi >> 2u)] >> (8u * (gsi & 3u))) & 255u;
-                uint usign = (tables[TAB_KSIGNS + (usi >> 2u)] >> (8u * (usi & 3u))) & 255u;
-                vec4 gv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + gentry]));
-                vec4 uv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + uentry]));
+                /* ksigns_iq2xs[i] = i | (parity(i) << 7): computed, not looked up. */
+                uint gsign = gsi | ((uint(bitCount(gsi)) & 1u) << 7u);
+                uint usign = usi | ((uint(bitCount(usi)) & 1u) << 7u);
+                vec4 gv = vec4(unpack8(sh_grid[gentry]));
+                vec4 uv = vec4(unpack8(sh_grid[uentry]));
                 uint ss = 4u * (k & 1u);
                 gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
                                         ((gsign >> (ss + 1u)) & 1u) != 0u,
