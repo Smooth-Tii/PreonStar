@@ -420,7 +420,11 @@ typedef struct {
     p36_vk_kernel dense_q4k_decode;
     p36_vk_kernel dense_q4k_decode_r1;
     p36_vk_kernel dense_q5k_decode;
+    p36_vk_kernel dense_q5k_decode_fast;
+    p36_vk_kernel dense_q5k_decode_fast_r1;
     p36_vk_kernel dense_q6k_decode;
+    p36_vk_kernel dense_q6k_decode_fast;
+    p36_vk_kernel dense_q6k_decode_fast_r1;
     p36_vk_kernel dense_q3k_decode;
     p36_vk_kernel dense_q2k_decode;
     p36_vk_kernel dense_q3k_rows;

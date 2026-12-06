@@ -166,14 +166,31 @@ int p36_gpu_matmul_k_quant_q8_scaled_tensor(p36_gpu_tensor *out,
             const uint32_t q4_auto_rows =
                 (out_dim >= 4096u || (out_dim >= 2048u && in_dim <= 512u) ||
                  ((in_dim == 2304u || out_dim == 2304u) && out_dim >= 1024u)) ? 4u : 1u;
-            const uint32_t rows = q4_full ? (q4_rows_env > 0 ? (uint32_t)q4_rows_env : q4_auto_rows) : 4u;
-            p36_vk_kernel *kernel = q4_full ? (rows == 1u ? &p36_vk.dense_q4k_decode_r1
-                                                          : &p36_vk.dense_q4k_decode) :
-                                   q5_full ? &p36_vk.dense_q5k_decode :
-                                   q3_full ? &p36_vk.dense_q3k_decode :
-                                   q2_full ? &p36_vk.dense_q2k_decode :
-                                   q6_opt  ? &p36_vk.dense_q6k_decode :
-                                             &p36_vk.dense_kquant_decode;
+            const bool kq_fast = p36_vk_env_on("P36_VK_DENSE_KQ_FAST");
+            const bool q5_fast = weight_type == P36_VK_TENSOR_Q5_K &&
+                                 (kq_fast || p36_vk_env_on("P36_VK_DENSE_Q5K_FAST"));
+            const bool q6_fast = q6_opt &&
+                                 (kq_fast || p36_vk_env_on("P36_VK_DENSE_Q6K_FAST"));
+            const uint32_t q5_fast_rows =
+                (out_dim >= 1024u && out_dim % 4u == 0u) ? 4u : 1u;
+            const uint32_t q6_fast_rows =
+                (out_dim > 512u && out_dim % 4u == 0u) ? 4u : 1u;
+            const uint32_t rows =
+                q4_full ? (q4_rows_env > 0 ? (uint32_t)q4_rows_env : q4_auto_rows) :
+                q5_fast ? q5_fast_rows :
+                q6_fast ? q6_fast_rows : 4u;
+            p36_vk_kernel *kernel =
+                q4_full ? (rows == 1u ? &p36_vk.dense_q4k_decode_r1
+                                      : &p36_vk.dense_q4k_decode) :
+                q5_fast ? (rows == 1u ? &p36_vk.dense_q5k_decode_fast_r1
+                                      : &p36_vk.dense_q5k_decode_fast) :
+                q5_full ? &p36_vk.dense_q5k_decode :
+                q3_full ? &p36_vk.dense_q3k_decode :
+                q2_full ? &p36_vk.dense_q2k_decode :
+                q6_fast ? (rows == 1u ? &p36_vk.dense_q6k_decode_fast_r1
+                                      : &p36_vk.dense_q6k_decode_fast) :
+                q6_opt  ? &p36_vk.dense_q6k_decode :
+                          &p36_vk.dense_kquant_decode;
             ok = p36_vk_run_unlocked(op, kernel,
                                      bindings, &push, sizeof(push),
                                      ((uint32_t)out_dim + rows - 1u) / rows, 1, 1);

@@ -277,7 +277,11 @@ VULKAN_SHADERS := \
 	vulkan/dense_q4k_decode.spv \
 	vulkan/dense_q4k_decode_r1.spv \
 	vulkan/dense_q5k_decode.spv \
+	vulkan/dense_q5k_decode_fast.spv \
+	vulkan/dense_q5k_decode_fast_r1.spv \
 	vulkan/dense_q6k_decode.spv \
+	vulkan/dense_q6k_decode_fast.spv \
+	vulkan/dense_q6k_decode_fast_r1.spv \
 	vulkan/dense_q3k_decode.spv \
 	vulkan/dense_q2k_decode.spv \
 	vulkan/dense_q3k_rows.spv \
@@ -1083,6 +1087,12 @@ vulkan/dense_q3k_decode.spv: vulkan/dense_kquant_decode.comp
 vulkan/dense_q6k_decode.spv: vulkan/dense_kquant_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q6K_ONLY=1 -o $@ $<
 
+vulkan/dense_q6k_decode_fast.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q6K_ONLY=1 -DP36_Q6K_FAST=1 -DP36_BOUNDS=0 -o $@ $<
+
+vulkan/dense_q6k_decode_fast_r1.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q6K_ONLY=1 -DP36_Q6K_FAST=1 -DP36_BOUNDS=0 -DP36_ROWS=1u -o $@ $<
+
 vulkan/dense_q3k_rows.spv: vulkan/dense_kquant_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=4 -o $@ $<
 
@@ -1121,6 +1131,12 @@ vulkan/dense_q6k_rows3.spv: vulkan/dense_kquant_decode.comp
 
 vulkan/dense_q5k_decode.spv: vulkan/dense_kquant_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0 -o $@ $<
+
+vulkan/dense_q5k_decode_fast.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q5K_ONLY=1 -DP36_Q5K_FAST=1 -DP36_BOUNDS=0 -o $@ $<
+
+vulkan/dense_q5k_decode_fast_r1.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q5K_ONLY=1 -DP36_Q5K_FAST=1 -DP36_BOUNDS=0 -DP36_ROWS=1u -o $@ $<
 
 vulkan/matmul_q8_0_f32b.spv: vulkan/matmul_q8_0_f32b.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
@@ -1620,7 +1636,8 @@ vulkan/quantize_q8_k.spv: vulkan/quantize_q8_k.comp
 W32_EXTRA := dense_extra_decode dense_extra_decode_q2_0 dense_extra_decode_pq2_0 \
 	dense_extra_decode_iq2s dense_extra_decode_iq2xxs dense_extra_decode_iq2xs
 W32_KQUANT := dense_kquant_decode dense_q4k_decode dense_q4k_decode_r1 dense_q2k_decode \
-	dense_q3k_decode dense_q6k_decode dense_q5k_decode \
+	dense_q3k_decode dense_q6k_decode dense_q6k_decode_fast dense_q6k_decode_fast_r1 \
+	dense_q5k_decode dense_q5k_decode_fast dense_q5k_decode_fast_r1 \
 	dense_q3k_rows dense_q3k_rows2 dense_q3k_rows3 dense_q4k_rows dense_q4k_rows2 dense_q4k_rows3 \
 	dense_q5k_rows dense_q5k_rows2 dense_q5k_rows3 dense_q6k_rows dense_q6k_rows2 dense_q6k_rows3
 VULKAN_W32_SHADERS := $(patsubst %,vulkan_w32/%.spv,$(W32_EXTRA) $(W32_KQUANT) quantize_q8_k)
@@ -1635,7 +1652,11 @@ vulkan_w32/dense_q4k_decode_r1.spv: W32_DEFS := -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 
 vulkan_w32/dense_q2k_decode.spv: W32_DEFS := -DP36_Q2K_ONLY=1
 vulkan_w32/dense_q3k_decode.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0
 vulkan_w32/dense_q6k_decode.spv: W32_DEFS := -DP36_Q6K_ONLY=1
+vulkan_w32/dense_q6k_decode_fast.spv: W32_DEFS := -DP36_Q6K_ONLY=1 -DP36_Q6K_FAST=1 -DP36_BOUNDS=0
+vulkan_w32/dense_q6k_decode_fast_r1.spv: W32_DEFS := -DP36_Q6K_ONLY=1 -DP36_Q6K_FAST=1 -DP36_BOUNDS=0 -DP36_ROWS=1u
 vulkan_w32/dense_q5k_decode.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0
+vulkan_w32/dense_q5k_decode_fast.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_Q5K_FAST=1 -DP36_BOUNDS=0
+vulkan_w32/dense_q5k_decode_fast_r1.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_Q5K_FAST=1 -DP36_BOUNDS=0 -DP36_ROWS=1u
 vulkan_w32/dense_q3k_rows.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=4
 vulkan_w32/dense_q3k_rows2.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=2
 vulkan_w32/dense_q3k_rows3.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=3
