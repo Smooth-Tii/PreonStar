@@ -1351,12 +1351,13 @@ static bool p36_vk_moe_rr_old(void) {
     return cached != 0;
 }
 
-/* P36_VK_MOE_KQ_LANE16=1: Q5_K routed decode gate/up (r4) and down (split r4) with merged 32-bit weight loads
- * (bit-identical to the default builds; default off until the node A/B). Q6_K is not included: the same change made
- * Q6_K down slower (2-aligned 210-B blocks, node3 smoke 2026-12-06: 19.9 -> 23.4 ms). */
+/* P36_VK_MOE_KQ_LANE16 (default ON since the A/B of 2026-12-06; =0 restores the old builds): Q5_K routed decode
+ * gate/up (r4) and down (split r4) with merged 32-bit weight loads, bit-identical to the old builds (hidden-state
+ * dumps byte-identical on UD-Q4_K_M and UD-Q5_K_M slices; Q5_K kernels 172.7 -> 281.2 GB/s). Q6_K is not included:
+ * the same change made Q6_K down slower (2-aligned 210-B blocks, smoke test: 19.9 -> 23.4 ms). */
 static bool p36_vk_moe_kq_lane16(void) {
     static int cached = -1;
-    if (cached < 0) cached = p36_vk_env_on("P36_VK_MOE_KQ_LANE16");
+    if (cached < 0) cached = p36_vk_env_default_on("P36_VK_MOE_KQ_LANE16");
     return cached == 1;
 }
 
