@@ -97,6 +97,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
+    telemetry_begin_request(s, slot, &j->req, prompt_tokens, cached);
     const double t0 = now_sec();
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
@@ -142,6 +143,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
             trace_event(s, trace_id, "prefill failed: %s", err);
             http_error(j->fd, 500, err);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, sys_len, "system"))
@@ -177,6 +179,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
             trace_event(s, trace_id, "prefill failed: %s", err);
             http_error(j->fd, 500, err);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
@@ -192,6 +195,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
         trace_event(s, trace_id, "prefill failed: %s", err);
         http_error(j->fd, 500, err);
+        telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
         return;
     }
     p36_session_set_progress(slot->session, NULL, NULL);
@@ -224,6 +228,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (!sse_headers(j->fd)) {
             server_log(P36_LOG_GENERATION, "p36-server: %s ctx=%s sse headers failed", j->req.kind == REQ_CHAT ? "chat" : "completion", ctx_span);
             p36_tokens_free(&effective_prompt);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (j->req.api == API_ANTHROPIC &&
@@ -231,12 +236,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                                       prompt_tokens, &anthropic_live)) {
             server_log(P36_LOG_GENERATION, "p36-server: chat ctx=%s anthropic stream start failed", ctx_span);
             p36_tokens_free(&effective_prompt);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (j->req.api == API_OPENAI && j->req.kind == REQ_CHAT &&
             !sse_chunk(j->fd, &j->req, id, NULL, NULL)) {
             server_log(P36_LOG_GENERATION, "p36-server: chat ctx=%s openai role chunk failed", ctx_span);
             p36_tokens_free(&effective_prompt);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (openai_live_chat) openai_stream_start(&j->req, &openai_live);
@@ -744,6 +751,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     j->req.reasoning_tokens = thinking_tokens;
     j->req.prefill_s = decode_t0 - t0;
     j->req.decode_s = now_sec() - decode_t0;
+    telemetry_record_request(s, slot, &j->req, prompt_tokens, completion);
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
@@ -1019,6 +1027,8 @@ static void dispatch_jobs_locked(server *s) {
         chosen->next = NULL;
         chosen_slot->assigned = chosen;
         chosen_slot->busy = true;
+        s->active_requests++;
+        telemetry_mark_processing(s, chosen_slot, &chosen->req);
         pthread_cond_broadcast(&s->cv);
     }
 }
@@ -1061,7 +1071,17 @@ static void *worker_main(void *arg) {
     for (;;) {
         job *j = dequeue(s);
         if (!j) break;
+        pthread_mutex_lock(&s->mu);
+        s->active_requests++;
+        s->slots[0].busy = true;
+        telemetry_mark_processing(s, &s->slots[0], &j->req);
+        pthread_mutex_unlock(&s->mu);
         generate_job(s, &s->slots[0], j);
+        telemetry_finish_request(s, &s->slots[0]);
+        pthread_mutex_lock(&s->mu);
+        s->slots[0].busy = false;
+        if (s->active_requests > 0) s->active_requests--;
+        pthread_mutex_unlock(&s->mu);
         pthread_mutex_lock(&j->mu);
         j->done = true;
         pthread_cond_signal(&j->cv);
@@ -1086,12 +1106,14 @@ static void *slot_worker_main(void *arg) {
         pthread_mutex_unlock(&s->mu);
 
         generate_job(s, slot, j);
+        telemetry_finish_request(s, slot);
         pthread_mutex_lock(&j->mu);
         j->done = true;
         pthread_cond_signal(&j->cv);
         pthread_mutex_unlock(&j->mu);
 
         pthread_mutex_lock(&s->mu);
+        if (s->active_requests > 0) s->active_requests--;
         slot->busy = false;
         dispatch_jobs_locked(s);
         pthread_mutex_unlock(&s->mu);
@@ -1102,6 +1124,7 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char query[256];
     char *body;
     size_t body_len;
     bool chunked;   /* Transfer-Encoding: chunked seen; body left unread */

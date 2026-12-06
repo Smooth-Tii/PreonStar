@@ -14,6 +14,7 @@ static server_config parse_options(int argc, char **argv) {
         .default_tokens = P36_CONTEXT_MAX,
         .tool_memory_max_ids = P36_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = server_prefill_quantum_default(true),
+        .enable_slots = true,
     };
     c.kv_cache = kv_cache_default_options();
 
@@ -112,6 +113,12 @@ static server_config parse_options(int argc, char **argv) {
             c.mixed_prefill_quantum = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
+        } else if (!strcmp(arg, "--metrics")) {
+            c.enable_metrics = true;
+        } else if (!strcmp(arg, "--slots")) {
+            c.enable_slots = true;
+        } else if (!strcmp(arg, "--no-slots")) {
+            c.enable_slots = false;
         } else if (!strcmp(arg, "--nothink") || !strcmp(arg, "--no-think")) {
             g_force_nothink = true;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
@@ -245,6 +252,7 @@ static server_config parse_options(int argc, char **argv) {
 
 #ifndef P36_SERVER_TEST
 int main(int argc, char **argv) {
+    g_process_start_unix = (int64_t)time(NULL);
     p36_cli_expand_long_equals(&argc, &argv, "p36-server");
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -299,6 +307,9 @@ int main(int argc, char **argv) {
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
+    s.telemetry_enabled = cfg.enable_metrics;
+    s.slots_enabled = cfg.enable_slots;
+    p36_spec_stats_set_enabled(cfg.enable_metrics);
     s.last_prefill_slot = slot_count - 1;
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
@@ -378,6 +389,7 @@ int main(int argc, char **argv) {
         }
     }
     s.session = s.slots[0].session;
+    s.telemetry = telemetry_create(slot_count);
     if (s.batched_mode) {
         server_log(P36_LOG_DEFAULT,
                    "p36-server: batched mode resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
@@ -4247,6 +4259,386 @@ static void test_cors_headers_are_opt_in(void) {
     close(sv[1]);
 }
 
+static void test_http_response_ex_extra_headers(void) {
+    int sv[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+    bool old = g_enable_cors;
+    g_enable_cors = false;
+    TEST_ASSERT(http_response_ex(sv[0], 200, "text/plain; version=0.0.4",
+                                 "x", "Process-Start-Time-Unix: 12345\r\n"));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200 OK") != NULL);
+    TEST_ASSERT(strstr(out, "Content-Type: text/plain; version=0.0.4") != NULL);
+    TEST_ASSERT(strstr(out, "Process-Start-Time-Unix: 12345\r\n") != NULL);
+    g_enable_cors = old;
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_http_error_not_supported_shape(void) {
+    int sv[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+    bool old = g_enable_cors;
+    g_enable_cors = false;
+    TEST_ASSERT(http_error_not_supported(sv[0], "This server does not support metrics endpoint."));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(out, "HTTP/1.1 501 Not Implemented") != NULL);
+    TEST_ASSERT(strstr(out, "\"code\":501") != NULL);
+    TEST_ASSERT(strstr(out, "\"type\":\"not_supported_error\"") != NULL);
+    g_enable_cors = old;
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_telemetry_progress_values(void) {
+    int processed = -1, generated = -1;
+
+    telemetry_progress_values(100, 400, 0, &processed, &generated);
+    TEST_ASSERT(processed == 100 && generated == 0);
+
+    telemetry_progress_values(100, 400, 200, &processed, &generated);
+    TEST_ASSERT(processed == 0 && generated == 0);
+
+    telemetry_progress_values(350, 400, 200, &processed, &generated);
+    TEST_ASSERT(processed == 150 && generated == 0);
+
+    telemetry_progress_values(450, 400, 100, &processed, &generated);
+    TEST_ASSERT(processed == 300 && generated == 50);
+
+    TEST_ASSERT(telemetry_positive_delta(50, 100) == 0);
+    TEST_ASSERT(telemetry_positive_delta(100, 100) == 0);
+    TEST_ASSERT(telemetry_positive_delta(200, 0) == 200);
+    TEST_ASSERT(telemetry_positive_delta(0, 300) == 0);
+}
+
+static void test_telemetry_metrics_golden(void) {
+    telemetry_snapshot snap = {
+        .prompt_tokens_seconds = 50.0,
+        .predicted_tokens_seconds = 25.0,
+        .requests_processing = 3,
+        .requests_deferred = 4,
+        .prompt_tokens_total = 12,
+        .prompt_tokens_cached_total = 3,
+        .prompt_seconds_total = 0.5,
+        .tokens_predicted_total = 7,
+        .tokens_predicted_seconds_total = 0.25,
+        .n_decode_total = 9,
+        .n_tokens_max = 100,
+        .n_busy_slots_per_decode = 1.5,
+    };
+    static const char expected[] =
+        "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed, excluding cached tokens\n"
+        "# TYPE llamacpp:prompt_tokens_total counter\n"
+        "llamacpp:prompt_tokens_total 12\n"
+        "# HELP llamacpp:prompt_tokens_cached_total Number of prompt tokens reused from the cache\n"
+        "# TYPE llamacpp:prompt_tokens_cached_total counter\n"
+        "llamacpp:prompt_tokens_cached_total 3\n"
+        "# HELP llamacpp:prompt_seconds_total Total time spent processing prompts\n"
+        "# TYPE llamacpp:prompt_seconds_total counter\n"
+        "llamacpp:prompt_seconds_total 0.5\n"
+        "# HELP llamacpp:tokens_predicted_total Number of generation tokens processed\n"
+        "# TYPE llamacpp:tokens_predicted_total counter\n"
+        "llamacpp:tokens_predicted_total 7\n"
+        "# HELP llamacpp:tokens_predicted_seconds_total Total time spent generating tokens\n"
+        "# TYPE llamacpp:tokens_predicted_seconds_total counter\n"
+        "llamacpp:tokens_predicted_seconds_total 0.25\n"
+        "# HELP llamacpp:n_decode_total Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding\n"
+        "# TYPE llamacpp:n_decode_total counter\n"
+        "llamacpp:n_decode_total 9\n"
+        "# HELP llamacpp:n_tokens_max Largest observed sequence length (prompt + generation)\n"
+        "# TYPE llamacpp:n_tokens_max counter\n"
+        "llamacpp:n_tokens_max 100\n"
+        "# HELP llamacpp:spec_decode_num_draft_tokens_total Speculative: Total draft tokens generated\n"
+        "# TYPE llamacpp:spec_decode_num_draft_tokens_total counter\n"
+        "llamacpp:spec_decode_num_draft_tokens_total 0\n"
+        "# HELP llamacpp:spec_decode_num_accepted_tokens_total Speculative: Total draft tokens accepted by the target model\n"
+        "# TYPE llamacpp:spec_decode_num_accepted_tokens_total counter\n"
+        "llamacpp:spec_decode_num_accepted_tokens_total 0\n"
+        "# HELP llamacpp:spec_decode_num_drafts_total Total speculative decoding verification steps\n"
+        "# TYPE llamacpp:spec_decode_num_drafts_total counter\n"
+        "llamacpp:spec_decode_num_drafts_total 0\n"
+        "# HELP llamacpp:prompt_tokens_seconds Average prompt throughput in tokens/s\n"
+        "# TYPE llamacpp:prompt_tokens_seconds gauge\n"
+        "llamacpp:prompt_tokens_seconds 50\n"
+        "# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s\n"
+        "# TYPE llamacpp:predicted_tokens_seconds gauge\n"
+        "llamacpp:predicted_tokens_seconds 25\n"
+        "# HELP llamacpp:requests_processing Number of requests processing\n"
+        "# TYPE llamacpp:requests_processing gauge\n"
+        "llamacpp:requests_processing 3\n"
+        "# HELP llamacpp:requests_deferred Number of requests deferred\n"
+        "# TYPE llamacpp:requests_deferred gauge\n"
+        "llamacpp:requests_deferred 4\n"
+        "# HELP llamacpp:n_busy_slots_per_decode Average number of busy slots per llama_decode() call\n"
+        "# TYPE llamacpp:n_busy_slots_per_decode gauge\n"
+        "llamacpp:n_busy_slots_per_decode 1.5\n";
+    buf b = {0};
+    telemetry_append_metrics(&b, &snap);
+    TEST_ASSERT(!strcmp(b.ptr ? b.ptr : "", expected));
+    buf_free(&b);
+}
+
+static void test_telemetry_slots_json(void) {
+    telemetry_slot slots[2] = {0};
+    slots[0].has_snapshot = true;
+    slots[0].is_processing = true;
+    slots[0].has_next_token = true;
+    slots[0].id = 0;
+    slots[0].id_task = 5;
+    slots[0].n_ctx = 4096;
+    slots[0].n_prompt_tokens = 100;
+    slots[0].n_prompt_tokens_processed = 40;
+    slots[0].n_prompt_tokens_cache = 10;
+    slots[0].n_decoded = 3;
+    slots[0].n_remain = 97;
+    slots[0].max_tokens = 100;
+    slots[0].seed = 42;
+    slots[0].top_k = 40;
+    slots[0].temperature = 0.7f;
+    slots[0].top_p = 0.9f;
+    slots[0].min_p = 0.05f;
+    slots[0].repeat_penalty = 1.1f;
+    slots[0].stream = true;
+    slots[1].id = 1;
+    slots[1].n_ctx = 4096;
+    telemetry_snapshot snap = {.slot_count = 2, .slots = slots, .idle_slots = 1};
+
+    buf b = {0};
+    telemetry_append_slots(&b, &snap);
+    const char *out = b.ptr ? b.ptr : "";
+    TEST_ASSERT(strstr(out, "\"id\":0") != NULL);
+    TEST_ASSERT(strstr(out, "\"id_task\":5") != NULL);
+    TEST_ASSERT(strstr(out, "\"n_ctx\":4096") != NULL);
+    TEST_ASSERT(strstr(out, "\"is_processing\":true") != NULL);
+    TEST_ASSERT(strstr(out, "\"n_prompt_tokens\":100") != NULL);
+    TEST_ASSERT(strstr(out, "\"n_prompt_tokens_processed\":40") != NULL);
+    TEST_ASSERT(strstr(out, "\"n_prompt_tokens_cache\":10") != NULL);
+    TEST_ASSERT(strstr(out, "\"seed\":42") != NULL);
+    TEST_ASSERT(strstr(out, "\"next_token\":[{") != NULL);
+    TEST_ASSERT(strstr(out, "\"n_decoded\":3") != NULL);
+    TEST_ASSERT(strstr(out, "{\"id\":1,\"n_ctx\":4096,\"speculative\":false,\"is_processing\":false}") != NULL);
+    TEST_ASSERT(strstr(out, "\"prompt\"") == NULL);
+    TEST_ASSERT(strstr(out, "\"generated\"") == NULL);
+
+    static const char *keys[] = {
+        "seed", "temperature", "dynatemp_range", "dynatemp_exponent",
+        "top_k", "top_p", "min_p", "top_n_sigma", "xtc_probability",
+        "xtc_threshold", "typical_p", "repeat_last_n", "repeat_penalty",
+        "presence_penalty", "frequency_penalty", "dry_multiplier", "dry_base",
+        "dry_allowed_length", "dry_penalty_last_n", "mirostat", "mirostat_tau",
+        "mirostat_eta", "adaptive_target", "adaptive_decay", "max_tokens",
+        "n_predict", "n_keep", "n_discard", "ignore_eos", "stream", "n_probs",
+        "min_keep", "chat_format", "reasoning_format", "reasoning_in_content",
+        "generation_prompt", "samplers", "speculative.types",
+        "timings_per_token", "post_sampling_probs", "backend_sampling", "lora",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        char needle[64];
+        snprintf(needle, sizeof(needle), "\"%s\":", keys[i]);
+        TEST_ASSERT(strstr(out, needle) != NULL);
+    }
+    buf_free(&b);
+}
+
+static char *telemetry_socket_response(int sv[2], bool ok) {
+    char *out = NULL;
+    if (ok) {
+        shutdown(sv[0], SHUT_WR);
+        out = read_socket_text(sv[1]);
+    }
+    close(sv[0]);
+    close(sv[1]);
+    return out;
+}
+
+static void test_telemetry_routes(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    s.slot_count = 1;
+    s.slots = xmalloc(sizeof(*s.slots));
+    memset(s.slots, 0, sizeof(*s.slots));
+    s.telemetry = telemetry_create(1);
+
+    int sv[2];
+    char *out = NULL;
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.telemetry_enabled = false;
+    out = telemetry_socket_response(sv, send_metrics(&s, sv[0]));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 501") != NULL);
+    TEST_ASSERT(strstr(out, "\"type\":\"not_supported_error\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"code\":501") != NULL);
+    free(out);
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.telemetry_enabled = true;
+    s.engine = NULL;
+    out = telemetry_socket_response(sv, send_metrics(&s, sv[0]));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 503") != NULL);
+    free(out);
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.engine = (p36_engine *)0x1;
+    out = telemetry_socket_response(sv, send_metrics(&s, sv[0]));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200") != NULL);
+    TEST_ASSERT(strstr(out, "Content-Type: text/plain; version=0.0.4") != NULL);
+    TEST_ASSERT(strstr(out, "Process-Start-Time-Unix: ") != NULL);
+    TEST_ASSERT(strstr(out, "llamacpp:prompt_tokens_total 0") != NULL);
+    free(out);
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.slots_enabled = true;
+    out = telemetry_socket_response(sv, send_slots(&s, sv[0], false));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200") != NULL);
+    TEST_ASSERT(strstr(out, "Content-Type: application/json") != NULL);
+    TEST_ASSERT(out[0] != '\0' && strstr(out, "[{\"id\":0") != NULL);
+    free(out);
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.slots_enabled = false;
+    out = telemetry_socket_response(sv, send_slots(&s, sv[0], false));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 501") != NULL);
+    TEST_ASSERT(strstr(out, "\"type\":\"not_supported_error\"") != NULL);
+    free(out);
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.slots_enabled = true;
+    out = telemetry_socket_response(sv, send_slots(&s, sv[0], true));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200") != NULL);
+    free(out);
+
+    s.telemetry->slots[0].has_snapshot = true;
+    s.telemetry->slots[0].is_processing = true;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    out = telemetry_socket_response(sv, send_slots(&s, sv[0], true));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 503") != NULL);
+    free(out);
+
+    telemetry_free(s.telemetry);
+    free(s.slots);
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
+static void test_telemetry_record_and_begin(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    s.telemetry = telemetry_create(1);
+    s.telemetry_enabled = true;
+    server_slot slot;
+    memset(&slot, 0, sizeof(slot));
+    slot.id = 0;
+
+    request r;
+    memset(&r, 0, sizeof(r));
+    r.cached_tokens = 10;
+    r.prefill_s = 1.5;
+    r.decode_s = 0.5;
+    r.max_tokens = 50;
+    r.seed = 7;
+    r.top_k = 40;
+    r.temperature = 0.7f;
+    r.top_p = 0.9f;
+    r.min_p = 0.05f;
+    r.repeat_penalty = 1.1f;
+    r.stream = true;
+
+    telemetry_begin_request(&s, &slot, &r, 100, 10);
+    TEST_ASSERT(s.telemetry->slots[0].has_snapshot);
+    TEST_ASSERT(s.telemetry->slots[0].is_processing);
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens == 100);
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens_cache == 10);
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens_processed == 0);
+    TEST_ASSERT(s.telemetry->slots[0].id_task == 1);
+    TEST_ASSERT(s.telemetry->slots[0].seed == 7);
+    TEST_ASSERT(s.telemetry->slots[0].top_k == 40);
+
+    telemetry_record_request(&s, &slot, &r, 100, 20);
+    TEST_ASSERT(s.telemetry->prompt_tokens_total == 90);
+    TEST_ASSERT(s.telemetry->prompt_tokens_cached_total == 10);
+    TEST_ASSERT(s.telemetry->prompt_time_us_total == 1500000);
+    TEST_ASSERT(s.telemetry->predict_tokens_total == 20);
+    TEST_ASSERT(s.telemetry->predict_time_us_total == 500000);
+    TEST_ASSERT(s.telemetry->n_tokens_max == 120);
+    TEST_ASSERT(!s.telemetry->slots[0].is_processing);
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens_processed == 90);
+    TEST_ASSERT(s.telemetry->slots[0].n_decoded == 20);
+    TEST_ASSERT(s.telemetry->slots[0].n_remain == 30);
+
+    telemetry_begin_request(&s, &slot, &r, 100, 10);
+    TEST_ASSERT(s.telemetry->slots[0].id_task == 2);
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens_processed == 0);
+    TEST_ASSERT(s.telemetry->slots[0].n_decoded == 0);
+
+    telemetry_free(s.telemetry);
+}
+
+static void test_telemetry_spec_stats(void) {
+    uint64_t d0 = 0, a0 = 0, v0 = 0;
+    uint64_t d1 = 0, a1 = 0, v1 = 0;
+    p36_spec_stats_get(&d0, &a0, &v0);
+
+    p36_spec_stats_set_enabled(true);
+    p36_spec_stats_note(3, 2);
+    p36_spec_stats_note(1, 0);
+
+    p36_spec_stats_get(&d1, &a1, &v1);
+    TEST_ASSERT(d1 - d0 == 4);
+    TEST_ASSERT(a1 - a0 == 2);
+    TEST_ASSERT(v1 - v0 == 2);
+
+    /* The snapshot the /metrics handler renders must surface the live core
+     * counters, not stale per-telemetry copies. */
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    s.slot_count = 1;
+    s.slots = xmalloc(sizeof(*s.slots));
+    memset(s.slots, 0, sizeof(*s.slots));
+    s.telemetry = telemetry_create(1);
+    telemetry_snapshot snap;
+    TEST_ASSERT(telemetry_snapshot_build(&s, &snap, false));
+    TEST_ASSERT(snap.spec_draft_tokens_total == d1);
+    TEST_ASSERT(snap.spec_draft_accepted_total == a1);
+    TEST_ASSERT(snap.spec_draft_verif_steps_total == v1);
+    telemetry_snapshot_free(&snap);
+    telemetry_free(s.telemetry);
+    free(s.slots);
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.mu);
+    p36_spec_stats_set_enabled(false);
+}
+
+static void test_telemetry_flags_parse(void) {
+    char *default_argv[] = {"p36-server"};
+    server_config c = parse_options(1, default_argv);
+    TEST_ASSERT(!c.enable_metrics);
+    TEST_ASSERT(c.enable_slots);
+
+    char *metrics_argv[] = {"p36-server", "--metrics"};
+    c = parse_options(2, metrics_argv);
+    TEST_ASSERT(c.enable_metrics);
+    TEST_ASSERT(c.enable_slots);
+
+    char *slots_argv[] = {"p36-server", "--slots"};
+    c = parse_options(2, slots_argv);
+    TEST_ASSERT(!c.enable_metrics);
+    TEST_ASSERT(c.enable_slots);
+
+    char *no_slots_argv[] = {"p36-server", "--no-slots"};
+    c = parse_options(2, no_slots_argv);
+    TEST_ASSERT(!c.enable_slots);
+}
+
 static void test_server_streaming_options(void) {
     char *argv[] = {
         "p36-server",
@@ -4389,6 +4781,33 @@ static void test_read_http_request_rejects_chunked_body(void) {
     TEST_ASSERT(send_all(sv[0], plain, sizeof(plain) - 1));
     TEST_ASSERT(read_http_request(sv[1], &hr));
     TEST_ASSERT(!hr.chunked && hr.body_len == 5 && !strcmp(hr.body, "hello"));
+    http_request_free(&hr);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_http_query_parsing(void) {
+    static const char with_query[] =
+        "GET /slots?fail_on_no_slot=1&model=x HTTP/1.1\r\nHost: x\r\n\r\n";
+    static const char plain[] =
+        "GET /props HTTP/1.1\r\nHost: x\r\n\r\n";
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+    TEST_ASSERT(send_all(sv[0], with_query, sizeof(with_query) - 1));
+    http_request hr = {0};
+    TEST_ASSERT(read_http_request(sv[1], &hr));
+    TEST_ASSERT(!strcmp(hr.path, "/slots"));
+    TEST_ASSERT(!strcmp(hr.query, "fail_on_no_slot=1&model=x"));
+    TEST_ASSERT(http_query_equals(&hr, "fail_on_no_slot", "1"));
+    TEST_ASSERT(http_query_equals(&hr, "model", "x"));
+    TEST_ASSERT(!http_query_equals(&hr, "fail_on_no_slot", "0"));
+    http_request_free(&hr);
+
+    TEST_ASSERT(send_all(sv[0], plain, sizeof(plain) - 1));
+    TEST_ASSERT(read_http_request(sv[1], &hr));
+    TEST_ASSERT(!strcmp(hr.path, "/props"));
+    TEST_ASSERT(hr.query[0] == '\0');
     http_request_free(&hr);
     close(sv[0]);
     close(sv[1]);
@@ -5028,6 +5447,7 @@ static void p36_server_unit_tests_run(void) {
     test_batched_decode_cancellation();
     test_batched_eval_stop_withdraws_pending_decode();
     test_read_http_request_rejects_chunked_body();
+    test_http_query_parsing();
     test_kv_cache_open_sweeps_dead_writer_tmp_files();
     test_request_defaults_match_qwen_api();
     test_explicit_sampling_wins_in_thinking_mode();
@@ -5051,6 +5471,15 @@ static void p36_server_unit_tests_run(void) {
     test_responses_stream_item_lifecycle();
     test_context_length_error_uses_protocol_standard_shape();
     test_cors_headers_are_opt_in();
+    test_http_response_ex_extra_headers();
+    test_http_error_not_supported_shape();
+    test_telemetry_progress_values();
+    test_telemetry_metrics_golden();
+    test_telemetry_slots_json();
+    test_telemetry_routes();
+    test_telemetry_record_and_begin();
+    test_telemetry_spec_stats();
+    test_telemetry_flags_parse();
     test_server_streaming_options();
     test_tool_prompt_args_preserve_call_order();
     test_openai_tool_args_preserve_call_order();

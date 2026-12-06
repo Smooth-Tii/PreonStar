@@ -407,6 +407,15 @@ bool p36_engine_has_mtp(p36_engine *e);
 int p36_engine_mtp_draft_tokens(p36_engine *e);
 int p36_engine_lookup_k(p36_engine *e);
 bool p36_engine_spec_enabled(p36_engine *e);
+/* Process-wide speculative-decoding counters for server telemetry.  Fed by the
+ * shared speculative commit funnel, so every model and draft source is covered
+ * without per-model code.  Disabled unless the server turns metrics on, so the
+ * opt-in configuration stays cost-free.  draft/accepted exclude each step's
+ * known pending token (llama.cpp parity). */
+void p36_spec_stats_set_enabled(bool on);
+void p36_spec_stats_note(int draft_tokens, int accepted_tokens);
+void p36_spec_stats_get(uint64_t *draft_tokens, uint64_t *accepted_tokens,
+                        uint64_t *verify_steps);
 const p36_tokens *p36_session_tokens(p36_session *s);
 int p36_engine_debug_tensor_row(p36_engine *e, const char *tensor_name, uint64_t row, float *dst, uint32_t n);
 int p36_engine_debug_first_tensor_of_type(p36_engine *e, uint32_t type, char *name, size_t name_cap, uint32_t *n);

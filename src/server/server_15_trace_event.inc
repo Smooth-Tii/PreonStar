@@ -289,6 +289,7 @@ static int server_session_sync(server *s, server_slot *slot,
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
         int rc = p36_session_sync(slot->session, prompt, err, errlen);
+        telemetry_note_decode(s, 1);
         server_prefill_leave(s);
         return rc;
     }
@@ -306,6 +307,7 @@ static int server_session_sync(server *s, server_slot *slot,
         prefix.len = target;
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
         int rc = p36_session_sync(slot->session, &prefix, err, errlen);
+        telemetry_note_decode(s, 1);
         if (rc == 0) done = p36_session_pos(slot->session);
         server_prefill_leave(s);
         called = true;
@@ -388,6 +390,7 @@ static int server_eval_token(server *s, server_slot *slot, int token,
     if (!s->batched_mode) {
         pthread_mutex_lock(&s->inference_mu);
         int rc = p36_session_eval(slot->session, token, err, errlen);
+        telemetry_note_decode(s, 1);
         pthread_mutex_unlock(&s->inference_mu);
         return rc;
     }
@@ -495,6 +498,7 @@ static void *decode_worker_main(void *arg) {
         double t0 = now_sec();
         pthread_mutex_lock(&s->inference_mu);
         int rc = p36_sessions_eval_batch(items, count, batch_err, sizeof(batch_err));
+        telemetry_note_decode(s, count);
         pthread_mutex_unlock(&s->inference_mu);
         if (getenv("P36_SERVER_BATCH_LOG")) {
             server_log(P36_LOG_DEFAULT,
@@ -658,8 +662,10 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
     p36_tokens canonical = {0};
     p36_tokenize_rendered_chat(s->engine, stable_prefix.ptr ? stable_prefix.ptr : "", &stable);
     p36_tokenize_rendered_chat(s->engine, rendered.ptr ? rendered.ptr : "", &canonical);
+    pthread_mutex_lock(&s->inference_mu);
     const int live_len = p36_session_pos(slot->session);
     const int common = p36_session_common_prefix(slot->session, &canonical);
+    pthread_mutex_unlock(&s->inference_mu);
     if (common == live_len && canonical.len == live_len) goto done;
 
     if (common < stable.len) {
@@ -676,9 +682,11 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
             trace_event(s, trace_id, "vision checkpoint rebuild failed: %s", err);
         goto done;
     }
+    pthread_mutex_lock(&s->inference_mu);
     p36_session_rewrite_result rr =
         p36_session_rewrite_from_common(slot->session, &canonical, common,
                                         err, sizeof(err));
+    pthread_mutex_unlock(&s->inference_mu);
     if (rr == P36_SESSION_REWRITE_OK) {
         server_log(P36_LOG_KVCACHE,
                    "p36-server: thinking checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d",
@@ -694,7 +702,11 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
         p36_tokens effective = {0};
         int loaded = server_kv_try_load_text(s, slot, rendered.ptr ? rendered.ptr : "",
                                             false, &effective, &path);
-        if (loaded == 0) p36_session_invalidate(slot->session);
+        if (loaded == 0) {
+            pthread_mutex_lock(&s->inference_mu);
+            p36_session_invalidate(slot->session);
+            pthread_mutex_unlock(&s->inference_mu);
+        }
 
         char sync_err[160] = {0};
         const p36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
@@ -818,10 +830,11 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
 
     p36_tokens canonical = {0};
+    pthread_mutex_lock(&s->inference_mu);
     const int live_len = p36_session_pos(slot->session);
-
     size_t live_text_len = 0;
     char *live_text = render_tokens_text(s->engine, p36_session_tokens(slot->session), &live_text_len);
+    pthread_mutex_unlock(&s->inference_mu);
     if (byte_prefix_match(rendered.ptr ? rendered.ptr : "", rendered.len,
                           live_text, live_text_len))
     {
@@ -832,9 +845,11 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          * byte suffix onto the live tokens in place. */
         if (live_text_len < rendered.len) {
             p36_tokens extended = {0};
+            pthread_mutex_lock(&s->inference_mu);
             build_prompt_from_exact_prefix_and_text_suffix(
                 s->engine, p36_session_tokens(slot->session),
                 rendered.ptr + live_text_len, &extended);
+            pthread_mutex_unlock(&s->inference_mu);
             char append_err[160] = {0};
             if (extended.len > live_len) {
                 int rc = server_session_sync_multimodal(
@@ -862,7 +877,9 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     free(live_text);
 
     p36_tokenize_rendered_chat(s->engine, rendered.ptr ? rendered.ptr : "", &canonical);
+    pthread_mutex_lock(&s->inference_mu);
     const int common = p36_session_common_prefix(slot->session, &canonical);
+    pthread_mutex_unlock(&s->inference_mu);
     if (common == live_len && canonical.len == live_len) goto done;
 
     int stable_len = j->req.prompt.len;
@@ -888,9 +905,11 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
             trace_event(s, trace_id, "vision checkpoint rebuild failed: %s", err);
         goto done;
     }
+    pthread_mutex_lock(&s->inference_mu);
     p36_session_rewrite_result rr =
         p36_session_rewrite_from_common(slot->session, &canonical, common,
                                         err, sizeof(err));
+    pthread_mutex_unlock(&s->inference_mu);
     if (rr == P36_SESSION_REWRITE_OK) {
         server_log(P36_LOG_KVCACHE,
                    "p36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d",
@@ -910,7 +929,11 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         p36_tokens effective = {0};
         int loaded = server_kv_try_load_text(s, slot, rendered.ptr ? rendered.ptr : "",
                                             false, &effective, &path);
-        if (loaded == 0) p36_session_invalidate(slot->session);
+        if (loaded == 0) {
+            pthread_mutex_lock(&s->inference_mu);
+            p36_session_invalidate(slot->session);
+            pthread_mutex_unlock(&s->inference_mu);
+        }
 
         char sync_err[160] = {0};
         const p36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;

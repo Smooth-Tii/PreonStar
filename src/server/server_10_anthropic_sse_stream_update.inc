@@ -401,6 +401,10 @@ struct server {
     int slot_count;
     bool batched_mode;
     int mixed_prefill_quantum;
+    bool telemetry_enabled;
+    bool slots_enabled;
+    struct server_telemetry *telemetry;
+    int active_requests;
     pthread_t *slot_threads;
     pthread_t decode_thread;
     int default_tokens;
