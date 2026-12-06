@@ -132,7 +132,19 @@ curl -fsS --max-time 120 "$base/v1/responses" \
     -d "{\"model\":\"$model_id\",\"input\":\"Reply OK.\",\"max_output_tokens\":1,\"think\":false,\"stream\":true}" \
     >"$tmp/responses.sse"
 grep -q '^event: response.created' "$tmp/responses.sse"
-grep -q '^event: response.completed' "$tmp/responses.sse"
+# A one-token budget can be exhausted before EOS, which ends the stream with
+# response.incomplete (reason max_output_tokens) instead of response.completed.
+# Which one a model reaches depends on whether it stops on its own within the
+# budget, so both terminal events are valid here.
+if grep -q '^event: response.completed' "$tmp/responses.sse"; then
+    :
+elif grep -q '^event: response.incomplete' "$tmp/responses.sse"; then
+    grep -q '"reason":"max_output_tokens"' "$tmp/responses.sse"
+else
+    echo "responses stream ended without a terminal event" >&2
+    cat "$tmp/responses.sse" >&2
+    exit 1
+fi
 
 # Capture a deterministic answer from the metrics-enabled server before
 # releasing its model, so the no-metrics comparison does not need two resident
