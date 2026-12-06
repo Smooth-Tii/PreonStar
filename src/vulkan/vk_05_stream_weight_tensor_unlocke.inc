@@ -434,6 +434,9 @@ int p36_gpu_init(void) {
     p36_vk.moe_down_sum_decode_q5k_split_r4 = P36_VK_KERNEL("vulkan/moe_down_sum_decode_q5k_split_r4.spv", 6, 24, 1u << 5);
     p36_vk.moe_gate_up_f32b_q6k_r4 = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_q6k_r4.spv", 7, 24, 1u << 6);
     p36_vk.moe_down_sum_decode_q6k_split_r4 = P36_VK_KERNEL("vulkan/moe_down_sum_decode_q6k_split_r4.spv", 6, 24, 1u << 5);
+    /* K-quant lane16 builds (P36_VK_MOE_KQ_LANE16=1): bit-identical, merged 32-bit weight / scale loads */
+    p36_vk.moe_gate_up_f32b_q5k_r4_l16 = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_q5k_r4_l16.spv", 7, 24, 1u << 6);
+    p36_vk.moe_down_sum_decode_q5k_split_r4_l16 = P36_VK_KERNEL("vulkan/moe_down_sum_decode_q5k_split_r4_l16.spv", 6, 24, 1u << 5);
     p36_vk.moe_gate_up_f32b_iq4xs_r4 = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_iq4xs_r4.spv", 7, 24, 1u << 6);
     p36_vk.moe_down_sum_decode_iq4xs_split_r4 = P36_VK_KERNEL("vulkan/moe_down_sum_decode_iq4xs_split_r4.spv", 6, 24, 1u << 5);
     p36_vk.moe_gate_up_f32b_q2k_r4 = P36_VK_KERNEL("vulkan/moe_gate_up_f32b_q2k_r4.spv", 7, 24, 1u << 6);

@@ -1351,6 +1351,15 @@ static bool p36_vk_moe_rr_old(void) {
     return cached != 0;
 }
 
+/* P36_VK_MOE_KQ_LANE16=1: Q5_K routed decode gate/up (r4) and down (split r4) with merged 32-bit weight loads
+ * (bit-identical to the default builds; default off until the node A/B). Q6_K is not included: the same change made
+ * Q6_K down slower (2-aligned 210-B blocks, node3 smoke 2026-12-06: 19.9 -> 23.4 ms). */
+static bool p36_vk_moe_kq_lane16(void) {
+    static int cached = -1;
+    if (cached < 0) cached = p36_vk_env_on("P36_VK_MOE_KQ_LANE16");
+    return cached == 1;
+}
+
 static bool p36_vk_moe_dec_type(uint32_t type) {
     return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
            type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
@@ -1379,7 +1388,8 @@ static uint32_t p36_vk_moe_down_rows_env(void) {
 static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type, bool r4) {
     switch (type) {
     case P36_VK_TENSOR_Q4_K: return r4 ? &p36_vk.moe_gate_up_q4k_f32b_r4 : &p36_vk.moe_gate_up_q4k_f32b;
-    case P36_VK_TENSOR_Q5_K: return r4 ? &p36_vk.moe_gate_up_f32b_q5k_r4 : &p36_vk.moe_gate_up_f32b_q5k;
+    case P36_VK_TENSOR_Q5_K: return r4 ? (p36_vk_moe_kq_lane16() ? &p36_vk.moe_gate_up_f32b_q5k_r4_l16 : &p36_vk.moe_gate_up_f32b_q5k_r4)
+                                       : &p36_vk.moe_gate_up_f32b_q5k;
     case P36_VK_TENSOR_Q6_K: return r4 ? &p36_vk.moe_gate_up_f32b_q6k_r4 : &p36_vk.moe_gate_up_f32b_q6k;
     case P36_VK_TENSOR_IQ3_S: return r4 ? &p36_vk.moe_gate_up_f32b_iq3s_r4 : &p36_vk.moe_gate_up_f32b_iq3s;
     case P36_VK_TENSOR_Q2_K: return r4 ? &p36_vk.moe_gate_up_f32b_q2k_r4 : &p36_vk.moe_gate_up_f32b_q2k;
@@ -1393,7 +1403,9 @@ static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type, bool r4) {
 static p36_vk_kernel *p36_vk_moe_dec_down(uint32_t type, bool split_r4) {
     switch (type) {
     case P36_VK_TENSOR_Q4_K: return split_r4 ? &p36_vk.moe_down_q4k_sum_decode_split_r4 : &p36_vk.moe_down_q4k_sum_decode;
-    case P36_VK_TENSOR_Q5_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q5k_split_r4 : &p36_vk.moe_down_sum_decode_q5k;
+    case P36_VK_TENSOR_Q5_K: return split_r4 ? (p36_vk_moe_kq_lane16() ? &p36_vk.moe_down_sum_decode_q5k_split_r4_l16
+                                                                     : &p36_vk.moe_down_sum_decode_q5k_split_r4)
+                                             : &p36_vk.moe_down_sum_decode_q5k;
     case P36_VK_TENSOR_Q6_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q6k_split_r4 : &p36_vk.moe_down_sum_decode_q6k;
     case P36_VK_TENSOR_Q2_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q2k_split_r4 : &p36_vk.moe_down_sum_decode_q2k;
     case P36_VK_TENSOR_IQ4_NL: return split_r4 ? &p36_vk.moe_down_sum_decode_iq4nl_split_r4 : &p36_vk.moe_down_sum_decode_iq4nl;

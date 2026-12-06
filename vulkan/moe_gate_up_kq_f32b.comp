@@ -20,9 +20,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer GateWeights { uint16_t gw[]; };
 layout(set = 0, binding = 1) readonly buffer UpWeights { uint16_t uw[]; };
-#if defined(P36_MOE_IQ4XS) && defined(P36_GU_ROWS)
+#if (defined(P36_MOE_IQ4XS) || (defined(P36_KQ_LANE16) && defined(P36_MOE_Q5K))) && defined(P36_GU_ROWS)
 /* 32-bit views of the same banks (IQ4_XS superblocks are 136 B, so every
- * qs run of a group starts on a 4-byte boundary). */
+ * qs run of a group starts on a 4-byte boundary; Q5_K 176 B likewise). */
 layout(set = 0, binding = 0) readonly buffer GateWeights32 { uint gw32[]; };
 layout(set = 0, binding = 1) readonly buffer UpWeights32 { uint uw32[]; };
 #endif
@@ -221,6 +221,49 @@ float lane_dot(bool up, uint bb, uint itid, vec4 x0, vec4 x1, vec4 x2, vec4 x3) 
     vec4 w0 = g0 * d1, w1 = g1 * d1, w2 = g2 * d1, w3 = g3 * d1;
     return dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
 }
+#elif defined(P36_KQ_LANE16) && defined(P36_GU_ROWS) && defined(P36_MOE_Q5K)
+/* K-quant lane16 (P36_VK_MOE_KQ_LANE16): the lane's two kq_dequant8() calls (subs s and s+1 of group g, s even)
+ * share d/dmin and the group scale(s), and their qs/qh bytes are two adjacent 8-byte runs, read once as 32-bit words.
+ * Same bytes, same per-weight expressions, same dot order as the kq_dequant8() pair: bit-identical. */
+uint kq_w(bool up, uint w) { return up ? uw32[w] : gw32[w]; }
+#if defined(P36_MOE_Q5K)
+uint kq_sbyte(uint c0, uint c1, uint c2, uint k) {   /* byte k of the 12 scale bytes c0|c1|c2 */
+    uint w = k < 4u ? c0 : (k < 8u ? c1 : c2);
+    return (w >> (8u * (k & 3u))) & 255u;
+}
+float lane_dot(bool up, uint bb, uint itid, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    uint g = itid >> 1u;
+    uint s = 2u * (itid & 1u);
+    uint b4 = bb >> 2u;
+    vec2 dm = unpackHalf2x16(kq_w(up, b4));
+    uint c0 = kq_w(up, b4 + 1u), c1 = kq_w(up, b4 + 2u), c2 = kq_w(up, b4 + 3u);
+    uint s0 = kq_sbyte(c0, c1, c2, g);
+    uint sc, mn;
+    if (g < 4u) {
+        sc = s0 & 63u;
+        mn = kq_sbyte(c0, c1, c2, 4u + g) & 63u;
+    } else {
+        uint sj4 = kq_sbyte(c0, c1, c2, 4u + g);
+        uint sjm4 = kq_sbyte(c0, c1, c2, g - 4u);
+        sc = (sj4 & 15u) | ((sjm4 >> 6u) << 4u);
+        mn = (sj4 >> 4u) | ((s0 >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(mn);
+    uint q = (bb + 48u + 32u * (g >> 1u) + 8u * s) >> 2u;
+    uint h = (bb + 16u + 8u * s) >> 2u;
+    uint sh = 4u * (g & 1u);
+    uint a = ((kq_w(up, q) >> sh) & 0x0F0F0F0Fu) | (((kq_w(up, h) >> g) & 0x01010101u) << 4u);
+    uint b = ((kq_w(up, q + 1u) >> sh) & 0x0F0F0F0Fu) | (((kq_w(up, h + 1u) >> g) & 0x01010101u) << 4u);
+    uint c = ((kq_w(up, q + 2u) >> sh) & 0x0F0F0F0Fu) | (((kq_w(up, h + 2u) >> g) & 0x01010101u) << 4u);
+    uint e = ((kq_w(up, q + 3u) >> sh) & 0x0F0F0F0Fu) | (((kq_w(up, h + 3u) >> g) & 0x01010101u) << 4u);
+    vec4 w0 = vec4(unpack8(a)) * d1 - m1;
+    vec4 w1 = vec4(unpack8(b)) * d1 - m1;
+    vec4 w2 = vec4(unpack8(c)) * d1 - m1;
+    vec4 w3 = vec4(unpack8(e)) * d1 - m1;
+    return dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
+}
+#endif
 #elif defined(P36_MOE_IQ4XS) && defined(P36_GU_ROWS)
 /* IQ4_XS, multi-row build (round 2): d, the group scale and the 16 qs bytes
  * of the lane's two kq_dequant8() calls are read once (4 halfwords + 4 words

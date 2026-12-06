@@ -21,6 +21,12 @@ layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wb[]; };
 layout(set = 0, binding = 0) readonly buffer Weights32 { uint wb32[]; };   /* 136-B blocks: qs runs 4-aligned */
 #define P36_IQ4XS_LANE16 1
 #endif
+#if defined(P36_KQ_LANE16) && defined(P36_DOWN_SPLIT) && defined(P36_MOE_Q5K)
+/* K-quant lane16 build (P36_VK_MOE_KQ_LANE16): 32-bit view of the bank. Q5_K superblocks are 176 B, so every run
+ * the lane reads is 4-aligned. (Q6_K, 210-B 2-aligned blocks, was tried and was slower: not built.) */
+layout(set = 0, binding = 0) readonly buffer Weights32 { uint wb32[]; };
+#define P36_KQ_L16 1
+#endif
 layout(set = 0, binding = 1) readonly buffer Mid { vec4 mid[]; };
 layout(set = 0, binding = 2) readonly buffer Selected { uint selected[]; };
 layout(set = 0, binding = 3) readonly buffer Scales { float scales[]; };
@@ -196,6 +202,47 @@ void iq4xs_lane16(uint bb, uint g, uint s, out vec4 w0, out vec4 w1, out vec4 w2
 }
 #endif
 
+#ifdef P36_KQ_L16
+/* K-quant lane16 (P36_VK_MOE_KQ_LANE16): the lane's two kq_dequant8() calls (subs s and s+1 of group g, s even) share
+ * d/dmin and the group scale(s), and their qs and qh bytes are two adjacent 8-byte runs, so both are read once as
+ * 32-bit words (Q5_K: 1 + 3 + 4 + 4 word loads instead of ~26 halfword loads). Every weight is computed by the same
+ * expression from the same bytes as in kq_dequant8(), and the caller sums in the same order: bit-identical. */
+#if defined(P36_MOE_Q5K)
+uint kq_sbyte(uint c0, uint c1, uint c2, uint k) {   /* byte k of the 12 scale bytes c0|c1|c2 */
+    uint w = k < 4u ? c0 : (k < 8u ? c1 : c2);
+    return (w >> (8u * (k & 3u))) & 255u;
+}
+void kq_lane16(uint bb, uint g, uint s, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
+    uint b4 = bb >> 2u;
+    vec2 dm = unpackHalf2x16(wb32[b4]);
+    uint c0 = wb32[b4 + 1u], c1 = wb32[b4 + 2u], c2 = wb32[b4 + 3u];
+    uint s0 = kq_sbyte(c0, c1, c2, g);
+    uint sc, mn;
+    if (g < 4u) {
+        sc = s0 & 63u;
+        mn = kq_sbyte(c0, c1, c2, 4u + g) & 63u;
+    } else {
+        uint sj4 = kq_sbyte(c0, c1, c2, 4u + g);
+        uint sjm4 = kq_sbyte(c0, c1, c2, g - 4u);
+        sc = (sj4 & 15u) | ((sjm4 >> 6u) << 4u);
+        mn = (sj4 >> 4u) | ((s0 >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(mn);
+    uint q = (bb + 48u + 32u * (g >> 1u) + 8u * s) >> 2u;
+    uint h = (bb + 16u + 8u * s) >> 2u;
+    uint sh = 4u * (g & 1u);
+    uint a = ((wb32[q] >> sh) & 0x0F0F0F0Fu) | (((wb32[h] >> g) & 0x01010101u) << 4u);
+    uint b = ((wb32[q + 1u] >> sh) & 0x0F0F0F0Fu) | (((wb32[h + 1u] >> g) & 0x01010101u) << 4u);
+    uint c = ((wb32[q + 2u] >> sh) & 0x0F0F0F0Fu) | (((wb32[h + 2u] >> g) & 0x01010101u) << 4u);
+    uint e = ((wb32[q + 3u] >> sh) & 0x0F0F0F0Fu) | (((wb32[h + 3u] >> g) & 0x01010101u) << 4u);
+    w0 = vec4(unpack8(a)) * d1 - m1;
+    w1 = vec4(unpack8(b)) * d1 - m1;
+    w2 = vec4(unpack8(c)) * d1 - m1;
+    w3 = vec4(unpack8(e)) * d1 - m1;
+}
+#endif
+#endif
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
     uint itid = tid & 15u;
@@ -228,6 +275,8 @@ void main(void) {
             vec4 w0, w1, w2, w3;
 #ifdef P36_IQ4XS_LANE16
             iq4xs_lane16(bb, g, s, w0, w1, w2, w3);
+#elif defined(P36_KQ_L16)
+            kq_lane16(bb, g, s, w0, w1, w2, w3);
 #else
             kq_dequant8(bb, g, s, w0, w1);
             kq_dequant8(bb, g, s + 1u, w2, w3);

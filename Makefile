@@ -196,6 +196,8 @@ VULKAN_SHADERS := \
 	vulkan/moe_down_sum_decode_q5k_split_r4.spv \
 	vulkan/moe_gate_up_f32b_q6k_r4.spv \
 	vulkan/moe_down_sum_decode_q6k_split_r4.spv \
+	vulkan/moe_gate_up_f32b_q5k_r4_l16.spv \
+	vulkan/moe_down_sum_decode_q5k_split_r4_l16.spv \
 	vulkan/moe_gate_up_f32b_iq4xs_r4.spv \
 	vulkan/moe_down_sum_decode_iq4xs_split_r4.spv \
 	vulkan/moe_gate_up_f32b_q2k_r4.spv \
@@ -2099,6 +2101,12 @@ vulkan/moe_gate_up_f32b_q6k_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
 
 vulkan/moe_down_sum_decode_q6k_split_r4.spv: vulkan/moe_down_kq_sum_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q6K -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -o $@ $<
+
+vulkan/moe_gate_up_f32b_q5k_r4_l16.spv: vulkan/moe_gate_up_kq_f32b.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -DP36_GU_ROWS=4u -DP36_KQ_LANE16 -o $@ $<
+
+vulkan/moe_down_sum_decode_q5k_split_r4_l16.spv: vulkan/moe_down_kq_sum_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q5K -DP36_DOWN_SPLIT -DP36_DOWN_ROWS=4u -DP36_KQ_LANE16 -o $@ $<
 
 vulkan/moe_gate_up_f32b_iq4xs_r4.spv: vulkan/moe_gate_up_kq_f32b.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -DP36_GU_ROWS=4u -o $@ $<
