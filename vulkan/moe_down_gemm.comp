@@ -23,6 +23,9 @@ layout(push_constant) uniform Push {
     uint n_used;
     uint has_scales;
     uint pad;
+#if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
+    uint expert_stride;  /* bytes per expert slot: the streamed slab stride, not this layer's */
+#endif
 } pc;
 
 const uint Q2K_U16 = 42u;
@@ -188,7 +191,11 @@ void main(void) {
     uint base_addr[STAGE_ITERS];
     [[unroll]] for (uint s = 0u; s < STAGE_ITERS; s++) {
         uint row = row0 + ar0 + 64u * s;
+#if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
+        base_addr[s] = expert * pc.expert_stride + (row < pc.out_dim ? row : 0u) * row_stride;
+#else
         base_addr[s] = (expert * pc.out_dim + (row < pc.out_dim ? row : 0u)) * row_stride;
+#endif
     }
     uint bc = tid >> 3u;
     uint bkk = tid & 7u;

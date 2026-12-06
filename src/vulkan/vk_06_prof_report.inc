@@ -226,6 +226,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s_r4);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq3xxs);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq3s);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_q3k);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s_iq2xxs);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s_iq2xxs_r4);
@@ -244,6 +245,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2s);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq3xxs);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq3s);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q3k);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2s_iq2xxs);
     p36_vk_kernel_destroy(&p36_vk.moe_down_gemm);
@@ -254,6 +256,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2s_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq3xxs_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq3s_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q3k_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2s_iq2xxs_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_t16);

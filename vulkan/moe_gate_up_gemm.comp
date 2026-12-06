@@ -38,6 +38,9 @@ layout(push_constant) uniform Push {
     uint has_gate_scales;
     uint has_up_scales;
     uint pad;
+#if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
+    uint expert_stride;  /* bytes per expert slot: the streamed slab stride, not this layer's */
+#endif
 } pc;
 
 /* One IQ2_XXS superblock is 33 uint16 words: [d_f16][32 x qs words]. */
@@ -52,7 +55,7 @@ const uint INVALID = 0xffffffffu;
 const uint BM = 64u;
 const uint KK = 8u;
 
-#if defined(P36_MOE_IQ2S) || defined(P36_MOE_MIX_IQ2S_IQ2XXS) || defined(P36_MOE_IQ3XXS) || defined(P36_MOE_Q3K)
+#if defined(P36_MOE_IQ2S) || defined(P36_MOE_MIX_IQ2S_IQ2XXS) || defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S) || defined(P36_MOE_Q3K)
 /* IQ2_S superblock: [d f16][64 qs][8 qh][8 scales] = 82 bytes.  Two 4-bit
  * scales per 32-element group (low nibble = first 16, high = last 16), so
  * the group scale folds into f32 per half instead of once per group. */
@@ -96,6 +99,13 @@ vec4 q3k_vec(uint q, uint h, uint sh, uint hb) {
     return r;
 }
 #endif
+#ifdef P36_MOE_IQ3S
+/* IQ3_S superblock: [d f16][64 qs][8 qh][32 signs][4 scales] = 110 bytes
+ * (ggml block_iq3_s): 32-element group g32 owns qs[8*g32..], qh[g32], signs[4*g32..]
+ * and one 4-bit scale (low nibble for even g32), magnitude d*(2*nib+1). */
+const uint IQ3S_BYTES = 110u;
+const uint TAB_IQ3S_GRID = 2592u;
+#endif
 #ifdef P36_MOE_IQ3XXS
 const uint IQ3XXS_BYTES = 98u;
 const uint TAB_KSIGNS = 512u;
@@ -134,7 +144,7 @@ void main(void) {
         sh_slot[tid] = slot;
         sh_x4[tid] = (slot != INVALID ? slot / pc.n_used : 0u) * pc.blocks * 64u;
     }
-#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_IQ3XXS) && !defined(P36_MOE_Q3K)
+#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_IQ3XXS) && !defined(P36_MOE_IQ3S) && !defined(P36_MOE_Q3K)
     for (uint w = tid; w < 512u; w += 256u) sh_grid[w] = tables[w];
 #endif
 
@@ -145,6 +155,8 @@ void main(void) {
     uint urow_u16 = pc.blocks * IQ2_U16;
 #elif defined(P36_MOE_IQ3XXS)
     uint row_bytes = pc.blocks * IQ3XXS_BYTES;
+#elif defined(P36_MOE_IQ3S)
+    uint row_bytes = pc.blocks * IQ3S_BYTES;
 #elif defined(P36_MOE_Q3K)
     uint row_bytes = pc.blocks * Q3K_BYTES;
 #else
@@ -153,7 +165,9 @@ void main(void) {
     uint ar = tid >> 2u;      /* staged row 0..63 */
     uint sub = tid & 3u;      /* 8-element group within the 32-block */
     uint row = row0 + ar;
-#if defined(P36_MOE_IQ2S) || defined(P36_MOE_IQ3XXS) || defined(P36_MOE_Q3K)
+#if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
+    uint base_bytes = expert * pc.expert_stride + (row < pc.mid_dim ? row : 0u) * row_bytes;
+#elif defined(P36_MOE_IQ2S) || defined(P36_MOE_Q3K)
     uint base_bytes = (expert * pc.mid_dim + (row < pc.mid_dim ? row : 0u)) * row_bytes;
 #elif defined(P36_MOE_MIX_IQ2S_IQ2XXS)
     uint gbase_bytes = (expert * pc.mid_dim + (row < pc.mid_dim ? row : 0u)) * grow_bytes;
@@ -270,6 +284,41 @@ void main(void) {
                 float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x;
                 Dg[ar] = gd * 16.0 * float(2u * (gaux >> 28u) + 1u);
                 Du[ar] = ud * 16.0 * float(2u * (uaux >> 28u) + 1u);
+            }
+        }
+#elif defined(P36_MOE_IQ3S)
+        {
+            /* This thread's 8 elements are sub-group `sub` of 32-group ib32:
+             * two grid words (qs 2*sub, 2*sub+1), one sign byte. */
+            uint bb = base_bytes + sb * IQ3S_BYTES;
+            uint g32 = ib32;
+            uint gqh = g_u8(bb + 66u + g32);
+            uint uqh = u_u8(bb + 66u + g32);
+            uint gsign = g_u8(bb + 74u + 4u * g32 + sub);
+            uint usign = u_u8(bb + 74u + 4u * g32 + sub);
+            uint ge0 = g_u8(bb + 2u + 8u * g32 + 2u * sub) | (((gqh >> (2u * sub)) & 1u) << 8u);
+            uint ge1 = g_u8(bb + 3u + 8u * g32 + 2u * sub) | (((gqh >> (2u * sub + 1u)) & 1u) << 8u);
+            uint ue0 = u_u8(bb + 2u + 8u * g32 + 2u * sub) | (((uqh >> (2u * sub)) & 1u) << 8u);
+            uint ue1 = u_u8(bb + 3u + 8u * g32 + 2u * sub) | (((uqh >> (2u * sub + 1u)) & 1u) << 8u);
+            vec4 g0 = vec4(unpack8(tables[TAB_IQ3S_GRID + ge0]));
+            vec4 g1 = vec4(unpack8(tables[TAB_IQ3S_GRID + ge1]));
+            vec4 u0 = vec4(unpack8(tables[TAB_IQ3S_GRID + ue0]));
+            vec4 u1 = vec4(unpack8(tables[TAB_IQ3S_GRID + ue1]));
+            g0 = mix(g0, -g0, bvec4((gsign & 1u) != 0u, (gsign & 2u) != 0u, (gsign & 4u) != 0u, (gsign & 8u) != 0u));
+            g1 = mix(g1, -g1, bvec4((gsign & 16u) != 0u, (gsign & 32u) != 0u, (gsign & 64u) != 0u, (gsign & 128u) != 0u));
+            u0 = mix(u0, -u0, bvec4((usign & 1u) != 0u, (usign & 2u) != 0u, (usign & 4u) != 0u, (usign & 8u) != 0u));
+            u1 = mix(u1, -u1, bvec4((usign & 16u) != 0u, (usign & 32u) != 0u, (usign & 64u) != 0u, (usign & 128u) != 0u));
+            Ag[ar][a_k0] = f16vec4(g0 * 0.015625);
+            Ag[ar][a_k1] = f16vec4(g1 * 0.015625);
+            Au[ar][a_k0] = f16vec4(u0 * 0.015625);
+            Au[ar][a_k1] = f16vec4(u1 * 0.015625);
+            if (sub == 0u) {
+                uint gsc = g_u8(bb + 106u + (g32 >> 1u));
+                uint usc = u_u8(bb + 106u + (g32 >> 1u));
+                float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x;
+                float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x;
+                Dg[ar] = gd * 64.0 * float(2u * ((g32 & 1u) != 0u ? (gsc >> 4u) : (gsc & 15u)) + 1u);
+                Du[ar] = ud * 64.0 * float(2u * ((g32 & 1u) != 0u ? (usc >> 4u) : (usc & 15u)) + 1u);
             }
         }
 #elif defined(P36_MOE_MIX_IQ2S_IQ2XXS)

@@ -495,11 +495,11 @@ static bool p36_streaming_routed_expert_layout(
         uint64_t gate = 0, up = 0, down = 0;
         if (p36_streaming_layer_routed_expert_bytes(
                 &weights->layer[il], &gate, &up, &down, NULL)) {
-            /* Preserve the Vulkan single-size-class cache ABI. */
-            max_gate = gate;
-            max_up = up;
-            max_down = down;
-            break;
+            /* Slab strides cover the largest expert of each part, so mixed-quant
+             * files (IQ3_S and IQ3_XXS layers) share one slot size. */
+            if (gate > max_gate) max_gate = gate;
+            if (up > max_up) max_up = up;
+            if (down > max_down) max_down = down;
         }
     }
     if (max_gate > UINT64_MAX - max_up) return false;

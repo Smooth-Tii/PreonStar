@@ -271,14 +271,23 @@ static uint64_t p36_vk_stream_table_expert_bytes(const p36_gpu_stream_expert_tab
     return sum + t->down_expert_bytes;
 }
 
+/* Slot strides are the largest expert of each part over all layers (the
+ * model sets them at load), so a layer with smaller experts (IQ3_XXS among
+ * IQ3_S) still fits a slot; the kernels read at slot * stride. */
+static bool p36_vk_stream_slot_strides(const p36_gpu_stream_expert_table *t,
+                                       uint64_t *gate, uint64_t *up, uint64_t *down) {
+    *gate = p36_vk_stream.slab_gate_bytes ? p36_vk_stream.slab_gate_bytes : t->gate_expert_bytes;
+    *up = p36_vk_stream.slab_up_bytes ? p36_vk_stream.slab_up_bytes : t->up_expert_bytes;
+    *down = p36_vk_stream.slab_down_bytes ? p36_vk_stream.slab_down_bytes : t->down_expert_bytes;
+    return t->gate_expert_bytes <= *gate && t->up_expert_bytes <= *up &&
+           t->down_expert_bytes <= *down;
+}
+
 static bool p36_vk_stream_layout_matches_unlocked(const p36_gpu_stream_expert_table *t) {
     if (p36_vk_stream.cap == 0) return true;
-    return p36_vk_stream.gate_expert_bytes == t->gate_expert_bytes &&
-           p36_vk_stream.up_expert_bytes == t->up_expert_bytes &&
-           p36_vk_stream.down_expert_bytes == t->down_expert_bytes &&
-           p36_vk_stream.gate_type == t->gate_type &&
-           p36_vk_stream.up_type == t->up_type &&
-           p36_vk_stream.down_type == t->down_type &&
+    return t->gate_expert_bytes <= p36_vk_stream.gate_expert_bytes &&
+           t->up_expert_bytes <= p36_vk_stream.up_expert_bytes &&
+           t->down_expert_bytes <= p36_vk_stream.down_expert_bytes &&
            p36_vk_stream.has_gate_scales == t->has_gate_scales &&
            p36_vk_stream.has_up_scales == t->has_up_scales &&
            p36_vk_stream.has_down_scales == t->has_down_scales;
@@ -288,18 +297,20 @@ static bool p36_vk_stream_cache_init_unlocked(const p36_gpu_stream_expert_table 
     if (!p36_vk_stream.enabled || p36_vk_stream.budget == 0 || !p36_vk_stream_table_valid(t)) return false;
     uint64_t expert_bytes = p36_vk_stream_table_expert_bytes(t);
     if (expert_bytes == 0) return false;
-    if (p36_vk_stream.configured_expert_bytes != 0 &&
+    if (p36_vk_stream.slab_gate_bytes == 0 && p36_vk_stream.configured_expert_bytes != 0 &&
         p36_vk_stream.configured_expert_bytes != expert_bytes) {
         return false;
     }
+    uint64_t slot_gate = 0, slot_up = 0, slot_down = 0;
+    if (!p36_vk_stream_slot_strides(t, &slot_gate, &slot_up, &slot_down)) return false;
     if (p36_vk_stream.cap != 0) return p36_vk_stream_layout_matches_unlocked(t);
 
     uint32_t cap = p36_vk_stream.runtime_cap ? p36_vk_stream.runtime_cap : p36_vk_stream.budget;
     while (cap != 0) {
         uint64_t gate_bytes = 0, up_bytes = 0, down_bytes = 0, scale_bytes = 0;
-        bool sizes_ok = p36_u64_mul_ok(cap, t->gate_expert_bytes, &gate_bytes) &&
-                        p36_u64_mul_ok(cap, t->up_expert_bytes, &up_bytes) &&
-                        p36_u64_mul_ok(cap, t->down_expert_bytes, &down_bytes) &&
+        bool sizes_ok = p36_u64_mul_ok(cap, slot_gate, &gate_bytes) &&
+                        p36_u64_mul_ok(cap, slot_up, &up_bytes) &&
+                        p36_u64_mul_ok(cap, slot_down, &down_bytes) &&
                         p36_u64_mul_ok(cap, sizeof(float), &scale_bytes);
         if (sizes_ok) {
             p36_vk_stream.entry = calloc(cap, sizeof(p36_vk_stream.entry[0]));
@@ -344,9 +355,9 @@ static bool p36_vk_stream_cache_init_unlocked(const p36_gpu_stream_expert_table 
     if (cap == 0) return false;
 
     p36_vk_stream.cap = cap;
-    p36_vk_stream.gate_expert_bytes = t->gate_expert_bytes;
-    p36_vk_stream.up_expert_bytes = t->up_expert_bytes;
-    p36_vk_stream.down_expert_bytes = t->down_expert_bytes;
+    p36_vk_stream.gate_expert_bytes = slot_gate;
+    p36_vk_stream.up_expert_bytes = slot_up;
+    p36_vk_stream.down_expert_bytes = slot_down;
     p36_vk_stream.gate_type = t->gate_type;
     p36_vk_stream.up_type = t->up_type;
     p36_vk_stream.down_type = t->down_type;

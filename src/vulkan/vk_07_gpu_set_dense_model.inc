@@ -54,6 +54,18 @@ void p36_gpu_set_streaming_expert_cache_layout(
     if (gate_bytes <= UINT64_MAX - up_bytes &&
         gate_bytes + up_bytes <= UINT64_MAX - down_bytes)
         total = gate_bytes + up_bytes + down_bytes;
+    pthread_mutex_lock(&p36_vk_mu);
+    if (p36_vk_stream.slab_gate_bytes != gate_bytes ||
+        p36_vk_stream.slab_up_bytes != up_bytes ||
+        p36_vk_stream.slab_down_bytes != down_bytes) {
+        p36_vk_stream.runtime_cap = 0;
+        p36_vk_stream.allocation_failures = 0;
+        p36_vk_stream_cache_release_unlocked(true);
+        p36_vk_stream.slab_gate_bytes = gate_bytes;
+        p36_vk_stream.slab_up_bytes = up_bytes;
+        p36_vk_stream.slab_down_bytes = down_bytes;
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
     p36_gpu_set_streaming_expert_cache_expert_bytes(total);
 }
 

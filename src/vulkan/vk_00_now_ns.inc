@@ -256,6 +256,7 @@ typedef struct {
     p36_vk_kernel moe_gate_up_decode_iq2s;
     p36_vk_kernel moe_gate_up_decode_iq2s_r4;
     p36_vk_kernel moe_gate_up_decode_iq3xxs;
+    p36_vk_kernel moe_gate_up_decode_iq3s;
     p36_vk_kernel moe_gate_up_decode_q3k;
     p36_vk_kernel moe_gate_up_decode_iq2s_iq2xxs;
     p36_vk_kernel moe_gate_up_decode_iq2s_iq2xxs_r4;
@@ -274,6 +275,7 @@ typedef struct {
     p36_vk_kernel moe_gate_up_gemm;
     p36_vk_kernel moe_gate_up_gemm_iq2s;
     p36_vk_kernel moe_gate_up_gemm_iq3xxs;
+    p36_vk_kernel moe_gate_up_gemm_iq3s;
     p36_vk_kernel moe_gate_up_gemm_q3k;
     p36_vk_kernel moe_gate_up_gemm_iq2s_iq2xxs;
     p36_vk_kernel moe_down_gemm;
@@ -284,6 +286,7 @@ typedef struct {
     p36_vk_kernel moe_gate_up_gemm_t16;
     p36_vk_kernel moe_gate_up_gemm_iq2s_t16;
     p36_vk_kernel moe_gate_up_gemm_iq3xxs_t16;
+    p36_vk_kernel moe_gate_up_gemm_iq3s_t16;
     p36_vk_kernel moe_gate_up_gemm_q3k_t16;
     p36_vk_kernel moe_gate_up_gemm_iq2s_iq2xxs_t16;
     p36_vk_kernel moe_down_gemm_t16;
@@ -489,6 +492,10 @@ typedef struct {
     bool indexed;
     bool has_route_bias;
     uint64_t configured_expert_bytes;
+    /* Per-part slot strides: largest expert over all layers (0 = not set). */
+    uint64_t slab_gate_bytes;
+    uint64_t slab_up_bytes;
+    uint64_t slab_down_bytes;
     uint32_t cap;
     uint32_t phase;
     uint64_t clock;

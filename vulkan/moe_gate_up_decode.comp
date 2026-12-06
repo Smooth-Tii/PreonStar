@@ -36,11 +36,14 @@ layout(push_constant) uniform Push {
     uint has_gate_scales;
     uint has_up_scales;
     uint pad;
+#if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
+    uint expert_stride;  /* bytes per expert slot: the streamed slab stride, not this layer's */
+#endif
 } pc;
 
 const uint IQ2_U16 = 33u;
 
-#if defined(P36_MOE_IQ2S) || defined(P36_MOE_MIX_IQ2S_IQ2XXS) || defined(P36_MOE_IQ3XXS) || defined(P36_MOE_Q3K)
+#if defined(P36_MOE_IQ2S) || defined(P36_MOE_MIX_IQ2S_IQ2XXS) || defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S) || defined(P36_MOE_Q3K)
 /* IQ2_S superblock: [d f16][64 qs][8 qh][8 scales] = 82 bytes; grid values are
  * unsigned magnitudes (<= 43) with 8 explicit sign bits per 8-element group. */
 const uint IQ2S_BYTES = 82u;
@@ -83,6 +86,13 @@ vec4 q3k_vec(uint q, uint h, uint sh, uint hb) {
     }
     return r;
 }
+#endif
+#ifdef P36_MOE_IQ3S
+/* IQ3_S superblock: [d f16][64 qs][8 qh][32 signs][4 scales] = 110 bytes
+ * (ggml block_iq3_s): 32-element group g32 owns qs[8*g32..], qh[g32], signs[4*g32..]
+ * and one 4-bit scale (low nibble for even g32), magnitude d*(2*nib+1). */
+const uint IQ3S_BYTES = 110u;
+const uint TAB_IQ3S_GRID = 2592u;
 #endif
 #ifdef P36_MOE_IQ3XXS
 const uint IQ3XXS_BYTES = 98u;
@@ -289,7 +299,10 @@ void main(void) {
     uint ubase_u16 = (expert * pc.mid_dim + row) * pc.blocks * IQ2_U16;
 #elif defined(P36_MOE_IQ3XXS)
     uint row_bytes = pc.blocks * IQ3XXS_BYTES;
-    uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
+    uint base_bytes = expert * pc.expert_stride + row * row_bytes;
+#elif defined(P36_MOE_IQ3S)
+    uint row_bytes = pc.blocks * IQ3S_BYTES;
+    uint base_bytes = expert * pc.expert_stride + row * row_bytes;
 #elif defined(P36_MOE_Q3K)
     uint row_bytes = pc.blocks * Q3K_BYTES;
     uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
@@ -352,6 +365,42 @@ void main(void) {
             vec4 gv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + gentry]));
             vec4 uv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + uentry]));
             uint ss = 4u * (k & 1u);
+            gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 1u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 2u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 3u)) & 1u) != 0u));
+            uv = mix(uv, -uv, bvec4(((usign >> (ss + 0u)) & 1u) != 0u,
+                                    ((usign >> (ss + 1u)) & 1u) != 0u,
+                                    ((usign >> (ss + 2u)) & 1u) != 0u,
+                                    ((usign >> (ss + 3u)) & 1u) != 0u));
+            vec4 bv = xv[x4 + y4 + l];
+            gate_acc = fma(gd, dot(bv, gv), gate_acc);
+            up_acc = fma(ud, dot(bv, uv), up_acc);
+        }
+#elif defined(P36_MOE_IQ3S)
+        uint bb = base_bytes + i * IQ3S_BYTES;
+        uint g32 = itid >> 1u;
+        uint half16 = itid & 1u;
+        uint qhg = g_u8(bb + 66u + g32);
+        uint qhu = u_u8(bb + 66u + g32);
+        uint sg = g_u8(bb + 106u + (g32 >> 1u));
+        uint su = u_u8(bb + 106u + (g32 >> 1u));
+        float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x *
+                   float(2u * ((g32 & 1u) != 0u ? (sg >> 4u) : (sg & 15u)) + 1u);
+        float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x *
+                   float(2u * ((g32 & 1u) != 0u ? (su >> 4u) : (su & 15u)) + 1u);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+        for (uint l = 0u; l < 4u; l++) {
+            /* vec4 l: sub-group sb (8 elements), first (even l) or second half. */
+            uint sb = 2u * half16 + (l >> 1u);
+            uint qi = 2u * sb + (l & 1u);
+            uint gentry = g_u8(bb + 2u + 8u * g32 + qi) | (((qhg >> qi) & 1u) << 8u);
+            uint uentry = u_u8(bb + 2u + 8u * g32 + qi) | (((qhu >> qi) & 1u) << 8u);
+            uint gsign = g_u8(bb + 74u + 4u * g32 + sb);
+            uint usign = u_u8(bb + 74u + 4u * g32 + sb);
+            vec4 gv = vec4(unpack8(tables[TAB_IQ3S_GRID + gentry]));
+            vec4 uv = vec4(unpack8(tables[TAB_IQ3S_GRID + uentry]));
+            uint ss = 4u * (l & 1u);
             gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
                                     ((gsign >> (ss + 1u)) & 1u) != 0u,
                                     ((gsign >> (ss + 2u)) & 1u) != 0u,

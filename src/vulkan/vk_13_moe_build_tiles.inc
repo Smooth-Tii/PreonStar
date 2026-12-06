@@ -142,6 +142,11 @@ static int p36_vk_moe_matvec(p36_gpu_tensor *out,
         const p36_gpu_tensor *bank_scales = p36_vk_stream_scale_tensor_unlocked(stream_part);
         int ok = tables && bank && (!w->has_scales || bank_scales);
         if (ok) {
+            /* Slots sit at the slab stride, which can exceed this layer's own
+             * expert stride (mixed-quant files); the kernel reads slot * stride. */
+            push.expert_stride = (uint32_t)(stream_part == P36_VK_STREAM_PART_GATE ? p36_vk_stream.gate_expert_bytes :
+                                            stream_part == P36_VK_STREAM_PART_UP ? p36_vk_stream.up_expert_bytes :
+                                            p36_vk_stream.down_expert_bytes);
             const p36_gpu_tensor *bindings[6] = {
                 bank, qx, tiles_use, w->has_scales ? bank_scales : bank, out, tables,
             };
@@ -1017,6 +1022,11 @@ static int p36_vk_moe_gate_up_iq2_swiglu(p36_gpu_tensor *out,
     if (in_dim == 0 || (in_dim % P36_VK_QK_K) != 0 || mid_dim == 0) return 0;
     blocks = in_dim / P36_VK_QK_K;
     row_bytes = blocks * block_bytes;
+    /* shortcut: this kernel indexes slots at the layer's own stride, so it
+     * only runs streamed when that equals the slab stride; mixed-size layers
+     * fall back to the matvec path, which pushes the slab stride. */
+    if (stream_slot_map && (row_bytes * mid_dim != p36_vk_stream.gate_expert_bytes ||
+                            p36_vk_iq_block_bytes(up->type) * blocks * mid_dim != p36_vk_stream.up_expert_bytes)) return 0;
     expert_stride = row_bytes * mid_dim;
     if (expert_stride > UINT32_MAX || row_bytes > UINT32_MAX || blocks > UINT32_MAX ||
         !p36_u64_mul_ok(expert_stride, n_expert, &weight_bytes)) {
@@ -1313,6 +1323,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * variant of the same kernels (110-byte superblocks instead of 82). */
     bool gu_iq2s = gate->type == P36_VK_TENSOR_IQ2_S && up->type == P36_VK_TENSOR_IQ2_S;
     bool gu_iq3xxs = gate->type == P36_VK_TENSOR_IQ3_XXS && up->type == P36_VK_TENSOR_IQ3_XXS;
+    bool gu_iq3s = gate->type == P36_VK_TENSOR_IQ3_S && up->type == P36_VK_TENSOR_IQ3_S;
     bool gu_iq2s_iq2xxs = gate->type == P36_VK_TENSOR_IQ2_S && up->type == P36_VK_TENSOR_IQ2_XXS;
     bool gu_q3k = gate->type == P36_VK_TENSOR_Q3_K && up->type == P36_VK_TENSOR_Q3_K;
     bool gu_iq2xxs = gate->type == P36_VK_TENSOR_IQ2_XXS && up->type == P36_VK_TENSOR_IQ2_XXS;
@@ -1362,11 +1373,15 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool apex_iq3xxs = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
                        gu_iq3xxs && down_iq3xxs &&
                        p36_vk_env_default_on("P36_VK_MOE_APEX_IQ3XXS");
+    /* IQ3_S gate/up + IQ3_S down (Qwen4 MiniPlus V3 layers 0-9, 30-39). */
+    bool apex_iq3s = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
+                     gu_iq3s && down_iq3s &&
+                     p36_vk_env_default_on("P36_VK_MOE_APEX_IQ3S");
     bool apex_q3k = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
                     gu_q3k && down_q3k &&
                     p36_vk_env_default_on("P36_VK_MOE_APEX_Q3K");
     bool apex = apex_iq3xxs_q3k || apex_iq2s_iq3xxs || apex_iq2s_iq2xxs_iq3xxs ||
-                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs;
+                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs || apex_iq3s;
     /* A 2..4-row verifier is too small for the q8 pair tile to amortize the
      * expert weights.  The identity pair kernels already beat it per row, so
      * run them once per row.  Default on: the logit dump showed the only
@@ -1374,7 +1389,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * tie-matching against serial decode. */
     bool rows_on = p36_vk_env_default_on("P36_VK_MOE_F32_ROWS");
     bool row_pair = selected && weights && p36_vk_moe_pair_decode() &&
-        ((gu_q3k && down_q3k) || (gu_iq3xxs && down_iq3xxs) ||
+        ((gu_q3k && down_q3k) || (gu_iq3xxs && down_iq3xxs) || (gu_iq3s && down_iq3s) ||
          (gu_iq3xxs && down_q3k) || (gu_iq2s && down_iq3xxs) ||
          (gu_iq2s_iq2xxs && down_iq3xxs) || (gu_iq2xxs && down_q2k));
     if (row_pair && rows_on && p36_vk_micro_batch && n_tok > 1u && n_tok <= 4u && !multi_rows) {
@@ -1421,10 +1436,10 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     }
     uint32_t gate_block_bytes = q4k ? 144u : gate->type == P36_VK_TENSOR_IQ2_S ? 82u :
                                 gate->type == P36_VK_TENSOR_IQ3_XXS ? 98u :
-                                gate->type == P36_VK_TENSOR_Q3_K ? 110u : 66u;
+                                gate->type == P36_VK_TENSOR_IQ3_S || gate->type == P36_VK_TENSOR_Q3_K ? 110u : 66u;
     uint32_t up_block_bytes = q4k ? 144u : up->type == P36_VK_TENSOR_IQ2_S ? 82u :
                               up->type == P36_VK_TENSOR_IQ3_XXS ? 98u :
-                              up->type == P36_VK_TENSOR_Q3_K ? 110u : 66u;
+                              up->type == P36_VK_TENSOR_IQ3_S || up->type == P36_VK_TENSOR_Q3_K ? 110u : 66u;
     uint64_t gate_stride = (uint64_t)(in_dim / P36_VK_QK_K) * gate_block_bytes * mid_dim;
     uint64_t up_stride = (uint64_t)(in_dim / P36_VK_QK_K) * up_block_bytes * mid_dim;
     uint64_t down_stride = (uint64_t)(mid_dim / P36_VK_QK_K) *
@@ -1443,6 +1458,9 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     uint32_t stream_cap = 0;
     bool overflow = false;
     bool streamed = p36_vk_stream.enabled && layer >= p36_vk_stream.full_layers;
+    /* Kernels that read the expert slot stride from a push constant. */
+    const bool gate_aware = gu_iq3xxs || gu_iq3s;
+    const bool down_aware = down_iq3xxs || down_iq3s;
     int ok = 0;
 
     if (p36_gpu_quality || !p36_vk.have_storage16 || !p36_vk_have_subgroups(false) ||
@@ -1508,6 +1526,13 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         stream_table.down_expert_bytes = down_stride;
         stream_cap = p36_vk_stream_cache_cap(&stream_table);
         if (stream_cap == 0) return 0;
+        /* Slot banks are slab-strided.  The IQ3_XXS/IQ3_S gate/up and down kernels
+         * take the stride as a push constant; the others derive it from the
+         * layer shape, so a mixed-size layer of those takes the q8 path. */
+        if ((!gate_aware && (gate_stride != p36_vk_stream.gate_expert_bytes ||
+                             up_stride != p36_vk_stream.up_expert_bytes)) ||
+            (gate_aware && p36_vk_stream.gate_expert_bytes != p36_vk_stream.up_expert_bytes) ||
+            (!down_aware && down_stride != p36_vk_stream.down_expert_bytes)) return 0;
         bool seen[256] = {0};
         for (uint64_t i = 0; i < n_slot; i++) {
             uint32_t expert = selected_host[i];
@@ -1523,9 +1548,9 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 &stream_table, selected_host, n_slot, stream_slot_map)) return 0;
         /* The kernels compute weight offsets in 32-bit halfword units, so
          * the whole slot arena must stay indexable. */
-        if (gate_stride * p36_vk_stream.cap > (uint64_t)UINT32_MAX * 2u ||
-            up_stride * p36_vk_stream.cap > (uint64_t)UINT32_MAX * 2u ||
-            down_stride * p36_vk_stream.cap > (uint64_t)UINT32_MAX * 2u) return 0;
+        if (p36_vk_stream.gate_expert_bytes * p36_vk_stream.cap > (uint64_t)UINT32_MAX * 2u ||
+            p36_vk_stream.up_expert_bytes * p36_vk_stream.cap > (uint64_t)UINT32_MAX * 2u ||
+            p36_vk_stream.down_expert_bytes * p36_vk_stream.cap > (uint64_t)UINT32_MAX * 2u) return 0;
         if (!overflow && n_tok == 1u) {
             /* Decode identity schedule with slot ids instead of expert ids. */
             uint32_t mapped[8];
@@ -1638,9 +1663,12 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 uint32_t has_gate_scales;
                 uint32_t has_up_scales;
                 uint32_t identity;
+                uint32_t expert_stride;
             } gpush = { mid_dim, in_dim / P36_VK_QK_K, n_used,
                         gate->has_scales ? 1u : 0u, up->has_scales ? 1u : 0u,
-                        identity ? 1u : 0u };
+                        identity ? 1u : 0u,
+                        (uint32_t)(streamed ? p36_vk_stream.gate_expert_bytes : gate_stride) };
+            const uint32_t gpush_bytes = gate_aware ? sizeof(gpush) : 24u;
             const p36_gpu_tensor *gb[8] = {
                 gate_bank, up_bank, x, identity ? (sel_slots ? sel_slots : selected) : wave_tiles,
                 gate_scales ? gate_scales : gate_bank,
@@ -1654,7 +1682,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                     up_scales ? up_scales : up_bank,
                     mid8,
                 };
-                ok = p36_vk_run_unlocked("moe_q4k_gate_up", &p36_vk.moe_gate_up_q4k_f32b, qgb, &gpush, sizeof(gpush),
+                ok = p36_vk_run_unlocked("moe_q4k_gate_up", &p36_vk.moe_gate_up_q4k_f32b, qgb, &gpush, gpush_bytes,
                                          mid_dim, wave_tile_count, 1);
             } else {
                 /* Identity decode, IQ2 gate/up: 4 rows of one pair per workgroup share the
@@ -1672,25 +1700,30 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                     p36_vk_prof_next_bytes = (gate_stride + up_stride) * (gemm ? unique : n_used);
                 ok = gemm ? p36_vk_run_unlocked(gu_q3k ? "moe_q3k_gate_up_gemm" :
                                                 gu_iq3xxs ? "moe_iq3xxs_gate_up_gemm" :
+                                                gu_iq3s ? "moe_iq3s_gate_up_gemm" :
                                                 (gu_iq2s_iq2xxs ? "moe_iq2s_iq2xxs_gate_up_gemm" :
                                                  (gu_iq2s ? "moe_iq2s_gate_up_gemm" : "moe_iq2_gate_up_gemm")),
                                                 t16 ? (gu_q3k ? &p36_vk.moe_gate_up_gemm_q3k_t16 :
                                                        gu_iq3xxs ? &p36_vk.moe_gate_up_gemm_iq3xxs_t16 :
+                                                       gu_iq3s ? &p36_vk.moe_gate_up_gemm_iq3s_t16 :
                                                        (gu_iq2s_iq2xxs ? &p36_vk.moe_gate_up_gemm_iq2s_iq2xxs_t16 :
                                                         (gu_iq2s ? &p36_vk.moe_gate_up_gemm_iq2s_t16 : &p36_vk.moe_gate_up_gemm_t16))) :
                                                 gu_q3k ? &p36_vk.moe_gate_up_gemm_q3k :
                                                 gu_iq3xxs ? &p36_vk.moe_gate_up_gemm_iq3xxs :
+                                                gu_iq3s ? &p36_vk.moe_gate_up_gemm_iq3s :
                                                 (gu_iq2s_iq2xxs ? &p36_vk.moe_gate_up_gemm_iq2s_iq2xxs :
                                                  (gu_iq2s ? &p36_vk.moe_gate_up_gemm_iq2s : &p36_vk.moe_gate_up_gemm)),
-                                                gb, &gpush, sizeof(gpush),
+                                                gb, &gpush, gpush_bytes,
                                                 (mid_dim + 63u) / 64u, wave_tile_count, 1)
                           : p36_vk_run_unlocked(identity ? (gu_q3k ? "moe_q3k_gate_up_decode" :
                                                               gu_iq3xxs ? "moe_iq3xxs_gate_up_decode" :
+                                                              gu_iq3s ? "moe_iq3s_gate_up_decode" :
                                                                (gu_iq2s_iq2xxs ? "moe_iq2s_iq2xxs_gate_up_decode" :
                                                                 (gu_iq2s ? "moe_iq2s_gate_up_decode" : "moe_iq2_gate_up_decode")))
                                                          : (gu_iq2s ? "moe_iq2s_gate_up_f32b" : "moe_iq2_gate_up"),
                                                 identity ? (gu_q3k ? &p36_vk.moe_gate_up_decode_q3k :
                                                             gu_iq3xxs ? &p36_vk.moe_gate_up_decode_iq3xxs :
+                                                            gu_iq3s ? &p36_vk.moe_gate_up_decode_iq3s :
                                                             (gu_iq2s_iq2xxs ? (gu_rows == 4u ? &p36_vk.moe_gate_up_decode_iq2s_iq2xxs_r4
                                                                                              : &p36_vk.moe_gate_up_decode_iq2s_iq2xxs) :
                                                              (gu_iq2s ? (gu_rows == 4u ? &p36_vk.moe_gate_up_decode_iq2s_r4
@@ -1698,7 +1731,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                                                       : &p36_vk.moe_gate_up_decode)))
                                                          : (gu_iq2s ? &p36_vk.moe_gate_up_f32b_iq2s
                                                                      : &p36_vk.moe_gate_up_f32b),
-                                                gb, &gpush, sizeof(gpush), mid_dim / gu_rows, wave_tile_count, 1);
+                                                gb, &gpush, gpush_bytes, mid_dim / gu_rows, wave_tile_count, 1);
             }
         }
         if (ok) {
@@ -1709,8 +1742,11 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 uint32_t n_used;
                 uint32_t has_scales;
                 uint32_t identity;
+                uint32_t expert_stride;
             } dpush = { out_dim, mid_dim, mid_dim / P36_VK_QK_K, n_used, down->has_scales ? 1u : 0u,
-                        identity ? (uint32_t)n_tok : 0u };  /* down-sum: token count */
+                        identity ? (uint32_t)n_tok : 0u,  /* down-sum: token count */
+                        (uint32_t)(streamed ? p36_vk_stream.down_expert_bytes : down_stride) };
+            const uint32_t dpush_bytes = down_aware ? sizeof(dpush) : 24u;
             const p36_gpu_tensor *schedule = identity ? (sel_slots ? sel_slots : selected) : wave_tiles;
             if (down_sum_decode) {
                 const p36_gpu_tensor *db[7] = {
@@ -1749,7 +1785,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 if (p36_vk.prof_kernel)
                     p36_vk_prof_next_bytes = down_stride * n_used;
                 ok = p36_vk_run_unlocked(dname, dkernel,
-                                         db, &dpush, sizeof(dpush),
+                                         db, &dpush, dpush_bytes,
                                          out_dim / down_rows,
                                          down_split ? (uint32_t)n_slot : 1u, 1);
                 if (ok && down_split) {
@@ -1795,12 +1831,12 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                           down_iq3xxs ? &p36_vk.moe_down_gemm_iq3xxs :
                                           down_iq3s ? &p36_vk.moe_down_gemm_iq3s :
                                           down_iq2s ? &p36_vk.moe_down_gemm_iq2s : &p36_vk.moe_down_gemm;
-                ok = gemm ? p36_vk_run_unlocked(dname, dkernel, db, &dpush, sizeof(dpush),
+                ok = gemm ? p36_vk_run_unlocked(dname, dkernel, db, &dpush, dpush_bytes,
                                                 (out_dim + 127u) / 128u, wave_tile_count, 1)
                           : p36_vk_run_unlocked(down_iq2s ? "moe_iq2s_down_f32b" : "moe_q2k_down",
                                                 down_iq2s ? &p36_vk.moe_down_q2k_f32b_iq2s
                                                           : &p36_vk.moe_down_q2k_f32b,
-                                                db, &dpush, sizeof(dpush),
+                                                db, &dpush, dpush_bytes,
                                                 out_dim, wave_tile_count, 1);
             }
         }

@@ -141,6 +141,7 @@ VULKAN_SHADERS := \
 	vulkan/moe_gate_up_decode_iq2s.spv \
 	vulkan/moe_gate_up_decode_iq2s_r4.spv \
 	vulkan/moe_gate_up_decode_iq3xxs.spv \
+	vulkan/moe_gate_up_decode_iq3s.spv \
 	vulkan/moe_gate_up_decode_q3k.spv \
 	vulkan/moe_gate_up_decode_iq2s_iq2xxs.spv \
 	vulkan/moe_gate_up_decode_iq2s_iq2xxs_r4.spv \
@@ -158,6 +159,7 @@ VULKAN_SHADERS := \
 	vulkan/moe_gate_up_gemm.spv \
 	vulkan/moe_gate_up_gemm_iq2s.spv \
 	vulkan/moe_gate_up_gemm_iq3xxs.spv \
+	vulkan/moe_gate_up_gemm_iq3s.spv \
 	vulkan/moe_gate_up_gemm_q3k.spv \
 	vulkan/moe_gate_up_gemm_iq2s_iq2xxs.spv \
 	vulkan/moe_down_gemm_iq2s.spv \
@@ -230,6 +232,7 @@ VULKAN_SHADERS := \
 	vulkan/moe_gate_up_gemm_t16.spv \
 	vulkan/moe_gate_up_gemm_iq2s_t16.spv \
 	vulkan/moe_gate_up_gemm_iq3xxs_t16.spv \
+	vulkan/moe_gate_up_gemm_iq3s_t16.spv \
 	vulkan/moe_gate_up_gemm_q3k_t16.spv \
 	vulkan/moe_gate_up_gemm_iq2s_iq2xxs_t16.spv \
 	vulkan/moe_down_gemm_t16.spv \
@@ -838,6 +841,9 @@ vulkan/moe_gate_up_decode_iq2s_r4.spv: vulkan/moe_gate_up_decode.comp
 vulkan/moe_gate_up_decode_iq3xxs.spv: vulkan/moe_gate_up_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3XXS -o $@ $<
 
+vulkan/moe_gate_up_decode_iq3s.spv: vulkan/moe_gate_up_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S -o $@ $<
+
 vulkan/moe_gate_up_decode_q3k.spv: vulkan/moe_gate_up_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -o $@ $<
 
@@ -892,6 +898,9 @@ vulkan/moe_gate_up_gemm_iq2s.spv: vulkan/moe_gate_up_gemm.comp
 
 vulkan/moe_gate_up_gemm_iq3xxs.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3XXS -o $@ $<
+
+vulkan/moe_gate_up_gemm_iq3s.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S -o $@ $<
 
 vulkan/moe_gate_up_gemm_q3k.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -o $@ $<
@@ -1533,6 +1542,9 @@ vulkan/moe_gate_up_gemm_iq2s_t16.spv: vulkan/moe_gate_up_gemm.comp
 
 vulkan/moe_gate_up_gemm_iq3xxs_t16.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3XXS -DP36_SLOT_TILE=16u -o $@ $<
+
+vulkan/moe_gate_up_gemm_iq3s_t16.spv: vulkan/moe_gate_up_gemm.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ3S -DP36_SLOT_TILE=16u -o $@ $<
 
 vulkan/moe_gate_up_gemm_q3k_t16.spv: vulkan/moe_gate_up_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -DP36_SLOT_TILE=16u -o $@ $<

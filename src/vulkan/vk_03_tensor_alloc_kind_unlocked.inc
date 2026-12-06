@@ -213,6 +213,9 @@ static void p36_vk_stream_cache_release_unlocked(bool keep_config) {
     uint32_t runtime_cap = p36_vk_stream.runtime_cap;
     uint32_t allocation_failures = p36_vk_stream.allocation_failures;
     uint64_t expert_bytes = p36_vk_stream.configured_expert_bytes;
+    uint64_t slab_gate = p36_vk_stream.slab_gate_bytes;
+    uint64_t slab_up = p36_vk_stream.slab_up_bytes;
+    uint64_t slab_down = p36_vk_stream.slab_down_bytes;
 
     p36_vk_tensor_free_unlocked(p36_vk_stream.gate);
     p36_vk_tensor_free_unlocked(p36_vk_stream.up);
@@ -229,6 +232,9 @@ static void p36_vk_stream_cache_release_unlocked(bool keep_config) {
         p36_vk_stream.runtime_cap = runtime_cap;
         p36_vk_stream.allocation_failures = allocation_failures;
         p36_vk_stream.configured_expert_bytes = expert_bytes;
+        p36_vk_stream.slab_gate_bytes = slab_gate;
+        p36_vk_stream.slab_up_bytes = slab_up;
+        p36_vk_stream.slab_down_bytes = slab_down;
     }
 }
 
