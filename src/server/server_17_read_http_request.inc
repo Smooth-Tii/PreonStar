@@ -48,7 +48,10 @@ static bool read_http_request(int fd, http_request *r) {
     char raw_path[512];
     if (sscanf(line, "%7s %511s", r->method, raw_path) != 2) goto fail;
     char *q = strchr(raw_path, '?');
-    if (q) *q = '\0';
+    if (q) {
+        snprintf(r->query, sizeof(r->query), "%s", q + 1);
+        *q = '\0';
+    }
     if (strlen(raw_path) >= sizeof(r->path)) {
         r->uri_too_long = true;
         goto fail;
@@ -82,6 +85,26 @@ static bool read_http_request(int fd, http_request *r) {
     return true;
 fail:
     buf_free(&b);
+    return false;
+}
+
+/* Exact query parameter match. Values are not URL-decoded; the telemetry
+ * routes only need the literal llama.cpp forms. */
+static bool http_query_equals(const http_request *r, const char *key,
+                              const char *value) {
+    if (!r || !key || !value) return false;
+    const size_t klen = strlen(key);
+    const size_t vlen = strlen(value);
+    const char *p = r->query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t seglen = amp ? (size_t)(amp - p) : strlen(p);
+        if (seglen == klen + 1 + vlen && !strncmp(p, key, klen) &&
+            p[klen] == '=' && !strncmp(p + klen + 1, value, vlen))
+            return true;
+        if (!amp) break;
+        p = amp + 1;
+    }
     return false;
 }
 
@@ -773,6 +796,16 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/metrics")) {
+        send_metrics(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/slots")) {
+        send_slots(s, fd, http_query_equals(&hr, "fail_on_no_slot", "1"));
+        http_request_free(&hr);
+        goto done;
+    }
     if (!strcmp(hr.method, "GET") && !strncmp(hr.path, "/v1/models/", 11) &&
         s->model_count > 0) {
         int idx = server_model_find(s, hr.path + 11);
@@ -946,6 +979,8 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    bool enable_metrics;
+    bool enable_slots;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -1023,6 +1058,8 @@ static void server_close_resources(server *s) {
     }
     free(s->slot_threads);
     free(s->slots);
+    telemetry_free(s->telemetry);
+    s->telemetry = NULL;
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->kv_mu);
     pthread_mutex_destroy(&s->inference_mu);
@@ -1140,6 +1177,12 @@ static void usage(FILE *fp) {
         "      With --models: explicit sidecar for one catalog id (repeatable; wins over --vision-dir).\n"
         "  --cors\n"
         "      Add Access-Control-Allow-* headers and answer browser preflight requests.\n"
+        "  --metrics\n"
+        "      Enable the Prometheus-compatible /metrics endpoint. Default: disabled\n"
+        "  --no-slots\n"
+        "      Disable the llama-compatible /slots endpoint. Default: enabled\n"
+        "  --slots\n"
+        "      Accepted for llama.cpp command-line compatibility; /slots is already on by default.\n"
         "\n"
         "Thinking and sampling:\n"
         "  --nothink, --no-think\n"

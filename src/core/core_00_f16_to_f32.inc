@@ -1091,6 +1091,45 @@ static void p36_session_assert_invariants(const p36_session *s, const char *wher
 #define P36_SESSION_ASSERT(s, where) ((void)0)
 #endif
 
+/* Process-wide speculative-decoding counters backing the server telemetry
+ * (/metrics).  This is the single funnel every speculative draft source shares
+ * (via p36_spec_commit_*), so a new model or draft source is counted with no
+ * per-model wiring.  The counters are only touched while a speculative
+ * verification step actually commits and server metrics are enabled, so the
+ * plain decode path and the no-metrics configuration pay nothing; they stay
+ * zero when speculative decoding is not in use.  Counts match
+ * llama.cpp: draft_tokens excludes each step's pending/bonus token, and
+ * accepted_tokens is the number of those drafts the target agreed with. */
+static uint64_t p36_spec_stat_draft_tokens;
+static uint64_t p36_spec_stat_accepted_tokens;
+static uint64_t p36_spec_stat_verify_steps;
+static bool p36_spec_stats_enabled;
+
+void p36_spec_stats_set_enabled(bool on) {
+    p36_spec_stats_enabled = on;
+}
+
+void p36_spec_stats_note(int draft_tokens, int accepted_tokens) {
+    if (!p36_spec_stats_enabled) return;
+    if (draft_tokens > 0)
+        __atomic_fetch_add(&p36_spec_stat_draft_tokens, (uint64_t)draft_tokens,
+                           __ATOMIC_RELAXED);
+    if (accepted_tokens > 0)
+        __atomic_fetch_add(&p36_spec_stat_accepted_tokens, (uint64_t)accepted_tokens,
+                           __ATOMIC_RELAXED);
+    __atomic_fetch_add(&p36_spec_stat_verify_steps, 1u, __ATOMIC_RELAXED);
+}
+
+void p36_spec_stats_get(uint64_t *draft_tokens, uint64_t *accepted_tokens,
+                        uint64_t *verify_steps) {
+    if (draft_tokens)
+        *draft_tokens = __atomic_load_n(&p36_spec_stat_draft_tokens, __ATOMIC_RELAXED);
+    if (accepted_tokens)
+        *accepted_tokens = __atomic_load_n(&p36_spec_stat_accepted_tokens, __ATOMIC_RELAXED);
+    if (verify_steps)
+        *verify_steps = __atomic_load_n(&p36_spec_stat_verify_steps, __ATOMIC_RELAXED);
+}
+
 static int sample_argmax(const float *logits, uint32_t n_vocab);
 #ifndef P36_NO_GPU
 static int sample_argmax_margin(const float *logits, uint32_t n_vocab, float *margin);
@@ -1113,6 +1152,10 @@ static void p36_mtp_stats_report(void) {
 }
 
 static void p36_mtp_stats_add(int drafted, int accepted, bool full) {
+    /* Cumulative /metrics counters, only while the server has metrics enabled
+     * (llama.cpp-exact: the step's pending/bonus token is excluded). The
+     * summary below stays opt-in. */
+    if (p36_spec_stats_enabled) p36_spec_stats_note(drafted - 1, accepted - 1);
     if (!getenv("P36_MTP_STATS")) return;
     if (!p36_mtp_stat_registered) {
         atexit(p36_mtp_stats_report);

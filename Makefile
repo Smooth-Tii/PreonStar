@@ -1171,11 +1171,11 @@ gguf-tools/quality-testing/score_openrouter: gguf-tools/quality-testing/score_op
 	$(CC) $(GPU_CFLAGS) -I. -o $@ gguf-tools/quality-testing/score_openrouter.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 # `make cpu` rebuilds the same binary names from the -DP36_NO_GPU objects.
-cpu: p36_cli_cpu.o linenoise_cpu.o p36_server_cpu.o rax_cpu.o p36_bench_cpu.o p36_agent_cpu.o p36_eval_cpu.o p36_eval_cases.o p36_help_cpu.o p36_kvstore_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o p36_web_cpu.o p36_test_cpu.o $(CPU_CORE_OBJS)
+cpu: p36_cli_cpu.o linenoise_cpu.o p36_server_cpu.o rax_cpu.o p36_bench_cpu.o p36_agent_cpu.o p36_eval_cpu.o p36_eval_cases.o p36_help_cpu.o p36_kvstore_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o p36_web_cpu.o p36_remote_cpu.o p36_test_cpu.o $(CPU_CORE_OBJS)
 	$(CC) $(CPU_CFLAGS) -o p36 p36_cli_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o linenoise_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o p36-server p36_server_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o p36-bench p36_bench_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
-	$(CC) $(CPU_CFLAGS) -o p36-agent p36_agent_cpu.o p36_help_cpu.o p36_kvstore_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o p36_web_cpu.o linenoise_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
+	$(CC) $(CPU_CFLAGS) -o p36-agent p36_agent_cpu.o p36_help_cpu.o p36_kvstore_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o p36_web_cpu.o p36_remote_cpu.o linenoise_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o p36-eval p36_eval_cpu.o p36_eval_cases.o p36_help_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o p36_test p36_test_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 
@@ -1307,6 +1307,9 @@ p36_ssd_cpu.o: p36_ssd.c p36_ssd.h
 
 p36_web_cpu.o: p36_web.c p36_web.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_web.c
+
+p36_remote_cpu.o: p36_remote.c p36_remote.h
+	$(CC) $(CPU_CFLAGS) -c -o $@ p36_remote.c
 
 p36_test_cpu.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(CPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c

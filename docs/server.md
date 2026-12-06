@@ -98,6 +98,8 @@ Supported endpoints:
 
 - `GET /v1/models`
 - `GET /v1/models/<loaded-model-id>`
+- `GET /metrics` (requires `--metrics`)
+- `GET /slots` (enabled by default)
 - `POST /v1/chat/completions`
 - `POST /v1/responses`
 - `POST /v1/completions`
@@ -185,6 +187,46 @@ structured `tool_use` blocks when the generated tool block is complete.
 Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
 default.
+
+### Telemetry flags
+
+`--metrics` enables the Prometheus-compatible `GET /metrics` endpoint; it is
+disabled by default. `GET /slots` is enabled by default and can be disabled with
+`--no-slots`. `--slots` is accepted as an explicit enable for llama.cpp
+command-line compatibility but does not change the default.
+
+### Telemetry endpoints
+
+`GET /metrics` returns the llama.cpp Prometheus text schema with content type
+`text/plain; version=0.0.4` and a `Process-Start-Time-Unix` header. It exposes
+the standard `llamacpp:` counters and gauges: prompt and predicted token totals
+and seconds, cached prompt tokens, `n_decode_total`, `n_tokens_max`, the three
+speculative-decoding counters (fed by the shared speculative commit path, so
+they cover every model and draft source and stay at zero unless speculative
+decoding is in use), and the prompt/predicted
+throughput, processing, deferred, and busy-slot gauges. Aggregate prefill and
+decode rates are the `llamacpp:prompt_tokens_seconds` and
+`llamacpp:predicted_tokens_seconds` gauges, averaged over the interval since
+the previous scrape. When `--metrics` is absent the endpoint returns HTTP 501
+with `type: not_supported_error` and `code: 501`.
+
+`GET /slots` returns a JSON array with one object per configured slot. Objects
+include `id`, `n_ctx`, `speculative`, `is_processing`, and, for a slot with a
+request snapshot, `id_task`, `n_prompt_tokens`, `n_prompt_tokens_processed`,
+`n_prompt_tokens_cache`, `params`, and `next_token`. The default view omits
+prompt and generated text, matching llama.cpp's metrics-only slot view.
+`GET /props` reports the configured `total_slots`, which equals the array
+length; remaining capacity is the number of entries with `is_processing` false.
+`GET /slots?fail_on_no_slot=1` returns HTTP 503 when every slot is busy. With
+`--no-slots` the endpoint returns HTTP 501 with the same error shape as
+`/metrics`.
+
+Per-stream prefill and decode rates are derived by the client from successive
+`/slots` polls, not exported as extra fields: diff `n_prompt_tokens_processed`
+for prefill and `next_token[].n_decoded` for decode, then divide by the poll
+interval. Metric values are build-specific, like other llama.cpp timing fields;
+Preonstar's prefill timing includes cache-restore work, so absolute values can
+differ from another llama.cpp build while the names and types match.
 
 ## Tool call handling and canonicalization
 
