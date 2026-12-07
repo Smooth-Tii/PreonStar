@@ -182,15 +182,28 @@ decode-kernel sprint. Every step was bit-identical (ROADMAP.md; kernel ledger in
 
 ### Qwen4-35B-A3B (BCQ native format)
 
-PreonStar includes a dedicated Vulkan binary-coded quantization (**BCQ**) runtime
-(`vulkan/bcq_*.comp`, `src/vulkan/vk_16_bcq.inc`) for
+**BCQ** (BC-250 quantization) is a mixed-codec weight format built for this
+board, not a GGUF mix. PreonStar runs it with dedicated Vulkan shaders
+(`vulkan/bcq_*.comp`, `src/vulkan/vk_16_bcq.inc`). The first model is
 [**Qwen4-35B-A3B-BCQ**](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ)
-(`short-v3`). Weights are stored in a directory (`manifest.json` + `.bin`
-payloads) using XCOAL-packed binary bitplanes for MoE experts, Q6R/Q8R dense
-projections, a CPU-`mmap`'d 10.13 GiB Q4 per-layer n-gram embedding (PLE)
-table, FlashHead output projection, and an optional MTP speculative draft head
-(`11.97 GiB` GPU resident without MTP, `12.23 GiB` with MTP, plus `586 MiB`
-for `mmproj-Qwen4-35B-A3B-Q8_0.gguf` vision).
+(`short-v3`); the quantizer, its decisions and receipts are in
+[**bcq-quant**](https://github.com/Trecto34/bcq-quant).
+
+Each MoE expert gets a codec by routing importance: cold and warm experts use
+2D pair vector quantization (`pv2` 2.125 bpw, `pv25` 2.625 bpw, decoded straight
+into `f16vec2`), hot experts use `nf4b` (4.125 bpw), and the sensitive trunk
+stays at `q6r` (6.125 bpw, GatedDeltaNet) and `q8r` (8.125 bpw, attention,
+router, shared expert). Experts are Walsh-Hadamard rotated and GPTQ-calibrated,
+and a knapsack allocator spends the bit budget where it lowers KL divergence
+most (routed experts average ~2.7 bpw). Weights are stored in a directory
+(`manifest.json` + `.bin` payloads) in the wave-coalesced XCOAL layout, next to
+a CPU-`mmap`'d 10.13 GiB Q4 per-layer n-gram embedding (PLE) table, a FlashHead
+output projection and an optional MTP speculative draft head (`11.97 GiB` GPU
+resident without MTP, `12.23 GiB` with MTP, plus `586 MiB` for
+`mmproj-Qwen4-35B-A3B-Q8_0.gguf` vision).
+
+It is not lossless: against BF16 logits the top-1 token matches 86.9% of the
+time overall (89.2% excluding chat, KLD `0.203` / `0.118`).
 
 Quality vs `Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3` GGUF (~12.0 GiB) at the same
 GPU footprint:
