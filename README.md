@@ -20,6 +20,7 @@ It runs these model families:
 
 | Model | What it is |
 |---|---|
+| **Qwen4-35B-A3B** (BCQ & GGUF) | Hybrid GatedDeltaNet + QSA sparse-attention MoE (3B active, 1M ctx, MTP + vision) |
 | Sage (e.g. Sage-A1.5) | Finetune of **Qwen3.6-35B-A3B** (MoE, 3B active) |
 | Axion-1.0-35B | Finetune of **Qwen3.6-35B-A3B** (MoE, 3B active) |
 | Swift-1.5 | Finetune of **Qwen3.8-27B** (dense) |
@@ -35,12 +36,14 @@ has no Python and no framework, and `make` is the whole build system.
 ## Speed on one BC-250
 
 Measured on one AMD BC-250 (16 GB UMA, RADV, GPU governor active) with
-`p36-bench` (2048-token prefill, 128 greedy decode tokens; Sage from
-2026-11-24, Inkling-2-Mini refreshed 2026-12-02 with default `Q4_1` KV;
-`chunk=2048` uses `P36_VK_PREFILL_CHUNK_UNSAFE=1`):
+`p36-bench` (2048-token prefill, greedy decode; Qwen4-35B-A3B BCQ measured
+2026-12-07 with default `chunk=1024`, Sage from 2026-11-24, Inkling-2-Mini
+refreshed 2026-12-02 with default `Q4_1` KV; `chunk=2048` uses
+`P36_VK_PREFILL_CHUNK_UNSAFE=1`):
 
-| Model | Prefill (`chunk=1024` / `2048`) | Decode (1-slot) | Decode (`--batched-session 4`) |
+| Model | Prefill (`chunk=1024` / `2048`) | Decode (1-slot) | Decode (MTP / 4× concurrent) |
 |---|---:|---:|---:|
+| **Qwen4-35B-A3B, BCQ (`short-v3`)** | **1,222 t/s** *(961 @ 31K)* | **93–103 t/s** | **135–143 t/s** *(MTP 1-slot; 117–134 @ 24K–31K)* |
 | Sage-A1.5 (Qwen3.6-35B-A3B finetune), APEX-I-NanoPlus | ~1,000 t/s | 118 t/s | — |
 | Inkling-2-Mini, APEX-I-NanoPlus | 799 / **827 t/s** | **85.4 t/s** | **126–127 t/s** *(4× concurrent)* |
 | Inkling-2-Mini, APEX-I-MiniPlus | 775 / **848 t/s** | **83.2 t/s** | — |
@@ -62,9 +65,11 @@ board and a few model families, with kernels tuned for each.
 
 ## What you get
 
-- Qwen3.6-35B-A3B (35B total, ~3B active), dense Qwen3.8-27B, or Inkling-2-Mini
-  (`inkling2_loop`, 24 physical and 48 looped logical layers), in 2 to 5 bit
-  quantizations, resident or streamed from disk.
+- **Qwen4-35B-A3B** (native Vulkan **BCQ** directory format and GGUF, with
+  GatedDeltaNet + QSA sparse attention, FlashHead, MTP speculative decoding,
+  and vision), **Qwen3.6-35B-A3B** (35B total, ~3B active), dense
+  **Qwen3.8-27B**, and **Inkling-2-Mini** (`inkling2_loop`, 24 physical and 48
+  looped logical layers), resident or streamed from disk.
 - An interactive CLI, an HTTP server with OpenAI and Anthropic wire formats, a
   native coding agent, and a batch evaluation harness.
 - Kernels tuned and measured on the AMD BC-250 (gfx1013, Vulkan/RADV). Other
@@ -140,8 +145,10 @@ These flags cover most use. The rest are in [configuration.md](docs/configuratio
 
 | Flag | Use |
 |---|---|
-| `-m, --model FILE` | Model to load. Defaults to the q2 imatrix download |
+| `-m, --model PATH` | Model file (`.gguf`) or BCQ model directory. Defaults to the q2 imatrix download |
 | `--ctx N` | Context window in tokens |
+| `--vision FILE` | Multimodal projector GGUF (e.g. `mmproj-Qwen4-35B-A3B-Q8_0.gguf`) |
+| `--mtp-draft N` | Qwen4 MTP speculative draft depth (recommended: `5` with `--mtp-margin 1.0`) |
 | `--ssd-streaming` | Stream experts from disk instead of keeping them resident |
 | `-ctk` / `-ctv` | Qwen KV cache types: `f16`, `q8_0`, `q4_0` (GPU default `q8_0` / `q4_0`). Inkling-2 defaults to affine `Q4_1` KV (`P36_INK_KV_Q8=1` or `P36_INK_KV_F16=1` to override) |
 | `--backend` | `vulkan` or `cpu` |
@@ -172,6 +179,38 @@ Axion-1.0-35B (Qwen3.6-35B-A3B finetune) at ctx 1024, 64 generated tokens,
 decodes at 111.78 t/s, up from about 103.9 at the start of the 2026-11-20
 decode-kernel sprint. Every step was bit-identical (ROADMAP.md; kernel ledger in
 [karpathy/AlreadyTried.md](karpathy/AlreadyTried.md)).
+
+### Qwen4-35B-A3B (BCQ native format)
+
+PreonStar includes a dedicated Vulkan binary-coded quantization (**BCQ**) runtime
+(`vulkan/bcq_*.comp`, `src/vulkan/vk_16_bcq.inc`) for
+[**Qwen4-35B-A3B-BCQ**](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ)
+(`short-v3`). Weights are stored in a directory (`manifest.json` + `.bin`
+payloads) using XCOAL-packed binary bitplanes for MoE experts, Q6R/Q8R dense
+projections, a CPU-`mmap`'d 10.13 GiB Q4 per-layer n-gram embedding (PLE)
+table, FlashHead output projection, and an optional MTP speculative draft head
+(`11.97 GiB` GPU resident without MTP, `12.23 GiB` with MTP, plus `586 MiB`
+for `mmproj-Qwen4-35B-A3B-Q8_0.gguf` vision).
+
+Quality vs `Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3` GGUF (~12.0 GiB) at the same
+GPU footprint:
+- **WikiText-2 PPL:** **6.9547** vs 7.4121 (**-6.2%** better)
+- **`p36-eval --suite hard-smoke`:** **7/12** vs 5/12
+- **Long-context needle retrieval:** verbatim PASS at **31K** (MTP off & on),
+  **41K**, and **123K**
+
+Measured 2026-12-07 on one BC-250 (default `prefill_chunk=1024`, `Q8_0`/`Q4_0`
+KV, governor active; full ledger in [roadmap/bcq-quant.md](roadmap/bcq-quant.md)
+and [tests/bcq_bench/RESULTS.md](tests/bcq_bench/RESULTS.md)):
+
+| Workload | Prefill | Decode (MTP off) | Decode (MTP `--mtp-draft 5 --mtp-margin 1.0`) |
+|---|---:|---:|---:|
+| `2K` (`p36-bench`, warm) | **1,221.7 t/s** | **93.3–103 t/s** | **135–143 t/s** *(short)* |
+| `4K` (`p36-bench`) | **1,018.1 t/s** | **93.2 t/s** | — |
+| `6K` (`p36-bench`) | **1,009.7 t/s** | **91.8 t/s** | — |
+| `8K` (`p36-bench`) | **979.2 t/s** | **91.7 t/s** | — |
+| `24K` (`p36-server` needle) | — | **~90 t/s** | **117–128 t/s** |
+| `31K` (`p36-server` needle, PASS) | **960.7 t/s** *(840.5 MTP on)* | **91.0 t/s** | **133.9 t/s** |
 
 ### Inkling-2-Mini (`inkling2_loop`)
 
@@ -243,17 +282,21 @@ verbatim needle retrieval at 19k tokens (`7391842`) as well as the earlier 6.5k
 ### Fitting in 16 GB
 
 Engine hard cap: **`1,048,576` (1M) tokens** (`P36_CONTEXT_MAX` in `p36.h`,
-matching Inkling-2-Mini's native context; Qwen3.6 native context is `262,144`).
-On one BC-250 (`14.84 GiB` MemTotal / `~14.7 GiB` OOM ceiling, `chunk=1024`,
-default KV types; `+234 MiB` extra scratch if using `chunk=2048`):
+matching Qwen4-35B-A3B and Inkling-2-Mini's native context; Qwen3.6 native
+context is `262,144`). On one BC-250 (`~15.3 GiB` UMA / `~14.7–14.8 GiB`
+practical OOM ceiling, `chunk=1024`, default KV types; `+234 MiB` extra scratch
+if using `chunk=2048` on Inkling):
 
-| Model | Weights | 1-slot safe max | 1-slot hard ceiling | 4-slot (`--batched-session 4`) per-slot safe max |
-|---|---:|---:|---:|---:|
-| Inkling-2-Mini `NanoPlus-V2.1` (`Q4_1` KV) | 10.23 GiB | **~320K** *(~13.6 GiB total)* | ~380K | **~64K–80K** per slot |
-| Inkling-2-Mini `MiniPlus-R2` (`Q4_1` KV) | 12.39 GiB | **~128K** *(~13.9 GiB total; 64K tested)* | ~160K | **~16K–24K** per slot |
-| Inkling-2-Mini `MiniPlus-V2.1` (`Q4_1` KV) | 12.09 GiB | **~128K–144K** | ~176K | **~24K–32K** per slot |
-| Sage-A1.5 / Qwen3.6 `NanoPlus` (`Q8_0`/`Q4_0` KV) | ~10.5 GiB | **~128K–160K** | ~192K | **~32K** per slot |
-| Any model w/ `--ssd-streaming` | streamed | **256K** *(Qwen)* / **1M** *(Inkling)* | `ctx_train` | depends on stream cache |
+| Model | GPU Weights | 1-slot safe max | 1-slot hard ceiling | Notes / 4-slot safe max |
+|---|---:|---:|---:|---|
+| Qwen4-35B-A3B BCQ (`short-v3`, MTP off, `Q8`/`Q4` KV) | 11.97 GiB | **~128K** *(123K needle PASS)* | ~192K *(alloc PASS)* | `Q4`/`Q4` KV (`-ctk q4_0 -ctv q4_0`): ~180K safe / ~280K max |
+| Qwen4-35B-A3B BCQ (`short-v3`, MTP on, `Q8`/`Q4` KV) | 12.23 GiB | **~80K–96K** | ~150K–160K | `Q4`/`Q4` KV: ~120K–140K safe / ~215K–230K max |
+| Qwen4-35B-A3B BCQ (`short-v3`, MTP + Vision, `Q8`/`Q4` KV) | 12.88 GiB | **~32K–48K** | ~96K–110K | `Q4`/`Q4` KV: ~48K–64K safe / ~140K–155K max |
+| Inkling-2-Mini `NanoPlus-V2.1` (`Q4_1` KV) | 10.23 GiB | **~320K** *(~13.6 GiB total)* | ~380K | `--batched-session 4`: **~64K–80K** per slot |
+| Inkling-2-Mini `MiniPlus-R2` (`Q4_1` KV) | 12.39 GiB | **~128K** *(~13.9 GiB total; 64K tested)* | ~160K | `--batched-session 4`: **~16K–24K** per slot |
+| Inkling-2-Mini `MiniPlus-V2.1` (`Q4_1` KV) | 12.09 GiB | **~128K–144K** | ~176K | `--batched-session 4`: **~24K–32K** per slot |
+| Sage-A1.5 / Qwen3.6 `NanoPlus` (`Q8_0`/`Q4_0` KV) | ~10.5 GiB | **~128K–160K** | ~192K | `--batched-session 4`: **~32K** per slot |
+| Any model w/ `--ssd-streaming` | streamed | **256K** *(Qwen3.6)* / **1M** *(Inkling)* | `ctx_train` | depends on stream cache |
 
 Overriding Inkling-2-Mini KV to `P36_INK_KV_Q8=1` (`17 KiB/tok` + `85 MiB` SWA)
 or `P36_INK_KV_F16=1` (`32 KiB/tok` + `160 MiB` SWA) reduces `MiniPlus-R2`
@@ -263,7 +306,16 @@ lazily from `2048` rows as prompts get longer; `--ctx` sets the upper bound.
 Recommended `p36-server` launches on a 16 GB BC-250:
 
 ```sh
-# 1. Single-slot max speed + long context (Inkling-2-Mini, default Q4_1 KV, bit-exact chunk=2048)
+# 1. Fastest single-slot Qwen4-35B-A3B BCQ (1,222 t/s prefill, 117-143 t/s MTP decode)
+./p36-server --vulkan \
+  -m models/Qwen4-35B-A3B-BCQ \
+  --ctx 65536 --mtp-draft 5 --mtp-margin 1.0 \
+  --kv-disk-dir ~/.p36/server-kv --kv-disk-space-mb 8192 \
+  --kv-system-checkpoint \
+  --host 0.0.0.0 --port 8000
+# Add --vision models/mmproj-Qwen4-35B-A3B-Q8_0.gguf (keep --ctx 32768-49152, or add -ctk q4_0 -ctv q4_0 for ~64K)
+
+# 2. Single-slot max speed + long context (Inkling-2-Mini, default Q4_1 KV, bit-exact chunk=2048)
 P36_VK_PREFILL_CHUNK_UNSAFE=1 ./p36-server --vulkan \
   -m models/Inkling-2-Mini-MiniPlus-R2.gguf \
   --vision models/mmproj-Inkling-2-Mini-Q8_0.gguf \
@@ -272,7 +324,7 @@ P36_VK_PREFILL_CHUNK_UNSAFE=1 ./p36-server --vulkan \
   --kv-system-checkpoint --warm-weights \
   --host 0.0.0.0 --port 8000
 
-# 2. Multi-user concurrent batched server (2-4 slots, native text + vision batching)
+# 3. Multi-user concurrent batched server (2-4 slots, native text + vision batching)
 ./p36-server --vulkan \
   -m models/Inkling-2-Mini-APEX-I-NanoPlus-V2.1.gguf \
   --vision models/mmproj-Inkling-2-Mini-Q8_0.gguf \
@@ -286,7 +338,8 @@ P36_VK_PREFILL_CHUNK_UNSAFE=1 ./p36-server --vulkan \
 single-slot `MiniPlus-R2` up to `~128K`, drop `P36_VK_PREFILL_CHUNK_UNSAFE=1`
 and use `--prefill-chunk 1024`.)*
 
-- Keep `--prefill-chunk` at `1024` (the default on MoE models) unless you want
+- Keep `--prefill-chunk` at `1024` (the default on Qwen4 BCQ, Qwen3.6 MoE, and
+  Inkling-2-Mini) unless you want
   the `+8–14%` Inkling prefill boost of `P36_VK_PREFILL_CHUNK_UNSAFE=1 --prefill-chunk 2048`
   in single-slot mode (`+234 MiB` scratch). On Qwen3.6 MoE models, `1024` fills
   the 32-slot expert tiles and prefills about 18% faster than `512` (Axion at
