@@ -507,10 +507,18 @@ int p36_session_eval_speculative_argmax(p36_session *s, int first_token,
             return -1;
         }
         if (mtp_timing) tc_verify = p36_now_sec();
+        /* Qwen4 BCQ: keep this cycle's verified tail rewindable, so the server dropping a
+         * committed EOS takes the cheap p36_session_rewind path instead of re-prefilling
+         * the whole context (~44 s at 24K).  A fallback replay forward inside the commit
+         * clears the flag again.  ponytail: GGUF MTP keeps the full resync until it is
+         * validated on a GGUF MTP model. */
+        s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
         commit_n = p36_spec_commit_pending(s, verify, verify_n, start_pos, row_tops,
                                            eos_token, accepted, head_covered, n_lookup,
                                            err, errlen);
         if (commit_n < 0) return -1;
+        s->spec_tail_start = start_pos;
+        s->spec_tail_commit = commit_n;
         if (mtp_timing) {
             p36_mtp_timing_report(start_pos,
                                   commit_n == verify_n ? "full-accept" : "partial",
