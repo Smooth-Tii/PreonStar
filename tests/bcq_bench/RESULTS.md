@@ -179,3 +179,33 @@ disjoint documents of the same sources. Whole P1 pass: ~4 min (5 s per layer).
 Teacher sanity (eval, next-token): top-1 code 0.81, reasoning 0.81, wiki_en 0.70, docs 0.67,
 chat/agent 0.53, multilingual 0.51. Routing (BF16 router, mixed corpus): top 20% of experts take
 0.39-0.55 of selections per layer (P0.1's 0.61 was chat-only on a quantized router).
+
+## P2 per-class sensitivity, fp32 (pc RTX 3080, 2026-12-07) — DONE
+
+Method: one class quantized (RTN, its low codec), every other weight exact, 8 eval rows x 1024 tokens,
+student streams, KLD vs the fp32 teacher (top-64 + tail). fp32 compute with TF32 off: the bf16 run gave a
+control KLD of 0.063 from batch noise alone (see P1), so the earlier bf16 P2 numbers are discarded.
+
+| class | codec | KLD | top1 |
+|---|---|---|---|
+| none (control) | — | 0.0000 | 1.000 |
+| experts gate_up | pv2 | 0.3345 | 0.830 |
+| experts down | pv2 | 0.2680 | 0.844 |
+| attn q/k/v/o | nf4b | 0.1156 | 0.908 |
+| gdn qkv/z/out | nf4b | 0.1431 | 0.903 |
+| shared expert | nf4b | 0.0887 | 0.920 |
+| router | nf4b | 0.1342 | 0.905 |
+| hyper-connection | nf4b | 0.4515 | 0.808 |
+
+- nf4b per-tensor error on real attn/GDN weights is ~9% (rotated) / 11–13% (plain): normal 4-bit RTN,
+  so the attn/GDN KLD is a real sensitivity, not a codec bug. GPTQ (P4) is expected to cut it.
+- Router and hc stay q8r (as designed); hc at 4 bits alone would cost KLD 0.45.
+- fp32 needs bs 2 on the 10 GB card (GDN reference kernel); weights are cast to fp32 on the CPU.
+- Raw: `runs/p2_sense.json`.
+
+## P3 allocation (expert matrices only; trunk at its recipe codec)
+
+| build | experts bpw | pv2 | pv25 | nf4b |
+|---|---|---|---|---|
+| alloc500k | 2.370 | 15950 | 3137 | 1393 |
+| allocshort | 2.790 | 10920 | 4917 | 4643 |

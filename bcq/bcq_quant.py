@@ -173,10 +173,10 @@ class LM:
                 continue
 
             dev = 'cpu' if 'ngram_embedding' in sub else self.dev
-            t = overrides[sub] if overrides is not None and sub in overrides else self.get(n, dev)
-            if t.is_floating_point():
-                t = t.to(DT)
-            m._parameters[pname] = nn.Parameter(t.to(dev), requires_grad=False)
+            # cast on the CPU: a bf16 + fp32 pair of a 1 GiB expert tensor does not fit the 10 GB card
+            t = overrides[sub] if overrides is not None and sub in overrides else self.get(n, 'cpu')
+            t = t.to(dev, DT) if t.is_floating_point() else t.to(dev)
+            m._parameters[pname] = nn.Parameter(t, requires_grad=False)
         for m in mod.modules():
             for b, v in list(m._buffers.items()):
                 if v is not None and v.device.type != 'meta':
@@ -558,6 +558,9 @@ def cmd_sense(a):
             S.save(L + 1)
         with torch.no_grad():
             r = final_eval(lm, S, ids['eval'], refs)
+        del S
+        lm.lm_head = None  # 2 GiB in fp32; reloaded by the next final_eval
+        torch.cuda.empty_cache()
         res[cname] = {'codec': codec, 'kld': r['kld_mean'], 'top1': r['top1_agree'], 'bytes_saved_vs_bf16': nbytes}
         json.dump(res, open(res_path, 'w'), indent=1)
         log(f'P2 {cname} -> {codec}: KLD {r["kld_mean"]:.4f} top1 {r["top1_agree"]:.3f} ({time.time() - t0:.0f}s)')
