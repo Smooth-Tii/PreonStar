@@ -1,0 +1,134 @@
+#version 450
+/* BCQ production dense GEMV/GEMM (Y[m, r] = sum_k W[r, k] * X[m, k]).
+ * Compiled per codec with -DCODEC=:
+ *   6 = nf4b (XCOAL LAYOUT=1, 4.125 bpw, packed f16 scales, 16-entry f16 codebook in CB[0..15])
+ *   7 = q6r  (XCOAL LAYOUT=1, 6.125 bpw, signed -31..31 biased +32, packed f16 scales)
+ *   8 = q8r  (row-major signed int8, 8.125 bpw, packed f16 scales)
+ * X is pre-converted (and WHT-32 rotated when needed) F16 [M, K], read as uvec4 (8 halves).
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef CODEC
+#define CODEC 6
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer CB { uint cb[]; };
+
+layout(push_constant) uniform PC {
+    uint base_w;    /* matrix base offset in w1[] words (multiple of 16) */
+    uint N, K, M;
+    uint hi_off_w;  /* offset from base_w in u32 words (q6r only) */
+    uint sc_off_w;  /* offset from base_w in u32 words (packed f16 scales) */
+    uint lpr;       /* lanes per row: XCOAL LPR (32 or 16) for nf4b/q6r; 32 or 16 for q8r */
+    uint flags;     /* bit 0: accumulate into Y (Y += out) instead of overwrite */
+} pc;
+
+float read_scale_f16(uint row, uint g, uint ng) {
+    const uint si = row * ng + g;
+    const f16vec2 sp = unpackFloat2x16(w1[pc.base_w + pc.sc_off_w + (si >> 1u)]);
+    return float((si & 1u) == 0u ? sp.x : sp.y);
+}
+
+void main() {
+    const uint m = gl_WorkGroupID.y;
+    if (m >= pc.M) return;
+
+    const uint LPR = pc.lpr; /* power of 2 <= 32 (8, 16, or 32) */
+    const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint row = gtid / LPR;
+    const uint j = gtid % LPR;
+    if (row >= pc.N) return;
+
+    const uint ng = pc.K >> 7u; /* K / 128 */
+    const uint xb8 = m * (pc.K >> 3u);
+    float acc = 0.0;
+
+#if CODEC == 8
+    /* q8r: row-major signed int8, 16 weights per 128-bit uvec4 load */
+    const uint nl = pc.K >> 4u; /* K / 16 */
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    for (uint li = j; li < nl; li += LPR) {
+        const uvec4 w = w4[row_w4 + li];
+        const uvec4 x0 = x4[xb8 + li * 2u];
+        const uvec4 x1 = x4[xb8 + li * 2u + 1u];
+        const float sc = read_scale_f16(row, li >> 3u, ng); /* (li*16)/128 */
+        f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf);
+        [[unroll]] for (uint q = 0u; q < 2u; q++) {
+            const int wi = int(w[q]);
+            a0 = fma(f16vec2(float16_t(bitfieldExtract(wi, 0, 8)),  float16_t(bitfieldExtract(wi, 8, 8))),  unpackFloat2x16(x0[q * 2u]),     a0);
+            a1 = fma(f16vec2(float16_t(bitfieldExtract(wi, 16, 8)), float16_t(bitfieldExtract(wi, 24, 8))), unpackFloat2x16(x0[q * 2u + 1u]), a1);
+        }
+        [[unroll]] for (uint q = 0u; q < 2u; q++) {
+            const int wi = int(w[q + 2u]);
+            a0 = fma(f16vec2(float16_t(bitfieldExtract(wi, 0, 8)),  float16_t(bitfieldExtract(wi, 8, 8))),  unpackFloat2x16(x1[q * 2u]),     a0);
+            a1 = fma(f16vec2(float16_t(bitfieldExtract(wi, 16, 8)), float16_t(bitfieldExtract(wi, 24, 8))), unpackFloat2x16(x1[q * 2u + 1u]), a1);
+        }
+        acc += sc * (float(a0.x) + float(a0.y) + float(a1.x) + float(a1.y));
+    }
+#elif CODEC == 6
+    /* nf4b: XCOAL LAYOUT=1, WPL=32, XPL=4 */
+    const uint cbreg = cb[gl_SubgroupInvocationID & 15u];
+    const uint nl = pc.K >> 5u;
+    const uint T = nl / LPR;
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    for (uint t = 0u; t < T; t++) {
+        const uint li = t * LPR + j;
+        const uvec4 w = w4[row_w4 + li];
+        const float sc = read_scale_f16(row, li >> 2u, ng); /* (li*32)/128 */
+        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                const f16vec2 v = f16vec2(
+                    unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (4u * s)) & 15u)).x,
+                    unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (16u + 4u * s)) & 15u)).x);
+                a[s] = fma(v, unpackFloat2x16(xv[s]), a[s]);
+            }
+        }
+        acc += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                   + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+    }
+#elif CODEC == 7
+    /* q6r: XCOAL LAYOUT=1, WPL=32, XPL=4, lo4 in w4 + hi2 in 2 u32/load */
+    const uint nl = pc.K >> 5u;
+    const uint T = nl / LPR;
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    const uint row_hi = pc.base_w + pc.hi_off_w + row * (nl << 1u);
+    for (uint t = 0u; t < T; t++) {
+        const uint li = t * LPR + j;
+        const uvec4 w = w4[row_w4 + li];
+        const uint h_lo = w1[row_hi + (li << 1u)];
+        const uint h_hi = w1[row_hi + (li << 1u) + 1u];
+        const float sc = read_scale_f16(row, li >> 2u, ng);
+        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+            const uint hw = (q < 2u) ? h_lo : h_hi;
+            const uint qoff = (q & 1u) * 8u;
+            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                const int c0 = int(((w[q] >> (4u * s)) & 15u) | (((hw >> (qoff + 2u * s)) & 3u) << 4u)) - 32;
+                const int c1 = int(((w[q] >> (16u + 4u * s)) & 15u) | (((hw >> (16u + qoff + 2u * s)) & 3u) << 4u)) - 32;
+                a[s] = fma(f16vec2(float16_t(c0), float16_t(c1)), unpackFloat2x16(xv[s]), a[s]);
+            }
+        }
+        acc += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                   + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+    }
+#endif
+
+    for (uint o = LPR >> 1u; o > 0u; o >>= 1u) acc += subgroupShuffleXor(acc, o);
+    if (j == 0u) {
+        const uint idx = m * pc.N + row;
+        if ((pc.flags & 1u) != 0u) y[idx] += acc;
+        else y[idx] = acc;
+    }
+}
