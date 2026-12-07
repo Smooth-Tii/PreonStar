@@ -754,7 +754,11 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         }
     }
     rt->inp_q8_valid = false;
-    if (!p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_q, qkv_in, qkv_q8, rt->attn_qg,
+    /* rt->attn_kv_only (MTP KV fill): write this layer's K/V cache and QSA pooled index keys,
+     * skip Q, attention and the output projection.  Nothing reads the slice's layer output. */
+    const bool kv_only = rt->attn_kv_only;
+    if (!kv_only &&
+        !p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_q, qkv_in, qkv_q8, rt->attn_qg,
                                                   P36_N_EMBD, P36_N_HEAD * P36_N_HEAD_DIM * 2u, n_tok,
                                                   p36_tensor_scalar_or(m, l->attn_q_scale, 1.0f))) {
         fprintf(stderr, "p36: full_attn attn_q failed at layer=%u pos=%u\n", il, pos0);
@@ -772,7 +776,8 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         fprintf(stderr, "p36: full_attn attn_v failed at layer=%u pos=%u\n", il, pos0);
         return false;
     }
-    if (!p36_vulkan_prepare_attn_heads(rt->attn_q, rt->attn_qg, m, l->attn_q_norm,
+    if (!kv_only &&
+        !p36_vulkan_prepare_attn_heads(rt->attn_q, rt->attn_qg, m, l->attn_q_norm,
                                        P36_N_HEAD_DIM * 2u, P36_N_HEAD,
                                        rope_pos0, n_tok, positions, quality)) return false;
     {
@@ -862,9 +867,11 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                           q_in, k_in, m->map, m->size,
                           ql->idx_q_norm->abs_offset, ql->idx_k_norm->abs_offset,
                           pos0, n_tok, q_stride, k_stride, k_off,
-                          qsa_need_sparse ? 1u : 0u, P36_RMS_EPS) != 0;
+                          (qsa_need_sparse && !kv_only) ? 1u : 0u, P36_RMS_EPS) != 0;
         }
-        if (attn_ok && qsa_need_sparse) {
+        if (kv_only) {
+            /* pooled index keys and kraw_tail are updated: done */
+        } else if (attn_ok && qsa_need_sparse) {
             attn_ok = p36_gpu_qsa_select_and_attn_tensor(
                           rt->attn_out, rt->qsa_scores, rt->qsa_sel_blk,
                           rt->qsa_q, rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
@@ -872,7 +879,8 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                           pos0, n_tok, rt->qsa_max_blocks,
                           P36_N_HEAD, P36_N_HEAD_KV, P36_N_HEAD_DIM,
                           cache->type_k, cache->type_v,
-                          cache->k_row_bytes, cache->v_row_bytes) != 0;
+                          cache->k_row_bytes, cache->v_row_bytes,
+                          rt->qsa_split_verify ? 1u : 0u) != 0;
         } else if (attn_ok) {
             attn_ok = p36_gpu_attn_decode_tensor(rt->attn_out, rt->attn_q, rt->attn_qg,
                                                  cache->k, cache->v, rt->scores,
@@ -884,7 +892,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                                                  cache->type_k, cache->type_v,
                                                  cache->k_row_bytes, cache->v_row_bytes) != 0;
         }
-    } else {
+    } else if (!kv_only) {
         attn_ok = p36_gpu_attn_decode_tensor(rt->attn_out,
                                              rt->attn_q,
                                              rt->attn_qg,
@@ -909,6 +917,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
     if (!attn_ok) {
         return false;
     }
+    if (kv_only) return true;
     if (p36_hadamard_rotate_enabled(l->attn_output)) {
         if (!p36_hadamard_prepare(rt, rt->attn_out, P36_N_SSM_INNER, n_tok) ||
             !p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_output, rt->attn_out, rt->had_q8, out,
@@ -1463,7 +1472,8 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
 
 static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
                                         const p36_gpu_tensor *h_in, uint32_t pos0,
-                                        uint32_t n_tok, bool need_logits) {
+                                        uint32_t n_tok, bool need_logits, bool kv_only,
+                                        const p36_gpu_tensor *emb_rows, uint32_t emb_row0) {
     p36_engine *e = s->engine;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const p36_qwen4_weights *q = &g_p36_qwen4;
@@ -1473,10 +1483,24 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
     if (!q->mtp_bcq_ready || !rt->mtp_enabled || !n_tok) return false;
     rt->q4_mtp_fh_valid = false;
 
-    p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
-    rt->embed_flip ^= 1u;
-    if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage) ||
-        !p36_gpu_copy_f32_tensor(rt->q4_mtp_tok_embd, stage, n_tok * P36_N_EMBD) ||
+    /* A prompt-fill slice copies its embedding rows from the main pass's staging buffer
+     * (emb_rows: same values, no host write).  The host path below maps a staging buffer and
+     * waits for the whole queue: once per 64-row slice, 31 drains per 4K prompt.  Short slices
+     * (decode refresh) keep the staged host path: the BF16 BCQ table has no device row fetch,
+     * and host-writing rows straight into views of q4_mtp_tok_embd changed MTP greedy output
+     * (bisected 2026-12-07; likely a missed wait on the view). */
+    const uint64_t erow_b = (uint64_t)P36_N_EMBD * sizeof(float);
+    bool emb_ok;
+    if (emb_rows) {
+        emb_ok = p36_gpu_tensor_copy(rt->q4_mtp_tok_embd, 0, emb_rows,
+                                     (uint64_t)emb_row0 * erow_b, (uint64_t)n_tok * erow_b) != 0;
+    } else {
+        p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
+        rt->embed_flip ^= 1u;
+        emb_ok = p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage) &&
+                 p36_gpu_copy_f32_tensor(rt->q4_mtp_tok_embd, stage, n_tok * P36_N_EMBD);
+    }
+    if (!emb_ok ||
         !p36_gpu_rms_norm_weight_rows_tensor(rt->q4_mtp_e_norm, rt->q4_mtp_tok_embd,
                                              e->model.map, e->model.size,
                                              q->mtp_pre_fc_norm_emb->abs_offset,
@@ -1494,12 +1518,20 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
 
     if (!p36_qwen4_mix_vulkan_into(e, rt, rt->q4_mtp_x, rt->norm,
                                    mql->hc_attn_norm, mql->hc_attn_down_inject,
-                                   mql->hc_attn_up, n_tok) ||
-        !p36_forward_full_attn_vulkan_model(rt, &e->model, ml, &rt->mtp_full, e->quality,
-                                            P36_N_LAYER, pos0,
+                                   mql->hc_attn_up, n_tok)) {
+        return false;
+    }
+    /* kv_only (prompt KV fill, post-commit refresh): the MTP layer's K/V and QSA keys are all
+     * these rows leave behind; the next draft starts from q4_last_h, not q4_mtp_cur. */
+    rt->attn_kv_only = kv_only;
+    const bool attn_ok = p36_forward_full_attn_vulkan_model(rt, &e->model, ml, &rt->mtp_full,
+                                            e->quality, P36_N_LAYER, pos0,
                                             (uint32_t)((int32_t)pos0 + s->rope_delta),
-                                            NULL, n_tok, rt->norm, rt->next_hidden) ||
-        !p36_gpu_qwen4_hc_combine_tensor(rt->q4_mtp_x, rt->next_hidden, rt->q4_inj, n_tok) ||
+                                            NULL, n_tok, rt->norm, rt->next_hidden);
+    rt->attn_kv_only = false;
+    if (!attn_ok) return false;
+    if (kv_only) return true;
+    if (!p36_gpu_qwen4_hc_combine_tensor(rt->q4_mtp_x, rt->next_hidden, rt->q4_inj, n_tok) ||
         !p36_qwen4_mix_vulkan_into(e, rt, rt->q4_mtp_x, rt->norm,
                                    mql->hc_ffn_norm, mql->hc_ffn_down_inject,
                                    mql->hc_ffn_up, n_tok) ||
@@ -1556,6 +1588,7 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
 static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
                                      const p36_gpu_tensor *h_before,
                                      const p36_gpu_tensor *h_rows,
+                                     const p36_gpu_tensor *emb_rows,
                                      uint32_t pos0, uint32_t n_tok) {
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
@@ -1584,7 +1617,8 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
                                      (uint64_t)off * row_b, (uint64_t)(sn - 1u) * row_b))
                 return false;
         }
-        if (!p36_qwen4_mtp_forward_slice(s, tokens + off, rt->q4_mtp_h_in, pos0 + off, sn, false))
+        if (!p36_qwen4_mtp_forward_slice(s, tokens + off, rt->q4_mtp_h_in, pos0 + off, sn, false, true,
+                                         emb_rows, off))
             return false;
     }
     return true;
@@ -1636,7 +1670,7 @@ static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
     }
     /* Prefill Qwen4 BCQ MTP KV + QSA cache on prompt chunks (0 overhead when MTP off) */
     if (!is_spec_verify && !embeddings && rt->mtp_enabled && q->mtp_bcq_ready) {
-        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, pos0, n_tok)) {
+        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, stage, pos0, n_tok)) {
             fprintf(stderr, "p36: qwen4 MTP KV prefill failed at pos=%u\n", pos0);
             return false;
         }
@@ -2528,11 +2562,13 @@ static bool p36_vulkan_verify_suffix_tops(p36_session *s,
     if (timed) clock_gettime(CLOCK_MONOTONIC, &t_start);
     p36_gpu_set_micro_batch(true);
     {
+        rt->qsa_split_verify = true;   /* QSA layers: split-K attention per verify row */
         /* Project every row through the graph's own output path: it applies
          * the Hadamard rotation of the output weight when the loader pre-
          * rotated it, which a plain matmul on rt->norm would miss. */
         bool fwd = p36_forward_tokens_vulkan_into(s, tokens, NULL, NULL,
                                                   n_tok, pos0, rt->spec_logits, true);
+        rt->qsa_split_verify = false;
         p36_gpu_set_micro_batch(false);
         if (!fwd) return false;
     }
@@ -2717,7 +2753,7 @@ static bool p36_mtp_forward_vulkan(p36_session *s,
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!e || !e->mtp_ready || !rt || !rt->mtp_enabled || !s->mtp_logits) return false;
     if (e->variant == P36_VARIANT_QWEN4EXP && g_p36_qwen4.mtp_bcq_ready) {
-        return p36_qwen4_mtp_forward_slice(s, &token, h_in, pos, 1u, need_logits);
+        return p36_qwen4_mtp_forward_slice(s, &token, h_in, pos, 1u, need_logits, false, NULL, 0u);
     }
     mw = &e->mtp_weights;
     l = &mw->block;

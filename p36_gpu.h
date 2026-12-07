@@ -1597,7 +1597,8 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                                        uint32_t max_blocks,
                                        uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
                                        uint32_t k_cache_type, uint32_t v_cache_type,
-                                       uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes);
+                                       uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes,
+                                       uint32_t split_k);
 
 /* ---- BCQ (BC-250-native XCOAL weight format) ---- */
 void p36_gpu_bcq_reset(void);

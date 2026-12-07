@@ -1059,6 +1059,8 @@ typedef struct {
     p36_gpu_tensor *spec_recur_qkv[P36_MAX_LAYER];
     p36_gpu_tensor *spec_recur_gb[P36_MAX_LAYER];
     bool clover_preview;
+    bool attn_kv_only;       /* MTP KV fill: full-attn layer writes K/V only */
+    bool qsa_split_verify;   /* set by p36_vulkan_verify_suffix_tops only */
     uint32_t clover_block_size;
     p36_gpu_tensor *spec_logits;
     /* Top-2 of every speculative logits row, so verification reads n_draft

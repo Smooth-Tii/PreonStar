@@ -304,7 +304,8 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                                        uint32_t max_blocks,
                                        uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
                                        uint32_t k_cache_type, uint32_t v_cache_type,
-                                       uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes) {
+                                       uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes,
+                                       uint32_t split_k) {
     if (!n_tok || !attn_out || !scores_buf || !sel_blk || !idx_q || !kpool_q8 || !kpool_sc) return 0;
     const uint32_t n_blocks_all = (pos0 + n_tok) >> 2u;
     if (n_blocks_all > max_blocks) return 0;
@@ -341,10 +342,17 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
     /* Step 3: Sparse attention over the top-512 blocks + incomplete tail (0..3 tokens) */
     if (ok) {
         const uint32_t qg_stride = n_head * head_dim * 2u;
-        if (n_tok == 1u) {
+        /* Split-K decode path, also taken by small speculative-verify batches (split_k):
+         * the single-pass kernel below gives one workgroup per (kv head, token), i.e. only
+         * 8 workgroups for a 4-token verify, and cost 30 ms vs 11.5 ms per step at 24K.
+         * Per token this is the exact M=1 decode math (same spans, same combine order). */
+        const uint32_t split_tok_cap = 16u; /* = P36_MTP_MAX_DRAFT */
+        if (n_tok == 1u || (split_k && n_tok <= split_tok_cap)) {
             const uint32_t n_spans = 8u;
             const uint32_t span_keys = 260u; /* 8 * 260 = 2080 >= 2051 max selected tokens */
-            const uint64_t part_need = (uint64_t)n_head * n_spans * (head_dim + 2u) * sizeof(float);
+            /* Sized for the largest verify batch at first use: never reallocated while an
+             * earlier layer's dispatch in the open command buffer still reads it. */
+            const uint64_t part_need = (uint64_t)split_tok_cap * n_head * n_spans * (head_dim + 2u) * sizeof(float);
             if (!p36_vk_qsa_part || p36_vk_qsa_part->bytes < part_need) {
                 if (p36_vk_qsa_part) p36_vk_tensor_free_unlocked(p36_vk_qsa_part);
                 p36_vk_qsa_part = p36_vk_tensor_alloc_dl_unlocked(part_need);
@@ -361,12 +369,17 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                 };
                 const p36_gpu_tensor *ab[6] = { attn_q, attn_qg, k_cache, v_cache, sel_blk, p36_vk_qsa_part };
                 ok = p36_vk_run_unlocked("qsa_attn_dec", &p36_vk_qsa_attn_sparse, ab, &apc, sizeof(apc),
-                                         n_head, 1u, n_spans);
+                                         n_head, n_tok, n_spans);
             }
             if (ok) {
-                const uint32_t n_full_blk = (pos0 + 1u) >> 2u;
+                /* attn_combine folds ceil(n_sel_tok / span_keys) spans for every token.  Use
+                 * the last token's count: all tokens here have n_sel_tok in [1821, 2051]
+                 * (pos0 + n_tok > 2048, n_tok <= 16), i.e. 8 spans, as their M=1 step would,
+                 * and a span past a token's own keys is an exact no-op (m = -FLT_MAX, l = 0). */
+                const uint32_t p_last     = pos0 + n_tok - 1u;
+                const uint32_t n_full_blk = (p_last + 1u) >> 2u;
                 const uint32_t n_sel_blk  = n_full_blk < 512u ? n_full_blk : 512u;
-                const uint32_t n_sel_tok  = (n_sel_blk << 2u) + ((pos0 + 1u) & 3u);
+                const uint32_t n_sel_tok  = (n_sel_blk << 2u) + ((p_last + 1u) & 3u);
                 struct {
                     uint32_t pos0, n_head, head_dim, n_spans, qg_stride, has_sinks, span_keys, tok0;
                 } cpc = {
@@ -374,7 +387,7 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                 };
                 const p36_gpu_tensor *cb[4] = { p36_vk_qsa_part, attn_qg, p36_vk_qsa_part, attn_out };
                 ok = p36_vk_run_unlocked("qsa_attn_comb", &p36_vk.attn_combine, cb, &cpc, sizeof(cpc),
-                                         n_head, 1u, 1u);
+                                         n_head, n_tok, 1u);
             }
         } else if (head_dim == 256u && n_head == n_head_kv * 8u) {
             struct {

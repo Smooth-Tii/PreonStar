@@ -149,7 +149,7 @@ static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify
             p36_gpu_tensor *h_slice = p36_gpu_tensor_view(
                 rt->q4_x, 0, (uint64_t)(commit_n - 1) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
             bool ok = h_slice && p36_qwen4_mtp_forward_slice(
-                s, verify + 1, h_slice, start_pos + 1u, (uint32_t)(commit_n - 1), false);
+                s, verify + 1, h_slice, start_pos + 1u, (uint32_t)(commit_n - 1), false, true, NULL, 0u);
             p36_gpu_tensor_free(h_slice);
             (void)ok;
         }
