@@ -1283,10 +1283,12 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     /* Copy raw trunk tensors into host arena */
     q->output_hc_norm = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "hyper_connection_mixer.hc_norm.weight",
                                             P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
+#ifdef P36_NO_GPU
     q->output_hc_down = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "hyper_connection_mixer.input_mix_weight_down.weight",
                                             P36_TENSOR_F16, 2, P36_Q4_HC * P36_N_EMBD, P36_Q4_HC_LOW_RANK, 0);
     q->output_hc_up   = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "hyper_connection_mixer.input_mix_weight_up.weight",
                                             P36_TENSOR_F16, 2, P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD, 0);
+#endif
 
     q->ple_norm_key   = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "layers.1.ple.norm_key.weight",
                                             P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
@@ -1383,14 +1385,19 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         }
 
         /* Plan BCQ Vulkan arena blocks (exact sizing, <= 2 GiB per BO) */
-        uint64_t *plan = xmalloc((mf.n_tensors + P36_N_LAYER * 2u + 8u) * sizeof(uint64_t));
+        uint64_t *plan = xmalloc((mf.n_tensors + P36_N_LAYER * 2u + 16u) * sizeof(uint64_t));
         uint32_t n_plan = 0;
         plan[n_plan++] = 512u; /* cb_gu */
         plan[n_plan++] = 512u; /* cb_dn */
         plan[n_plan++] = total_sign_words ? (uint64_t)total_sign_words * 4u : 4u;
         for (uint32_t i = 0; i < mf.n_tensors; i++) {
             const bcq_tmeta *tm = &mf.tensors[i];
-            if (strcmp(tm->codec, "raw") == 0 || strcmp(tm->codec, "bf16_u16") == 0) continue;
+            if (strcmp(tm->codec, "bf16_u16") == 0) continue;
+            if (strcmp(tm->codec, "raw") == 0) {
+                if (strcmp(tm->name, "hyper_connection_mixer.input_mix_weight_down.weight") != 0 &&
+                    strcmp(tm->name, "hyper_connection_mixer.input_mix_weight_up.weight") != 0)
+                    continue;
+            }
             if (strstr(tm->name, ".block_inject_weight.weight")) continue; /* merged into down */
             uint64_t sz = tm->nbytes;
             if (strstr(tm->name, ".input_mix_weight_down.weight") && strncmp(tm->name, "layers.", 7) == 0)
@@ -1436,6 +1443,25 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
             return false;
         }
         free(sign_words);
+
+        /* Upload output_hc_{down,up} (raw F16) into BCQ wave32 F16 dense path */
+        {
+            const bcq_tmeta *td = bcq_mf_find(&mf, "hyper_connection_mixer.input_mix_weight_down.weight");
+            const bcq_tmeta *tu = bcq_mf_find(&mf, "hyper_connection_mixer.input_mix_weight_up.weight");
+            const bcq_st_entry *sd = td ? bcq_st_find(&trunk_st, td->key) : NULL;
+            const bcq_st_entry *su = tu ? bcq_st_find(&trunk_st, tu->key) : NULL;
+            if (!sd || !su) p36_die("BCQ: missing output_hc down/up in trunk.safetensors");
+            uint64_t bd = 0, bu = 0;
+            const uint8_t *pd = bcq_st_ptr(&trunk_st, sd, &bd);
+            const uint8_t *pu = bcq_st_ptr(&trunk_st, su, &bu);
+            int32_t id_d = p36_gpu_bcq_register_dense(pd, bd, 16u, P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD, 0, 0, 1, 0, false);
+            int32_t id_u = p36_gpu_bcq_register_dense(pu, bu, 16u, P36_Q4_HC * P36_N_EMBD, P36_Q4_HC_LOW_RANK, 0, 0, 1, 0, false);
+            if (id_d < 0 || id_u < 0) p36_die("BCQ: GPU upload failed for output_hc F16");
+            q->output_hc_down = bcq_add_tensor_slot(&rb, td->name, P36_TENSOR_BCQ_F16, 2,
+                                                    P36_Q4_HC * P36_N_EMBD, P36_Q4_HC_LOW_RANK, 0, bd, id_d, false);
+            q->output_hc_up   = bcq_add_tensor_slot(&rb, tu->name, P36_TENSOR_BCQ_F16, 2,
+                                                    P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD, 0, bu, id_u, false);
+        }
 
         /* Upload dense BCQ tensors from trunk.safetensors */
         q->ple_key   = bcq_upload_dense_tensor(&rb, &trunk_st, &mf, "layers.1.ple.key_proj.weight",

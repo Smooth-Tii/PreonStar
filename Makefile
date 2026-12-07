@@ -332,8 +332,14 @@ VULKAN_SHADERS := \
 	vulkan/recur_norm_gate_q8_k_sigmoid.spv \
 	vulkan/bcq_wht32.spv \
 	vulkan/bcq_dense_nf4b.spv \
+	vulkan/bcq_dense_nf4b_m8.spv \
 	vulkan/bcq_dense_q6r.spv \
+	vulkan/bcq_dense_q6r_m8.spv \
 	vulkan/bcq_dense_q8r.spv \
+	vulkan/bcq_dense_q8r_f32.spv \
+	vulkan/bcq_dense_q8r_f32_m8.spv \
+	vulkan/bcq_dense_f16_f32.spv \
+	vulkan/bcq_dense_f16_f32_m8.spv \
 	vulkan/bcq_moe_gate_up.spv \
 	vulkan/bcq_moe_down.spv \
 	vulkan/delta_qk_hf.spv \
@@ -345,17 +351,36 @@ vulkan/delta_qk_hf.spv: vulkan/delta_qk.comp
 
 vulkan/delta_qkv_hf.spv: vulkan/delta_qkv.comp
 	$(GLSLC) -O -DP36_GROUP_INTERLEAVED -o $@ $<
+
 vulkan/bcq_wht32.spv: vulkan/bcq_wht32.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_dense_nf4b.spv: vulkan/bcq_dense.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -o $@ $<
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_nf4b_m8.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=8 -o $@ $<
 
 vulkan/bcq_dense_q6r.spv: vulkan/bcq_dense.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -o $@ $<
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_q6r_m8.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=8 -o $@ $<
 
 vulkan/bcq_dense_q8r.spv: vulkan/bcq_dense.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -o $@ $<
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_q8r_f32.spv: vulkan/bcq_dense_f32in.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_q8r_f32_m8.spv: vulkan/bcq_dense_f32in.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=8 -o $@ $<
+
+vulkan/bcq_dense_f16_f32.spv: vulkan/bcq_dense_f32in.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=16 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_f16_f32_m8.spv: vulkan/bcq_dense_f32in.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=16 -DBM=8 -o $@ $<
 
 vulkan/bcq_moe_gate_up.spv: vulkan/bcq_moe_gate_up.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<

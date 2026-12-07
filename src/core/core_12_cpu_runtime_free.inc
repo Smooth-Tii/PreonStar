@@ -206,6 +206,7 @@ static bool p36_gpu_tensor_matmul_scaled(const p36_model *m,
     case P36_TENSOR_BCQ_NF4B:
     case P36_TENSOR_BCQ_Q6R:
     case P36_TENSOR_BCQ_Q8R:
+    case P36_TENSOR_BCQ_F16:
         ok = p36_gpu_bcq_dense_tensor(out, x, t->bcq_id, n_tok) != 0;
         if (ok && scale != 1.0f) ok = p36_gpu_tensor_scale_host(out, n_tok * out_dim, scale);
         break;

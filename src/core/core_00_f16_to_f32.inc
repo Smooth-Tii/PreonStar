@@ -413,6 +413,7 @@ enum {
     P36_TENSOR_BCQ_NF4B = 206,
     P36_TENSOR_BCQ_Q6R = 207,
     P36_TENSOR_BCQ_Q8R = 208,
+    P36_TENSOR_BCQ_F16 = 211,
     P36_TENSOR_BCQ_PLE_Q4 = 209,
     P36_TENSOR_BCQ_PLE_Q8 = 210,
 };
@@ -445,7 +446,8 @@ typedef struct {
 static bool p36_tensor_is_bcq(const p36_tensor *t) {
     return t && (t->type == P36_TENSOR_BCQ_NF4B ||
                  t->type == P36_TENSOR_BCQ_Q6R  ||
-                 t->type == P36_TENSOR_BCQ_Q8R);
+                 t->type == P36_TENSOR_BCQ_Q8R  ||
+                 t->type == P36_TENSOR_BCQ_F16);
 }
 
 typedef struct {

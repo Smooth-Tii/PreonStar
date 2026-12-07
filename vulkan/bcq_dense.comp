@@ -14,6 +14,9 @@
 #ifndef CODEC
 #define CODEC 6
 #endif
+#ifndef BM
+#define BM 1
+#endif
 
 layout(local_size_x = 256) in;
 
@@ -39,8 +42,8 @@ float read_scale_f16(uint row, uint g, uint ng) {
 }
 
 void main() {
-    const uint m = gl_WorkGroupID.y;
-    if (m >= pc.M) return;
+    const uint m0 = gl_WorkGroupID.y * uint(BM);
+    if (m0 >= pc.M) return;
 
     const uint LPR = pc.lpr; /* power of 2 <= 32 (8, 16, or 32) */
     const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
@@ -49,8 +52,9 @@ void main() {
     if (row >= pc.N) return;
 
     const uint ng = pc.K >> 7u; /* K / 128 */
-    const uint xb8 = m * (pc.K >> 3u);
-    float acc = 0.0;
+    const uint k8 = pc.K >> 3u;
+    float acc[BM];
+    [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) acc[tm] = 0.0;
 
 #if CODEC == 8
     /* q8r: row-major signed int8, 16 weights per 128-bit uvec4 load */
@@ -58,21 +62,31 @@ void main() {
     const uint row_w4 = (pc.base_w >> 2u) + row * nl;
     for (uint li = j; li < nl; li += LPR) {
         const uvec4 w = w4[row_w4 + li];
-        const uvec4 x0 = x4[xb8 + li * 2u];
-        const uvec4 x1 = x4[xb8 + li * 2u + 1u];
-        const float sc = read_scale_f16(row, li >> 3u, ng); /* (li*16)/128 */
-        f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf);
-        [[unroll]] for (uint q = 0u; q < 2u; q++) {
+        const float sc = read_scale_f16(row, li >> 3u, ng);
+        f16vec2 wv[8];
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
             const int wi = int(w[q]);
-            a0 = fma(f16vec2(float16_t(bitfieldExtract(wi, 0, 8)),  float16_t(bitfieldExtract(wi, 8, 8))),  unpackFloat2x16(x0[q * 2u]),     a0);
-            a1 = fma(f16vec2(float16_t(bitfieldExtract(wi, 16, 8)), float16_t(bitfieldExtract(wi, 24, 8))), unpackFloat2x16(x0[q * 2u + 1u]), a1);
+            wv[q * 2u]      = f16vec2(float16_t(bitfieldExtract(wi, 0, 8)),  float16_t(bitfieldExtract(wi, 8, 8)));
+            wv[q * 2u + 1u] = f16vec2(float16_t(bitfieldExtract(wi, 16, 8)), float16_t(bitfieldExtract(wi, 24, 8)));
         }
-        [[unroll]] for (uint q = 0u; q < 2u; q++) {
-            const int wi = int(w[q + 2u]);
-            a0 = fma(f16vec2(float16_t(bitfieldExtract(wi, 0, 8)),  float16_t(bitfieldExtract(wi, 8, 8))),  unpackFloat2x16(x1[q * 2u]),     a0);
-            a1 = fma(f16vec2(float16_t(bitfieldExtract(wi, 16, 8)), float16_t(bitfieldExtract(wi, 24, 8))), unpackFloat2x16(x1[q * 2u + 1u]), a1);
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            const uint m = m0 + tm;
+            if (m < pc.M) {
+                const uint xb8 = m * k8;
+                const uvec4 x0 = x4[xb8 + li * 2u];
+                const uvec4 x1 = x4[xb8 + li * 2u + 1u];
+                f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf);
+                a0 = fma(wv[0], unpackFloat2x16(x0.x), a0);
+                a1 = fma(wv[1], unpackFloat2x16(x0.y), a1);
+                a0 = fma(wv[2], unpackFloat2x16(x0.z), a0);
+                a1 = fma(wv[3], unpackFloat2x16(x0.w), a1);
+                a0 = fma(wv[4], unpackFloat2x16(x1.x), a0);
+                a1 = fma(wv[5], unpackFloat2x16(x1.y), a1);
+                a0 = fma(wv[6], unpackFloat2x16(x1.z), a0);
+                a1 = fma(wv[7], unpackFloat2x16(x1.w), a1);
+                acc[tm] += sc * (float(a0.x) + float(a0.y) + float(a1.x) + float(a1.y));
+            }
         }
-        acc += sc * (float(a0.x) + float(a0.y) + float(a1.x) + float(a1.y));
     }
 #elif CODEC == 6
     /* nf4b: XCOAL LAYOUT=1, WPL=32, XPL=4 */
@@ -83,19 +97,30 @@ void main() {
     for (uint t = 0u; t < T; t++) {
         const uint li = t * LPR + j;
         const uvec4 w = w4[row_w4 + li];
-        const float sc = read_scale_f16(row, li >> 2u, ng); /* (li*32)/128 */
-        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        const float sc = read_scale_f16(row, li >> 2u, ng);
+        f16vec2 wv[16];
         [[unroll]] for (uint q = 0u; q < 4u; q++) {
-            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                const f16vec2 v = f16vec2(
+                wv[q * 4u + s] = f16vec2(
                     unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (4u * s)) & 15u)).x,
                     unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (16u + 4u * s)) & 15u)).x);
-                a[s] = fma(v, unpackFloat2x16(xv[s]), a[s]);
             }
         }
-        acc += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
-                   + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            const uint m = m0 + tm;
+            if (m < pc.M) {
+                const uint xb8 = m * k8;
+                f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+                [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                    const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+                    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                        a[s] = fma(wv[q * 4u + s], unpackFloat2x16(xv[s]), a[s]);
+                    }
+                }
+                acc[tm] += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                               + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+            }
+        }
     }
 #elif CODEC == 7
     /* q6r: XCOAL LAYOUT=1, WPL=32, XPL=4, lo4 in w4 + hi2 in 2 u32/load */
@@ -109,26 +134,44 @@ void main() {
         const uint h_lo = w1[row_hi + (li << 1u)];
         const uint h_hi = w1[row_hi + (li << 1u) + 1u];
         const float sc = read_scale_f16(row, li >> 2u, ng);
-        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        f16vec2 wv[16];
         [[unroll]] for (uint q = 0u; q < 4u; q++) {
-            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
             const uint hw = (q < 2u) ? h_lo : h_hi;
             const uint qoff = (q & 1u) * 8u;
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
                 const int c0 = int(((w[q] >> (4u * s)) & 15u) | (((hw >> (qoff + 2u * s)) & 3u) << 4u)) - 32;
                 const int c1 = int(((w[q] >> (16u + 4u * s)) & 15u) | (((hw >> (16u + qoff + 2u * s)) & 3u) << 4u)) - 32;
-                a[s] = fma(f16vec2(float16_t(c0), float16_t(c1)), unpackFloat2x16(xv[s]), a[s]);
+                wv[q * 4u + s] = f16vec2(float16_t(c0), float16_t(c1));
             }
         }
-        acc += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
-                   + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            const uint m = m0 + tm;
+            if (m < pc.M) {
+                const uint xb8 = m * k8;
+                f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+                [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                    const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+                    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                        a[s] = fma(wv[q * 4u + s], unpackFloat2x16(xv[s]), a[s]);
+                    }
+                }
+                acc[tm] += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                               + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+            }
+        }
     }
 #endif
 
-    for (uint o = LPR >> 1u; o > 0u; o >>= 1u) acc += subgroupShuffleXor(acc, o);
-    if (j == 0u) {
-        const uint idx = m * pc.N + row;
-        if ((pc.flags & 1u) != 0u) y[idx] += acc;
-        else y[idx] = acc;
+    [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+        const uint m = m0 + tm;
+        if (m < pc.M) {
+            float a = acc[tm];
+            for (uint o = LPR >> 1u; o > 0u; o >>= 1u) a += subgroupShuffleXor(a, o);
+            if (j == 0u) {
+                const uint idx = m * pc.N + row;
+                if ((pc.flags & 1u) != 0u) y[idx] += a;
+                else y[idx] = a;
+            }
+        }
     }
 }
