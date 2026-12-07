@@ -1,0 +1,172 @@
+#version 450
+/* BCQ P0 microbench GEMV: y[m][r] = sum_k W[m][r][k] * x[m][k] for n_mat matrices.
+ * Compiled once per (CODEC, LPR, T) with glslc -D:
+ *   CODEC 0 RAW   read-only roof (xor of the words, no math)
+ *   CODEC 1 Q4S   symmetric 4-bit, g128 f16 scale, magic-bias unpack (4.125 bpw)
+ *   CODEC 2 PV2   2D pair-VQ, 16-entry f16vec2 codebook in one VGPR, shuffle LUT (2.125 bpw)
+ *   CODEC 3 PV25  2D pair-VQ, 32-entry codebook, 4-bit plane + 1-bit plane (2.625 bpw)
+ *   CODEC 4 U2    uniform symmetric 2-bit, levels q-1.5 (2.125 bpw)
+ *   CODEC 5 N2    4 learned levels as a cubic in t'=(q-1.5)/2, coefficients (c3,c2),(c1,c0)
+ *                 in cb[0..1]; no lookup, 3 packed FMAs per pair (2.125 bpw)
+ *   2-bit unpack: the code goes to f16 mantissa bits 1..2 under exponent 256 (ulp 0.25),
+ *   so h - 256.75 = (q-1.5)/2 exactly; 1024-based magic cannot hold the .5 offset.
+ * 2-bit nibble order: word holds pairs (w0,w1)@bits 0,16  (w2,w3)@2,18 ... (w14,w15)@14,30
+ * LPR lanes cooperate on a row and handle ROWS rows (-DROWS); each lane issues T 128-bit
+ * weight loads per row,
+ * all loads first (memory-level parallelism), then the math.
+ * Matrix layout (32-bit words, from the matrix base):
+ *   codes  N rows x RW words, row-major (RW = K*bits/32; Q4S nibble order: word holds
+ *          pairs (w0,w1)@bits 0,16  (w2,w3)@4,20  (w4,w5)@8,24  (w6,w7)@12,28)
+ *   hi     PV25 only: N x K/64 words, bit s of word j = high index bit of pair 32j+s
+ *   scales N x K/128 words, f16 in the low half
+ */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly buffer X4 { uvec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer CB { uint cb[]; };
+
+layout(push_constant) uniform PC {
+    uint base;       /* first matrix, in words (multiple of 4) */
+    uint N, K, n_mat;
+    uint mat_words;  /* stride between matrices */
+    uint x_stride;   /* x stride between matrices, in halves (0 = shared x) */
+    uint hi_off, sc_off; /* offsets from matrix base, in words */
+} pc;
+
+#if CODEC == 1
+#define WPL 32u   /* weights per 128-bit load */
+#elif CODEC == 0
+#define WPL 32u
+#else
+#define WPL 64u
+#endif
+
+/* -DNOX: constant activations, a probe for x-load cost only (results are wrong by design) */
+#ifdef NOX
+#define XLOAD(i) uvec4(0x3c003c00u ^ (i))
+#else
+#define XLOAD(i) x4[i]
+#endif
+
+#ifndef ROWS
+#define ROWS 1u
+#endif
+#if CODEC == 1 || CODEC == 0
+#define XPL 4u    /* x uvec4 per weight load (8 halves each) */
+#else
+#define XPL 8u
+#endif
+
+/* Each LPR-lane group handles ROWS consecutive rows of one matrix. The lane's x slice is
+ * the same for every row, so it is loaded once into registers (xr) and reused: with x
+ * re-read per row, every 2-bit codec stalled near 560 Gw/s on x loads (constant-x probe:
+ * u2 1240 Gw/s). All ROWS x T weight loads are issued before the math. */
+#ifdef XLDS
+#define KMAX 2048u
+shared uvec4 xs[KMAX / 8u];
+#endif
+
+void main() {
+    const uint g = gl_GlobalInvocationID.x;
+    const uint grp = g / LPR, j = g % LPR;
+    const uint row0 = grp * ROWS;                 /* global row index of the first row */
+    const uint m = row0 / pc.N, r0 = row0 % pc.N;
+    const uint mbase = pc.base + m * pc.mat_words;
+    const uint rw = pc.K * (CODEC == 1 || CODEC == 0 ? 4u : 2u) / 32u; /* code words per row */
+    const uint xbase = m * pc.x_stride;            /* halves */
+
+#if CODEC == 5
+    const f16vec2 c3 = f16vec2(unpackFloat2x16(cb[0]).x), c2 = f16vec2(unpackFloat2x16(cb[0]).y);
+    const f16vec2 c1 = f16vec2(unpackFloat2x16(cb[1]).x), c0 = f16vec2(unpackFloat2x16(cb[1]).y);
+#endif
+#if CODEC == 2 || CODEC == 3
+    const uint cbreg = cb[gl_SubgroupInvocationID & (CODEC == 2 ? 15u : 31u)];
+#endif
+
+    uvec4 wv[ROWS][T];
+    [[unroll]] for (uint i = 0; i < ROWS; i++)
+        [[unroll]] for (uint t = 0; t < T; t++) wv[i][t] = w4[(mbase + (r0 + i) * rw) / 4u + t * LPR + j];
+#if CODEC == 3
+    uint hv[ROWS][T];
+    [[unroll]] for (uint i = 0; i < ROWS; i++)
+        [[unroll]] for (uint t = 0; t < T; t++) hv[i][t] = w1[mbase + pc.hi_off + (r0 + i) * (pc.K / 64u) + t * LPR + j];
+#endif
+#if CODEC != 0
+#ifdef XLDS
+    /* -DXLDS: the workgroup stages its matrix's x (K halves) in LDS once; all its rows
+     * belong to one matrix (256/LPR*ROWS divides N). */
+    [[unroll]] for (uint e = gl_LocalInvocationID.x; e < KMAX / 8u; e += 256u)
+        if (e < pc.K / 8u) xs[e] = XLOAD(xbase / 8u + e);
+    barrier();
+#define XSRC(i) xs[(i) - xbase / 8u]
+#else
+#define XSRC(i) XLOAD(i)
+#endif
+    uvec4 xr[T][XPL];
+    [[unroll]] for (uint t = 0; t < T; t++)
+        [[unroll]] for (uint e = 0; e < XPL; e++) xr[t][e] = XSRC((xbase + (t * LPR + j) * WPL) / 8u + e);
+#endif
+
+    [[unroll]] for (uint i = 0; i < ROWS; i++) {
+    const uint r = r0 + i;
+    float acc = 0.0;
+#if CODEC == 0
+    uint s = 0;
+    [[unroll]] for (uint t = 0; t < T; t++) s ^= wv[i][t].x ^ wv[i][t].y ^ wv[i][t].z ^ wv[i][t].w;
+    acc = float(s & 1u);
+#else
+    [[unroll]] for (uint t = 0; t < T; t++) {
+        const uint w0 = (t * LPR + j) * WPL;       /* first weight of this load */
+        const float d = unpackHalf2x16(w1[mbase + pc.sc_off + r * (pc.K / 128u) + w0 / 128u]).x;
+        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+#if CODEC == 1
+        [[unroll]] for (uint q = 0; q < 4u; q++) {
+            const uint w = wv[i][t][q];
+            const uvec4 xv = xr[t][q];             /* the 8 x halves of this word */
+            [[unroll]] for (uint s = 0; s < 4u; s++) {
+                const f16vec2 v = unpackFloat2x16(((w >> (4u * s)) & 0x000f000fu) | 0x64006400u) - f16vec2(1032.0hf);
+                a[s] = fma(v, unpackFloat2x16(xv[s]), a[s]);
+            }
+        }
+#else
+        [[unroll]] for (uint q = 0; q < 4u; q++) {
+            const uint w = wv[i][t][q];
+            [[unroll]] for (uint h = 0; h < 2u; h++) {
+                const uvec4 xv = xr[t][q * 2u + h];    /* 8 halves = 4 pairs */
+                [[unroll]] for (uint s = 0; s < 4u; s++) {
+                    const uint p = h * 4u + s;          /* pair 0..7 in this word */
+#if CODEC >= 4
+                    const uint b = p == 0u ? ((w << 1u) & 0x00060006u) : ((w >> (2u * p - 1u)) & 0x00060006u);
+                    const f16vec2 tq = unpackFloat2x16(b | 0x5C005C00u) - f16vec2(256.75hf);
+#if CODEC == 4
+                    const f16vec2 v = tq;   /* (q-1.5)/2; the x2 is folded into d below */
+#else
+                    const f16vec2 v = fma(fma(fma(c3, tq, c2), tq, c1), tq, c0);
+#endif
+#else
+                    uint idx = (w >> (4u * p)) & 15u;
+#if CODEC == 3
+                    idx |= ((hv[i][t] >> (q * 8u + p)) & 1u) << 4u;
+#endif
+                    const f16vec2 v = unpackFloat2x16(subgroupShuffle(cbreg, idx));
+#endif
+                    a[s] = fma(v, unpackFloat2x16(xv[s]), a[s]);
+                }
+            }
+        }
+#endif
+        acc += (CODEC == 4 ? 2.0 * d : d) * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y) + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+    }
+#endif
+    [[unroll]] for (uint o = LPR / 2u; o > 0u; o >>= 1u) acc += subgroupShuffleXor(acc, o);
+    if (j == 0u) y[row0 + i] = acc;
+    }
+}
