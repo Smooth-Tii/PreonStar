@@ -195,8 +195,9 @@ def q_pair(w2, s, cb):
 
 # ---------------- GPTQ ----------------
 
-def gptq(W, H, codec, grp, cb=None, damp=0.01, block=128):
+def gptq(W, H, codec, grp, cb=None, damp=0.08, block=128):
     """Batched GPTQ. W [E,R,K] float32 (basis already rotated), H [E,K,K] float32.
+    damp: float or [E] tensor of per-expert damping fractions.
     Returns (What [E,R,K], codes [E,R,K or K/2] uint8, scales [E,R,ng] f16)."""
     E, R, K = W.shape
     W = W.clone()
@@ -206,7 +207,8 @@ def gptq(W, H, codec, grp, cb=None, damp=0.01, block=128):
     diag[dead] = 1.0
     W[dead[:, None, :].expand_as(W)] = 0
     s = group_scales(W, codec, grp.to(W.device), diag.clone(), cb=cb)
-    lam = damp * diag.mean(-1)
+    d_t = torch.as_tensor(damp, device=W.device, dtype=W.dtype)
+    lam = d_t * diag.mean(-1)
     H += torch.diag_embed(lam[:, None].expand(E, K))
     L = torch.linalg.cholesky(H)
     Hinv = torch.cholesky_inverse(L)

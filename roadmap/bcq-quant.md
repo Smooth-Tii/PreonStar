@@ -1,10 +1,10 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
-**Status:** P0 complete (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3, P0.4, P0.5 done
-(`tests/bcq_bench/RESULTS.md`). Owner decisions 2026-12-07: **500K context is the target**
-(the 500K build is primary; the short build stays a cheap by-product) and **P1-P5 run on the
-local RTX 3080 10 GB** layer-major (§5.1), no rented GPU. End-to-end KL is out unless
-blockwise distillation misses the gate, which then gets revisited.
+**Status:** P0–P5 complete (2026-12-07, `tests/bcq_bench/RESULTS.md`).
+- v3 pipeline (`bcq/recipes/qwen4_moe.json`: `q8r` attn/shared/HC/router, `q6r` GDN, WHT-32 on BOTH `gate_up` and `down`, adaptive per-expert GPTQ damping, P2-weighted normalized P3 allocation) runs P4 in **~23 min** on the local RTX 3080.
+- `allocshort_v2-v3` (`2.67 bpw` experts, ~11.68 GiB weights → fits **~180K–220K ctx** with Q4_1 KV on BC-250): **non-chat KLD 0.118** (reasoning `0.055`, docs `0.066`, code `0.075`, top1 `0.892`).
+- `alloc500k_v2-v3` + P5 polish (`2.27 bpw` experts, ~10.2 GiB weights → full **500K ctx**): **non-chat KLD 0.176** (code `0.097`, reasoning `0.107`, docs `0.111`, top1 `0.867`; 40/40 polish layers kept).
+- Ready for **P6 (`bcq-pack` + NumPy verify)**.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
 designed around the BC-250 (RADV GFX1013, 40 CUs) instead of Apple/CUDA. It is
@@ -84,8 +84,10 @@ assumed. No bit-planes, no LDS LUT in the inner loop.
 
 Random-sign Walsh-Hadamard along K, applied to the weights offline and to the
 activation inside the GEMV in registers (wave32 `subgroupShuffleXor`, no
-dispatch, no LDS, no barrier). P0.3: block-32 for trunk and gate_up (256 / full
-within 1%); **no rotation for down** (rotation costs it 8-12% error). Per-tensor sign seed stored in metadata (not the sign vector).
+dispatch, no LDS, no barrier). **Updated in P4 v3:** WHT-32 is applied to trunk (`q6r` GDN),
+`gate_up`, **and `down`** (P0.3's diagonal imatrix RTN rejected `down` rotation, but held-out
+GPTQ sweeps on L0 and L3 proved WHT-32 cuts `down` output MSE by 15–62% across all codecs
+and lets all experts share the fixed Gaussian codebook). Per-tensor sign seed stored in metadata.
 
 ### 4.3 Layout
 

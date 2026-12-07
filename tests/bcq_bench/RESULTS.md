@@ -250,3 +250,50 @@ setting). 40 layers in ~60 min (95 s/layer).
 - First 2-epoch attempt at 2048-token rows ran out of memory; fixes: per-expert decode recomputed in
   backward (checkpoint), 512-token prefixes. 2 epochs x 64 rows was 17 min/layer, too slow for a quick pass.
 - Raw: `runs/p5_polish_alloc500k_kld.json`.
+
+## P2–P5 verification & v3 fixes (pc RTX 3080, 2026-12-07) — DONE
+
+Audit of the v1 P1–P5 pipeline uncovered five bugs and one eval-corpus artifact:
+
+1. **Eval `chat_agent` prompt-only artifact:** rows 0–7 (25% of eval) come from `rendered_prompts.txt`,
+   which contains `<|im_start|>user` prompts followed by empty `<|im_start|>assistant\n<think>\n\n</think>\n\n<|endoftext|>` turns.
+   Because user-turn tokens are loss-masked during SFT, the BF16 teacher predicts `<|endoftext|>` on 19–224 / 1024
+   tokens mid-code/text in rows 0–7 (vs 0 / 1024 in code/docs/wiki/multilingual) with chaotic `1e-4` sensitivity:
+   even `q8r` on `router` alone (rest 100% BF16) gave row-0 KLD `0.1699` (max `14.93`), and `q8r` on `HC` alone gave
+   `0.1625`. We therefore report both all-32 KLD and **non-chat (24-row) KLD** alongside per-domain numbers.
+2. **Trunk at `nf4b` alone exceeded the KLD target:** v1's GPTQ trunk + `q8r` head with exact BF16 experts gave
+   `0.0898` KLD on rows `[0, 8, 18, 28]` (`0.023–0.044` on code/reasoning/wiki). Moving `shared_expert` (0.119 GiB)
+   and `attn` (0.270 GiB) to `q8r` and `gdn` (0.718 GiB) to new `q6r` (6.125 bpw, `-31..31` symmetric) cut trunk-only
+   KLD 2.2x–2.5x (`0.010–0.019` before GPTQ) for `+0.426 GiB` (`bcq/recipes/qwen4_moe.json`).
+3. **P3 cross-layer & cross-projection unnormalized bias:** raw `imp_gu` grows 15x and `imp_dn` grows 103x from L0→L39,
+   starving L00–L19 to `2.164 bpw` (0 upgraded `down` experts in 17 of the first 22 layers) and `down` to `2.241 bpw`
+   despite P2 showing `down` has 1.6x higher KLD/GB than `gate_up`. Fixed P3 normalizes `mass * imp` within each
+   `(layer, proj)` and weights `gate_up` vs `down` by P2 `sense.json` KLD:
+   - `alloc500k_v2`: `2.270 bpw` experts (`gu 2.229`, `dn 2.351`, `early 2.275`, `late 2.265`; `15750 pv2 / 4050 pv25 / 680 nf4b`), same ~10.2 GiB resident weight total.
+   - `allocshort_v2`: `2.670 bpw` experts (`gu 2.610`, `dn 2.789`, `early 2.712`, `late 2.628`; `8926 pv2 / 7558 pv25 / 3996 nf4b`), ~11.68 GiB total (fits **~180K–220K** context with Q4_1 KV on BC-250!).
+4. **GPTQ `damp=0.01` overfitting + unrotated `down_proj`:** on held-out tokens at L0 and L3, `damp=0.01` overfit
+   rank-deficient cold/medium expert Hessians by up to **2.21x worse than RTN** (`0.233` vs `0.106` on L0 `e=237`),
+   and WHT-32 rotation on `down_proj` (rejected in P0.3 only on diagonal imatrix RTN) cut held-out GPTQ output MSE
+   by **15–62%** across every expert and codec (`pv2`, `pv25`, `nf4b`) while eliminating `fit_codebook` (all experts
+   use fixed Gaussian codebooks). Fixed with per-expert adaptive damping `clamp(0.08 + 2*K/(n+K), 0.08, 1.0)`, WHT-32
+   on `down`, 3-iter LS scale refinement for `pv2`/`pv25`, isotropic diagonal cold-expert prior for `Hdn`, and single-pass
+   cached MLP inputs (P4 wall time cut **47 min → 23 min**, ~32 s/layer).
+5. **P5 polish fixes:** froze `q8r`/`q6r` trunk (v1's `lr=3e-3` on `q8r` degraded HC/router MSE 3–5x), added cosine LR
+   schedule + grad clipping + fp16-matched eval + strided 8-row validation rollback gate (56 train / 8 val rows × 512 tok,
+   1 epoch, `lr 1.5e-3`, 150 s/layer; **40/40 layers `KEEP`**).
+
+| build | experts bpw | resident weights | All-32 KLD | **Non-chat (24) KLD** | p99 | top1 (non-chat) | code / reas / docs | wiki / multi |
+|---|---|---|---|---|---|---|---|---|
+| v1 `alloc500k` P4 | 2.370 | ~10.2 GiB | 0.3186 | 0.2005 | 4.77 | 0.831 (0.858) | 0.119 / 0.112 / 0.132 | 0.334 / 0.338 |
+| v1 `alloc500k` + broken P5 | 2.370 | ~10.2 GiB | 0.3291 | 0.2036 | 4.95 | 0.834 | — | — |
+| **v3 `alloc500k_v2` P4** | 2.270 | ~10.2 GiB | 0.2830 | **0.1775** | 4.26 | 0.841 (0.866) | 0.099 / 0.104 / 0.114 | 0.291 / 0.308 |
+| **v3 `alloc500k_v2` + P5 polish** | 2.270 | ~10.2 GiB | **0.2775** | **0.1760** | 4.21 | **0.844 (0.867)** | 0.097 / 0.107 / 0.111 | 0.290 / 0.305 |
+| **v3 `allocshort_v2` P4 (~200K ctx)** | 2.670 | ~11.7 GiB | **0.2030** | **0.1182** | **3.37** | **0.869 (0.892)** | **0.075 / 0.055 / 0.066** | **0.202 / 0.206** |
+
+Takeaways:
+- Fixed P5 polish cleanly improved 40/40 layers without regression, but with frozen GPTQ codes yields only `-1–2%` KLD
+  (`0.1775 → 0.1760`): the remaining error on `500k_v3` is intrinsic 2D pair-VQ (`pv2`) rate-distortion on the 77% cold experts.
+- `allocshort_v2-v3` (`~11.68 GiB` with bucketed head, leaving `~1.66 GiB` for Q4_1 KV = **~180K–220K context** on BC-250)
+  reaches **0.055 reasoning / 0.066 docs / 0.075 code / 0.118 non-chat KLD** in a 23-minute GPTQ pass with zero polish.
+- Raw: `runs/alloc500k_v2.json`, `runs/allocshort_v2.json`, `runs/p4_alloc500k_v3_kld.json`,
+  `runs/p4_allocshort_v3_kld.json`, `runs/p5_polish_alloc500k_v3_kld.json`.

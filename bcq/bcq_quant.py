@@ -40,7 +40,7 @@ RATIO = {'gate_up': {'pv2': 0.104, 'pv25': 0.054, 'nf4b': 0.0078},
 # Derived from P2 sensitivity (runs/p2_sense.json): shared_expert + attn -> q8r, gdn -> q6r, HC/router/ple -> q8r.
 RECIPE = [
     (r'mlp\.experts\.gate_up_proj$', 'alloc', True),
-    (r'mlp\.experts\.down_proj$', 'alloc', False),
+    (r'mlp\.experts\.down_proj$', 'alloc', True),
     (r'mlp\.shared_expert\.(gate|up|down)_proj\.weight$', 'q8r', False),
     (r'self_attn\.(q|k|v|o)_proj\.weight$', 'q8r', False),
     (r'linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$', 'q6r', True),
@@ -510,7 +510,7 @@ def codebooks_for(W, codec, rotate, dev):
     return C.fit_codebook(W, k, dev, grp=C.xcoal_groups(W.shape[-1], codec))
 
 
-def quant_tensor(W3, codec, rotate, L, H=None, cb=None):
+def quant_tensor(W3, codec, rotate, L, H=None, cb=None, damp=0.08):
     """W3 [E,R,K] (bf16, on GPU) -> (dequantized bf16 [E,R,K] in the original basis, packed dict)."""
     E, R, K = W3.shape
     dev = W3.device
@@ -519,6 +519,7 @@ def quant_tensor(W3, codec, rotate, L, H=None, cb=None):
     out = torch.empty_like(W3)
     packed = {'codes': [], 'scales': []}
     bs = max(1, min(E, int(2 ** 31 // (R * K * 4 * 6 + K * K * 4 * 3))))
+    damp_t = torch.as_tensor(damp, device=dev, dtype=torch.float32)
     for e0 in range(0, E, bs):
         W = W3[e0:e0 + bs].float()
         if rotate:
@@ -529,7 +530,8 @@ def quant_tensor(W3, codec, rotate, L, H=None, cb=None):
             Hb = H[e0:e0 + bs]
             if rotate:
                 Hb = C.rot_hessian(Hb, s)
-            Q, codes, sc = C.gptq(W, Hb, codec, grp, cb)
+            db = damp_t if damp_t.ndim == 0 else damp_t[e0:e0 + bs]
+            Q, codes, sc = C.gptq(W, Hb, codec, grp, cb, damp=db)
         out[e0:e0 + bs] = (C.unrot(Q, s) if rotate else Q).to(W3.dtype)
         packed['codes'].append(codes.cpu())
         packed['scales'].append(sc.cpu())
@@ -761,8 +763,11 @@ def cmd_gptq(a):
             Hgu += w_prior * mean_gu
             mean_dn_diag = torch.diagonal(Hdn, dim1=-2, dim2=-1).sum() / (I * n.sum().clamp_min(1))
             Hdn += w_prior * mean_dn_diag * eye_dn
-            for proj, Hx, rotate in (('gate_up', Hgu, True), ('down', Hdn, False)):
+            rot_gu = recipe_of('mlp.experts.gate_up_proj', recipe)[1]
+            rot_dn = recipe_of('mlp.experts.down_proj', recipe)[1]
+            for proj, Hx, rotate in (('gate_up', Hgu, rot_gu), ('down', Hdn, rot_dn)):
                 Wall = getattr(ex, proj + '_proj')
+                Kdim = Wall.shape[-1]
                 Qall = newp.setdefault(proj, Wall.detach().to('cpu', copy=True))  # fp32 copy does not fit the GPU
                 for codec in ('pv2', 'pv25', 'nf4b'):
                     sel = [e for e in range(e0, e1) if al[proj][e] == codec]
@@ -774,8 +779,11 @@ def cmd_gptq(a):
                     if key not in packed:
                         packed[key] = codebooks_for(Wall, codec, rotate, lm.dev)
                     cb = packed[key]
+                    # Adaptive per-expert damping prevents rank-deficient cold/med experts from overfitting H (2.2x blowup at damp=0.01)
+                    n_sel = cnt[sel].to(lm.dev)
+                    damp_sel = (0.08 + 2.0 * Kdim / (n_sel + Kdim)).clamp(0.08, 1.0)
                     with torch.no_grad():
-                        Q, pk = quant_tensor(W3, codec, rotate, L, H=Hx[si - e0], cb=cb)
+                        Q, pk = quant_tensor(W3, codec, rotate, L, H=Hx[si - e0], cb=cb, damp=damp_sel)
                     Qall[sel] = Q.cpu()
                     packed[f'experts.{proj}.{codec}.{e0}'] = dict(pk, experts=sel)
             del Hgu, Hdn, Wall
@@ -873,8 +881,10 @@ def cmd_polish(a):
     ids = {'calib': corp['calib'], 'eval': corp['eval']}
     S = Streams(f'{a.work}/ck_{a.tag}_{a.qdir or a.alloc}', lm, ids, {'calib': 'calib', 'eval': 'eval', 'teacher': 'calib'})
     n_calib = len(ids['calib'])
-    val_rows = list(range(max(0, n_calib - a.val_rows), n_calib))
-    train_rows = list(range(min(a.rows, n_calib - len(val_rows))))
+    val_step = max(1, n_calib // max(1, a.val_rows))
+    val_rows = list(range(0, n_calib, val_step))[:a.val_rows] if a.val_rows > 0 else []
+    val_set = set(val_rows)
+    train_rows = [i for i in range(n_calib) if i not in val_set][:a.rows]
     kept = 0
     for L in range(S.next, lm.n_layers):
         t0 = time.time()
