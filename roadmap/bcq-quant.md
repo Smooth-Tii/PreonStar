@@ -1,7 +1,7 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
-**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 measured
-(`tests/bcq_bench/RESULTS.md`), P0.3-P0.5 open. Reviewed by two agents; green-lit pending the
+**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3 done
+(`tests/bcq_bench/RESULTS.md`), P0.4-P0.5 open. Reviewed by two agents; green-lit pending the
 owner's decision on renting a GPU for distillation.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
@@ -70,10 +70,10 @@ per-chunk selection union is measured to be small (§6 P0.4).
 | `q8r` | router, HC if sensitive | 8.5 | bytes → f16 |
 | `q6r` | sensitive trunk (decided by sensitivity scan) | ~6.5 | shift/mask + magic bias |
 | `q4h` | trunk, hot experts | 4.25 (g128, f16 scale+min) | `(w & 0x000f000f) \| 0x64006400`, sub 1024, fma |
-| `nf4b` | alternative to `q4h` if NF4 levels win on error | 4.25 | 16-entry f16 table in one VGPR, `ds_bpermute_b32` |
+| `nf4b` | **chosen over `q4h` in P0.3** (-20% error, -5% speed) | 4.125 | 16-entry f16 table in one VGPR, one shuffle per weight |
 | `pv25` | warm experts | 2.625 | 2D pair-VQ: 32-entry `f16vec2` codebook across wave32 lanes, one `ds_bpermute_b32` → 2 weights |
 | `pv2` | cold experts | 2.125 | same, 16-entry codebook |
-| `e8g` | cold-tier competitor | ~2.06-2.56 | IQ2_XXS/IQ2_S-style 8D grid (existing p36 kernels are the baseline) |
+| ~~`e8g`~~ | dropped in P0.2 | ~2.06-2.56 | IQ2-style 8D grid ran at 40% / 15% of peak |
 
 `pv*` vs `e8g` is decided in P0 on both bandwidth and quantization error, not
 assumed. No bit-planes, no LDS LUT in the inner loop.
@@ -82,8 +82,8 @@ assumed. No bit-planes, no LDS LUT in the inner loop.
 
 Random-sign Walsh-Hadamard along K, applied to the weights offline and to the
 activation inside the GEMV in registers (wave32 `subgroupShuffleXor`, no
-dispatch, no LDS, no barrier). Block size 32 vs 256 vs full is a P0 decision on
-measured error. Per-tensor sign seed stored in metadata (not the sign vector).
+dispatch, no LDS, no barrier). P0.3: block-32 for trunk and gate_up (256 / full
+within 1%); **no rotation for down** (rotation costs it 8-12% error). Per-tensor sign seed stored in metadata (not the sign vector).
 
 ### 4.3 Layout
 
@@ -153,7 +153,9 @@ Status 2026-12-06 (details in `tests/bcq_bench/RESULTS.md`):
 - P0.2 PASS with the coalesced-x layout (XCOAL): `q4s` 85%, `pv2` 78% (1283 Gw/s),
   `u2` 73%, `pv25` 76%, `n2` 58% of 437.5 GB/s at true bpw; IQ2 kernels in p36 today
   run ~40% / ~15%. The packer must emit the XCOAL k order. `e8g` dropped (the IQ2
-  path measured above). P0.3 quantization error picks the codecs.
+  path measured above).
+- P0.3 done: `nf4b` over `q4s`, `pv2` over `u2`/`n2`, one pv2 codebook per tensor,
+  WHT-32 on trunk/gate_up and none on down; `pv25` sits on the pv2-nf4b log chord.
 
 0.1 Routing skew: run p36 qwen4exp (NanoPlus) with the expert profiler
 (`P36_VK_STREAMING_EXPERT_PROFILE`, add weight accumulation, see
@@ -203,9 +205,9 @@ temperature, power. Sets the prefill ceiling; decides whether cooling work pays.
 
 ### P3 — rotation + GPTQ (rented GPU)
 
-5. Apply the P0-chosen WHT (block size, per-tensor seed) to each weight.
+5. Apply the P0-chosen WHT (block-32, per-tensor seed) to trunk and gate_up weights; down stays unrotated.
 6. GPTQ each matrix against its Hessian for every candidate codec it may get
-   (`q4h`, `pv25`, `pv2`, or `e8g`). For `pv*`, fit the per-tensor 2D codebook
+   (`nf4b`, `pv25`, or `pv2`). For `pv*`, fit the per-tensor 2D codebook
    with k-means on rotated weight pairs (Hessian-weighted), then GPTQ code
    assignment. Store all candidates' Hessian-weighted error.
 

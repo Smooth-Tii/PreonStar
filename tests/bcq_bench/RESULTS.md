@@ -67,7 +67,50 @@ emit that k order; the scale group stays "128 weights of the row" in that order.
    (register pressure), row-per-lane with uniform x (RPL: too few waves, 6-13/CU).
 5. With loads fixed, ALU shows: n2's 3 FMAs per pair cost ~25% vs u2.
 
-### Open for P0.3
+## P0.3 codec x rotation error on the BF16 weights — DONE
 
-- Quality decides pv2 vs u2 vs pv25 vs nf4b (4-bit) — speed no longer does.
-- Per-expert vs global pv2 codebook (speed-neutral: one WG = one expert).
+`rotation_test.py 1 1` (numpy, RTN with per-group scale search + LS refine, no GPTQ):
+layers 3 and 4, one hot and one cold expert each (gate_up 1024x2048, down 2048x512),
+plus 2048 rows of q_proj / in_proj_qkv / o_proj for the 4-bit codecs. Error = imatrix-
+weighted relative MSE in the unrotated basis. imatrix channels align with the BF16
+tensors (corr of hc_norm^2 vs router E[x^2] -0.42, +0.01 when shifted one channel).
+Log `~/q36-runs/pq-p0/p0.3-smoke.txt`, raw `p0.3-results.json`.
+
+Weighted rel MSE x1e-3 (hot experts; cold within ~5%):
+
+| matrix | rotation | q4s | nf4b | u2 | n2 | pv2 | pv25 |
+|---|---|---|---|---|---|---|---|
+| gate_up | none | 10.5 | 7.9 | 122 | 119 | 108 | 56.1 |
+| gate_up | WHT-32 | 9.8 | 7.8 | 113 | 112 | 104 | 53.8 |
+| gate_up | WHT-256 / full | 9.8 | 7.8 | 113 | 111 | 103 | 53.7 |
+| down | **none** | **9.0** | **6.8** | **109** | **106** | **98** | **50.8** |
+| down | WHT-32 / 256 / full | 10.1 | 8.0 | 116 | 114 | 106 | 55.3 |
+| trunk q_proj | none / WHT-32 / full | 16.2 / 9.1 / 9.1 | 9.8 / 7.2 / 7.2 | | | | |
+| trunk in_proj_qkv | none / WHT-32 / full | 18.0 / 8.2 / 8.1 | 10.5 / 6.5 / 6.5 | | | | |
+| trunk o_proj | none / WHT-32 / full | 14.4 / 9.0 / 8.9 | 9.2 / 7.2 / 7.1 | | | | |
+
+Rotated errors sit on the Gaussian theory values (4-bit uniform ~9.5e-3, 2-bit Lloyd
+1.175e-1), so RTN is what limits these numbers; GPTQ (P3) lowers all of them.
+
+Decisions:
+1. **Rotation: WHT-32 for trunk and gate_up, none for down.** Block 256 and full width
+   are within 1% of block-32 everywhere (gate: smallest block within 5% of full).
+   Rotation halves trunk 4-bit error and helps gate_up 2-bit by 7%, but hurts down by
+   8-12% for every codec. Unrotated down lets the scale search follow the uneven
+   SwiGLU-output channel energy, which a rotation flattens. No WHT is needed on the
+   SwiGLU output.
+2. **nf4b replaces q4s:** -20% to -40% error at the same 4.125 bpw. Decode (codec 6,
+   one shuffle per weight from a 16-entry table, XCOAL) runs 686 / 670 Gw/s vs q4s
+   719 / 701, i.e. 81% / 79% of 437.5 GB/s, -5% speed (`p0.3-nf4b-speed.txt`).
+3. **pv2 is the 2-bit codec:** -8% error vs u2, -7% vs n2, and the fastest decode.
+4. **One pv2 codebook per tensor** (global over experts) = per-expert codebook (within +-1%).
+5. **pv25 sits on the log-error chord** between pv2 and nf4b (predicted 54e-3 at 2.625
+   bpw, measured 53.8e-3), and below the q4s chord (57e-3), far below the linear chord. It
+   is a fair middle tier, not a bargain: the P4 knapsack decides whether it beats
+   mixing pv2 and nf4b experts.
+6. At 2.1 bpw the relative error is ~10%: the 2-bit tier only works with GPTQ plus
+   distillation, and the hot experts need to move up a tier (already the plan).
+
+Not done: in-register WHT timing (block-32 is the cheapest case and is folded into the
+norm / gate_up epilogue). Cold-expert imatrix weights come from only 11-22 tokens. The
+full 3+3 expert run was skipped: two experts agree within ~5% and the rankings do not move.

@@ -64,7 +64,8 @@ int main(int argc, char **argv) {
     const int codec = atoi(argv[2]);
     const uint32_t N = atoi(argv[3]), K = atoi(argv[4]), n_mat = atoi(argv[5]), LPR = atoi(argv[6]), T = atoi(argv[7]);
     const int xshared = atoi(argv[8]);
-    const uint32_t wpl = codec >= 2 ? 64 : 32;
+    const int four = codec <= 1 || codec == 6;   /* 4-bit codes: q4s, nf4b */
+    const uint32_t wpl = four ? 32 : 64;
     if (K != LPR * T * wpl) { fprintf(stderr, "K must equal LPR*T*WPL (%u)\n", LPR * T * wpl); return 2; }
 
     FILE *f = fopen(argv[1], "rb"); if (!f) return 3;
@@ -87,7 +88,7 @@ int main(int argc, char **argv) {
     VkQueue q; vkGetDeviceQueue(dev, 0, 0, &q);
 
     /* matrix layout, in words */
-    const uint32_t rw = K * (codec >= 2 ? 2 : 4) / 32;
+    const uint32_t rw = K * (four ? 4 : 2) / 32;
     const uint32_t hi_off = N * rw;
     const uint32_t hi_words = codec == 3 ? N * (K / 64) : 0;
     const uint32_t sc_off = hi_off + hi_words;
@@ -208,7 +209,7 @@ int main(int argc, char **argv) {
                 const uint32_t *M = W + (uint64_t)m * mat_words;
                 const uint16_t *xv = X + (xshared ? 0 : (uint64_t)m * K);
                 double acc = 0;
-                const uint32_t nl = K / wpl, ppw = codec == 1 ? 4 : 8, xpl = codec == 1 ? 4 : 8;
+                const uint32_t nl = K / wpl, ppw = four ? 4 : 8, xpl = four ? 4 : 8;
                 const uint32_t tile = row / 32, lane = row % 32;
                 for (uint32_t li = 0; li < nl; li++) {
                     const uint32_t g = li * wpl / 128;
@@ -220,6 +221,8 @@ int main(int argc, char **argv) {
                             float v0, v1;
                             if (codec == 1) {
                                 v0 = (float)((w >> (4 * p)) & 15) - 8; v1 = (float)((w >> (16 + 4 * p)) & 15) - 8;
+                            } else if (codec == 6) {
+                                v0 = h2f(CBk[(w >> (4 * p)) & 15] & 0xffff); v1 = h2f(CBk[(w >> (16 + 4 * p)) & 15] & 0xffff);
                             } else if (codec >= 4) {
                                 float t0 = 0.5f * ((float)((w >> (2 * p)) & 3) - 1.5f), t1 = 0.5f * ((float)((w >> (16 + 2 * p)) & 3) - 1.5f);
                                 if (codec == 4) { t0 *= 2; t1 *= 2; }
@@ -233,7 +236,7 @@ int main(int argc, char **argv) {
                                 if (codec == 3) idx |= ((hw >> (q * 8 + p)) & 1) << 4;
                                 v0 = h2f(CBk[idx] & 0xffff); v1 = h2f(CBk[idx] >> 16);
                             }
-                            const uint32_t e = codec == 1 ? q : 2 * q + p / 4, sp = codec == 1 ? p : p % 4;
+                            const uint32_t e = four ? q : 2 * q + p / 4, sp = four ? p : p % 4;
                             const uint32_t G = lay == 1 ? ((li / LPR) * xpl + e) * LPR + li % LPR : li * xpl + e;
                             acc += d * (v0 * h2f(xv[G * 8 + 2 * sp]) + v1 * h2f(xv[G * 8 + 2 * sp + 1]));
                         }

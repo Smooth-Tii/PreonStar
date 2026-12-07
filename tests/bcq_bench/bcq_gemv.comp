@@ -6,6 +6,7 @@
  *   CODEC 2 PV2   2D pair-VQ, 16-entry f16vec2 codebook in one VGPR, shuffle LUT (2.125)
  *   CODEC 3 PV25  2D pair-VQ, 32-entry codebook, 4-bit plane + 1-bit plane (2.625)
  *   CODEC 4 U2    uniform symmetric 2-bit, levels q-1.5 (2.125)
+ *   CODEC 6 NF4B  4-bit NF4 levels, 16-entry f16 table in one VGPR, one shuffle per weight (4.125)
  *   CODEC 5 N2    4 learned levels as a cubic in t'=(q-1.5)/2, coefficients (c3,c2),(c1,c0)
  *                 in cb[0..1]; no lookup, 3 packed FMAs per pair (2.125)
  *   2-bit unpack: the code goes to f16 mantissa bits 1..2 under exponent 256 (ulp 0.25),
@@ -66,7 +67,8 @@ layout(push_constant) uniform PC {
     uint hi_off, sc_off; /* offsets from matrix base, in words */
 } pc;
 
-#if CODEC == 1 || CODEC == 0
+#if CODEC == 1 || CODEC == 0 || CODEC == 6
+#define FOUR 1
 #define WPL 32u
 #define XPL 4u
 #else
@@ -84,7 +86,7 @@ layout(push_constant) uniform PC {
 #if CODEC == 5
 f16vec2 c3, c2, c1, c0;
 #endif
-#if CODEC == 2 || CODEC == 3
+#if CODEC == 2 || CODEC == 3 || CODEC == 6
 uint cbreg;
 #endif
 
@@ -95,6 +97,13 @@ float dot_load(uvec4 w, uvec4 xv[XPL], uint hv) {
     [[unroll]] for (uint q = 0; q < 4u; q++)
         [[unroll]] for (uint s = 0; s < 4u; s++) {
             const f16vec2 v = unpackFloat2x16(((w[q] >> (4u * s)) & 0x000f000fu) | 0x64006400u) - f16vec2(1032.0hf);
+            a[s] = fma(v, unpackFloat2x16(xv[q][s]), a[s]);
+        }
+#elif CODEC == 6
+    [[unroll]] for (uint q = 0; q < 4u; q++)
+        [[unroll]] for (uint s = 0; s < 4u; s++) {
+            const f16vec2 v = f16vec2(unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (4u * s)) & 15u)).x,
+                                      unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (16u + 4u * s)) & 15u)).x);
             a[s] = fma(v, unpackFloat2x16(xv[q][s]), a[s]);
         }
 #elif CODEC >= 2
@@ -129,8 +138,8 @@ void main() {
     c3 = f16vec2(unpackFloat2x16(cb[0]).x); c2 = f16vec2(unpackFloat2x16(cb[0]).y);
     c1 = f16vec2(unpackFloat2x16(cb[1]).x); c0 = f16vec2(unpackFloat2x16(cb[1]).y);
 #endif
-#if CODEC == 2 || CODEC == 3
-    cbreg = cb[gl_SubgroupInvocationID & (CODEC == 2 ? 15u : 31u)];
+#if CODEC == 2 || CODEC == 3 || CODEC == 6
+    cbreg = cb[gl_SubgroupInvocationID & (CODEC == 3 ? 31u : 15u)];
 #endif
     const uint g = gl_GlobalInvocationID.x;
 
@@ -175,7 +184,12 @@ void main() {
     const uint row0 = grp * ROWS;
     const uint m = row0 / pc.N, r0 = row0 % pc.N;
     const uint mbase = pc.base + m * pc.mat_words;
-    const uint rw = pc.K * (CODEC == 1 || CODEC == 0 ? 4u : 2u) / 32u;   /* code words per row */
+    #ifdef FOUR
+    const uint rw = pc.K / 8u;
+#else
+    const uint rw = pc.K / 16u;
+#endif
+      /* code words per row */
     const uint xb8 = m * pc.x_stride / 8u;
 
     uvec4 wv[ROWS][T]; float dv[ROWS][T];

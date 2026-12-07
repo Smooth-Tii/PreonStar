@@ -11,7 +11,7 @@ run() { # label codec N K xshared lay lpr t rows wg u
     | sed 's/check: rel rms err \([0-9.e+-]*\)/err=\1/' | tr '\n' ' ' | awk '{print}'
 }
 for c in $CODECS; do
-  if [ $c = 1 ]; then wpl=32; gl=32; gt=2; dl=16; dt=1; else wpl=64; gl=32; gt=1; dl=8; dt=1; fi
+  if [ $c = 1 ] || [ $c = 6 ]; then wpl=32; gl=32; gt=2; dl=16; dt=1; else wpl=64; gl=32; gt=1; dl=8; dt=1; fi
   for y in 0 1; do for r in 1 2; do run gate_up $c 1024 2048 1 $y $gl $gt $r 256 1; done; done
   for w in 64 128; do for u in 2 4; do run gate_up $c 1024 2048 1 2 1 $((2048/wpl)) 1 $w $u; done; done
   for y in 0 1; do for r in 1 2; do run down $c 2048 512 0 $y $dl $dt $r 256 1; done; done
