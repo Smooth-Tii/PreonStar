@@ -209,3 +209,24 @@ control KLD of 0.063 from batch noise alone (see P1), so the earlier bf16 P2 num
 |---|---|---|---|---|
 | alloc500k | 2.370 | 15950 | 3137 | 1393 |
 | allocshort | 2.790 | 10920 | 4917 | 4643 |
+
+## P4 sequential GPTQ, alloc500k (2.37 bpw experts) — DONE, KLD 0.319 (target 0.07: MISS)
+
+Student streams (layer L quantized output feeds L+1), 64 x 2048 calib, expert Hessians in chunks of 32
+experts with a 256-token prior for cold experts, trunk nf4b GPTQ, router/hc/head q8r. 40 layers in 47 min
+on the 3080 (~68 s/layer, fp32).
+
+| build | KLD mean | KLD p99 | top1 |
+|---|---|---|---|
+| alloc500k GPTQ | 0.3186 | 4.77 | 0.831 |
+
+Per-domain (eval rows, in corpus order): chat_agent 0.42–1.30 (worst), code 0.05–0.13, docs 0.13–0.31,
+reasoning 0.13–0.17, multilingual 0.06–0.39, wiki_en 0.20–0.43. Chat is also where the teacher itself is
+least certain (P1 top1 0.53), so small logit moves flip its argmax.
+
+Context: P2 RTN pv2 on gate_up alone was 0.33 and on down alone 0.27; GPTQ at the mixed allocation brings
+everything together (experts + trunk) to 0.32. 0.32 at ~2.4 bpw is in the usual range for 2-bit-class MoE
+quants; 0.07 is an IQ3-class number. Raw: `runs/p4_alloc500k_kld.json`, `runs/alloc500k.json`.
+
+Memory fixes needed for fp32 on the 10 GB card: quantized expert copies on the CPU, 32-expert Hessian
+chunks, original experts freed before upload, lm_head quantized on the CPU.

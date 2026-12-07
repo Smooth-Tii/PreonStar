@@ -389,6 +389,14 @@ def kld_top64(logits, ref_lp, ref_id):
     return kl, top1
 
 
+def q8_head(lm):
+    """lm_head -> q8r on the CPU (fp32 head + temporaries do not fit the 10 GB card); dequantized head on GPU."""
+    lm.lm_head = None
+    torch.cuda.empty_cache()
+    Q, pk = quant_tensor(lm.get('lm_head.weight', 'cpu').to(DT)[None], 'q8r', False, -1)
+    return Q.to(lm.dev), pk
+
+
 def final_eval(lm, streams, ids_eval, ref, head=None, bs=4):
     kls, t1s = [], []
     for b, h in batches(streams.h['eval'], bs):
@@ -673,7 +681,7 @@ def cmd_gptq(a):
             ex = layer.mlp.experts
             for proj, Hx, rotate in (('gate_up', Hgu, True), ('down', Hdn, False)):
                 Wall = getattr(ex, proj + '_proj')
-                Qall = newp.setdefault(proj, Wall.detach().clone())
+                Qall = newp.setdefault(proj, Wall.detach().to('cpu', copy=True))  # fp32 copy does not fit the GPU
                 for codec in ('pv2', 'pv25', 'nf4b'):
                     sel = [e for e in range(e0, e1) if al[proj][e] == codec]
                     if not sel:
@@ -686,9 +694,9 @@ def cmd_gptq(a):
                     cb = packed[key]
                     with torch.no_grad():
                         Q, pk = quant_tensor(W3, codec, rotate, L, H=Hx[si - e0], cb=cb)
-                    Qall[si] = Q
+                    Qall[sel] = Q.cpu()
                     packed[f'experts.{proj}.{codec}.{e0}'] = dict(pk, experts=sel)
-            del Hgu, Hdn
+            del Hgu, Hdn, Wall
             torch.cuda.empty_cache()
         # ---- trunk ----
         with torch.no_grad():
@@ -704,8 +712,11 @@ def cmd_gptq(a):
                 newp[name] = (m, pname, Q[0])
         # ---- swap in the quantized weights, advance the student streams ----
         ex = layer.mlp.experts
+        tens = None  # drop references to the original expert weights before uploading the quantized ones
         for proj in ('gate_up', 'down'):
-            set_param(ex, proj + '_proj', newp.pop(proj))
+            ex._parameters[proj + '_proj'] = None
+            torch.cuda.empty_cache()
+            set_param(ex, proj + '_proj', newp.pop(proj).to(lm.dev))
         for name, (m, pname, Q) in newp.items():
             set_param(m, pname, Q)
         with torch.no_grad():
@@ -717,7 +728,7 @@ def cmd_gptq(a):
         log(f'P4 {tag} layer {L}: {time.time() - t0:.0f}s')
     # head: q8r RTN
     with torch.no_grad():
-        Hq, pk = quant_tensor(lm.head()[None], 'q8r', False, -1)
+        Hq, pk = q8_head(lm)
         torch.save({'lm_head': pk}, f'{outdir}/head.pt')
         r = final_eval(lm, S, ids['eval'], ref, head=Hq[0])
     r['alloc'] = a.alloc
@@ -737,7 +748,7 @@ class QT(nn.Module):
         m = pk['meta']
         self.codec, self.rotate, self.shape = m['codec'], m['rotate'], m['shape']
         K = self.shape[-1]
-        self.register_buffer('codes', pk['codes'].to(dev).long())
+        self.register_buffer('codes', pk['codes'].to(dev))  # uint8; widened per slice in forward
         self.register_buffer('s0', pk['scales'].to(dev).float())
         self.register_buffer('grp', C.xcoal_groups(K, self.codec).to(dev))
         self.register_buffer('sg', C.signs(K, m['seed'], dev) if self.rotate else torch.ones(K, device=dev))
@@ -747,7 +758,7 @@ class QT(nn.Module):
             self.lv = nn.Parameter(C.NF4.to(dev).clone())
 
     def forward(self, idx=None):
-        codes = self.codes if idx is None else self.codes[idx:idx + 1]
+        codes = (self.codes if idx is None else self.codes[idx:idx + 1]).long()
         s = (self.s0 * self.theta.exp()) if idx is None else (self.s0[idx:idx + 1] * self.theta[idx:idx + 1].exp())
         sk = s[..., self.grp]
         if self.codec in ('pv2', 'pv25'):
@@ -774,7 +785,10 @@ def cmd_polish(a):
         t0 = time.time()
         layer = lm.load_layer(L)
         with torch.no_grad():
-            tgt = advance(lm, layer, S, 'teacher', ids['calib'], a.bs)   # teacher stream moves on with BF16
+            tgt = advance(lm, layer, S, 'teacher', ids['calib'], a.bs)   # teacher stream moves on unquantized
+        for proj in ('gate_up_proj', 'down_proj'):  # experts run from QT below; free the 3 GiB fp32 originals
+            layer.mlp.experts._parameters[proj] = None
+        torch.cuda.empty_cache()
         pk = torch.load(f'{qdir}/layer{L:02d}.pt', map_location='cpu')
         tens = layer_tensors(layer)
         params, mods = [], nn.ModuleDict()
@@ -879,7 +893,7 @@ def cmd_polish(a):
         S.save(L + 1)
         log(f'P5 layer {L}: {time.time() - t0:.0f}s')
     with torch.no_grad():
-        Hq, _ = quant_tensor(lm.head()[None], 'q8r', False, -1)
+        Hq, _ = q8_head(lm)
         r = final_eval(lm, S, ids['eval'], ref, head=Hq[0])
     json.dump(r, open(f'{outdir}/kld.json', 'w'), indent=1)
     log(f'P5 {a.alloc}: KLD {r["kld_mean"]:.4f} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f}')
@@ -912,7 +926,7 @@ def main():
     s = sp.add_parser('gptq')
     s.add_argument('--alloc', default='alloc500k')
     s.add_argument('--bs', type=int, default=4)
-    s.add_argument('--hchunk', type=int, default=128)
+    s.add_argument('--hchunk', type=int, default=32)
     s.add_argument('--prior', type=float, default=256)
     s.add_argument('--teacher-inputs', action='store_true')
     s = sp.add_parser('polish')
