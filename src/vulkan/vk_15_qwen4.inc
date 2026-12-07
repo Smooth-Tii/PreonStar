@@ -25,17 +25,30 @@ static p36_vk_kernel p36_vk_q4_hc_combine;
 static p36_vk_kernel p36_vk_q4_sigmoid_mul;
 static p36_vk_kernel p36_vk_q4_ple_gate;
 static p36_vk_kernel p36_vk_q4_ple_conv;
+static p36_vk_kernel p36_vk_qsa_pool_qrope;
+static p36_vk_kernel p36_vk_qsa_score_m1;
+static p36_vk_kernel p36_vk_qsa_score_m8;
+static p36_vk_kernel p36_vk_qsa_topk;
+static p36_vk_kernel p36_vk_qsa_attn_sparse;
+static p36_vk_kernel p36_vk_qsa_attn_pf_gqa8;
+static p36_gpu_tensor *p36_vk_qsa_part = NULL;
 static bool p36_vk_q4_kernels_inited = false;
 
 static void p36_vk_qwen4_init_kernels_unlocked(void) {
     if (p36_vk_q4_kernels_inited) return;
-    p36_vk_q4_hc_norm     = P36_VK_KERNEL("vulkan/qwen4_hc_norm.spv", 3, 8, 1u << 2);
-    p36_vk_q4_hc_lo       = P36_VK_KERNEL("vulkan/qwen4_hc_lo.spv", 3, 8, (1u << 1) | (1u << 2));
-    p36_vk_q4_hc_mean     = P36_VK_KERNEL("vulkan/qwen4_hc_mean.spv", 3, 4, 1u << 2);
-    p36_vk_q4_hc_combine  = P36_VK_KERNEL("vulkan/qwen4_hc_combine.spv", 3, 8, 1u << 0);
-    p36_vk_q4_sigmoid_mul = P36_VK_KERNEL("vulkan/qwen4_sigmoid_mul.spv", 3, 4, 1u << 2);
-    p36_vk_q4_ple_gate    = P36_VK_KERNEL("vulkan/qwen4_ple_gate.spv", 8, 12, (1u << 6) | (1u << 7));
-    p36_vk_q4_ple_conv    = P36_VK_KERNEL("vulkan/qwen4_ple_conv.spv", 4, 12, 1u << 3);
+    p36_vk_q4_hc_norm      = P36_VK_KERNEL("vulkan/qwen4_hc_norm.spv", 3, 8, 1u << 2);
+    p36_vk_q4_hc_lo        = P36_VK_KERNEL("vulkan/qwen4_hc_lo.spv", 3, 8, (1u << 1) | (1u << 2));
+    p36_vk_q4_hc_mean      = P36_VK_KERNEL("vulkan/qwen4_hc_mean.spv", 3, 4, 1u << 2);
+    p36_vk_q4_hc_combine   = P36_VK_KERNEL("vulkan/qwen4_hc_combine.spv", 3, 8, 1u << 0);
+    p36_vk_q4_sigmoid_mul  = P36_VK_KERNEL("vulkan/qwen4_sigmoid_mul.spv", 3, 4, 1u << 2);
+    p36_vk_q4_ple_gate     = P36_VK_KERNEL("vulkan/qwen4_ple_gate.spv", 8, 12, (1u << 6) | (1u << 7));
+    p36_vk_q4_ple_conv     = P36_VK_KERNEL("vulkan/qwen4_ple_conv.spv", 4, 12, 1u << 3);
+    p36_vk_qsa_pool_qrope  = P36_VK_KERNEL("vulkan/qsa_pool_qrope.spv", 8, 32, (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7));
+    p36_vk_qsa_score_m1    = P36_VK_KERNEL("vulkan/qsa_score_m1.spv", 4, 32, 1u << 3);
+    p36_vk_qsa_score_m8    = P36_VK_KERNEL("vulkan/qsa_score_m8.spv", 4, 32, 1u << 3);
+    p36_vk_qsa_topk        = P36_VK_KERNEL("vulkan/qsa_topk.spv", 2, 16, 1u << 1);
+    p36_vk_qsa_attn_sparse = P36_VK_KERNEL("vulkan/qsa_attn_sparse.spv", 6, 48, 1u << 5);
+    p36_vk_qsa_attn_pf_gqa8 = P36_VK_KERNEL("vulkan/qsa_attn_pf_gqa8.spv", 6, 48, 1u << 5);
     p36_vk_q4_kernels_inited = true;
 }
 
@@ -48,6 +61,16 @@ static void p36_vk_qwen4_cleanup_unlocked(void) {
     p36_vk_kernel_destroy(&p36_vk_q4_sigmoid_mul);
     p36_vk_kernel_destroy(&p36_vk_q4_ple_gate);
     p36_vk_kernel_destroy(&p36_vk_q4_ple_conv);
+    p36_vk_kernel_destroy(&p36_vk_qsa_pool_qrope);
+    p36_vk_kernel_destroy(&p36_vk_qsa_score_m1);
+    p36_vk_kernel_destroy(&p36_vk_qsa_score_m8);
+    p36_vk_kernel_destroy(&p36_vk_qsa_topk);
+    p36_vk_kernel_destroy(&p36_vk_qsa_attn_sparse);
+    p36_vk_kernel_destroy(&p36_vk_qsa_attn_pf_gqa8);
+    if (p36_vk_qsa_part) {
+        p36_vk_tensor_free_unlocked(p36_vk_qsa_part);
+        p36_vk_qsa_part = NULL;
+    }
     p36_vk_q4_kernels_inited = false;
 }
 
@@ -224,5 +247,158 @@ int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
     if (ok) ok = p36_gpu_copy_f32_tensor(state, seq_tail, P36_QWEN4_PLE_HIST * P36_QWEN4_HC_DIM);
     p36_gpu_tensor_free(seq_hist);
     p36_gpu_tensor_free(seq_tail);
+    return ok;
+}
+
+int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
+                                  p36_gpu_tensor *kraw_tail,
+                                  p36_gpu_tensor *kpool_q8,
+                                  p36_gpu_tensor *kpool_sc,
+                                  const p36_gpu_tensor *q_in,
+                                  const p36_gpu_tensor *k_in,
+                                  const void *model_map, uint64_t model_size,
+                                  uint64_t q_norm_off, uint64_t k_norm_off,
+                                  uint32_t pos0, uint32_t n_tok,
+                                  uint32_t q_stride, uint32_t k_stride, uint32_t k_off,
+                                  uint32_t do_q, float eps) {
+    if (!n_tok || !q_out || !kraw_tail || !kpool_q8 || !kpool_sc || !q_in || !k_in) return 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = p36_vk_q4_ready_unlocked();
+    const uint64_t nb = 128u * sizeof(float);
+    p36_gpu_tensor *qn = ok ? p36_vk_q4_weight_unlocked(model_map, model_size, q_norm_off, nb) : NULL;
+    p36_gpu_tensor *kn = qn ? p36_vk_q4_weight_unlocked(model_map, model_size, k_norm_off, nb) : NULL;
+    ok = kn != NULL;
+    if (ok) {
+        const uint32_t b0 = pos0 >> 2u;
+        const uint32_t b_end = (pos0 + n_tok) >> 2u;
+        const uint32_t n_new = b_end - b0;
+        const uint32_t n_pool_wgs = n_new > 0u ? n_new : 1u;
+        const uint32_t n_q_wgs = do_q ? (n_tok * 4u) : 0u;
+        struct {
+            uint32_t pos0, n_tok, q_stride, k_stride, k_off, do_q;
+            float eps;
+            uint32_t pad;
+        } pc = { pos0, n_tok, q_stride, k_stride, k_off, do_q, eps, 0u };
+        const p36_gpu_tensor *b[8] = { q_in, k_in, qn, kn, kraw_tail, kpool_q8, kpool_sc, q_out };
+        ok = p36_vk_run_unlocked("qsa_pool_qrope", &p36_vk_qsa_pool_qrope, b, &pc, sizeof(pc),
+                                 n_pool_wgs + n_q_wgs, 1u, 1u);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
+int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
+                                       p36_gpu_tensor *scores_buf,
+                                       p36_gpu_tensor *sel_blk,
+                                       const p36_gpu_tensor *idx_q,
+                                       const p36_gpu_tensor *kpool_q8,
+                                       const p36_gpu_tensor *kpool_sc,
+                                       const p36_gpu_tensor *attn_q,
+                                       const p36_gpu_tensor *attn_qg,
+                                       const p36_gpu_tensor *k_cache,
+                                       const p36_gpu_tensor *v_cache,
+                                       uint32_t pos0, uint32_t n_tok,
+                                       uint32_t max_blocks,
+                                       uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+                                       uint32_t k_cache_type, uint32_t v_cache_type,
+                                       uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes) {
+    if (!n_tok || !attn_out || !scores_buf || !sel_blk || !idx_q || !kpool_q8 || !kpool_sc) return 0;
+    const uint32_t n_blocks_all = (pos0 + n_tok) >> 2u;
+    if (n_blocks_all > max_blocks) return 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = p36_vk_q4_ready_unlocked();
+
+    /* Step 1+2: Score pooled blocks + exact top-512 radix select in sub-batches of 64 tokens */
+    const uint32_t batch_cap = 64u;
+    for (uint32_t t0 = 0u; ok && t0 < n_tok; t0 += batch_cap) {
+        const uint32_t bm_tot = (n_tok - t0 < batch_cap) ? (n_tok - t0) : batch_cap;
+        const uint32_t n_blk = (pos0 + t0 + bm_tot) >> 2u;
+        if (n_blk > 512u) {
+            const bool use_m8 = (bm_tot >= 4u);
+            const uint32_t bm = use_m8 ? 8u : 1u;
+            struct { uint32_t pos0, t0, batch_m, n_blocks, score_stride, p0, p1, p2; } spc = {
+                pos0, t0, bm_tot, n_blk, max_blocks, 0u, 0u, 0u
+            };
+            const p36_gpu_tensor *sb[4] = { idx_q, kpool_q8, kpool_sc, scores_buf };
+            ok = p36_vk_run_unlocked(use_m8 ? "qsa_score_m8" : "qsa_score_m1",
+                                     use_m8 ? &p36_vk_qsa_score_m8 : &p36_vk_qsa_score_m1,
+                                     sb, &spc, sizeof(spc),
+                                     (n_blk + 3u) >> 2u, (bm_tot + bm - 1u) / bm, 1u);
+        }
+        if (ok) {
+            struct { uint32_t pos0, t0, batch_m, score_stride; } tpc = {
+                pos0, t0, bm_tot, max_blocks
+            };
+            const p36_gpu_tensor *tb[2] = { scores_buf, sel_blk };
+            ok = p36_vk_run_unlocked("qsa_topk", &p36_vk_qsa_topk, tb, &tpc, sizeof(tpc),
+                                     bm_tot, 1u, 1u);
+        }
+    }
+
+    /* Step 3: Sparse attention over the top-512 blocks + incomplete tail (0..3 tokens) */
+    if (ok) {
+        const uint32_t qg_stride = n_head * head_dim * 2u;
+        if (n_tok == 1u) {
+            const uint32_t n_spans = 8u;
+            const uint32_t span_keys = 260u; /* 8 * 260 = 2080 >= 2051 max selected tokens */
+            const uint64_t part_need = (uint64_t)n_head * n_spans * (head_dim + 2u) * sizeof(float);
+            if (!p36_vk_qsa_part || p36_vk_qsa_part->bytes < part_need) {
+                if (p36_vk_qsa_part) p36_vk_tensor_free_unlocked(p36_vk_qsa_part);
+                p36_vk_qsa_part = p36_vk_tensor_alloc_dl_unlocked(part_need);
+            }
+            ok = (p36_vk_qsa_part != NULL);
+            if (ok) {
+                struct {
+                    uint32_t pos0, n_head, n_head_kv, head_dim, qg_stride;
+                    uint32_t n_spans, span_keys, k_type, v_type, k_row_bytes, v_row_bytes, pad;
+                } apc = {
+                    pos0, n_head, n_head_kv, head_dim, qg_stride,
+                    n_spans, span_keys, k_cache_type, v_cache_type,
+                    k_cache_row_bytes, v_cache_row_bytes, 0u
+                };
+                const p36_gpu_tensor *ab[6] = { attn_q, attn_qg, k_cache, v_cache, sel_blk, p36_vk_qsa_part };
+                ok = p36_vk_run_unlocked("qsa_attn_dec", &p36_vk_qsa_attn_sparse, ab, &apc, sizeof(apc),
+                                         n_head, 1u, n_spans);
+            }
+            if (ok) {
+                const uint32_t n_full_blk = (pos0 + 1u) >> 2u;
+                const uint32_t n_sel_blk  = n_full_blk < 512u ? n_full_blk : 512u;
+                const uint32_t n_sel_tok  = (n_sel_blk << 2u) + ((pos0 + 1u) & 3u);
+                struct {
+                    uint32_t pos0, n_head, head_dim, n_spans, qg_stride, has_sinks, span_keys, tok0;
+                } cpc = {
+                    pos0, n_head, head_dim, n_spans, qg_stride, n_sel_tok << 1u, span_keys, 0u
+                };
+                const p36_gpu_tensor *cb[4] = { p36_vk_qsa_part, attn_qg, p36_vk_qsa_part, attn_out };
+                ok = p36_vk_run_unlocked("qsa_attn_comb", &p36_vk.attn_combine, cb, &cpc, sizeof(cpc),
+                                         n_head, 1u, 1u);
+            }
+        } else if (head_dim == 256u && n_head == n_head_kv * 8u) {
+            struct {
+                uint32_t pos0, n_head, n_head_kv, head_dim, qg_stride;
+                uint32_t n_spans, span_keys, k_type, v_type, k_row_bytes, v_row_bytes, pad;
+            } apc = {
+                pos0, n_head, n_head_kv, head_dim, qg_stride,
+                1u, 0u, k_cache_type, v_cache_type,
+                k_cache_row_bytes, v_cache_row_bytes, 0u
+            };
+            const p36_gpu_tensor *ab[6] = { attn_q, attn_qg, k_cache, v_cache, sel_blk, attn_out };
+            ok = p36_vk_run_unlocked("qsa_attn_pf_gqa8", &p36_vk_qsa_attn_pf_gqa8, ab, &apc, sizeof(apc),
+                                     n_head_kv, n_tok, 1u);
+        } else {
+            struct {
+                uint32_t pos0, n_head, n_head_kv, head_dim, qg_stride;
+                uint32_t n_spans, span_keys, k_type, v_type, k_row_bytes, v_row_bytes, pad;
+            } apc = {
+                pos0, n_head, n_head_kv, head_dim, qg_stride,
+                1u, 0u, k_cache_type, v_cache_type,
+                k_cache_row_bytes, v_cache_row_bytes, 0u
+            };
+            const p36_gpu_tensor *ab[6] = { attn_q, attn_qg, k_cache, v_cache, sel_blk, attn_out };
+            ok = p36_vk_run_unlocked("qsa_attn_pf", &p36_vk_qsa_attn_sparse, ab, &apc, sizeof(apc),
+                                     n_head, n_tok, 1u);
+        }
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
     return ok;
 }

@@ -313,6 +313,9 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
         if (rt->recurrent[il].state && p36_gpu_tensor_bytes(rt->recurrent[il].state) != state_bytes) return false;
     }
     if (rt->q4_ple_state && !p36_gpu_tensor_zero(rt->q4_ple_state)) return false;
+    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        if (rt->qsa_kraw_tail[il] && !p36_gpu_tensor_zero(rt->qsa_kraw_tail[il])) return false;
+    }
     return true;
 }
 
@@ -385,8 +388,14 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->mtp_head);
     p36_gpu_tensor_free(rt->mtp_logits);
     p36_gpu_tensor *q4[] = {rt->q4_x, rt->q4_xn, rt->q4_gate, rt->q4_li, rt->q4_lo, rt->q4_inj,
-                            rt->q4_v, rt->q4_seq, rt->q4_ple_state, rt->q4_e_stage[0], rt->q4_e_stage[1]};
+                            rt->q4_v, rt->q4_seq, rt->q4_ple_state, rt->q4_e_stage[0], rt->q4_e_stage[1],
+                            rt->qsa_qk, rt->qsa_k, rt->qsa_q, rt->qsa_scores, rt->qsa_sel_blk};
     for (size_t i = 0; i < sizeof(q4) / sizeof(q4[0]); i++) p36_gpu_tensor_free(q4[i]);
+    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        p36_gpu_tensor_free(rt->qsa_kpool_q8[il]);
+        p36_gpu_tensor_free(rt->qsa_kpool_sc[il]);
+        p36_gpu_tensor_free(rt->qsa_kraw_tail[il]);
+    }
     free(rt);
 }
 
@@ -581,6 +590,27 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
         rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
         if (!rt->q4_seq || !rt->q4_ple_state || !p36_gpu_tensor_zero(rt->q4_ple_state)) goto fail;
+
+        const char *qsa_dis = getenv("P36_QSA_DISABLE");
+        if (ctx_size > 2048 && (!qsa_dis || qsa_dis[0] != '1')) {
+            const uint32_t max_blk = ((uint32_t)ctx_size + 3u) >> 2u;
+            const uint32_t sc_rows = prefill_cap < 64u ? prefill_cap : 64u;
+            rt->qsa_max_blocks = max_blk;
+            rt->qsa_qk      = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 640u * sizeof(float));
+            rt->qsa_k       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 128u * sizeof(float));
+            rt->qsa_q       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(float));
+            rt->qsa_scores  = p36_gpu_tensor_alloc((uint64_t)sc_rows * max_blk * sizeof(float));
+            rt->qsa_sel_blk = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(uint32_t));
+            if (!rt->qsa_qk || !rt->qsa_k || !rt->qsa_q || !rt->qsa_scores || !rt->qsa_sel_blk) goto fail;
+            for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+                if (!p36_layer_is_full_attention(il)) continue;
+                rt->qsa_kpool_q8[il]  = p36_gpu_tensor_alloc((uint64_t)max_blk * 128u);
+                rt->qsa_kpool_sc[il]  = p36_gpu_tensor_alloc((uint64_t)max_blk * sizeof(float));
+                rt->qsa_kraw_tail[il] = p36_gpu_tensor_alloc(4u * 128u * sizeof(float));
+                if (!rt->qsa_kpool_q8[il] || !rt->qsa_kpool_sc[il] || !rt->qsa_kraw_tail[il] ||
+                    !p36_gpu_tensor_zero(rt->qsa_kraw_tail[il])) goto fail;
+            }
+        }
     }
     /* The fused attention path never touches the scores scratch; skipping it
      * saves ctx_size * n_head * prefill_cap floats (128 MiB at ctx 32k). */

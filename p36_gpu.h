@@ -1572,6 +1572,32 @@ int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
                              uint64_t norm_key_off, uint64_t norm_query_off,
                              uint64_t norm_conv_off, uint64_t conv_w_off,
                              uint32_t n_tok, float eps);
+int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
+                                  p36_gpu_tensor *kraw_tail,
+                                  p36_gpu_tensor *kpool_q8,
+                                  p36_gpu_tensor *kpool_sc,
+                                  const p36_gpu_tensor *q_in,
+                                  const p36_gpu_tensor *k_in,
+                                  const void *model_map, uint64_t model_size,
+                                  uint64_t q_norm_off, uint64_t k_norm_off,
+                                  uint32_t pos0, uint32_t n_tok,
+                                  uint32_t q_stride, uint32_t k_stride, uint32_t k_off,
+                                  uint32_t do_q, float eps);
+int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
+                                       p36_gpu_tensor *scores_buf,
+                                       p36_gpu_tensor *sel_blk,
+                                       const p36_gpu_tensor *idx_q,
+                                       const p36_gpu_tensor *kpool_q8,
+                                       const p36_gpu_tensor *kpool_sc,
+                                       const p36_gpu_tensor *attn_q,
+                                       const p36_gpu_tensor *attn_qg,
+                                       const p36_gpu_tensor *k_cache,
+                                       const p36_gpu_tensor *v_cache,
+                                       uint32_t pos0, uint32_t n_tok,
+                                       uint32_t max_blocks,
+                                       uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+                                       uint32_t k_cache_type, uint32_t v_cache_type,
+                                       uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes);
 
 /* ---- BCQ (BC-250-native XCOAL weight format) ---- */
 void p36_gpu_bcq_reset(void);

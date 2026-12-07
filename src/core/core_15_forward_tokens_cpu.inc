@@ -820,25 +820,84 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         }
     }
     if (rt->clover_preview) p36_gpu_set_attn_bidirectional(true);
-    bool attn_ok = p36_gpu_attn_decode_tensor(rt->attn_out,
-                                              rt->attn_q,
-                                              rt->attn_qg,
-                                              cache->k,
-                                              cache->v,
-                                              rt->scores,
-                                              m->map,
-                                              m->size,
-                                              l->attn_sinks ? l->attn_sinks->abs_offset : 0,
-                                              l->attn_sinks != NULL,
-                                              pos0,
-                                              n_tok,
-                                              P36_N_HEAD,
-                                              P36_N_HEAD_KV,
-                                              P36_N_HEAD_DIM,
-                                              cache->type_k,
-                                              cache->type_v,
-                                              cache->k_row_bytes,
-                                              cache->v_row_bytes) != 0;
+    bool qsa_active = (g_p36_shape.variant == P36_VARIANT_QWEN4EXP &&
+                       rt->qsa_max_blocks > 0u &&
+                       rt->qsa_kpool_q8[il] != NULL &&
+                       g_p36_qwen4.layer[il].idx_q_proj != NULL &&
+                       g_p36_qwen4.layer[il].idx_q_norm != NULL &&
+                       g_p36_qwen4.layer[il].idx_k_norm != NULL &&
+                       !positions && rope_pos0 == pos0 && !quality && !rt->clover_preview);
+    bool attn_ok = true;
+    if (qsa_active) {
+        const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];
+        const bool qsa_need_sparse = (pos0 + n_tok > 2048u);
+        const p36_gpu_tensor *q_in = rt->qsa_qk;
+        const p36_gpu_tensor *k_in = rt->qsa_qk;
+        uint32_t q_stride = 640u, k_stride = 640u, k_off = 512u;
+        if (ql->idx_k_proj != NULL) {
+            /* Split GGUF indexer weights: idx_q_proj [512, 2048], idx_k_proj [128, 2048] */
+            q_stride = 512u; k_stride = 128u; k_off = 0u;
+            k_in = rt->qsa_k;
+            attn_ok = p36_gpu_tensor_matmul_scaled(m, ql->idx_k_proj, qkv_in, rt->qsa_k,
+                                                   P36_N_EMBD, 128u, n_tok, 1.0f);
+            if (attn_ok && qsa_need_sparse) {
+                attn_ok = p36_gpu_tensor_matmul_scaled(m, ql->idx_q_proj, qkv_in, rt->qsa_qk,
+                                                       P36_N_EMBD, 512u, n_tok, 1.0f);
+            }
+        } else {
+            /* Fused BCQ indexer weight: index_qk_proj [640, 2048] = [Q(512) | K(128)] */
+            attn_ok = p36_gpu_tensor_matmul_scaled(m, ql->idx_q_proj, qkv_in, rt->qsa_qk,
+                                                   P36_N_EMBD, 640u, n_tok, 1.0f);
+        }
+        if (attn_ok) {
+            attn_ok = p36_gpu_qsa_pool_qrope_tensor(
+                          rt->qsa_q, rt->qsa_kraw_tail[il], rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
+                          q_in, k_in, m->map, m->size,
+                          ql->idx_q_norm->abs_offset, ql->idx_k_norm->abs_offset,
+                          pos0, n_tok, q_stride, k_stride, k_off,
+                          qsa_need_sparse ? 1u : 0u, P36_RMS_EPS) != 0;
+        }
+        if (attn_ok && qsa_need_sparse) {
+            attn_ok = p36_gpu_qsa_select_and_attn_tensor(
+                          rt->attn_out, rt->qsa_scores, rt->qsa_sel_blk,
+                          rt->qsa_q, rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
+                          rt->attn_q, rt->attn_qg, cache->k, cache->v,
+                          pos0, n_tok, rt->qsa_max_blocks,
+                          P36_N_HEAD, P36_N_HEAD_KV, P36_N_HEAD_DIM,
+                          cache->type_k, cache->type_v,
+                          cache->k_row_bytes, cache->v_row_bytes) != 0;
+        } else if (attn_ok) {
+            attn_ok = p36_gpu_attn_decode_tensor(rt->attn_out, rt->attn_q, rt->attn_qg,
+                                                 cache->k, cache->v, rt->scores,
+                                                 m->map, m->size,
+                                                 l->attn_sinks ? l->attn_sinks->abs_offset : 0,
+                                                 l->attn_sinks != NULL,
+                                                 pos0, n_tok,
+                                                 P36_N_HEAD, P36_N_HEAD_KV, P36_N_HEAD_DIM,
+                                                 cache->type_k, cache->type_v,
+                                                 cache->k_row_bytes, cache->v_row_bytes) != 0;
+        }
+    } else {
+        attn_ok = p36_gpu_attn_decode_tensor(rt->attn_out,
+                                             rt->attn_q,
+                                             rt->attn_qg,
+                                             cache->k,
+                                             cache->v,
+                                             rt->scores,
+                                             m->map,
+                                             m->size,
+                                             l->attn_sinks ? l->attn_sinks->abs_offset : 0,
+                                             l->attn_sinks != NULL,
+                                             pos0,
+                                             n_tok,
+                                             P36_N_HEAD,
+                                             P36_N_HEAD_KV,
+                                             P36_N_HEAD_DIM,
+                                             cache->type_k,
+                                             cache->type_v,
+                                             cache->k_row_bytes,
+                                             cache->v_row_bytes) != 0;
+    }
     if (rt->clover_preview) p36_gpu_set_attn_bidirectional(false);
     if (!attn_ok) {
         return false;

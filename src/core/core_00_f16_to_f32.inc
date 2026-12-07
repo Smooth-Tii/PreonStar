@@ -1074,6 +1074,12 @@ typedef struct {
     p36_gpu_tensor *q4_v, *q4_seq, *q4_ple_state;
     p36_gpu_tensor *q4_e_stage[2];
     uint32_t q4_e_flip;
+    /* Qwen4 QSA sparse-attention indexer state (allocated when ctx > 2048). */
+    p36_gpu_tensor *qsa_kpool_q8[P36_MAX_LAYER];
+    p36_gpu_tensor *qsa_kpool_sc[P36_MAX_LAYER];
+    p36_gpu_tensor *qsa_kraw_tail[P36_MAX_LAYER];
+    p36_gpu_tensor *qsa_qk, *qsa_k, *qsa_q, *qsa_scores, *qsa_sel_blk;
+    uint32_t qsa_max_blocks;
 } p36_vulkan_runtime;
 #endif
 

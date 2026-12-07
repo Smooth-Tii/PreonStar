@@ -492,6 +492,8 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
         "matmul_q8_0_mm_f16.spv",
         "inkling2_attn_decode",
         "bcq_",
+        "qsa_score",
+        "qsa_attn_pf_gqa8",
     };
     /* The old suffix test was "_mmq.spv", which misses the _r4 / _bm64
      * variants because those end in "_mmq_r4.spv".  Specifically

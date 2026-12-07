@@ -1,0 +1,106 @@
+#version 460
+/* Qwen4 QSA exact top-512 block selection per token via 4-pass 8-bit MSB radix select.
+ * One 256-thread workgroup per token in [t0, t0 + batch_m).
+ * All valid scores are >= 0.0 (sum of ReLUs), so floatBitsToUint(max(0.0, s)) is strictly
+ * order-preserving. Guaranteed to emit min(n_full, 512) distinct valid block indices.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Scores { float scores[]; };
+layout(set = 0, binding = 1) writeonly buffer SelBlk { uint sel_blk[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint t0;
+    uint batch_m;
+    uint score_stride;
+} pc;
+
+shared uint sh_hist[256];
+shared uint sh_scan[256];
+shared uint sh_chosen;
+shared uint sh_rem;
+shared uint sh_cnt;
+
+void main(void) {
+    const uint lid   = gl_LocalInvocationID.x;
+    const uint rel_t = gl_WorkGroupID.x;
+    if (rel_t >= pc.batch_m) return;
+
+    const uint t = pc.t0 + rel_t;
+    const uint n_full = (pc.pos0 + t + 1u) >> 2u;
+    const uint dst_base = t * 512u;
+
+    /* Below budget: keep every completed block directly */
+    if (n_full <= 512u) {
+        for (uint b = lid; b < n_full; b += 256u) {
+            sel_blk[dst_base + b] = b;
+        }
+        return;
+    }
+
+    const uint row = rel_t * pc.score_stride;
+    uint prefix = 0u;
+    uint rem = 512u;
+
+    for (uint pass = 0u; pass < 4u; pass++) {
+        const uint shift = (3u - pass) * 8u;
+        const uint mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+
+        sh_hist[lid] = 0u;
+        barrier();
+
+        for (uint b = lid; b < n_full; b += 256u) {
+            const uint u = floatBitsToUint(max(0.0, scores[row + b]));
+            if ((u & mask) == prefix) {
+                atomicAdd(sh_hist[(u >> shift) & 255u], 1u);
+            }
+        }
+        barrier();
+
+        /* Parallel reverse inclusive prefix sum over 256 buckets (k = 255 down to 0) */
+        const uint ridx = 255u - lid;
+        uint val = sh_hist[ridx];
+        sh_scan[lid] = val;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1u) {
+            uint add = (lid >= off) ? sh_scan[lid - off] : 0u;
+            barrier();
+            sh_scan[lid] += add;
+            barrier();
+        }
+        const uint incl = sh_scan[lid];
+        const uint excl = incl - val;
+        if (excl < rem && incl >= rem) {
+            sh_chosen = ridx;
+            sh_rem = rem - excl;
+        }
+        barrier();
+
+        prefix |= (sh_chosen << shift);
+        rem = sh_rem;
+    }
+
+    /* Compact: first all strictly > threshold, then ties == threshold (newest first) */
+    if (lid == 0u) sh_cnt = 0u;
+    barrier();
+
+    for (uint b = lid; b < n_full; b += 256u) {
+        const uint u = floatBitsToUint(max(0.0, scores[row + b]));
+        if (u > prefix) {
+            const uint dst = atomicAdd(sh_cnt, 1u);
+            if (dst < 512u) sel_blk[dst_base + dst] = b;
+        }
+    }
+    barrier();
+
+    for (uint bi = lid; bi < n_full; bi += 256u) {
+        if (sh_cnt >= 512u) break;
+        const uint b = n_full - 1u - bi;
+        const uint u = floatBitsToUint(max(0.0, scores[row + b]));
+        if (u == prefix) {
+            const uint dst = atomicAdd(sh_cnt, 1u);
+            if (dst < 512u) sel_blk[dst_base + dst] = b;
+        }
+    }
+}

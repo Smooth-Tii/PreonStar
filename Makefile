@@ -328,6 +328,12 @@ VULKAN_SHADERS := \
 	vulkan/qwen4_sigmoid_mul.spv \
 	vulkan/qwen4_ple_gate.spv \
 	vulkan/qwen4_ple_conv.spv \
+	vulkan/qsa_pool_qrope.spv \
+	vulkan/qsa_score_m1.spv \
+	vulkan/qsa_score_m8.spv \
+	vulkan/qsa_topk.spv \
+	vulkan/qsa_attn_sparse.spv \
+	vulkan/qsa_attn_pf_gqa8.spv \
 	vulkan/recur_norm_gate_sigmoid.spv \
 	vulkan/recur_norm_gate_q8_k_sigmoid.spv \
 	vulkan/bcq_wht32.spv \
@@ -464,6 +470,24 @@ vulkan/qwen4_ple_gate.spv: vulkan/qwen4_ple_gate.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/qwen4_ple_conv.spv: vulkan/qwen4_ple_conv.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_pool_qrope.spv: vulkan/qsa_pool_qrope.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_score_m1.spv: vulkan/qsa_score.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DBM=1 -o $@ $<
+
+vulkan/qsa_score_m8.spv: vulkan/qsa_score.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DBM=8 -o $@ $<
+
+vulkan/qsa_topk.spv: vulkan/qsa_topk.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_attn_sparse.spv: vulkan/qsa_attn_sparse.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_attn_pf_gqa8.spv: vulkan/qsa_attn_pf_gqa8.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/recur_norm_gate_sigmoid.spv: vulkan/recur_norm_gate.comp
