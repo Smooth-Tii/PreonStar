@@ -1,8 +1,10 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
 **Status:** P0 complete (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3, P0.4, P0.5 done
-(`tests/bcq_bench/RESULTS.md`): P0 complete. Reviewed by two agents; green-lit pending the
-owner's decision on renting a GPU for distillation.
+(`tests/bcq_bench/RESULTS.md`). Owner decisions 2026-12-07: **500K context is the target**
+(the 500K build is primary; the short build stays a cheap by-product) and **P1-P5 run on the
+local RTX 3080 10 GB** layer-major (§5.1), no rented GPU. End-to-end KL is out unless
+blockwise distillation misses the gate, which then gets revisited.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
 designed around the BC-250 (RADV GFX1013, 40 CUs) instead of Apple/CUDA. It is
@@ -115,11 +117,11 @@ tokenizer.json, chat_template.jinja, config.json
 |---|---|---|
 | Source weights | `Qwen/Qwen4-35B-A3B` BF16 safetensors, 113.6 GB in 33 shards (incl. n-gram table, vision) | download to `/mnt/external/bcq/src`; shards 13/32/33 (layers 3-4 + trunk) already there (HDD has 400 GB free) |
 | Local disk | NVMe has **18 GB free**: final BCQ (~12 GB) + scratch need ~30 GB | free space on `/` before P8 |
-| Rented GPU | 1× H100/A100 80 GB: teacher forward (BF16 teacher fits blockwise), GPTQ, distillation | **owner decision** |
+| GPU | **RTX 3080 10 GB + 32 GB RAM on the pc (owner decision 2026-12-07)**, layer-major per §5.1 | decided |
 | GPU budget (rough) | calibration + Hessians ~3-5 h, GPTQ ~2-4 h, blockwise distill ~8-15 h, end-to-end KL ~5-10 h, ×2 builds for the last stage | estimate; refine after step 4 |
 | Calibration corpus | ~2-5M tokens: chat, agent/tool, code, multilingual, long docs; reuse `gguf-tools/imatrix/dataset` + EVAL_DATA sources | assemble |
 | Eval corpus | ~32 × 1K tokens (short-bench rule) + 128K/500K needle; held out from calibration | assemble |
-| Local Python | numpy, safetensors (no torch on the box; torch only on the rented GPU) | install |
+| Python | numpy + safetensors on the BC-250; torch + CUDA on the pc | check on the pc |
 | p36 work | BCQ loader, codec kernels, fused MoE dispatch, QSA sparse attention, dispatch reduction | §6 P7 |
 
 ### 5.1 Running P1-P5 on the local RTX 3080 (10 GB) + 32 GB RAM
@@ -186,7 +188,7 @@ prefill chunk touches 30-50% of the context. No KV spill: KV stays fully residen
 0.5 Sustained clock at 40 CUs: 2-min p36-bench while logging `freq1_input`,
 temperature, power. Sets the prefill ceiling; decides whether cooling work pays.
 
-### P1 — source + reference (rented GPU + HDD)
+### P1 — source + reference (pc RTX 3080, layer-major + HDD)
 
 1. `hf download Qwen/Qwen4-35B-A3B` → `/mnt/external/pq/src`; verify hashes.
 2. Teacher run (BF16, transformers or vLLM) over the eval corpus: store top-64
@@ -197,7 +199,7 @@ temperature, power. Sets the prefill ceiling; decides whether cooling work pays.
    from the tokens routed to it), router logits, and per-expert routing mass.
    Store Hessians, not activations: 2048² f32 = 16 MiB per input space.
 
-### P2 — sensitivity scan (rented GPU)
+### P2 — sensitivity scan (pc RTX 3080)
 
 4. For each tensor class (HC down/up, GDN qkv/z/out, attn q/k/v/o, shared expert,
    router, head, expert gate/up/down) quantise only that class to its candidate
@@ -205,7 +207,7 @@ temperature, power. Sets the prefill ceiling; decides whether cooling work pays.
    decides which trunk tensors stay at `q6r`/`q8r` and whether down projections
    get one tier above gate/up.
 
-### P3 — rotation + GPTQ (rented GPU)
+### P3 — rotation + GPTQ (pc RTX 3080)
 
 5. Apply the P0-chosen WHT (block-32, per-tensor seed) to trunk and gate_up weights; down stays unrotated.
 6. GPTQ each matrix against its Hessian for every candidate codec it may get
@@ -223,7 +225,7 @@ temperature, power. Sets the prefill ceiling; decides whether cooling work pays.
    (no bit-planes, no elastic fallback).
 8. Output `allocation.json`.
 
-### P5 — distillation (rented GPU, the step that buys most of the quality)
+### P5 — distillation (pc RTX 3080, blockwise; the step that buys most of the quality)
 
 9. Blockwise: per layer, with the teacher's layer input, minimise MSE of all 4
    HC output streams of the quantised layer vs the teacher. Trainable: group
