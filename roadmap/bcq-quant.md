@@ -324,3 +324,64 @@ no new semantic flags.
 | Dispatch gap does not shrink | decode capped ~110 t/s | P7 step 16 is in scope, measured per step |
 | Disk space | NVMe 93% full | work on `/mnt/external`, free ~30 GB on `/` before P8 |
 | 40-CU sustained clock lower than 1.75 GHz — **fired in P0.5 (~1.6 GHz, thermal)** | prefill ~10% below the 1.75 GHz estimate | cooling/undervolt (P9) |
+
+## 8. Post-P9 Speedup Roadmap & Context Capacity (BC-250, as of `51649f8`)
+
+Measured baseline on AMD BC-250 (RADV GFX1013, 40 CUs, 437.5 GB/s seq DRAM, 15.34 GiB UMA, no matrix cores) from `~/q36-runs/p9split/`:
+
+| Metric | Current (`51649f8`) | Hard Physics Floor | Realistic BC-250 Ceiling | Biggest Next Lever |
+|---|---:|---:|---:|---|
+| Plain decode (`M=1`, short–4K) | 93–103 t/s (~10.0 ms) | 182 t/s (5.49 ms @ 2.40 GB/tok) | **115–125 t/s** lossless (**130–145 t/s** w/ bucketed head + `nf4b` GDN) | Frequency-bucketed `lm_head` + `q6r`/MoE BW |
+| MTP decode (short ctx) | 135–143 t/s | — | **185–210 t/s** (burst >230; 250+ w/ `--lookup`) | Small-`M` grouped MoE (`M=2..8`) + bucketed `lm_head` |
+| MTP decode (24K ctx) | 117.2 t/s | — | **155–175 t/s** | Same (`verify n=4` 19–22 ms → 13–14 ms) |
+| Prefill (sustained, 4K–24K) | 613–750 t/s | ~1,360 t/s FP32-accum @ 1.6 GHz | **950–1,150 t/s** SW (**1,150–1,400 t/s** cooled) | `v_pk_fma_f16` inner-loop accum in 4 `mm` shaders |
+
+### 8.1 Plain `M=1` decode levers (`~9.2 ms` GPU / `~10.0 ms` wall in `pf/kon5.err`)
+
+Current per-token GPU kernel breakdown:
+- `bcq_dense_q6r` (GDN, 60 dispatches, ~718 MiB): **2.41 ms** (~68% of peak DRAM BW)
+- `bcq_dense_q8r_f32` + `w64` (attn/shared/router/indexer, 156 dispatches, ~640 MiB): **1.78 ms** (~82% BW)
+- `bcq_moe_gate_up` + `down_tail` (8 active experts × 40L, ~380 MiB): **1.58 ms** (~57% BW)
+- `bcq_dense_q8r_perm_m1` (`lm_head`, 481 MiB): **1.43 ms** (~77% BW)
+- `bcq_hc_down_lo` + `bcq_hc_up_mean` (162 dispatches): **1.36 ms** (launch/barrier dominated)
+- QSA sparse attention + score + top-k (10 layers @ 4K): **0.69 ms**
+
+Ordered levers:
+1. **Frequency-bucketed `lm_head`:** keep hot vocab rows `q8r`, bucket cold rows to 2–4 bit (-300 MiB). Saves **0.8–0.9 ms/tok** (+9–10 t/s M=1) and fully offsets MTP's 259.6 MiB GPU footprint.
+2. **BW-tune `bcq_dense_q6r` + MoE `gate_up`/`down_tail`:** bring `q6r` (68%) and MoE (57%) toward `q8r`'s ~82% DRAM BW via wider loads / deeper pipelining. Saves **0.7–0.9 ms/tok**.
+3. **HC dispatch reduction:** fuse `qwen4_hc_combine` into preceding projections / cut small-matrix barriers. Saves **0.4–0.6 ms/tok**.
+4. *(Quality-gated)* **GDN `q6r` → `nf4b`:** saves ~250 MiB and **~0.7 ms/tok** if held-out KLD stays within budget.
+
+### 8.2 MTP speculative decode levers (`verify n=4` ~19–22 ms + draft ~4–5 ms)
+
+1. **Small-`M` grouped MoE for verify (`M=2..8`) — #1 MTP lever:** `src/vulkan/vk_16_bcq.inc` currently sets `use_grp = (M >= 16u && top_k <= 16u)`. Consequently `verify n=4` runs ungrouped across `4 × 8 = 32` expert slots, re-reading shared hot experts up to 4× from DRAM (typically only ~14–18 unique experts out of 32). A lightweight small-`M` expert-dedup/grouped MoE path cuts **~2.0–2.5 ms per verify step** (+10–15% MTP decode at all contexts).
+2. **Frequency-bucketed `lm_head` on verify rows:** cuts the 4-row `lm_head` verify pass by ~60% (**-1.2 to -1.5 ms/verify**).
+3. **Tighter `M=2..4` verify dense shaders (`q6r_m4`, `q8r_m4`, HC fusion):** **-1.5 to -2.0 ms/verify**.
+4. **Lighter MTP draft layer (`mtp.safetensors`):** compress MTP dense/experts from `q8r` to `nf4b`/`pv25` + tune dynamic draft stopping, cutting draft cost from ~4–5 ms to **~2.5 ms/cycle**.
+5. **Multi-row `qsa_score_m8` for `M=2..3`:** `src/vulkan/vk_15_qwen4.inc` currently gates `use_m8` at `bm_tot >= 4u`; enabling it for 2–3 rows amortizes `kpool_q8` reads on short verify blocks at 80K+ context.
+6. **Prompt-lookup (`--lookup`) + MTP:** already wired into `core_19_mtp_timing_report.inc`; on code editing / tool output, free lookup chains push repetitive spans to **200–350+ t/s**.
+
+### 8.3 Prefill levers (`83%` of GPU time in 4 compute-bound GEMMs)
+
+In `pf/kon5.err`, prefill GPU time is dominated by `bcq_dense_q6r_mm` (29.0%), `bcq_dense_q8r_mm` (25.5%), `bcq_moe_gate_up_grp` (18.2%), and `bcq_moe_down_grp` (10.5%); QSA prefill is 6.3%.
+1. **Inner-loop `f16vec2` (`v_pk_fma_f16`) accumulation** in the 4 `mm`/`grp` shaders (periodically flushing to FP32 to preserve precision): GFX1013 runs `v_pk_fma_f16` at **2× the rate** of `v_fma_mix_f32` (16.4 vs 8.2 TFLOP/s @ 1.6 GHz) — **+25–45% prefill** if parity holds.
+2. **Double-buffered LDS / dequant interleaving** in `q6r_mm` and `q8r_mm`: **+10–15%**.
+3. **Cooling (hardware):** P0.5 measured sustained prefill throttling `2000 → ~1590 MHz` at 85 °C; holding ~1.95 GHz adds **+20–25% sustained prefill**.
+
+### 8.4 Correctness / hygiene levers
+
+- **Deterministic `qsa_topk.comp` (>2K ctx):** replace `atomicAdd` compaction with a deterministic workgroup prefix scan so runs >2K are bit-reproducible (both MTP-off and MTP-on).
+
+### 8.5 BC-250 (`15.34 GiB` UMA) Context Capacity
+
+Per-token resident cost (10 full-attn layers, or 11 with MTP; includes `33 B/tok/layer` QSA pool + `64 B/tok` `qsa_scores`):
+- Default **`-ctk q8_0 -ctv q4_0`**: `8.51 KiB/tok` (MTP off) / `9.35 KiB/tok` (MTP on)
+- **`-ctk q4_0 -ctv q4_0`**: `6.01 KiB/tok` (MTP off) / `6.60 KiB/tok` (MTP on) *(uses generic KV path in `qsa_attn_sparse.comp`)*
+
+| Build + KV | GPU weights + scratch | Per-token | Comfortable (good PLE page cache) | Hard ceiling (~14.2 GiB UMA) |
+|---|---:|---:|---:|---:|
+| **`short-v3` (current), MTP off, Q8/Q4** | `11.97 + 0.32 GiB` | `8.51 KiB` | **~128K** *(123K needle PASS @ 13.55 GiB)* | **~192K–210K** *(192K alloc PASS @ 14.13 GiB)* |
+| **`short-v3` (current), MTP on, Q8/Q4** | `12.23 + 0.33 GiB` | `9.35 KiB` | **~80K–96K** *(~13.3–13.5 GiB)* | **~150K–160K** |
+| **`short-v3`, MTP off, Q4/Q4** | `11.97 + 0.32 GiB` | `6.01 KiB` | **~180K** | **~270K–290K** |
+| **`short-v3`, MTP on, Q4/Q4** | `12.23 + 0.33 GiB` | `6.60 KiB` | **~120K–140K** | **~215K–230K** |
+| **`500k-v3` (if packed), MTP off, Q8/Q4** | `10.20 + 0.32 GiB` | `8.51 KiB` | **~320K** | **~400K–420K** *(~500K+ w/ Q4/Q4)* |
