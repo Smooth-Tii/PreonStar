@@ -1,0 +1,180 @@
+#version 450
+/* BCQ expert-grouped MoE gate_up + SwiGLU for prefill (BM <= 8 tokens/tile).
+ * Loads expert weights + decodes codebooks ONCE per tile and reuses across up to 8 tokens!
+ * Dispatch: local_size_x = 256 (8 wave32s = 8 output rows/WG), grid = (I / 8, max_tiles, 1).
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4   { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1   { uint  w1[]; };
+layout(std430, binding = 1) readonly buffer ET   { uint  et[]; };
+layout(std430, binding = 2) readonly buffer SP   { uint  sorted_pairs[]; };
+layout(std430, binding = 3) readonly buffer TM   { uvec4 tile_meta[]; };
+layout(std430, binding = 4) readonly buffer THDR { uint  tile_hdr[]; };
+layout(std430, binding = 5) readonly restrict buffer X4 { uvec4 x4[]; };
+layout(std430, binding = 6) writeonly buffer ACT { float act[]; };
+layout(std430, binding = 7) readonly buffer CB   { uint  cb[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, I, top_k;
+} pc;
+
+float read_scale(uint base_sc, uint row, uint g, uint ng) {
+    const uint si = row * ng + g;
+    const f16vec2 sp = unpackFloat2x16(w1[base_sc + (si >> 1u)]);
+    return float((si & 1u) == 0u ? sp.x : sp.y);
+}
+
+void unpack_pv(uvec4 w, uint hv, uint cbreg, bool is_pv25, out f16vec2 wv[32]) {
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                const uint p = (h << 2u) + s;
+                uint idx = (w[q] >> (4u * p)) & 15u;
+                if (is_pv25) idx |= ((hv >> ((q << 3u) + p)) & 1u) << 4u;
+                wv[(q << 3u) + p] = unpackFloat2x16(subgroupShuffle(cbreg, idx));
+            }
+        }
+    }
+}
+
+float dot_pv_cached(f16vec2 wv[32], uint xb8, uint j) {
+    f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        const uvec4 xv = x4[xb8 + q * 32u + j];
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            a[s] = fma(wv[(q << 2u) + s], unpackFloat2x16(xv[s]), a[s]);
+        }
+    }
+    return float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+         + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y);
+}
+
+void unpack_nf4(uvec4 w, uint cbreg, out f16vec2 wv[16]) {
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            wv[(q << 2u) + s] = f16vec2(
+                unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (4u * s)) & 15u)).x,
+                unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (16u + 4u * s)) & 15u)).x);
+        }
+    }
+}
+
+float dot_nf4_cached(f16vec2 wv[16], uint xb8, uint t, uint j) {
+    f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        const uvec4 xv = x4[xb8 + (t * 4u + q) * 32u + j];
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            a[s] = fma(wv[(q << 2u) + s], unpackFloat2x16(xv[s]), a[s]);
+        }
+    }
+    return float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+         + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y);
+}
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= tile_hdr[0]) return;
+
+    const uint r = gl_WorkGroupID.x * 8u + (gl_LocalInvocationID.x >> 5u);
+    const uint j = gl_SubgroupInvocationID;
+    if (r >= pc.I) return;
+
+    const uvec4 tm = tile_meta[tile_id];
+    const uint exp_id = tm.x;
+    const uint p0     = tm.y;
+    const uint cnt    = tm.z; /* 1..8 */
+
+    const uint et_off = exp_id * 8u;
+    const uint cid    = et[et_off + 0u];
+    const uint base_w = et[et_off + 1u];
+    const uint hi_w   = et[et_off + 2u];
+    const uint sc_w   = et[et_off + 3u];
+    const uint base_sc = base_w + sc_w;
+    const uint ng = pc.K >> 7u; /* 16 */
+    const uint k8 = pc.K >> 3u;
+    const uint r_up = r + pc.I;
+
+    uint toks[8];
+    uint slots[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint pv = (i < cnt) ? sorted_pairs[p0 + i] : 0u;
+        toks[i]  = pv >> 4u;
+        slots[i] = pv & 15u;
+    }
+
+    float g_acc[8], u_acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) { g_acc[i] = 0.0; u_acc[i] = 0.0; }
+
+    if (cid == 2u || cid == 3u) {
+        const bool is_pv25 = (cid == 3u);
+        const uint cbreg = cb[is_pv25 ? (64u + j) : (32u + (j & 15u))];
+        const uint g_grp = j >> 1u;
+        const uint nl = 32u;
+        const uint row_w4_g = (base_w >> 2u) + r * nl;
+        const uint row_w4_u = (base_w >> 2u) + r_up * nl;
+
+        f16vec2 wv[32];
+        /* Gate weights decoded once, applied to all cnt tokens */
+        {
+            const uvec4 wg = w4[row_w4_g + j];
+            const uint hvg = is_pv25 ? w1[base_w + hi_w + r * nl + j] : 0u;
+            const float scg = read_scale(base_sc, r, g_grp, ng);
+            unpack_pv(wg, hvg, cbreg, is_pv25, wv);
+            for (uint i = 0u; i < cnt; i++) {
+                g_acc[i] = scg * dot_pv_cached(wv, toks[i] * k8, j);
+            }
+        }
+        /* Up weights decoded once, reusing wv[32] registers */
+        {
+            const uvec4 wu = w4[row_w4_u + j];
+            const uint hvu = is_pv25 ? w1[base_w + hi_w + r_up * nl + j] : 0u;
+            const float scu = read_scale(base_sc, r_up, g_grp, ng);
+            unpack_pv(wu, hvu, cbreg, is_pv25, wv);
+            for (uint i = 0u; i < cnt; i++) {
+                u_acc[i] = scu * dot_pv_cached(wv, toks[i] * k8, j);
+            }
+        }
+    } else if (cid == 6u) {
+        const uint cbreg = cb[j & 15u];
+        const uint nl = 64u;
+        const uint row_w4_g = (base_w >> 2u) + r * nl;
+        const uint row_w4_u = (base_w >> 2u) + r_up * nl;
+        f16vec2 wv[16];
+        [[unroll]] for (uint t = 0u; t < 2u; t++) {
+            const uint li = t * 32u + j;
+            const uint g_grp = li >> 2u;
+            {
+                const float scg = read_scale(base_sc, r, g_grp, ng);
+                unpack_nf4(w4[row_w4_g + li], cbreg, wv);
+                for (uint i = 0u; i < cnt; i++) {
+                    g_acc[i] += scg * dot_nf4_cached(wv, toks[i] * k8, t, j);
+                }
+            }
+            {
+                const float scu = read_scale(base_sc, r_up, g_grp, ng);
+                unpack_nf4(w4[row_w4_u + li], cbreg, wv);
+                for (uint i = 0u; i < cnt; i++) {
+                    u_acc[i] += scu * dot_nf4_cached(wv, toks[i] * k8, t, j);
+                }
+            }
+        }
+    }
+
+    for (uint i = 0u; i < cnt; i++) {
+        float ga = g_acc[i], ua = u_acc[i];
+        [[unroll]] for (uint o = 16u; o > 0u; o >>= 1u) {
+            ga += subgroupShuffleXor(ga, o);
+            ua += subgroupShuffleXor(ua, o);
+        }
+        if (j == 0u) {
+            const float silu = ga / (1.0 + exp(-ga));
+            act[(toks[i] * pc.top_k + slots[i]) * pc.I + r] = silu * ua;
+        }
+    }
+}

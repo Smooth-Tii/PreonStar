@@ -348,6 +348,10 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_f16_f32_m16.spv \
 	vulkan/bcq_moe_gate_up.spv \
 	vulkan/bcq_moe_down.spv \
+	vulkan/bcq_moe_tiles.spv \
+	vulkan/bcq_moe_gate_up_grp.spv \
+	vulkan/bcq_moe_down_grp.spv \
+	vulkan/bcq_moe_reduce.spv \
 	vulkan/delta_qk_hf.spv \
 	vulkan/delta_qkv_hf.spv
 
@@ -410,6 +414,18 @@ vulkan/bcq_moe_gate_up.spv: vulkan/bcq_moe_gate_up.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_moe_down.spv: vulkan/bcq_moe_down.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_tiles.spv: vulkan/bcq_moe_tiles.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_gate_up_grp.spv: vulkan/bcq_moe_gate_up_grp.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_down_grp.spv: vulkan/bcq_moe_down_grp.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_reduce.spv: vulkan/bcq_moe_reduce.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 # Qwen4 (qwen4exp) kernels; the *_sigmoid gates are the GatedDeltaNet output gate variant.
