@@ -204,7 +204,8 @@ modeling code. Budget for one Qwen4 run: ~2-4 h, then optional polish.
 2. One BF16 teacher pass, layer-major, with one layer on the GPU at a time:
    - eval set (~32 × 1K tokens): store top-64 logprobs per position (`ref_top64.npz`),
      the KLD reference for every later step;
-   - calibration set (**128K-256K tokens**, sequences ≤ 2048, multi-domain): per layer,
+   - calibration set (**128K-256K tokens**, sequences ≤ 2048, mixed chat / agent+tool /
+     code / reasoning / multilingual / long docs; the allocation follows its routing mass): per layer,
      per-expert routing mass, and per input space the diagonal energy
      `E[x²]` plus `||W||²_diag(E[x²])` per matrix. That is all the allocator needs. Size:
      kilobytes per layer.
@@ -232,7 +233,8 @@ modeling code. Budget for one Qwen4 run: ~2-4 h, then optional polish.
 
 ### P4 — GPTQ pass (pc, layer-major, `bcq-quant gptq`)
 
-5. Second layer-major pass (teacher inputs, as in P1). Per layer: build the Hessians
+5. Second layer-major pass, fed the **quantized** output of layer L-1 (sequential GPTQ,
+   default; `--teacher-inputs` to compare), so later layers absorb earlier error. Per layer: build the Hessians
    in GPU/RAM from the calibration activations, apply WHT-32 (seeded) to trunk and
    gate_up, keep down unrotated, run GPTQ **once per matrix on its allocated codec**,
    write the packed result, discard the Hessians. Cold experts with few routed tokens
