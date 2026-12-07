@@ -925,7 +925,7 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
     const bool use_grp = (M >= 16u && top_k <= 16u);
     if (ok && use_grp) {
         const uint32_t n_pairs = M * top_k;
-        uint32_t max_tiles = ((n_pairs + 7u) >> 3u) + 256u;
+        uint32_t max_tiles = ((n_pairs + 63u) >> 6u) + 256u;
         if (max_tiles > n_pairs) max_tiles = n_pairs;
         ok = p36_vk_bcq_ensure_grp_scratch_unlocked(
             (uint64_t)n_pairs * sizeof(uint32_t),
@@ -945,7 +945,7 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                 p36_vk_bcq.x16_buf, p36_vk_bcq.mid_buf, p36_vk_bcq.cb_gu
             };
             ok = p36_vk_run_unlocked("bcq_moe_gu_grp", &p36_vk_bcq.moe_gu_grp, gb, &gpc, sizeof(gpc),
-                                     (l->I + 7u) >> 3u, max_tiles, 1u);
+                                     (l->I + 63u) >> 6u, max_tiles, 1u);
         }
         if (ok) {
             struct { uint32_t M, K, do_rot, signs_off; } wpc = {
@@ -963,7 +963,7 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                 topk_wts, p36_vk_bcq.mid16_buf, p36_vk_bcq.dtmp_buf, p36_vk_bcq.cb_dn
             };
             ok = p36_vk_run_unlocked("bcq_moe_dn_grp", &p36_vk_bcq.moe_dn_grp, db, &dpc, sizeof(dpc),
-                                     (l->K + 31u) >> 5u, max_tiles, 1u);
+                                     (l->K + 127u) >> 7u, max_tiles, 1u);
         }
         if (ok) {
             struct { uint32_t M, N, top_k, _pad; } rpc = { M, l->K, top_k, 0u };

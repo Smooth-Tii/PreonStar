@@ -1316,8 +1316,10 @@ static uint32_t p36_engine_gpu_prefill_cap(const p36_engine *e) {
     if (e->prefill_cap_override) cap = e->prefill_cap_override;
     else if (e->variant == P36_VARIANT_INKLING2_LOOP && !getenv("P36_VK_PREFILL_CHUNK")) cap = 1024;
     else if (e->ssd_streaming && !getenv("P36_VK_PREFILL_CHUNK")) cap = 512;
-    /* Qwen4: 512 beat 1024 on every interleaved pair (pp1536 692-720 vs
+    /* Qwen4 BCQ: TILE_N=64 MoE GEMMs + coalesced q6r/q8r_mm gain +18-32% at 1024 vs 512.
+     * Qwen4 GGUF: 512 beat 1024 on every interleaved pair (pp1536 692-720 vs
      * 617-653 t/s, decode +4%); 256/384/768 all lower. */
+    else if (e->variant == P36_VARIANT_QWEN4EXP && e->model.is_bcq && !getenv("P36_VK_PREFILL_CHUNK")) cap = 1024;
     else if (e->variant == P36_VARIANT_QWEN4EXP && !getenv("P36_VK_PREFILL_CHUNK")) cap = 512;
     else cap = p36_default_gpu_prefill_cap();
     return p36_engine_clamp_prefill_cap(cap);

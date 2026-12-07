@@ -411,3 +411,34 @@ Known limits (open):
 - **QSA decode is non-deterministic above 2K context (pre-existing, P7.4)**: two identical base
   runs at 24K diverge (byte 107). `vulkan/qsa_topk.comp` compacts the selected blocks with
   `atomicAdd`, so block order (and the tie set) depends on thread timing.
+
+## Post-P9 Prefill GEMM Optimization (BC-250, 2026-12-07) — PASS (+55–67% prefill)
+
+RDNA1 ISA inspection (`RADV_DEBUG=asm` + `VK_KHR_pipeline_executable_properties`) showed all 4
+dominant prefill GEMMs (`82%` of GPU time) already emitted `v_pk_fma_f16` / `v_pk_fmac_f16`,
+but were held to 4.3–5.1 TFLOP/s by uncoalesced XCOAL weight reads, serialized VMEM/barrier stalls,
+un-tiled BM=8 MoE GEMV loops, and default `prefill_chunk=512`.
+
+Accepted changes:
+- `vulkan/bcq_dense_q6r_mm.comp`: XCOAL-ordered `tg` loop with 4-thread/row 64 B coalesced
+  `uvec4` W + `uvec2` hi + 128-K scale loads reused across 4 `q`-tiles, branchless `restrict`
+  loads, and register-pipelined `X` prefetch (`4,264 → 1,734 ms`, **2.46×**, **11.89 TFLOP/s**).
+- `vulkan/bcq_dense_q8r_mm.comp`: branchless `restrict` loads, hoisted 128-K scale reload,
+  register-pipelined `W+X` prefetch (`3,458 → 2,113 ms`, **1.64×**, bit-identical 2K logits).
+- `vulkan/bcq_moe_tiles.comp` (`TILE_N=64`) + `vulkan/bcq_moe_gate_up_grp.comp` (`2,691 → 1,662 ms`,
+  **1.62×**) + `vulkan/bcq_moe_down_grp.comp` (`1,616 → 883 ms`, **1.83×**) + `src/vulkan/vk_16_bcq.inc`:
+  rewrote both MoE prefill shaders into 128×64×32 LDS-tiled `v_pk_fma_f16` GEMMs with 4-thread/row
+  coalesced `uvec4` weight reuse and 4-tier (`16/32/48/64`) uniform early-skip (80 VGPRs, 12 sg/SIMD).
+- `src/core/core_00_f16_to_f32.inc`: default `prefill_chunk=1024` for Qwen4 BCQ (`e->model.is_bcq`;
+  GGUF Qwen4 unchanged at `512`).
+
+Qualification:
+- Interleaved 6-run C-A-C-A-C-A untraced `p36-bench` (`code.txt`, `-n 32`, 70–72 °C steady state):
+  - **2K prefill:** `733.9 → 1,221.7 t/s` (**+66.5%**, decode `93.3` vs `92.7 t/s`)
+  - **4K prefill:** `655.3 → 1,018.1 t/s` (**+55.4%**, decode `93.2` vs `92.2 t/s`)
+  - **6K prefill:** `625.7 → 1,009.7 t/s` (**+61.4%**, decode `91.8` vs `91.0 t/s`)
+  - **8K prefill:** `607.1 → 979.2 t/s` (**+61.3%**, decode `91.7` vs `90.3 t/s`)
+- Long-context 30.8K needle (`VIOLET-58213-HARBOR` @ 40% depth, `p36-server -c 32048 --temp 0 --nothink`):
+  - **MTP off:** **PASS**, **960.7 t/s** sustained prefill (32.0 s), **91.0 t/s** decode
+  - **MTP on (`--mtp-draft 5 --mtp-margin 1.0`):** **PASS**, **840.5 t/s** sustained prefill (36.6 s), **133.9 t/s** decode
+- Parity: `tests/qwen4_parity` 64-tok (`chunk=64` vs exact `M=1` `chunk=1`) 4/4 greedy match (top-1 logprob within `0.004–0.018` nat); `make check` ok.

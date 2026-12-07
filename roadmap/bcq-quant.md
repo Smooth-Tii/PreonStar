@@ -334,7 +334,7 @@ Measured baseline on AMD BC-250 (RADV GFX1013, 40 CUs, 437.5 GB/s seq DRAM, 15.3
 | Plain decode (`M=1`, short–4K) | 93–103 t/s (~10.0 ms) | 182 t/s (5.49 ms @ 2.40 GB/tok) | **115–125 t/s** lossless (**130–145 t/s** w/ bucketed head + `nf4b` GDN) | Frequency-bucketed `lm_head` + `q6r`/MoE BW |
 | MTP decode (short ctx) | 135–143 t/s | — | **185–210 t/s** (burst >230; 250+ w/ `--lookup`) | Small-`M` grouped MoE (`M=2..8`) + bucketed `lm_head` |
 | MTP decode (24K ctx) | 117.2 t/s | — | **155–175 t/s** | Same (`verify n=4` 19–22 ms → 13–14 ms) |
-| Prefill (sustained, 4K–24K) | 613–750 t/s | ~1,360 t/s FP32-accum @ 1.6 GHz | **950–1,150 t/s** SW (**1,150–1,400 t/s** cooled) | `v_pk_fma_f16` inner-loop accum in 4 `mm` shaders |
+| Prefill (sustained, 2K–31K) | **1,222 t/s** (2K) / **961–1,018 t/s** (4K–31K) | ~1,360 t/s FP32 / 16.4 TFLOP/s FP16 @ 1.6 GHz | **960–1,220 t/s** SW *(reached)* (**1,150–1,500 t/s** cooled) | Hardware cooling (hold 2.0 GHz sustained) |
 
 ### 8.1 Plain `M=1` decode levers (`~9.2 ms` GPU / `~10.0 ms` wall in `pf/kon5.err`)
 
@@ -361,12 +361,11 @@ Ordered levers:
 5. **Multi-row `qsa_score_m8` for `M=2..3`:** `src/vulkan/vk_15_qwen4.inc` currently gates `use_m8` at `bm_tot >= 4u`; enabling it for 2–3 rows amortizes `kpool_q8` reads on short verify blocks at 80K+ context.
 6. **Prompt-lookup (`--lookup`) + MTP:** already wired into `core_19_mtp_timing_report.inc`; on code editing / tool output, free lookup chains push repetitive spans to **200–350+ t/s**.
 
-### 8.3 Prefill levers (`83%` of GPU time in 4 compute-bound GEMMs)
+### 8.3 Prefill levers — **SW ceiling reached (2026-12-07: `1,222 t/s` @ 2K, `961–1,018 t/s` @ 4K–31K)**
 
-In `pf/kon5.err`, prefill GPU time is dominated by `bcq_dense_q6r_mm` (29.0%), `bcq_dense_q8r_mm` (25.5%), `bcq_moe_gate_up_grp` (18.2%), and `bcq_moe_down_grp` (10.5%); QSA prefill is 6.3%.
-1. **Inner-loop `f16vec2` (`v_pk_fma_f16`) accumulation** in the 4 `mm`/`grp` shaders (periodically flushing to FP32 to preserve precision): GFX1013 runs `v_pk_fma_f16` at **2× the rate** of `v_fma_mix_f32` (16.4 vs 8.2 TFLOP/s @ 1.6 GHz) — **+25–45% prefill** if parity holds.
-2. **Double-buffered LDS / dequant interleaving** in `q6r_mm` and `q8r_mm`: **+10–15%**.
-3. **Cooling (hardware):** P0.5 measured sustained prefill throttling `2000 → ~1590 MHz` at 85 °C; holding ~1.95 GHz adds **+20–25% sustained prefill**.
+ISA inspection proved all 4 dominant prefill GEMMs already emitted `v_pk_fma_f16` / `v_pk_fmac_f16`; the actual limiters were uncoalesced XCOAL weight loads, serialized VMEM/barrier stalls, un-tiled BM=8 MoE GEMV loops, and default `chunk=512`.
+- **Landed:** XCOAL-ordered 4-thread/row coalesced `bcq_dense_q6r_mm` (`4,264 → 1,734 ms`, 11.9 TFLOP/s), branchless pipelined `bcq_dense_q8r_mm` (`3,458 → 2,113 ms`), `TILE_N=64` 128×64×32 LDS GEMMs for `bcq_moe_gate_up_grp` (`2,691 → 1,662 ms`) and `bcq_moe_down_grp` (`1,616 → 883 ms`), and default `prefill_chunk=1024` for BCQ (`total GPU 14,659 → 9,000 ms`, **+55–67% prefill**). Four follow-on micro-experiments (Split-K `q8r`, unified MoE loop, 64×32 `q8r_sm`, 24 KiB double-buffered LDS `q8r`) all regressed/landed flat.
+- **Remaining lever (hardware):** P0.5 measured sustained prefill throttling `2000 → ~1590 MHz` at 85 °C; holding ~2.0 GHz adds **+20–25% sustained prefill** (`~1,150–1,500 t/s`). Note: 2,000 t/s is beyond RDNA1's 40-CU FP16 ALU physics roof (`16.4` / `20.5 TFLOP/s`, no `v_dot4_i32_i8` or matrix cores).
 
 ### 8.4 Correctness / hygiene levers
 
@@ -382,6 +381,8 @@ Per-token resident cost (10 full-attn layers, or 11 with MTP; includes `33 B/tok
 |---|---:|---:|---:|---:|
 | **`short-v3` (current), MTP off, Q8/Q4** | `11.97 + 0.32 GiB` | `8.51 KiB` | **~128K** *(123K needle PASS @ 13.55 GiB)* | **~192K–210K** *(192K alloc PASS @ 14.13 GiB)* |
 | **`short-v3` (current), MTP on, Q8/Q4** | `12.23 + 0.33 GiB` | `9.35 KiB` | **~80K–96K** *(~13.3–13.5 GiB)* | **~150K–160K** |
+| **`short-v3`, MTP + Vision (resident `mmproj` 586 MiB), Q8/Q4** | `12.23 + 0.98 GiB` | `9.35 KiB` | **~32K–48K** *(~13.5–13.7 GiB)* | **~96K–110K** |
+| **`short-v3`, MTP + Vision (resident `mmproj` 586 MiB), Q4/Q4** | `12.23 + 0.98 GiB` | `6.60 KiB` | **~48K–64K** | **~140K–155K** |
 | **`short-v3`, MTP off, Q4/Q4** | `11.97 + 0.32 GiB` | `6.01 KiB` | **~180K** | **~270K–290K** |
 | **`short-v3`, MTP on, Q4/Q4** | `12.23 + 0.33 GiB` | `6.60 KiB` | **~120K–140K** | **~215K–230K** |
 | **`500k-v3` (if packed), MTP off, Q8/Q4** | `10.20 + 0.32 GiB` | `8.51 KiB` | **~320K** | **~400K–420K** *(~500K+ w/ Q4/Q4)* |

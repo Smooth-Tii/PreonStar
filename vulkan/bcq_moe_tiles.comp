@@ -1,8 +1,8 @@
 #version 450
-/* Build expert-grouped BM=8 tiles for BCQ MoE prefill on GPU (1 WG of 256 threads, zero host sync).
+/* Build expert-grouped BM=64 tiles for BCQ MoE prefill on GPU (1 WG of 256 threads, zero host sync).
  * Input:  topk_ids[M * top_k] (values in 0..255).
  * Output: sorted_pairs[M * top_k] = (tok << 4u) | slot, grouped by expert 0..255;
- *         tile_meta[t] = uvec4(exp_id, pair_start, pair_count (1..8), 0);
+ *         tile_meta[t] = uvec4(exp_id, pair_start, pair_count (1..64), 0);
  *         tile_hdr[0] = total_tiles. */
 layout(local_size_x = 256) in;
 
@@ -33,7 +33,7 @@ void main() {
     barrier();
 
     const uint my_cnt = sh_cnt[lid];
-    const uint my_nt  = (my_cnt + 7u) >> 3u;
+    const uint my_nt  = (my_cnt + 63u) >> 6u;
     sh_off[lid]  = my_cnt;
     sh_toff[lid] = my_nt;
     barrier();
@@ -63,10 +63,10 @@ void main() {
         sorted_pairs[pos] = (tok << 4u) | slot;
     }
 
-    /* Emit up to ceil(cnt/8) tile descriptors for expert lid */
+    /* Emit up to ceil(cnt/64) tile descriptors for expert lid */
     for (uint k = 0u; k < my_nt; k++) {
-        const uint p0 = my_off + (k << 3u);
-        const uint rem = my_cnt - (k << 3u);
-        tile_meta[my_toff + k] = uvec4(lid, p0, min(8u, rem), 0u);
+        const uint p0 = my_off + (k << 6u);
+        const uint rem = my_cnt - (k << 6u);
+        tile_meta[my_toff + k] = uvec4(lid, p0, min(64u, rem), 0u);
     }
 }
