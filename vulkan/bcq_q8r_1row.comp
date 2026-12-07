@@ -1,0 +1,83 @@
+#version 460
+/* BCQ q8r 1-row-per-WG (128 threads = 4 wave32s) GEMV for small-N, large-K decode
+ * (N <= 512, K >= 2048: hc_down_lo [260,8192], router [256,2048], k/v_proj [512,2048],
+ *  shared_gate/up [512,2048], in_proj_a/b [32,2048], shexp_gate [1,2048]).
+ * Launches N workgroups (8x higher CU occupancy than 8-rows/WG) with 4x fewer loop iterations
+ * and a tiny 4-float LDS reduction across the 4 wave32s.
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+#ifdef HC_LO
+layout(std430, binding = 3) writeonly buffer Inj { float inj[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint N, K, M;
+    uint sc_off_w;
+    uint lpr;
+    uint flags;
+} pc;
+
+shared float sh_sum[4];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint m   = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M) return;
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint ng  = pc.K >> 7u; /* K / 128 */
+    const uint nl  = pc.K >> 4u; /* K / 16 (uvec4s per row) */
+    const uint k4  = pc.K >> 2u;
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    const uint sc_base = pc.base_w + pc.sc_off_w;
+    const uint xb_row = m * k4;
+
+    float acc = 0.0;
+    for (uint li = lid; li < nl; li += 128u) {
+        const uvec4 w = w4[row_w4 + li];
+        const uint si = row * ng + (li >> 3u);
+        const f16vec2 sp = unpackFloat2x16(w1[sc_base + (si >> 1u)]);
+        const float sc = float((si & 1u) == 0u ? sp.x : sp.y);
+        const uint xb = xb_row + (li << 2u);
+        acc += sc * (dot(vec4(unpack8(int(w.x))), x4[xb])
+                   + dot(vec4(unpack8(int(w.y))), x4[xb + 1u])
+                   + dot(vec4(unpack8(int(w.z))), x4[xb + 2u])
+                   + dot(vec4(unpack8(int(w.w))), x4[xb + 3u]));
+    }
+
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+
+    if (gl_SubgroupInvocationID == 0u) {
+        sh_sum[gl_SubgroupID] = acc;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        const float total = (sh_sum[0] + sh_sum[1]) + (sh_sum[2] + sh_sum[3]);
+#ifdef HC_LO
+        const float v = total * 0.25;
+        if (row < 256u) y[m * 256u + row] = v / (1.0 + exp(-v));
+        else inj[m * 4u + (row - 256u)] = v;
+#else
+        const uint idx = m * pc.N + row;
+        if ((pc.flags & 1u) != 0u) y[idx] += total;
+        else y[idx] = total;
+#endif
+    }
+}

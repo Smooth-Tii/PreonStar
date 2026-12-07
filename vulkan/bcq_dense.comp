@@ -134,6 +134,22 @@ void main() {
         const uvec4 w = w4[row_w4 + li];
         const uvec2 hv = w2[row_hi2 + li];
         const float sc = read_scale_f16(row, li >> 2u, ng);
+#if BM == 1
+        const uint xb8 = m0 * k8;
+        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+            const uint hw = (q < 2u) ? hv.x : hv.y;
+            const uint qoff = (q & 1u) * 8u;
+            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                const int c0 = int(((w[q] >> (4u * s)) & 15u) | (((hw >> (qoff + 2u * s)) & 3u) << 4u)) - 32;
+                const int c1 = int(((w[q] >> (16u + 4u * s)) & 15u) | (((hw >> (16u + qoff + 2u * s)) & 3u) << 4u)) - 32;
+                a[s] = fma(f16vec2(float16_t(c0), float16_t(c1)), unpackFloat2x16(xv[s]), a[s]);
+            }
+        }
+        acc[0] += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                      + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+#else
         f16vec2 wv[16];
         [[unroll]] for (uint q = 0u; q < 4u; q++) {
             const uint hw = (q < 2u) ? hv.x : hv.y;
@@ -159,6 +175,7 @@ void main() {
                                + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
             }
         }
+#endif
     }
 #endif
 

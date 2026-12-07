@@ -340,6 +340,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q6r_mm.spv \
 	vulkan/bcq_dense_q8r.spv \
 	vulkan/bcq_dense_q8r_f32.spv \
+	vulkan/bcq_dense_q8r_f32_w64.spv \
 	vulkan/bcq_dense_q8r_f32_m8.spv \
 	vulkan/bcq_dense_q8r_f32_m16.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
@@ -392,8 +393,8 @@ vulkan/bcq_dense_q6r_mm.spv: vulkan/bcq_dense_q6r_mm.comp
 vulkan/bcq_dense_q8r_mm.spv: vulkan/bcq_dense_q8r_mm.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
-vulkan/bcq_hc_down_lo.spv: vulkan/bcq_dense_f32in.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=1 -DHC_LO -o $@ $<
+vulkan/bcq_hc_down_lo.spv: vulkan/bcq_q8r_1row.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DHC_LO -o $@ $<
 
 vulkan/bcq_hc_up_mean.spv: vulkan/bcq_hc_up_mean.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -403,6 +404,9 @@ vulkan/bcq_dense_q8r.spv: vulkan/bcq_dense.comp
 
 vulkan/bcq_dense_q8r_f32.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_q8r_f32_w64.spv: vulkan/bcq_q8r_1row.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_dense_q8r_f32_m8.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=8 -o $@ $<
