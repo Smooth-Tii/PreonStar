@@ -1600,10 +1600,7 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
         /* Row 0 gets h[pos0 + off - 1] */
         if (off == 0u) {
             if (pos0 == 0u || !h_before) {
-                p36_gpu_tensor *z0 = p36_gpu_tensor_view(rt->q4_mtp_h_in, 0, row_b);
-                bool zok = z0 && p36_gpu_tensor_zero(z0);
-                p36_gpu_tensor_free(z0);
-                if (!zok) return false;
+                if (!p36_gpu_tensor_fill_zero(rt->q4_mtp_h_in, 0, row_b)) return false;
             } else {
                 if (!p36_gpu_tensor_copy(rt->q4_mtp_h_in, 0, h_before, 0, row_b)) return false;
             }

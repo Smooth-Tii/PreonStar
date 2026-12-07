@@ -348,7 +348,7 @@ Both models tested on the same AMD BC-250, same NVMe drive, same `p36` binary (`
 
 Model card written to `/home/server/bcq-models/qwen4-35b-bcq-short-v3/README.md`. Next: **P9 (Qwen4 BCQ MTP)**.
 
-## P9 Qwen4 BCQ MTP + BCQ-native FlashHead (BC-250, 2026-12-07) — PASS at short context, opt-in
+## P9 Qwen4 BCQ MTP + BCQ-native FlashHead (BC-250, 2026-12-07) — PASS (short & long context, opt-in)
 
 Pieces: `gguf-tools/bcq_pack_mtp.py` (MTP layer -> `mtp.safetensors`, 259.6 MiB GPU; fixed an
 expert column-permutation bug, rel_err 1.37 -> 0.32), `gguf-tools/bcq_pack_flashhead.py`
@@ -386,12 +386,28 @@ Fixed while qualifying:
   `rewind: cheap keep_n=1/3`, 0 stalls in 3 runs, and a follow-up turn reuses the session.
 - `il <= P36_N_LAYER` reset/free loops indexed `qsa_*[64]` past the end for the 64-layer
   Qwen 27B dense variant; the five per-layer QSA arrays now have `P36_MAX_LAYER + 1` slots.
+- **Long-context MTP verify (`6cff466`, split-K QSA + kv-only MTP fill):**
+  - Speculative verify batches (`n_tok <= 16`) now route QSA through the 8-span split-K decode path
+    (`qsa_attn_sparse` + `attn_combine`, exact M=1 span/combine order) instead of the single-pass
+    prefill kernel (which launched only 8 WGs for `n=4`). At 24K (`~/q36-runs/p9split/n24b`, 3
+    alternating pairs + MTP-off base, needle `VIOLET-58213-HARBOR`, 7/7 PASS): `verify n=4` fell
+    30 ms → 19–22 ms; MTP decode rose **79.6 → 117.2 t/s (+47.2%, +28.2% over 91.5 t/s MTP-off)**;
+    MTP prefill rose **585.7 → 612.6 t/s (+4.6%, -7.8% vs 664.4 t/s MTP-off)**.
+  - MTP KV fill (`kv_only`) now skips Q, attention, output projection, FFN, and `q4_mtp_cur`, and
+    copies prompt embeddings from the main pass's staging buffer (`emb_rows`) via device
+    `p36_gpu_tensor_copy` (0 `submit_wait_embed_tokens` drains vs 31 per 4K). At 4K
+    (`~/q36-runs/p9split/pf`), MTP-on GPU kernel overhead fell **+433 ms → +125 ms (+2.2% over
+    MTP-off)**; wall-clock prefill rose 629.6 → 658.9 t/s (-4.6% vs 690.5 t/s off).
+  - Device-side `p36_gpu_tensor_fill_zero` (`vkCmdFillBuffer`) removes the remaining **84.7 ms**
+    `submit_wait_tensor_zero` host drain on fresh prompts (`pos0 == 0`; 0 flushes in `pf/kon5.err`).
+  - Parity: short-context Qwen4 BCQ (`short2` + `short_tz`) is byte-for-byte identical to `79c35b1`
+    with MTP off and on; GGUF `Sage-A1.5.APEX-I-NanoPlus-V2.1` (`~/q36-runs/p9split/sage`) is
+    byte-for-byte identical on code & prose (123.8 vs 123.7 t/s warm decode).
 
 Known limits (open):
-- **MTP loses above ~6K context**: at 24K `verify_n=4` costs 30 ms vs 11.5 ms for an M=1 step
-  (decode 81-85 vs 90.8 t/s base; 82.7 vs 94.0 at 6.6K). The M>1 QSA attention path is the
-  suspect; MTP stays opt-in until it is fixed or gated by context.
-- MTP prefill is 9-11% slower (MTP KV fill runs in 64-row slices per prompt chunk).
+- MTP prefill wall-clock overhead is ~4.6% at 4K and ~7.8% at 24K (at long context, the extra
+  259.6 MiB pinned MTP weights + 11th KV/QSA layer also reduce Linux page cache for the 10.13 GiB
+  mmap'd PLE table; practical BC-250 ceiling with MTP on is ~150–160K vs ~192K off).
 - **QSA decode is non-deterministic above 2K context (pre-existing, P7.4)**: two identical base
   runs at 24K diverge (byte 107). `vulkan/qsa_topk.comp` compacts the selected blocks with
   `atomicAdd`, so block order (and the tie set) depends on thread timing.

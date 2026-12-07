@@ -564,6 +564,56 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
     return 1;
 }
 
+int p36_gpu_tensor_fill_zero(p36_gpu_tensor *dst, uint64_t dst_offset, uint64_t bytes) {
+    if (!bytes) return 1;
+    if (!p36_gpu_tensor_range_ok(dst, dst_offset, bytes)) return 0;
+    if (p36_vk.ready && dst) {
+        uint64_t root_dst_offset = 0;
+        p36_gpu_tensor *dst_root = p36_gpu_tensor_root(dst, &root_dst_offset);
+        root_dst_offset += dst_offset;
+        if (dst_root && dst_root->buffer &&
+            (root_dst_offset & 3u) == 0 && (bytes & 3u) == 0) {
+            pthread_mutex_lock(&p36_vk_mu);
+            VkCommandBuffer cmd;
+            int ok = p36_vk_begin_batch_unlocked(&cmd);
+            if (ok) {
+                bool need_barrier = p36_vk_hazard_all ||
+                    p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes) ||
+                    p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, dst_root, root_dst_offset, root_dst_offset + bytes);
+                if (need_barrier) {
+                    VkMemoryBarrier barrier = {
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    };
+                    vkCmdPipelineBarrier(cmd,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         0, 1, &barrier, 0, NULL, 0, NULL);
+                    p36_vk_hazard_reset();
+                }
+            }
+            if (ok) {
+                vkCmdFillBuffer(cmd, dst_root->buffer, root_dst_offset, bytes, 0u);
+                p36_vk_hazard_transfer = true;
+                dst_root->last_use_seq = p36_vk_submit_seq + 1;
+                dst_root->gpu_written = true;
+                p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes);
+                p36_vk_note_written_tensor(dst_root);
+                p36_vk_prof_dispatches++;
+                p36_vk_prof_op_add("tensor_zero", 1, 0, 1, 0, 0, 0, 0);
+                if (++p36_vk_batch_count >= P36_VK_BATCH_FLUSH_AT) ok = p36_vk_submit_eager_unlocked();
+            }
+            pthread_mutex_unlock(&p36_vk_mu);
+            return ok;
+        }
+    }
+    unsigned char *dstp = p36_vk_tensor_contents_labeled(dst, "submit_wait_tensor_zero");
+    if (!dstp) return 0;
+    memset(dstp + dst_offset, 0, (size_t)bytes);
+    return 1;
+}
+
 int p36_gpu_begin_commands(void) {
     p36_gpu_commands_open = true;
     return 1;

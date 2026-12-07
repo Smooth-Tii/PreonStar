@@ -41,12 +41,8 @@ static void p36_cpu_runtime_free(p36_cpu_runtime *rt) {
 
 #ifndef P36_NO_GPU
 static bool p36_gpu_tensor_zero(p36_gpu_tensor *tensor) {
-    void *p;
     if (!tensor) return false;
-    p = p36_gpu_tensor_contents_named(tensor, "submit_wait_tensor_zero");
-    if (!p) return false;
-    memset(p, 0, (size_t)p36_gpu_tensor_bytes(tensor));
-    return true;
+    return p36_gpu_tensor_fill_zero(tensor, 0, p36_gpu_tensor_bytes(tensor)) != 0;
 }
 
 static bool p36_gpu_tensor_all_finite(const p36_gpu_tensor *tensor, uint32_t n) {

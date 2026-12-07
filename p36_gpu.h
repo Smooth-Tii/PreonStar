@@ -48,6 +48,7 @@ uint64_t p36_gpu_read_flushes(void);
 int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                           const p36_gpu_tensor *src, uint64_t src_offset,
                           uint64_t bytes);
+int p36_gpu_tensor_fill_zero(p36_gpu_tensor *dst, uint64_t dst_offset, uint64_t bytes);
 int p36_gpu_vision_stream_init(uint64_t max_weight_bytes);
 int p36_gpu_vision_matmul_f16_disk(p36_gpu_tensor *out, int fd,
                                    uint64_t offset, uint64_t in_dim,
