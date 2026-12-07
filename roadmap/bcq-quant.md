@@ -1,6 +1,6 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
-**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3, P0.4, P0.5 done
+**Status:** P0 complete (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3, P0.4, P0.5 done
 (`tests/bcq_bench/RESULTS.md`): P0 complete. Reviewed by two agents; green-lit pending the
 owner's decision on renting a GPU for distillation.
 
