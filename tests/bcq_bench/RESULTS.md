@@ -104,12 +104,20 @@ Decisions:
    719 / 701, i.e. 81% / 79% of 437.5 GB/s, -5% speed (`p0.3-nf4b-speed.txt`).
 3. **pv2 is the 2-bit codec:** -8% error vs u2, -7% vs n2, and the fastest decode.
 4. **One pv2 codebook per tensor** (global over experts) = per-expert codebook (within +-1%).
-5. **pv25 sits on the log-error chord** between pv2 and nf4b (predicted 54e-3 at 2.625
-   bpw, measured 53.8e-3), and below the q4s chord (57e-3), far below the linear chord. It
-   is a fair middle tier, not a bargain: the P4 knapsack decides whether it beats
-   mixing pv2 and nf4b experts.
+5. **pv25 is the best upgrade per bit.** (Corrected after review: the knapsack mixes experts
+   linearly in (bpw, err), so the log chord was the wrong reference.) gate_up WHT-32:
+   pv2→pv25 cuts 100 (x1e-3) per bit, pv2→nf4b 48, pv25→nf4b 31. At 2.625 bpw uniform,
+   pure pv25 (53.8) beats a 75/25 pv2+nf4b mix (80) by a third. Expect pv25 to carry the
+   warm tier in both builds.
 6. At 2.1 bpw the relative error is ~10%: the 2-bit tier only works with GPTQ plus
    distillation, and the hot experts need to move up a tier (already the plan).
+
+7. **Do not sort down's intermediate channels by activation energy** (exact permutation of
+   gate_up rows and down columns): unrotated down error goes UP 4-10% for every codec
+   (L3 hot e229/e234, `down_sort_test.py`, `p0.3-down-sort.txt`). Mixed-energy groups fit
+   their scale better than grouping the heavy channels under one scale.
+8. nf4b's 16 levels come from the codebook buffer like pv2's, so P3/P5 can train them
+   per tensor (start at NF4) at no decode cost.
 
 Not done: in-register WHT timing (block-32 is the cheapest case and is folded into the
 norm / gate_up epilogue). Cold-expert imatrix weights come from only 11-22 tokens. The
