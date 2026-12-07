@@ -849,6 +849,13 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
             attn_ok = p36_gpu_tensor_matmul_scaled(m, ql->idx_q_proj, qkv_in, rt->qsa_qk,
                                                    P36_N_EMBD, 640u, n_tok, 1.0f);
         }
+        if (attn_ok && il < P36_N_LAYER && !rt->clover_preview &&
+            n_tok > 1u && n_tok <= P36_MTP_MAX_DRAFT && rt->qsa_spec_qk_rows[il]) {
+            const p36_gpu_tensor *src_k = (ql->idx_k_proj != NULL) ? rt->qsa_k : rt->qsa_qk;
+            const uint32_t k_w = (ql->idx_k_proj != NULL) ? 128u : 640u;
+            attn_ok = p36_gpu_copy_f32_tensor(rt->qsa_spec_qk_rows[il], src_k, n_tok * k_w) != 0;
+            rt->qsa_spec_pos0 = pos0;
+        }
         if (attn_ok) {
             attn_ok = p36_gpu_qsa_pool_qrope_tensor(
                           rt->qsa_q, rt->qsa_kraw_tail[il], rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
@@ -1300,22 +1307,23 @@ recurrent_update:
  * llama-inkling2 src/models/qwen4exp.cpp (build_hc_mix / build_hc_combine /
  * build_ple); kernels in src/vulkan/vk_15_qwen4.inc. */
 
-/* mix: rt->norm = block input; rt->q4_inj = per-stream combine weights
+/* mix: out_dst = block input; rt->q4_inj = per-stream combine weights
  * (down_inject's last 4 rows), absent for the output head mixer. */
-static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
-                                 const p36_tensor *norm_w, const p36_tensor *down,
-                                 const p36_tensor *up, uint32_t n_tok) {
+static bool p36_qwen4_mix_vulkan_into(p36_engine *e, p36_vulkan_runtime *rt,
+                                      const p36_gpu_tensor *x_in, p36_gpu_tensor *out_dst,
+                                      const p36_tensor *norm_w, const p36_tensor *down,
+                                      const p36_tensor *up, uint32_t n_tok) {
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     const uint32_t ld = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
     rt->inp_q8_valid = false;
-    if (e->model.is_bcq && n_tok <= 3u && ld == 260u &&
+    if (e->model.is_bcq && n_tok <= 4u && ld == 260u &&
         down->type == P36_TENSOR_BCQ_Q8R && up->type == P36_TENSOR_BCQ_Q8R) {
-        return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
+        return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, x_in, e->model.map, e->model.size,
                                             norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
                p36_gpu_bcq_hc_down_lo_tensor(rt->q4_lo, rt->q4_inj, rt->q4_xn, down->bcq_id, n_tok) != 0 &&
-               p36_gpu_bcq_hc_up_mean_tensor(rt->norm, rt->q4_lo, rt->q4_xn, up->bcq_id, n_tok) != 0;
+               p36_gpu_bcq_hc_up_mean_tensor(out_dst, rt->q4_lo, rt->q4_xn, up->bcq_id, n_tok) != 0;
     }
-    return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
+    return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, x_in, e->model.map, e->model.size,
                                         norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
            p36_gpu_tensor_matmul_scaled(&e->model, down, rt->q4_xn, rt->q4_li,
                                         hc_dim, ld, n_tok, 1.0f) &&
@@ -1323,7 +1331,13 @@ static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
                                       rt->q4_li, ld, n_tok) &&
            p36_gpu_tensor_matmul_scaled(&e->model, up, rt->q4_lo, rt->q4_gate,
                                         P36_Q4_HC_LOW_RANK, hc_dim, n_tok, 1.0f) &&
-           p36_gpu_qwen4_hc_mean_tensor(rt->norm, rt->q4_xn, rt->q4_gate, n_tok);
+           p36_gpu_qwen4_hc_mean_tensor(out_dst, rt->q4_xn, rt->q4_gate, n_tok);
+}
+
+static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
+                                 const p36_tensor *norm_w, const p36_tensor *down,
+                                 const p36_tensor *up, uint32_t n_tok) {
+    return p36_qwen4_mix_vulkan_into(e, rt, rt->q4_x, rt->norm, norm_w, down, up, n_tok);
 }
 
 /* PLE n-gram rows for token t (0..n_tok-1 of this chunk at pos0): the
@@ -1430,23 +1444,158 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
     bool ok = p36_gpu_tensor_write(stage, 0, emb, (uint64_t)n_tok * e_dim * sizeof(float));
     free(emb);
     /* key -> q4_gate and gated -> q4_xn: both are free until the next mix. */
-    return ok &&
-           p36_gpu_tensor_matmul_scaled(&e->model, q->ple_key, stage, rt->q4_gate,
-                                        e_dim, P36_Q4_HC * P36_N_EMBD, n_tok, 1.0f) &&
-           p36_gpu_tensor_matmul_scaled(&e->model, q->ple_value, stage, rt->q4_v,
-                                        e_dim, P36_N_EMBD, n_tok, 1.0f) &&
-           p36_gpu_qwen4_ple_tensor(rt->q4_x, rt->q4_gate, rt->q4_v, rt->q4_xn, rt->q4_seq,
-                                    rt->q4_ple_state, e->model.map, e->model.size,
-                                    q->ple_norm_key->abs_offset, q->ple_norm_query->abs_offset,
-                                    q->ple_norm_conv->abs_offset, q->ple_conv1d->abs_offset,
-                                    n_tok, P36_RMS_EPS);
+    ok = ok &&
+         p36_gpu_tensor_matmul_scaled(&e->model, q->ple_key, stage, rt->q4_gate,
+                                      e_dim, P36_Q4_HC * P36_N_EMBD, n_tok, 1.0f) &&
+         p36_gpu_tensor_matmul_scaled(&e->model, q->ple_value, stage, rt->q4_v,
+                                      e_dim, P36_N_EMBD, n_tok, 1.0f) &&
+         p36_gpu_qwen4_ple_tensor(rt->q4_x, rt->q4_gate, rt->q4_v, rt->q4_xn, rt->q4_seq,
+                                  rt->q4_ple_state, e->model.map, e->model.size,
+                                  q->ple_norm_key->abs_offset, q->ple_norm_query->abs_offset,
+                                  q->ple_norm_conv->abs_offset, q->ple_conv1d->abs_offset,
+                                  n_tok, P36_RMS_EPS);
+    if (ok && n_tok > 1u && n_tok <= P36_MTP_MAX_DRAFT && rt->q4_ple_spec_seq) {
+        ok = p36_gpu_copy_f32_tensor(rt->q4_ple_spec_seq, rt->q4_seq,
+                                     (9u + n_tok) * P36_Q4_HC * P36_N_EMBD) != 0;
+    }
+    return ok;
+}
+
+static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
+                                        const p36_gpu_tensor *h_in, uint32_t pos0,
+                                        uint32_t n_tok, bool need_logits) {
+    p36_engine *e = s->engine;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    const p36_layer_weights *ml = &q->mtp_layer;
+    const p36_qwen4_layer *mql = &q->layer[P36_N_LAYER];
+    const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
+    if (!q->mtp_bcq_ready || !rt->mtp_enabled || !n_tok) return false;
+    rt->q4_mtp_fh_valid = false;
+
+    p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
+    rt->embed_flip ^= 1u;
+    if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage) ||
+        !p36_gpu_copy_f32_tensor(rt->q4_mtp_tok_embd, stage, n_tok * P36_N_EMBD) ||
+        !p36_gpu_rms_norm_weight_rows_tensor(rt->q4_mtp_e_norm, rt->q4_mtp_tok_embd,
+                                             e->model.map, e->model.size,
+                                             q->mtp_pre_fc_norm_emb->abs_offset,
+                                             P36_N_EMBD, n_tok, P36_RMS_EPS) ||
+        !p36_gpu_tensor_matmul_scaled(&e->model, q->mtp_fc_emb, rt->q4_mtp_e_norm,
+                                      rt->q4_mtp_e_proj, P36_N_EMBD, P36_N_EMBD, n_tok, 1.0f) ||
+        !p36_gpu_qwen4_hc_norm_tensor(rt->q4_mtp_h_norm, h_in, e->model.map, e->model.size,
+                                      q->mtp_pre_fc_norm_h->abs_offset, n_tok, P36_RMS_EPS) ||
+        !p36_gpu_tensor_matmul_scaled(&e->model, q->mtp_fc_h, rt->q4_mtp_h_norm,
+                                      rt->q4_mtp_x, P36_N_EMBD, P36_N_EMBD,
+                                      n_tok * P36_Q4_HC, 1.0f) ||
+        !p36_gpu_qwen4_mtp_add_tensor(rt->q4_mtp_x, rt->q4_mtp_e_proj, n_tok)) {
+        return false;
+    }
+
+    if (!p36_qwen4_mix_vulkan_into(e, rt, rt->q4_mtp_x, rt->norm,
+                                   mql->hc_attn_norm, mql->hc_attn_down_inject,
+                                   mql->hc_attn_up, n_tok) ||
+        !p36_forward_full_attn_vulkan_model(rt, &e->model, ml, &rt->mtp_full, e->quality,
+                                            P36_N_LAYER, pos0,
+                                            (uint32_t)((int32_t)pos0 + s->rope_delta),
+                                            NULL, n_tok, rt->norm, rt->next_hidden) ||
+        !p36_gpu_qwen4_hc_combine_tensor(rt->q4_mtp_x, rt->next_hidden, rt->q4_inj, n_tok) ||
+        !p36_qwen4_mix_vulkan_into(e, rt, rt->q4_mtp_x, rt->norm,
+                                   mql->hc_ffn_norm, mql->hc_ffn_down_inject,
+                                   mql->hc_ffn_up, n_tok) ||
+        !p36_forward_ffn_vulkan_model(rt, &e->model, ml, e->mtp_expert_weights_scale,
+                                      P36_N_LAYER, n_tok, rt->norm, rt->hidden, NULL, false) ||
+        !p36_gpu_qwen4_hc_combine_tensor(rt->q4_mtp_x, rt->hidden, rt->q4_inj, n_tok)) {
+        return false;
+    }
+
+    /* Save last row's 4-stream HC residual for recursive MTP drafting */
+    if (!p36_gpu_tensor_copy(rt->q4_mtp_cur, 0, rt->q4_mtp_x,
+                             (uint64_t)(n_tok - 1u) * hc_dim * sizeof(float),
+                             (uint64_t)hc_dim * sizeof(float))) {
+        return false;
+    }
+    if (!need_logits) return true;
+
+    /* Final MTP head HC mixer -> rt->mtp_head [2048] */
+    if (!p36_qwen4_mix_vulkan_into(e, rt, rt->q4_mtp_x, rt->mtp_head,
+                                   q->mtp_head_hc_norm, q->mtp_head_hc_down,
+                                   q->mtp_head_hc_up, 1u)) {
+        return false;
+    }
+
+    /* BCQ-native FlashHead fast path (~0.12 ms vs ~1.6 ms full lm_head, 0 quality loss) */
+    const char *fh_dis = getenv("P36_FH_DISABLE");
+    if (p36_gpu_bcq_has_flashhead() && (!fh_dis || fh_dis[0] != '1')) {
+        uint32_t top_p = 32u;
+        const char *tp = getenv("P36_FH_TOPP");
+        if (tp && tp[0]) {
+            long v = strtol(tp, NULL, 10);
+            if (v >= 1 && v <= 64) top_p = (uint32_t)v;
+        }
+        int32_t t1 = -1, t2 = -1;
+        float margin = 0.0f;
+        if (!p36_gpu_bcq_flashhead_top2(rt->mtp_head, top_p, &t1, &t2, &margin)) return false;
+        rt->q4_mtp_fh_top1 = t1;
+        rt->q4_mtp_fh_margin = margin;
+        rt->q4_mtp_fh_valid = (t1 >= 0);
+        return true;
+    }
+
+    /* Fallback: full exact lm_head */
+    if (!p36_gpu_tensor_matmul_scaled(&e->model, e->weights.output, rt->mtp_head,
+                                      rt->mtp_logits, P36_N_EMBD, P36_N_VOCAB, 1u, 1.0f)) {
+        return false;
+    }
+    return true;
+}
+
+/* Prefill / catch-up MTP KV cache for tokens[0..n_tok-1] at pos0..pos0+n_tok-1.
+ * h_rows[0..n_tok-1] holds h[pos0..pos0+n_tok-1] (target 4-stream HC residual);
+ * MTP pairs token[t] with h_prev = (t==0 ? h_before : h_rows[t-1]). */
+static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
+                                     const p36_gpu_tensor *h_before,
+                                     const p36_gpu_tensor *h_rows,
+                                     uint32_t pos0, uint32_t n_tok) {
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
+    const uint64_t row_b = (uint64_t)hc_dim * sizeof(float);
+    const uint32_t mcap = rt->prefill_cap < 64u ? rt->prefill_cap : 64u;
+    for (uint32_t off = 0; off < n_tok; off += mcap) {
+        uint32_t sn = n_tok - off;
+        if (sn > mcap) sn = mcap;
+        /* Row 0 gets h[pos0 + off - 1] */
+        if (off == 0u) {
+            if (pos0 == 0u || !h_before) {
+                p36_gpu_tensor *z0 = p36_gpu_tensor_view(rt->q4_mtp_h_in, 0, row_b);
+                bool zok = z0 && p36_gpu_tensor_zero(z0);
+                p36_gpu_tensor_free(z0);
+                if (!zok) return false;
+            } else {
+                if (!p36_gpu_tensor_copy(rt->q4_mtp_h_in, 0, h_before, 0, row_b)) return false;
+            }
+        } else {
+            if (!p36_gpu_tensor_copy(rt->q4_mtp_h_in, 0, h_rows, (uint64_t)(off - 1u) * row_b, row_b))
+                return false;
+        }
+        /* Rows 1..sn-1 get h_rows[off .. off + sn - 2] */
+        if (sn > 1u) {
+            if (!p36_gpu_tensor_copy(rt->q4_mtp_h_in, row_b, h_rows,
+                                     (uint64_t)off * row_b, (uint64_t)(sn - 1u) * row_b))
+                return false;
+        }
+        if (!p36_qwen4_mtp_forward_slice(s, tokens + off, rt->q4_mtp_h_in, pos0 + off, sn, false))
+            return false;
+    }
+    return true;
 }
 
 /* Embedding -> 40 layers -> output head mixer, leaving the final hidden rows
  * in rt->norm for the shared logits projection. */
 static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
                                     const float *embeddings,
-                                    const uint32_t *positions, uint32_t n_tok, uint32_t pos0) {
+                                    const uint32_t *positions, uint32_t n_tok, uint32_t pos0,
+                                    bool is_spec_verify) {
     p36_engine *e = s->engine;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const p36_qwen4_weights *q = &g_p36_qwen4;
@@ -1485,6 +1634,13 @@ static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
             return false;
         }
     }
+    /* Prefill Qwen4 BCQ MTP KV + QSA cache on prompt chunks (0 overhead when MTP off) */
+    if (!is_spec_verify && !embeddings && rt->mtp_enabled && q->mtp_bcq_ready) {
+        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, pos0, n_tok)) {
+            fprintf(stderr, "p36: qwen4 MTP KV prefill failed at pos=%u\n", pos0);
+            return false;
+        }
+    }
     /* the head mixer is the output norm: there is no separate one */
     return p36_qwen4_mix_vulkan(e, rt, q->output_hc_norm, q->output_hc_down,
                                 q->output_hc_up, n_tok);
@@ -1512,7 +1668,7 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
     if (n_tok > rt->prefill_cap) return false;
     p36_gpu_stream_expert_cache_note_tokens(n_tok);
     if (e->variant == P36_VARIANT_QWEN4EXP) {
-        if (!p36_qwen4_layers_vulkan(s, tokens, embeddings, positions, n_tok, pos0)) return false;
+        if (!p36_qwen4_layers_vulkan(s, tokens, embeddings, positions, n_tok, pos0, logits_all_rows)) return false;
         goto logits;   /* shares the output projection below */
     }
     /* Embed into the host-only stage, then a queued device copy into the
@@ -1847,6 +2003,12 @@ static bool p36_vulkan_update_last_h(p36_vulkan_runtime *rt, uint32_t row) {
                             rt->next_hidden,
                             (uint64_t)row * P36_N_EMBD * sizeof(float),
                             (uint64_t)P36_N_EMBD * sizeof(float)) == 0) return false;
+    if (rt->q4_last_h && rt->q4_x &&
+        p36_gpu_tensor_copy(rt->q4_last_h,
+                            0,
+                            rt->q4_x,
+                            (uint64_t)row * P36_Q4_HC * P36_N_EMBD * sizeof(float),
+                            (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float)) == 0) return false;
     return true;
 }
 
@@ -2321,18 +2483,34 @@ static bool p36_vulkan_spec_frontier_copy(p36_vulkan_recurrent_cache *dst,
 static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
     if (!rt) return false;
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
-        if (p36_layer_is_full_attention(il)) continue;
+        if (p36_layer_is_full_attention(il)) {
+            if (rt->qsa_kraw_tail[il] && rt->qsa_spec_kraw_tail[il] &&
+                !p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[il], 0, rt->qsa_kraw_tail[il], 0,
+                                     4u * 128u * sizeof(float))) return false;
+            continue;
+        }
         if (!p36_vulkan_spec_frontier_copy(&rt->spec_recurrent[il], &rt->recurrent[il])) return false;
     }
+    if (rt->q4_ple_state && rt->q4_ple_spec_state &&
+        !p36_gpu_tensor_copy(rt->q4_ple_spec_state, 0, rt->q4_ple_state, 0,
+                             9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
 }
 
 static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
     if (!rt) return false;
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
-        if (p36_layer_is_full_attention(il)) continue;
+        if (p36_layer_is_full_attention(il)) {
+            if (rt->qsa_kraw_tail[il] && rt->qsa_spec_kraw_tail[il] &&
+                !p36_gpu_tensor_copy(rt->qsa_kraw_tail[il], 0, rt->qsa_spec_kraw_tail[il], 0,
+                                     4u * 128u * sizeof(float))) return false;
+            continue;
+        }
         if (!p36_vulkan_spec_frontier_copy(&rt->recurrent[il], &rt->spec_recurrent[il])) return false;
     }
+    if (rt->q4_ple_state && rt->q4_ple_spec_state &&
+        !p36_gpu_tensor_copy(rt->q4_ple_state, 0, rt->q4_ple_spec_state, 0,
+                             9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
 }
 
@@ -2412,8 +2590,31 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
                              (uint64_t)(commit_n - 1u) * 2u * sizeof(int32_t),
                              ids, sizeof(ids))) return false;
     if (!p36_vulkan_spec_frontier_restore(rt)) return false;
+    /* Restore Qwen4 PLE state directly to after commit_n tokens (1 copy, 0 recompute) */
+    if (rt->q4_ple_state && rt->q4_ple_spec_seq) {
+        const uint64_t row_b = (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float);
+        if (!p36_gpu_tensor_copy(rt->q4_ple_state, 0, rt->q4_ple_spec_seq,
+                                 (uint64_t)commit_n * row_b, 9u * row_b)) return false;
+    }
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
-        if (p36_layer_is_full_attention(il)) continue;
+        if (p36_layer_is_full_attention(il)) {
+            /* Replay QSA pooled keys / kraw_tail for the commit_n accepted rows */
+            if (rt->qsa_max_blocks > 0u && rt->qsa_kpool_q8[il] && rt->qsa_spec_qk_rows[il] &&
+                g_p36_qwen4.layer[il].idx_q_norm && g_p36_qwen4.layer[il].idx_k_norm) {
+                const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];
+                uint32_t k_stride = ql->idx_k_proj ? 128u : 640u;
+                uint32_t k_off    = ql->idx_k_proj ? 0u   : 512u;
+                if (!p36_gpu_qsa_pool_qrope_tensor(
+                        rt->qsa_q, rt->qsa_kraw_tail[il], rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
+                        rt->qsa_spec_qk_rows[il], rt->qsa_spec_qk_rows[il],
+                        e->model.map, e->model.size,
+                        ql->idx_q_norm->abs_offset, ql->idx_k_norm->abs_offset,
+                        rt->qsa_spec_pos0, commit_n, k_stride, k_stride, k_off, 0u, P36_RMS_EPS)) {
+                    return false;
+                }
+            }
+            continue;
+        }
         const p36_layer_weights *l = &e->weights.layer[il];
         p36_vulkan_recurrent_cache *cache = &rt->recurrent[il];
         if (!rt->spec_recur_qkv[il] || !rt->spec_recur_gb[il]) return false;
@@ -2515,6 +2716,9 @@ static bool p36_mtp_forward_vulkan(p36_session *s,
     e = s->engine;
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!e || !e->mtp_ready || !rt || !rt->mtp_enabled || !s->mtp_logits) return false;
+    if (e->variant == P36_VARIANT_QWEN4EXP && g_p36_qwen4.mtp_bcq_ready) {
+        return p36_qwen4_mtp_forward_slice(s, &token, h_in, pos, 1u, need_logits);
+    }
     mw = &e->mtp_weights;
     l = &mw->block;
 
@@ -2638,7 +2842,13 @@ static bool p36_mtp_eval_vulkan(p36_session *s,
 static int p36_mtp_pick(p36_session *s, float *margin) {
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     int32_t ids[2] = {-1, -1};
-    if (!rt || !rt->mtp_logits) return -1;
+    if (!rt) return -1;
+    if (rt->q4_mtp_fh_valid) {
+        rt->q4_mtp_fh_valid = false;
+        if (margin) *margin = rt->q4_mtp_fh_margin;
+        return rt->q4_mtp_fh_top1;
+    }
+    if (!rt->mtp_logits) return -1;
     if (p36_gpu_spec_verify_tops(rt->mtp_logits, rt->spec_tops, rt->mtp_logits,
                                  1u, P36_N_VOCAB) &&
         p36_gpu_tensor_read(rt->spec_tops, 0, ids, sizeof(ids)) != 0) {

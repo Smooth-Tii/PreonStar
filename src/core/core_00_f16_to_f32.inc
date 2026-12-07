@@ -747,6 +747,14 @@ typedef struct {
     uint64_t ple_vocab[P36_Q4_PLE_HEADS];
     uint32_t ple_eos_id, ple_image_id;
     p36_qwen4_layer layer[P36_MAX_LAYER];
+    /* Optional Qwen4 BCQ MTP head (uses layer[P36_N_LAYER] for HC/QSA metadata) */
+    bool mtp_bcq_ready;
+    p36_tensor *mtp_pre_fc_norm_emb;
+    p36_tensor *mtp_pre_fc_norm_h;
+    p36_tensor *mtp_fc_emb;
+    p36_tensor *mtp_fc_h;
+    p36_tensor *mtp_head_hc_norm, *mtp_head_hc_down, *mtp_head_hc_up;
+    p36_layer_weights mtp_layer;
 } p36_qwen4_weights;
 
 /* One model per process (instance lock), like g_p36_shape. */
@@ -1074,12 +1082,31 @@ typedef struct {
     p36_gpu_tensor *q4_v, *q4_seq, *q4_ple_state;
     p36_gpu_tensor *q4_e_stage[2];
     uint32_t q4_e_flip;
-    /* Qwen4 QSA sparse-attention indexer state (allocated when ctx > 2048). */
-    p36_gpu_tensor *qsa_kpool_q8[P36_MAX_LAYER];
-    p36_gpu_tensor *qsa_kpool_sc[P36_MAX_LAYER];
-    p36_gpu_tensor *qsa_kraw_tail[P36_MAX_LAYER];
+    /* Qwen4 QSA sparse-attention indexer state (allocated when ctx > 2048).
+     * +1 slot: index P36_N_LAYER is the MTP layer, and reset/free loops run il <= P36_N_LAYER
+     * for every model (Qwen 27B dense has 64 = P36_MAX_LAYER layers). */
+    p36_gpu_tensor *qsa_kpool_q8[P36_MAX_LAYER + 1];
+    p36_gpu_tensor *qsa_kpool_sc[P36_MAX_LAYER + 1];
+    p36_gpu_tensor *qsa_kraw_tail[P36_MAX_LAYER + 1];
     p36_gpu_tensor *qsa_qk, *qsa_k, *qsa_q, *qsa_scores, *qsa_sel_blk;
     uint32_t qsa_max_blocks;
+    /* Qwen4 speculative verify rollback + BCQ MTP state */
+    p36_gpu_tensor *q4_last_h;         /* [8192] 4-stream HC residual before output_hc */
+    p36_gpu_tensor *q4_ple_spec_state; /* [9 * 8192] PLE conv state snapshot */
+    p36_gpu_tensor *q4_ple_spec_seq;   /* [(9 + P36_MTP_MAX_DRAFT) * 8192] PLE verify seq */
+    p36_gpu_tensor *qsa_spec_kraw_tail[P36_MAX_LAYER + 1];
+    p36_gpu_tensor *qsa_spec_qk_rows[P36_MAX_LAYER + 1];
+    uint32_t qsa_spec_pos0;
+    p36_gpu_tensor *q4_mtp_cur;        /* [8192] MTP output 4-stream HC residual */
+    p36_gpu_tensor *q4_mtp_x;          /* [prefill_cap * 8192] MTP working 4-stream HC residual */
+    p36_gpu_tensor *q4_mtp_h_in;       /* [prefill_cap * 8192] MTP prefill shifted h_in */
+    p36_gpu_tensor *q4_mtp_e_proj;     /* [prefill_cap * 2048] MTP fc_embedding(e_norm) */
+    p36_gpu_tensor *q4_mtp_h_norm;     /* [prefill_cap * 8192] MTP pre_fc_norm_hidden(h) */
+    p36_gpu_tensor *q4_mtp_tok_embd;   /* [prefill_cap * 2048] MTP token embeddings */
+    p36_gpu_tensor *q4_mtp_e_norm;     /* [prefill_cap * 2048] MTP pre_fc_norm_embedding(e) */
+    bool q4_mtp_fh_valid;
+    int32_t q4_mtp_fh_top1;
+    float q4_mtp_fh_margin;
 } p36_vulkan_runtime;
 #endif
 

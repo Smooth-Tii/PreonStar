@@ -14,6 +14,9 @@ layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
 layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
 layout(std430, binding = 1) readonly buffer X4 { vec4  xv[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+#ifdef OUT_PERM
+layout(std430, binding = 3) readonly buffer Perm { uint perm[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint base_w;
@@ -138,13 +141,18 @@ void main(void) {
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
         const uint out_row = out_row0 + i;
         if (out_row >= pc.N) continue;
+#ifdef OUT_PERM
+        const uint dst_row = perm[out_row];
+#else
+        const uint dst_row = out_row;
+#endif
         [[unroll]] for (uint t = 0u; t < 8u; t++) {
             const uint tok = out_tok0 + t;
             if (tok < pc.M) {
                 const float v = float((t & 1u) == 0u ?
                     sum[i * 4u + (t >> 1u)].x :
                     sum[i * 4u + (t >> 1u)].y);
-                const uint idx = tok * pc.N + out_row;
+                const uint idx = tok * pc.N + dst_row;
                 if ((pc.flags & 1u) != 0u) y[idx] += v;
                 else y[idx] = v;
             }

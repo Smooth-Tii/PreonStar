@@ -1626,5 +1626,13 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                            const p36_gpu_tensor *topk_ids, const p36_gpu_tensor *topk_wts,
                            const p36_gpu_tensor *shared_out, const p36_gpu_tensor *shared_scalar,
                            uint32_t layer, uint32_t top_k, uint32_t M);
+int p36_gpu_bcq_set_moe_signs(uint32_t layer, const uint32_t *words, uint32_t n_words);
+int p36_gpu_bcq_register_flashhead(int32_t lm_dense_id, const uint32_t *perm, uint32_t V,
+                                   const void *centroids_f16, uint32_t C, uint32_t K);
+int p36_gpu_bcq_has_flashhead(void);
+int p36_gpu_bcq_flashhead_top2(const p36_gpu_tensor *h, uint32_t top_p,
+                               int32_t *out_top1, int32_t *out_top2, float *out_margin);
+int p36_gpu_qwen4_mtp_add_tensor(p36_gpu_tensor *res_hc, const p36_gpu_tensor *e_proj,
+                                 uint32_t n_tok);
 
 #endif

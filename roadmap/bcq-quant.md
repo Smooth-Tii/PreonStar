@@ -11,6 +11,7 @@
   - **`p36-eval --suite hard-smoke` (`--temp 0`, 4K cap):** BCQ **`7/12` passed** (5/6 MMLU-Pro, 2/2 Juliet, 5m) vs NanoPlus V3 `5/12` passed (3/6 MMLU-Pro, 2/2 Juliet, 7m).
   - **Speed (NVMe `p36-bench`):** 2K `674.4 / 93.4 t/s` vs `627.9 / 87.6 t/s` (**+6.7% dec**); 8K `646.8 / 95.3 t/s` vs `679.5 / 85.5 t/s` (**+11.4% dec**); 32K QSA `586.5 / 78.6 t/s` vs `594.2 / 79.4 t/s`.
   - **Long-Context QSA:** **41K needle PASS** (`630.9 t/s` pref, `85.4 t/s` dec); **123K needle PASS** (`560.6 t/s` pref, `71.5 t/s` dec, `13.55 GiB` UMA, 0 OOM); **192K allocation PASS** (`-c 196608`, `14.13 GiB` UMA, `88.8 t/s`, 0 OOM). Next: **P9 (Qwen4 BCQ MTP)**.
+- **P9 PASS (opt-in, short context):** BCQ MTP (`mtp.safetensors`) + BCQ-native FlashHead draft head; `--mtp-draft 5 --mtp-margin 1.0` decodes **142.7 / 134.8 t/s** (code / prose) vs 98.1 / 100.4 base (+45% / +34%, 3 reps bracketed). Non-MTP logits bit-identical to `55bb23d`; GGUF Axion + Ekbasis-27B bit-identical. Open: MTP loses above ~6K ctx (M=4 QSA verify 30 ms vs 11.5 ms M=1 at 24K), MTP prefill -9..-11%, pre-existing QSA top-k nondeterminism above 2K (`qsa_topk.comp` atomic compaction). Details `tests/bcq_bench/RESULTS.md` P9.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
 designed around the BC-250 (RADV GFX1013, 40 CUs) instead of Apple/CUDA. It is

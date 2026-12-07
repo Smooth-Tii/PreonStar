@@ -13,6 +13,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 
+#ifndef BM
+#define BM 1
+#endif
+
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
@@ -40,23 +44,25 @@ float read_scale(uint row, uint g) {
 }
 
 void main() {
-    const uint m = gl_WorkGroupID.y;
-    if (m >= pc.M) return;
+    const uint m0 = gl_WorkGroupID.y * uint(BM);
+    if (m0 >= pc.M) return;
 
     const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
     const uint i = gtid >> 4u;  /* 0..2047 */
     const uint j = gtid & 15u;  /* 0..15 (1 uvec4 = 16 weights/lane) */
     if (i >= N_EMBD) return;
 
+    const uint g  = j >> 3u; /* 0 for j=0..7, 1 for j=8..15 */
+    const uint bw4 = pc.base_w >> 2u;
+
+#if BM == 1
     /* Load this lane's 16 floats of lo[m, j*16 .. j*16+15] ONCE for all 4 streams! */
-    const uint lb = m * (K_DIM >> 2u) + (j << 2u);
+    const uint lb = m0 * (K_DIM >> 2u) + (j << 2u);
     const vec4 x0 = lo4[lb];
     const vec4 x1 = lo4[lb + 1u];
     const vec4 x2 = lo4[lb + 2u];
     const vec4 x3 = lo4[lb + 3u];
-    const uint g  = j >> 3u; /* 0 for j=0..7, 1 for j=8..15 */
-    const uint bw4 = pc.base_w >> 2u;
-    const uint xn_base = m * (4u * N_EMBD) + i;
+    const uint xn_base = m0 * (4u * N_EMBD) + i;
 
     float mean_acc = 0.0;
     [[unroll]] for (uint s = 0u; s < 4u; s++) {
@@ -76,6 +82,53 @@ void main() {
         }
     }
     if (j == 0u) {
-        y[m * N_EMBD + i] = mean_acc * 0.25;
+        y[m0 * N_EMBD + i] = mean_acc * 0.25;
     }
+#else
+    /* Load lo[BM][4 vec4s] ONCE into registers, reuse across all 4 streams (4x less lo4 traffic,
+     * 100% bit-exact FP32 with BM=1). */
+    vec4 lx[BM][4];
+    float mean_acc[BM];
+    [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+        const uint m = min(m0 + t, pc.M - 1u);
+        const uint lb = m * (K_DIM >> 2u) + (j << 2u);
+        lx[t][0] = lo4[lb];
+        lx[t][1] = lo4[lb + 1u];
+        lx[t][2] = lo4[lb + 2u];
+        lx[t][3] = lo4[lb + 3u];
+        mean_acc[t] = 0.0;
+    }
+
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        const uint row = s * N_EMBD + i;
+        const uvec4 w = w4[bw4 + row * NL + j];
+        const float sc = read_scale(row, g);
+        const vec4 w0 = vec4(unpack8(int(w.x)));
+        const vec4 w1_ = vec4(unpack8(int(w.y)));
+        const vec4 w2 = vec4(unpack8(int(w.z)));
+        const vec4 w3 = vec4(unpack8(int(w.w)));
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            float a = sc * (dot(w0, lx[t][0]) +
+                            dot(w1_, lx[t][1]) +
+                            dot(w2, lx[t][2]) +
+                            dot(w3, lx[t][3]));
+            a += subgroupShuffleXor(a, 8u);
+            a += subgroupShuffleXor(a, 4u);
+            a += subgroupShuffleXor(a, 2u);
+            a += subgroupShuffleXor(a, 1u);
+            if (j == 0u) {
+                const uint m = m0 + t;
+                if (m < pc.M) {
+                    mean_acc[t] += xn[m * (4u * N_EMBD) + s * N_EMBD + i] * (1.0 / (1.0 + exp(-a)));
+                }
+            }
+        }
+    }
+    if (j == 0u) {
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            const uint m = m0 + t;
+            if (m < pc.M) y[m * N_EMBD + i] = mean_acc[t] * 0.25;
+        }
+    }
+#endif
 }

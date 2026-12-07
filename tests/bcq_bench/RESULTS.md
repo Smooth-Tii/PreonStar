@@ -347,3 +347,51 @@ Both models tested on the same AMD BC-250, same NVMe drive, same `p36` binary (`
 | Zero-regression (`Sage-A1.5.APEX-I-NanoPlus-V2.1`) | **PASS** | — | Coherent output, untouched GGUF path |
 
 Model card written to `/home/server/bcq-models/qwen4-35b-bcq-short-v3/README.md`. Next: **P9 (Qwen4 BCQ MTP)**.
+
+## P9 Qwen4 BCQ MTP + BCQ-native FlashHead (BC-250, 2026-12-07) — PASS at short context, opt-in
+
+Pieces: `gguf-tools/bcq_pack_mtp.py` (MTP layer -> `mtp.safetensors`, 259.6 MiB GPU; fixed an
+expert column-permutation bug, rel_err 1.37 -> 0.32), `gguf-tools/bcq_pack_flashhead.py`
+(`head.safetensors` lm_head rows re-ordered into 512 x 485 spherical k-means clusters, +2.95 MiB;
+the runtime un-permutes ids, so **this head no longer works with p36 before this commit**; the
+unclustered pack stays on pc `~/bcq/packed/qwen4-35b-bcq-short-v3`), FlashHead draft scoring
+(`bcq_fh_topp/lmhead/top2.comp`, P=32 clusters: 0.106 ms vs 1.43 ms full lm_head per draft),
+`BM=2/4` + `RN=4` register-blocked verify shaders. Enable with `--mtp-draft 5 --mtp-margin 1.0`.
+
+Decode, `p36-server --temp 0`, 256 tokens, thinking on, governor on, 3 reps bracketed by a
+control (`/home/server/q36-runs/p9ab`):
+
+| arm | code (C99 SHA-256, 53-tok prompt) | prose (essay, 43-tok prompt) |
+|---|---:|---:|
+| base | 98.1 | 100.4 |
+| `--mtp-draft 5 --mtp-margin 0` | 131.7 | 122.2 |
+| **`--mtp-draft 5 --mtp-margin 1.0`** | **142.7 (+45%)** | **134.8 (+34%)** |
+| `--mtp-draft 5 --mtp-margin 2.0` | 136.9 | 139.6 |
+| base (closing control) | 98.7 | 100.0 |
+
+Correctness:
+- Non-MTP logits are **bit-identical** to `55bb23d` (`tests/qwen4_parity`, hex logprobs, prefill
+  chunk 1024 and 1), and GGUF Axion-35B / Ekbasis-27B (64-layer) are bit-identical to `55bb23d`.
+- MTP greedy text is **not** byte-identical to MTP-off: every MTP arm (FlashHead on or off, m2 or
+  m4) splits from base at a near-tie (top-2 gap 0.14-0.6 nat). The base engine already moves
+  those gaps by 0.2-0.6 nat when only the prefill chunk changes (1 / 4 / 1024), i.e. the M=1 and
+  M>1 BCQ paths differ numerically; MTP verify (M<=4) inherits that, it adds no new error.
+- Long-context needle (`VIOLET-58213-HARBOR` at 40% depth, `/home/server/q36-runs/p9needle`):
+  PASS at 6.6K and 24K, MTP on and off.
+
+Fixed while qualifying:
+- A speculative block that ends in EOS made the server rewind one token through the full
+  resync path (whole-context re-prefill: **44 s at 24K**, decode 2.3 t/s in 3 of 6 runs). The
+  Qwen4 BCQ MTP cycle now marks its verified tail rewindable (cheap `p36_vulkan_spec_rewind`);
+  `rewind: cheap keep_n=1/3`, 0 stalls in 3 runs, and a follow-up turn reuses the session.
+- `il <= P36_N_LAYER` reset/free loops indexed `qsa_*[64]` past the end for the 64-layer
+  Qwen 27B dense variant; the five per-layer QSA arrays now have `P36_MAX_LAYER + 1` slots.
+
+Known limits (open):
+- **MTP loses above ~6K context**: at 24K `verify_n=4` costs 30 ms vs 11.5 ms for an M=1 step
+  (decode 81-85 vs 90.8 t/s base; 82.7 vs 94.0 at 6.6K). The M>1 QSA attention path is the
+  suspect; MTP stays opt-in until it is fixed or gated by context.
+- MTP prefill is 9-11% slower (MTP KV fill runs in 64-row slices per prompt chunk).
+- **QSA decode is non-deterministic above 2K context (pre-existing, P7.4)**: two identical base
+  runs at 24K diverge (byte 107). `vulkan/qsa_topk.comp` compacts the selected blocks with
+  `atomicAdd`, so block order (and the tie set) depends on thread timing.

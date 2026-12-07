@@ -31,6 +31,7 @@ static p36_vk_kernel p36_vk_qsa_score_m8;
 static p36_vk_kernel p36_vk_qsa_topk;
 static p36_vk_kernel p36_vk_qsa_attn_sparse;
 static p36_vk_kernel p36_vk_qsa_attn_pf_gqa8;
+static p36_vk_kernel p36_vk_q4_mtp_add;
 static p36_gpu_tensor *p36_vk_qsa_part = NULL;
 static bool p36_vk_q4_kernels_inited = false;
 
@@ -49,6 +50,7 @@ static void p36_vk_qwen4_init_kernels_unlocked(void) {
     p36_vk_qsa_topk        = P36_VK_KERNEL("vulkan/qsa_topk.spv", 2, 16, 1u << 1);
     p36_vk_qsa_attn_sparse = P36_VK_KERNEL("vulkan/qsa_attn_sparse.spv", 6, 48, 1u << 5);
     p36_vk_qsa_attn_pf_gqa8 = P36_VK_KERNEL("vulkan/qsa_attn_pf_gqa8.spv", 6, 48, 1u << 5);
+    p36_vk_q4_mtp_add      = P36_VK_KERNEL("vulkan/qwen4_mtp_add.spv", 2, 8, 1u << 0);
     p36_vk_q4_kernels_inited = true;
 }
 
@@ -67,6 +69,7 @@ static void p36_vk_qwen4_cleanup_unlocked(void) {
     p36_vk_kernel_destroy(&p36_vk_qsa_topk);
     p36_vk_kernel_destroy(&p36_vk_qsa_attn_sparse);
     p36_vk_kernel_destroy(&p36_vk_qsa_attn_pf_gqa8);
+    p36_vk_kernel_destroy(&p36_vk_q4_mtp_add);
     if (p36_vk_qsa_part) {
         p36_vk_tensor_free_unlocked(p36_vk_qsa_part);
         p36_vk_qsa_part = NULL;
@@ -398,6 +401,25 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
             ok = p36_vk_run_unlocked("qsa_attn_pf", &p36_vk_qsa_attn_sparse, ab, &apc, sizeof(apc),
                                      n_head, n_tok, 1u);
         }
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
+int p36_gpu_qwen4_mtp_add_tensor(p36_gpu_tensor *res_hc, const p36_gpu_tensor *e_proj,
+                                 uint32_t n_tok) {
+    if (!n_tok ||
+        !p36_gpu_tensor_range_ok(res_hc, 0, (uint64_t)n_tok * P36_QWEN4_HC_DIM * sizeof(float)) ||
+        !p36_gpu_tensor_range_ok(e_proj, 0, (uint64_t)n_tok * P36_QWEN4_EMBD * sizeof(float))) {
+        return 0;
+    }
+    struct { uint32_t n_tok, D; } pc = { n_tok, P36_QWEN4_EMBD };
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = p36_vk_q4_ready_unlocked();
+    if (ok) {
+        const p36_gpu_tensor *b[2] = { res_hc, e_proj };
+        ok = p36_vk_run_unlocked("qwen4_mtp_add", &p36_vk_q4_mtp_add, b, &pc, sizeof(pc),
+                                 P36_QWEN4_EMBD / 256u, n_tok, P36_QWEN4_HC);
     }
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;

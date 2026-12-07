@@ -135,7 +135,25 @@ static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify
     }
     s->checkpoint_valid = true;
     p36_mtp_stats_add(verify_n, commit_n, commit_n == verify_n);
-    if (n_lookup > 0 && commit_n > head_covered) {
+    if (g_p36_qwen4.mtp_bcq_ready && rt->mtp_enabled) {
+        if (rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
+            (void)p36_gpu_tensor_copy(rt->qsa_kraw_tail[P36_N_LAYER], 0,
+                                      rt->qsa_spec_kraw_tail[P36_N_LAYER], 0,
+                                      4u * 128u * sizeof(float));
+        }
+        /* Refresh MTP KV slots [start_pos+1 .. start_pos+commit_n-1] using target's exact
+         * 4-stream HC residuals rt->q4_x[0 .. commit_n-2] (1 batched MTP slice, ~0.35 ms,
+         * 0 lm_head) so MTP KV & QSA never drift from target hidden states. */
+        const char *ref_env = getenv("P36_MTP_REFRESH");
+        if (commit_n > 1 && (!ref_env || ref_env[0] != '0')) {
+            p36_gpu_tensor *h_slice = p36_gpu_tensor_view(
+                rt->q4_x, 0, (uint64_t)(commit_n - 1) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
+            bool ok = h_slice && p36_qwen4_mtp_forward_slice(
+                s, verify + 1, h_slice, start_pos + 1u, (uint32_t)(commit_n - 1), false);
+            p36_gpu_tensor_free(h_slice);
+            (void)ok;
+        }
+    } else if (n_lookup > 0 && commit_n > head_covered) {
         /* Lookup rows were committed without a head forward; fill the head's
          * KV for them (no output projection needed) so the next cycle's drafts
          * attend over the whole accepted prefix. */
@@ -420,14 +438,20 @@ int p36_session_eval_speculative_argmax(p36_session *s, int first_token,
         while (verify_n < mtp_cap && prev_token != eos_token) {
             float margin = 0.0f;
             const p36_gpu_tensor *h = verify_n == 1
-                ? (rt->last_h_raw ? rt->last_h_raw : rt->last_h)
-                : rt->mtp_cur;
+                ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
+                                             : (rt->last_h_raw ? rt->last_h_raw : rt->last_h))
+                : (g_p36_qwen4.mtp_bcq_ready ? rt->q4_mtp_cur : rt->mtp_cur);
             if (!p36_mtp_eval_vulkan(s, prev_token, start_pos + (uint32_t)verify_n - 1u, h)) {
                 if (err && errlen)
                     snprintf(err, errlen, "MTP draft failed at pos %u",
                              start_pos + (uint32_t)verify_n - 1u);
                 p36_session_invalidate(s);
                 return -1;
+            }
+            if (verify_n == 1 && rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
+                (void)p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[P36_N_LAYER], 0,
+                                          rt->qsa_kraw_tail[P36_N_LAYER], 0,
+                                          4u * 128u * sizeof(float));
             }
             int tok = p36_mtp_pick(s, &margin);
             if (tok < 0) break;
