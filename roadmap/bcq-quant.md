@@ -1,7 +1,7 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
-**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3 done, P0.5 done
-(`tests/bcq_bench/RESULTS.md`), P0.4 open. Reviewed by two agents; green-lit pending the
+**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3, P0.4, P0.5 done
+(`tests/bcq_bench/RESULTS.md`): P0 complete. Reviewed by two agents; green-lit pending the
 owner's decision on renting a GPU for distillation.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
@@ -180,6 +180,8 @@ WHT inside the GEMV.
 per-decode-token selection churn (new blocks per step per layer) and per-512-chunk
 selection union during prefill.
 Decides: KV spill for decode yes/no; for prefill almost certainly no.
+**Result (16K/32K):** 31% of the 512-block selection changes per decode token; a
+prefill chunk touches 30-50% of the context. No KV spill: KV stays fully resident.
 
 0.5 Sustained clock at 40 CUs: 2-min p36-bench while logging `freq1_input`,
 temperature, power. Sets the prefill ceiling; decides whether cooling work pays.

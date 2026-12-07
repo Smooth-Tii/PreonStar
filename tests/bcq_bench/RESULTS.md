@@ -141,3 +141,25 @@ attention growth and the clock drop).
 Consequences: plan prefill numbers at **~1.6 GHz sustained**, not 1.75 (the risk row
 "40-CU sustained clock lower than 1.75 GHz" fired). Cooling (P9) pays for prefill:
 each 100 MHz is ~6% of compute-bound prefill. Decode estimates are unchanged.
+
+## P0.4 QSA selection churn — KV stays fully resident (no NVMe KV tier)
+
+`qsa_churn.cpp` (built by `qsa_churn.sh` against llama-inkling2 e734ca0): cb_eval records
+every `indexer_top_k-<il>` tensor of qwen4exp (budget 2048 tokens = 512 blocks of 4) on
+the NanoPlus V3 GGUF. Text: repo docs (markdown), ubatch 512, then 48 greedy decode steps.
+Only positions with more blocks than the budget count. Logs `~/q36-runs/pq-p0/p0.4-*`.
+
+| ctx | blocks in context | decode: new blocks per step (mean / p90 / max) | decode: union of 48 steps per layer | prefill: union per 512-token chunk (p50 / p90) |
+|---|---|---|---|---|
+| 16K | 4082 | 157 / 242 / 369 (31% of budget) | 1958 (48% of context) | 2171 / 3446 (4.2x / 6.7x budget) |
+| 32K | 8178 | 160 / 236 / 362 (31% of budget) | 2347 (29% of context) | 3670 / 5923 (7.2x / 11.6x budget) |
+
+Decision: **no KV spill, for decode or prefill.** A third of the selection changes every
+token, and the changed blocks are scattered 2.5 KB (Q4_1) pieces. At 160 blocks x 4 tokens x
+10 layers that is ~4 MB of random reads per token. On ~0.8 GB/s NVMe with small-read IOPS
+limits, that alone costs several times the 11 ms decode step. Each prefill chunk touches
+30-50% of the whole context. The resident Q4_1 KV budget (~3.0 GiB at 500K) stays as
+planned, which is what forces the 500K build's ~2.37 bpw experts.
+
+128K not run: at 32K the box had 1.9 GiB headroom and 128K adds ~1.1 GiB of q8 KV plus
+larger masks. The per-step churn is flat from 16K to 32K and the decision does not need it.
