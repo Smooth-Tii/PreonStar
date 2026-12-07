@@ -230,3 +230,23 @@ quants; 0.07 is an IQ3-class number. Raw: `runs/p4_alloc500k_kld.json`, `runs/al
 
 Memory fixes needed for fp32 on the 10 GB card: quantized expert copies on the CPU, 32-expert Hessian
 chunks, original experts freed before upload, lm_head quantized on the CPU.
+
+## P5 quick polish, alloc500k — DONE, KLD 0.329 (no gain)
+
+Blockwise per layer: trainable group-scale log-multipliers, pv codebooks, nf4b levels and norms; codes
+frozen; loss = relative MSE of the 4-stream HC output vs the teacher layer output, inputs from the student
+stream. Settings: 32 calib rows x 512-token prefixes (causal, so prefix outputs equal the full run's),
+4 rows/step, 1 epoch, lr 3e-3 (layer 0 ran 64 rows x 2 epochs at lr 1e-3 before the switch to the quick
+setting). 40 layers in ~60 min (95 s/layer).
+
+| build | KLD mean | KLD p99 | top1 |
+|---|---|---|---|
+| alloc500k GPTQ | 0.3186 | 4.77 | 0.831 |
+| + quick polish | 0.3291 | 4.95 | 0.834 |
+
+- Scales/levels with frozen codes do not close a 4–5x gap: KLD +3%, top1 +0.3 pt (noise level).
+- Student-stream relative MSE at each layer output grows 0.005 (L0) → 0.03 (L12) → 0.17 (L23) and stays
+  0.10–0.15 to L39; the biggest jumps are layers 11–13 and 17–23.
+- First 2-epoch attempt at 2048-token rows ran out of memory; fixes: per-expert decode recomputed in
+  backward (checkpoint), 512-token prefixes. 2 epochs x 64 rows was 17 min/layer, too slow for a quick pass.
+- Raw: `runs/p5_polish_alloc500k_kld.json`.

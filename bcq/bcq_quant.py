@@ -24,6 +24,7 @@ import zlib
 
 import numpy as np
 import torch
+import torch.utils.checkpoint
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -775,11 +776,11 @@ def cmd_polish(a):
     corp = torch.load(f'{a.work}/corpus.pt')
     ref = torch.load(f'{a.work}/ref_top64.pt')
     qdir = f'{a.work}/q_{a.alloc}'
-    outdir = f'{qdir}_polish'
+    outdir = f'{qdir}_{a.tag}'
     os.makedirs(outdir, exist_ok=True)
     lm = LM(a.src)
     ids = {'calib': corp['calib'], 'eval': corp['eval']}
-    S = Streams(f'{a.work}/ck_polish_{a.alloc}', lm, ids, {'calib': 'calib', 'eval': 'eval', 'teacher': 'calib'})
+    S = Streams(f'{a.work}/ck_{a.tag}_{a.alloc}', lm, ids, {'calib': 'calib', 'eval': 'eval', 'teacher': 'calib'})
     rows = list(range(min(a.rows, len(ids['calib']))))
     for L in range(S.next, lm.n_layers):
         t0 = time.time()
@@ -837,8 +838,15 @@ def cmd_polish(a):
                 st += n
                 qg, rg = emap['gate_up'][e]
                 qd, rd = emap['down'][e]
-                g, u = F.linear(hidden[tok], qg(rg)[0].to(hidden.dtype)).chunk(2, dim=-1)
-                y = F.linear(ex.act_fn(g) * u, qd(rd)[0].to(hidden.dtype)) * top_k_weights[tok, kp][:, None]
+
+                def one(xs, qg=qg, rg=rg, qd=qd, rd=rd):
+                    g, u = F.linear(xs, qg(rg)[0].to(xs.dtype)).chunk(2, dim=-1)
+                    return F.linear(ex.act_fn(g) * u, qd(rd)[0].to(xs.dtype))
+
+                # recompute the decoded expert in backward: keeping 256 decoded fp32 experts does not fit
+                y = torch.utils.checkpoint.checkpoint(one, hidden[tok], use_reentrant=False) if torch.is_grad_enabled() \
+                    else one(hidden[tok])
+                y = y * top_k_weights[tok, kp][:, None]
                 out = out.index_add(0, tok, y.to(out.dtype))
             return out
 
@@ -856,10 +864,11 @@ def cmd_polish(a):
             tot = 0.0
             for b in range(0, len(perm), a.bs_train):
                 sel = [rows[i] for i in perm[b:b + a.bs_train]]
-                x = torch.cat([S.h['calib'][i] for i in sel]).to(lm.dev)
-                y = torch.cat([tgt[i] for i in sel]).to(lm.dev)
+                # causal model: a prefix's outputs equal the full run's, so train on a.seq-token prefixes
+                x = torch.cat([S.h['calib'][i][:, :a.seq] for i in sel]).to(lm.dev)
+                y = torch.cat([tgt[i][:, :a.seq] for i in sel]).to(lm.dev)
                 bind()
-                out = lm.run_layer(layer, x, ids['calib'][sel].to(lm.dev))
+                out = lm.run_layer(layer, x, ids['calib'][sel][:, :a.seq].to(lm.dev))
                 loss = (out.float() - y.float()).pow(2).mean() / y.float().pow(2).mean()
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -896,7 +905,7 @@ def cmd_polish(a):
         Hq, _ = q8_head(lm)
         r = final_eval(lm, S, ids['eval'], ref, head=Hq[0])
     json.dump(r, open(f'{outdir}/kld.json', 'w'), indent=1)
-    log(f'P5 {a.alloc}: KLD {r["kld_mean"]:.4f} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f}')
+    log(f'P5 {a.tag} {a.alloc}: KLD {r["kld_mean"]:.4f} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f}')
 
 
 # ======================================================================================
@@ -934,6 +943,8 @@ def main():
     s.add_argument('--bs', type=int, default=4)
     s.add_argument('--bs-train', type=int, default=1)
     s.add_argument('--rows', type=int, default=48)
+    s.add_argument('--seq', type=int, default=512)
+    s.add_argument('--tag', default='polish', help='output q_<alloc>_<tag>; distill = polish with more steps')
     s.add_argument('--epochs', type=int, default=2)
     s.add_argument('--lr', type=float, default=1e-3)
     a = p.parse_args()
