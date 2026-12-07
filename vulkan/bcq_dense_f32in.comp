@@ -24,6 +24,9 @@ layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
 layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
 layout(std430, binding = 1) readonly restrict buffer X4 { vec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
+#ifdef HC_LO
+layout(std430, binding = 3) writeonly buffer Inj { float inj[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint base_w;    /* matrix base offset in w1[] words (multiple of 16) */
@@ -101,9 +104,15 @@ void main() {
             float a = acc[t];
             for (uint o = LPR >> 1u; o > 0u; o >>= 1u) a += subgroupShuffleXor(a, o);
             if (j == 0u) {
+#ifdef HC_LO
+                const float v = a * 0.25;
+                if (row < 256u) y[m * 256u + row] = v / (1.0 + exp(-v));
+                else inj[m * 4u + (row - 256u)] = v;
+#else
                 const uint idx = m * pc.N + row;
                 if ((pc.flags & 1u) != 0u) y[idx] += a;
                 else y[idx] = a;
+#endif
             }
         }
     }

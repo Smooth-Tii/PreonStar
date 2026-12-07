@@ -1592,8 +1592,13 @@ int p36_gpu_bcq_register_moe_layer(uint32_t layer, const void *blob, uint64_t bl
                                    uint32_t dn_signs_off, bool dn_rot);
 int p36_gpu_bcq_dense_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                              int32_t dense_id, uint32_t M);
+int p36_gpu_bcq_hc_down_lo_tensor(p36_gpu_tensor *lo, p36_gpu_tensor *inj,
+                                  const p36_gpu_tensor *xn, int32_t dense_id, uint32_t M);
+int p36_gpu_bcq_hc_up_mean_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *lo,
+                                  const p36_gpu_tensor *xn, int32_t dense_id, uint32_t M);
 int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                            const p36_gpu_tensor *topk_ids, const p36_gpu_tensor *topk_wts,
+                           const p36_gpu_tensor *shared_out, const p36_gpu_tensor *shared_scalar,
                            uint32_t layer, uint32_t top_k, uint32_t M);
 
 #endif

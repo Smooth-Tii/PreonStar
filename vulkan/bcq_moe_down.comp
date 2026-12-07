@@ -20,6 +20,10 @@ layout(std430, binding = 3) readonly buffer TW { float topk_wts[]; };  /* [M * t
 layout(std430, binding = 4) readonly restrict buffer A4 { uvec4 a4[]; }; /* WHT-32 F16 [M, top_k, K] */
 layout(std430, binding = 5) writeonly buffer Y { float y[]; };         /* F32 [M, N] */
 layout(std430, binding = 6) readonly buffer CB { uint cb[]; };
+#ifdef WITH_TAIL
+layout(std430, binding = 7) readonly buffer SH { float sh_out[]; };      /* F32 [M, N] */
+layout(std430, binding = 8) readonly buffer SC { float sh_sc[]; };       /* F32 [M] */
+#endif
 
 layout(push_constant) uniform PC {
     uint M, N, K, top_k;
@@ -120,6 +124,12 @@ void main() {
     total += subgroupShuffleXor(total, 2u);
     total += subgroupShuffleXor(total, 1u);
     if (j == 0u) {
+#ifdef WITH_TAIL
+        const float sv = sh_sc[m];
+        const float g = (sv >= 0.0) ? (1.0 / (1.0 + exp(-sv))) : (exp(sv) / (1.0 + exp(sv)));
+        y[m * pc.N + row] = fma(sh_out[m * pc.N + row], g, total);
+#else
         y[m * pc.N + row] = total;
+#endif
     }
 }

@@ -433,6 +433,38 @@ static bool p36_forward_ffn_vulkan_model(p36_vulkan_runtime *rt,
         memset(&up, 0, sizeof(up));
         memset(&down, 0, sizeof(down));
     }
+    if (m->is_bcq) {
+        rt->inp_q8_valid = false;
+        /* Launch all independent inp-readers first so they overlap with zero barriers! */
+        bool ok =
+            p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_inp, inp, rt->ffn_gate_logits,
+                                         P36_N_EMBD, P36_N_EXPERT, n_tok, 1.0f) &&
+            p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_inp_shexp, inp, rt->ffn_scalar,
+                                         P36_N_EMBD, 1, n_tok, 1.0f) &&
+            p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_shexp, inp, rt->ffn_shared_gate,
+                                         P36_N_EMBD, P36_N_FF_SHARED, n_tok, 1.0f) &&
+            p36_gpu_tensor_matmul_scaled(m, l->ffn_up_shexp, inp, rt->ffn_shared_up,
+                                         P36_N_EMBD, P36_N_FF_SHARED, n_tok, 1.0f) &&
+            /* Next wave: router_topk and swiglu run in parallel! */
+            p36_gpu_router_topk_tensor(rt->ffn_selected, rt->ffn_weights, rt->ffn_gate_logits,
+                                       P36_N_EXPERT, P36_N_EXPERT_USED, n_tok,
+                                       expert_weights_scale) &&
+            p36_gpu_swiglu_tensor(rt->ffn_shared_mid, rt->ffn_shared_gate, rt->ffn_shared_up,
+                                  n_tok * P36_N_FF_SHARED, 0.0f, 1.0f) &&
+            p36_gpu_tensor_matmul_scaled(m, l->ffn_down_shexp, rt->ffn_shared_mid, rt->ffn_shared_out,
+                                         P36_N_FF_SHARED, P36_N_EMBD, n_tok, 1.0f);
+        if (!ok) return false;
+        /* For small batches (M < 16), fuse ffn_tail directly into bcq_moe_down_tail! */
+        if (n_tok < 16u) {
+            return p36_gpu_bcq_moe_tensor(out, inp, rt->ffn_selected, rt->ffn_weights,
+                                          rt->ffn_shared_out, rt->ffn_scalar,
+                                          il, P36_N_EXPERT_USED, n_tok) != 0;
+        }
+        return p36_gpu_bcq_moe_tensor(out, inp, rt->ffn_selected, rt->ffn_weights,
+                                      NULL, NULL, il, P36_N_EXPERT_USED, n_tok) != 0 &&
+               p36_gpu_ffn_tail_tensor(out, rt->ffn_shared_out, rt->ffn_scalar,
+                                       P36_N_EMBD, n_tok) != 0;
+    }
     /* The router and the shared-expert gate scalar run on the host from the
      * host-written norm, and the shared-expert gate/up dispatches record
      * before the routed pass so the routed block's one flush completes them
@@ -453,21 +485,6 @@ static bool p36_forward_ffn_vulkan_model(p36_vulkan_runtime *rt,
             m, l->ffn_gate_inp_shexp, inp, rt->ffn_scalar,
             P36_N_EMBD, 1, n_tok, 1.0f)) {
         return false;
-    }
-    if (m->is_bcq) {
-        rt->inp_q8_valid = false;
-        return p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_shexp, inp, rt->ffn_shared_gate,
-                                            P36_N_EMBD, P36_N_FF_SHARED, n_tok, 1.0f) &&
-               p36_gpu_tensor_matmul_scaled(m, l->ffn_up_shexp, inp, rt->ffn_shared_up,
-                                            P36_N_EMBD, P36_N_FF_SHARED, n_tok, 1.0f) &&
-               p36_gpu_swiglu_tensor(rt->ffn_shared_mid, rt->ffn_shared_gate, rt->ffn_shared_up,
-                                     n_tok * P36_N_FF_SHARED, 0.0f, 1.0f) &&
-               p36_gpu_tensor_matmul_scaled(m, l->ffn_down_shexp, rt->ffn_shared_mid, rt->ffn_shared_out,
-                                            P36_N_FF_SHARED, P36_N_EMBD, n_tok, 1.0f) &&
-               p36_gpu_bcq_moe_tensor(out, inp, rt->ffn_selected, rt->ffn_weights,
-                                      il, P36_N_EXPERT_USED, n_tok) != 0 &&
-               p36_gpu_ffn_tail_tensor(out, rt->ffn_shared_out, rt->ffn_scalar,
-                                       P36_N_EMBD, n_tok) != 0;
     }
     /* A non-Q8_0 shared expert never takes the fused decode branch below,
      * so record it before the routed pass: its gate/up only read the norm
@@ -1232,6 +1249,13 @@ static bool p36_qwen4_mix_vulkan(p36_engine *e, p36_vulkan_runtime *rt,
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     const uint32_t ld = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
     rt->inp_q8_valid = false;
+    if (e->model.is_bcq && n_tok <= 3u && ld == 260u &&
+        down->type == P36_TENSOR_BCQ_Q8R && up->type == P36_TENSOR_BCQ_Q8R) {
+        return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
+                                            norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
+               p36_gpu_bcq_hc_down_lo_tensor(rt->q4_lo, rt->q4_inj, rt->q4_xn, down->bcq_id, n_tok) != 0 &&
+               p36_gpu_bcq_hc_up_mean_tensor(rt->norm, rt->q4_lo, rt->q4_xn, up->bcq_id, n_tok) != 0;
+    }
     return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, rt->q4_x, e->model.map, e->model.size,
                                         norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
            p36_gpu_tensor_matmul_scaled(&e->model, down, rt->q4_xn, rt->q4_li,
