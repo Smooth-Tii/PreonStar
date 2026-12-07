@@ -95,12 +95,17 @@ int main(int argc, char **argv) {
     const uint32_t mat_words = (used_words + 63) & ~63u;
     const uint64_t pool_words = POOL_BYTES / 4;
 
-    void *xm, *ym, *cm, *sm_;
+    /* BCQ_LAYOUT 0 nat, 1 xcoal, 2 rpl (must match -DLAYOUT); BCQ_WG must match -DWG */
+    const int lay = getenv("BCQ_LAYOUT") ? atoi(getenv("BCQ_LAYOUT")) : 0;
+    const uint32_t wg = getenv("BCQ_WG") ? (uint32_t)atoi(getenv("BCQ_WG")) : 256;
+    void *ym, *sm_;
     enum { STAGE = 64u << 20 };
-    uint32_t *W = malloc(POOL_BYTES);   /* host copy: filled here, uploaded, kept for the CPU check */
-    VkBuffer Wb = mkbuf(POOL_BYTES, 0), Sb = mkbuf(STAGE, &sm_), Xb = mkbuf((VkDeviceSize)n_mat * K * 2 + 64, &xm),
-             Yb = mkbuf((VkDeviceSize)n_mat * N * 4, &ym), Cb = mkbuf(256, &cm);
-    uint16_t *X = xm; float *Y = ym; uint32_t *CBk = cm;
+    const VkDeviceSize xbytes = (VkDeviceSize)n_mat * K * 2 + 64;
+    /* host copies: filled here, uploaded to DEVICE_LOCAL buffers, kept for the CPU check */
+    uint32_t *W = malloc(POOL_BYTES); uint16_t *X = calloc(1, xbytes); uint32_t CBk[64] = {0};
+    VkBuffer Wb = mkbuf(POOL_BYTES, 0), Sb = mkbuf(STAGE, &sm_), Xb = mkbuf(xbytes, 0),
+             Yb = mkbuf((VkDeviceSize)n_mat * N * 4, &ym), Cb = mkbuf(256, 0);
+    float *Y = ym;
 
     /* random fill: codes are arbitrary bits; scales are small positive f16 */
     for (uint64_t i = 0; i < pool_words; i++) W[i] = rnd() | ((uint32_t)rnd() << 16);
@@ -146,19 +151,21 @@ int main(int argc, char **argv) {
     VkQueryPoolCreateInfo qpi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
     VkQueryPool qp; CK(vkCreateQueryPool(dev, &qpi, 0, &qp));
 
-    for (uint64_t off = 0; off < POOL_BYTES; off += STAGE) {   /* upload the pool */
-        memcpy(sm_, (char *)W + off, STAGE);
+    struct { VkBuffer b; const void *h; uint64_t n; } up[3] = {{Wb, W, POOL_BYTES}, {Xb, X, xbytes}, {Cb, CBk, 256}};
+    for (int u = 0; u < 3; u++) for (uint64_t off = 0; off < up[u].n; off += STAGE) {   /* upload */
+        const uint64_t len = up[u].n - off < STAGE ? up[u].n - off : STAGE;
+        memcpy(sm_, (const char *)up[u].h + off, len);
         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         CK(vkResetCommandBuffer(cb, 0)); CK(vkBeginCommandBuffer(cb, &bi));
-        VkBufferCopy bc = {0, off, STAGE}; vkCmdCopyBuffer(cb, Sb, Wb, 1, &bc);
+        VkBufferCopy bc = {0, off, len}; vkCmdCopyBuffer(cb, Sb, up[u].b, 1, &bc);
         CK(vkEndCommandBuffer(cb));
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
         CK(vkResetFences(dev, 1, &fence)); CK(vkQueueSubmit(q, 1, &si, fence));
         CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, ~0ull));
     }
     const uint32_t rows = getenv("BCQ_ROWS") ? (uint32_t)atoi(getenv("BCQ_ROWS")) : 1;   /* must match -DROWS */
-    const uint32_t threads = n_mat * N * LPR / rows, wgs = threads / 256;
-    if (threads % 256) { fprintf(stderr, "n_mat*N*LPR must be a multiple of 256\n"); return 2; }
+    const uint32_t threads = lay == 2 ? n_mat * N : n_mat * N * LPR / rows, wgs = threads / wg;
+    if (threads % wg) { fprintf(stderr, "thread count must be a multiple of the workgroup size\n"); return 2; }
     const uint64_t set_words = (uint64_t)n_mat * mat_words;
     const uint64_t slots = pool_words / set_words;
 
@@ -201,28 +208,36 @@ int main(int argc, char **argv) {
                 const uint32_t *M = W + (uint64_t)m * mat_words;
                 const uint16_t *xv = X + (xshared ? 0 : (uint64_t)m * K);
                 double acc = 0;
-                for (uint32_t k = 0; k < K; k += 2) {
-                    float v0, v1;
-                    if (codec >= 4) {
-                        const uint32_t w = M[row * rw + k / 16]; const uint32_t s = (k % 16) / 2;
-                        float t0 = 0.5f * ((float)((w >> (2 * s)) & 3) - 1.5f), t1 = 0.5f * ((float)((w >> (16 + 2 * s)) & 3) - 1.5f);
-                        if (codec == 4) { t0 *= 2; t1 *= 2; }
-                        if (codec == 5) {
-                            const float c3 = h2f(CBk[0] & 0xffff), c2 = h2f(CBk[0] >> 16), c1 = h2f(CBk[1] & 0xffff), c0 = h2f(CBk[1] >> 16);
-                            t0 = ((c3 * t0 + c2) * t0 + c1) * t0 + c0; t1 = ((c3 * t1 + c2) * t1 + c1) * t1 + c0;
+                const uint32_t nl = K / wpl, ppw = codec == 1 ? 4 : 8, xpl = codec == 1 ? 4 : 8;
+                const uint32_t tile = row / 32, lane = row % 32;
+                for (uint32_t li = 0; li < nl; li++) {
+                    const uint32_t g = li * wpl / 128;
+                    const float d = h2f(M[sc_off + (lay == 2 ? (tile * (K / 128) + g) * 32 + lane : row * (K / 128) + g)] & 0xffff);
+                    const uint32_t hw = codec == 3 ? M[hi_off + (lay == 2 ? (tile * nl + li) * 32 + lane : row * (K / 64) + li)] : 0;
+                    for (uint32_t q = 0; q < 4; q++) {
+                        const uint32_t w = M[lay == 2 ? ((tile * nl + li) * 32 + lane) * 4 + q : row * rw + li * 4 + q];
+                        for (uint32_t p = 0; p < ppw; p++) {
+                            float v0, v1;
+                            if (codec == 1) {
+                                v0 = (float)((w >> (4 * p)) & 15) - 8; v1 = (float)((w >> (16 + 4 * p)) & 15) - 8;
+                            } else if (codec >= 4) {
+                                float t0 = 0.5f * ((float)((w >> (2 * p)) & 3) - 1.5f), t1 = 0.5f * ((float)((w >> (16 + 2 * p)) & 3) - 1.5f);
+                                if (codec == 4) { t0 *= 2; t1 *= 2; }
+                                if (codec == 5) {
+                                    const float c3 = h2f(CBk[0] & 0xffff), c2 = h2f(CBk[0] >> 16), c1 = h2f(CBk[1] & 0xffff), c0 = h2f(CBk[1] >> 16);
+                                    t0 = ((c3 * t0 + c2) * t0 + c1) * t0 + c0; t1 = ((c3 * t1 + c2) * t1 + c1) * t1 + c0;
+                                }
+                                v0 = t0; v1 = t1;
+                            } else {
+                                uint32_t idx = (w >> (4 * p)) & 15;
+                                if (codec == 3) idx |= ((hw >> (q * 8 + p)) & 1) << 4;
+                                v0 = h2f(CBk[idx] & 0xffff); v1 = h2f(CBk[idx] >> 16);
+                            }
+                            const uint32_t e = codec == 1 ? q : 2 * q + p / 4, sp = codec == 1 ? p : p % 4;
+                            const uint32_t G = lay == 1 ? ((li / LPR) * xpl + e) * LPR + li % LPR : li * xpl + e;
+                            acc += d * (v0 * h2f(xv[G * 8 + 2 * sp]) + v1 * h2f(xv[G * 8 + 2 * sp + 1]));
                         }
-                        v0 = t0; v1 = t1;
-                    } else if (codec == 1) {
-                        const uint32_t w = M[row * rw + k / 8]; const uint32_t s = (k % 8) / 2;
-                        v0 = (float)((w >> (4 * s)) & 15) - 8; v1 = (float)((w >> (16 + 4 * s)) & 15) - 8;
-                    } else {
-                        const uint32_t p = k / 2, w = M[row * rw + p / 8];
-                        uint32_t idx = (w >> (4 * (p % 8))) & 15;
-                        if (codec == 3) idx |= ((M[hi_off + row * (K / 64) + p / 32] >> (p % 32)) & 1) << 4;
-                        v0 = h2f(CBk[idx] & 0xffff); v1 = h2f(CBk[idx] >> 16);
                     }
-                    const float d = h2f(M[sc_off + row * (K / 128) + k / 128] & 0xffff);
-                    acc += d * (v0 * h2f(xv[k]) + v1 * h2f(xv[k + 1]));
                 }
                 const double e = Y[m * N + row] - acc; se += e * e; sr += acc * acc;
             }
@@ -234,7 +249,7 @@ int main(int argc, char **argv) {
     if (fq) { long hz = 0; if (fscanf(fq, "%ld", &hz) == 1) mhz = (int)(hz / 1000000); fclose(fq); }
     qsort(t, REPS, sizeof t[0], cmpd);
     const double us = t[REPS / 2], bytes = (double)n_mat * used_words * 4;
-    printf("rows=%u wave=%s codec=%d N=%u K=%u n_mat=%u LPR=%u T=%u  %.1f us  %.1f GB/s  %.1f Gw/s  bpw=%.3f  sclk=%d\n",
-           rows, wave ? wave : "def", codec, N, K, n_mat, LPR, T, us, bytes / (us * 1e3), (double)n_mat * N * K / (us * 1e3), bytes * 8 / ((double)n_mat * N * K), mhz);
+    printf("lay=%d wg=%u rows=%u wave=%s codec=%d N=%u K=%u n_mat=%u LPR=%u T=%u  %.1f us  %.1f GB/s  %.1f Gw/s  bpw=%.3f  sclk=%d\n",
+           lay, wg, rows, wave ? wave : "def", codec, N, K, n_mat, LPR, T, us, bytes / (us * 1e3), (double)n_mat * N * K / (us * 1e3), bytes * 8 / ((double)n_mat * N * K), mhz);
     return 0;
 }

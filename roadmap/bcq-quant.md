@@ -150,11 +150,10 @@ Each phase ends at a gate. Commit each kept step with its evidence (AGENT.md).
 
 Status 2026-12-06 (details in `tests/bcq_bench/RESULTS.md`):
 - P0.1 PASS: top 20% of experts take 61% of selections.
-- P0.2: `q4s` 85% of bandwidth (PASS). 2-bit tier ~50% (gate 60% missed), but u2/pv2
-  at 790-820 Gw/s gate_up and 700-750 down beat today's IQ2 decode kernels
-  (590 / 207 Gw/s). 2-bit speed is x-load bound, not decode bound; pv2 = u2 in
-  speed, so P0.3 quantization error picks between them. `e8g` dropped (it is the
-  slower IQ2 path measured above).
+- P0.2 PASS with the coalesced-x layout (XCOAL): `q4s` 85%, `pv2` 78% (1283 Gw/s),
+  `u2` 73%, `pv25` 76%, `n2` 58% of 437.5 GB/s at true bpw; IQ2 kernels in p36 today
+  run ~40% / ~15%. The packer must emit the XCOAL k order. `e8g` dropped (the IQ2
+  path measured above). P0.3 quantization error picks the codecs.
 
 0.1 Routing skew: run p36 qwen4exp (NanoPlus) with the expert profiler
 (`P36_VK_STREAMING_EXPERT_PROFILE`, add weight accumulation, see
