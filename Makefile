@@ -329,7 +329,39 @@ VULKAN_SHADERS := \
 	vulkan/qwen4_ple_gate.spv \
 	vulkan/qwen4_ple_conv.spv \
 	vulkan/recur_norm_gate_sigmoid.spv \
-	vulkan/recur_norm_gate_q8_k_sigmoid.spv
+	vulkan/recur_norm_gate_q8_k_sigmoid.spv \
+	vulkan/bcq_wht32.spv \
+	vulkan/bcq_dense_nf4b.spv \
+	vulkan/bcq_dense_q6r.spv \
+	vulkan/bcq_dense_q8r.spv \
+	vulkan/bcq_moe_gate_up.spv \
+	vulkan/bcq_moe_down.spv \
+	vulkan/delta_qk_hf.spv \
+	vulkan/delta_qkv_hf.spv
+
+# BCQ (BC-250-native XCOAL weight format) kernels (all require wave32).
+vulkan/delta_qk_hf.spv: vulkan/delta_qk.comp
+	$(GLSLC) -O -DP36_GROUP_INTERLEAVED -o $@ $<
+
+vulkan/delta_qkv_hf.spv: vulkan/delta_qkv.comp
+	$(GLSLC) -O -DP36_GROUP_INTERLEAVED -o $@ $<
+vulkan/bcq_wht32.spv: vulkan/bcq_wht32.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_nf4b.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -o $@ $<
+
+vulkan/bcq_dense_q6r.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -o $@ $<
+
+vulkan/bcq_dense_q8r.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -o $@ $<
+
+vulkan/bcq_moe_gate_up.spv: vulkan/bcq_moe_gate_up.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_down.spv: vulkan/bcq_moe_down.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 # Qwen4 (qwen4exp) kernels; the *_sigmoid gates are the GatedDeltaNet output gate variant.
 vulkan/qwen4_hc_norm.spv: vulkan/qwen4_hc_norm.comp

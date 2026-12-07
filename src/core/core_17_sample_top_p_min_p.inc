@@ -247,6 +247,40 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         p36_engine_close(e);
         return 1;
     }
+    if (p36_bcq_is_dir(opt->model_path)) {
+        const char *tmpl_opt = opt->chat_template;
+        if (!tmpl_opt || !tmpl_opt[0]) tmpl_opt = getenv("P36_CHAT_TEMPLATE");
+        if (tmpl_opt && tmpl_opt[0] &&
+            strcasecmp(tmpl_opt, "off") != 0 &&
+            strcasecmp(tmpl_opt, "none") != 0 &&
+            strcasecmp(tmpl_opt, "false") != 0 &&
+            strcasecmp(tmpl_opt, "0") != 0 &&
+            strcasecmp(tmpl_opt, "default") != 0) {
+            size_t tlen = 0;
+            char *buf = bcq_read_file(tmpl_opt, &tlen);
+            if (!buf || tlen == 0) {
+                free(buf);
+                fprintf(stderr, "p36: failed to open chat template %s\n", tmpl_opt);
+                p36_engine_close(e);
+                return 1;
+            }
+            char err[256] = {0};
+            if (!p36_jinja_validate(buf, err, sizeof(err))) {
+                free(buf);
+                fprintf(stderr, "p36: invalid chat template in %s: %s\n",
+                        tmpl_opt, err[0] ? err : "validation failed");
+                p36_engine_close(e);
+                return 1;
+            }
+            e->chat_template = buf;
+        }
+        if (!p36_bcq_engine_load(e, opt)) {
+            p36_engine_close(e);
+            return 1;
+        }
+        *out = e;
+        return 0;
+    }
     model_open(&e->model, opt->model_path, p36_backend_uses_graph(opt->backend));
     {
         p36_str name = {0};
@@ -530,6 +564,7 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         p36_gpu_set_quality(opt->quality);
         p36_gpu_set_dense_model(P36_MODEL_DENSE);
         p36_gpu_set_recurrent_gate_sigmoid(e->variant == P36_VARIANT_QWEN4EXP);
+        p36_gpu_set_recurrent_group_interleaved(0);
         p36_gpu_set_ssd_streaming(e->ssd_streaming);
         if (!p36_engine_configure_streaming_auto_cache(e)) {
             p36_engine_close(e);
@@ -734,10 +769,12 @@ int p36_engine_set_power(p36_engine *e, int power_percent) {
 }
 
 const char *p36_engine_model_name(p36_engine *e) {
+    if (e && e->model.is_bcq && e->model.bcq_model_name) return e->model.bcq_model_name;
     if (e && e->kat_coder) return "kat-coder-v2.5-dev";
     if (e && e->variant == P36_VARIANT_27B) return "qwen3.6-27b";
     if (e && e->variant == P36_VARIANT_CLOVER_35B_A3B) return "clover-35b-a3b";
     if (e && e->variant == P36_VARIANT_INKLING2_LOOP) return "inkling-2-mini";
+    if (e && e->variant == P36_VARIANT_QWEN4EXP) return "qwen4-35b-a3b";
     return "qwen3.6-35b-a3b";
 }
 

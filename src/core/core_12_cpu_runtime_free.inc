@@ -203,6 +203,12 @@ static bool p36_gpu_tensor_matmul_scaled(const p36_model *m,
         ok = p36_gpu_matmul_iq_quant_scaled_tensor(out, m->map, m->size, t->abs_offset,
                                                    t->type, in_dim, out_dim, x, n_tok, scale) != 0;
         break;
+    case P36_TENSOR_BCQ_NF4B:
+    case P36_TENSOR_BCQ_Q6R:
+    case P36_TENSOR_BCQ_Q8R:
+        ok = p36_gpu_bcq_dense_tensor(out, x, t->bcq_id, n_tok) != 0;
+        if (ok && scale != 1.0f) ok = p36_gpu_tensor_scale_host(out, n_tok * out_dim, scale);
+        break;
     default:
         return false;
     }
@@ -263,7 +269,8 @@ static bool p36_gpu_tensor_matmul_q8_or_float_scaled(const p36_model *m,
                                                      float scale) {
     if (!t) return false;
     if (t->type == P36_TENSOR_F32 || t->type == P36_TENSOR_F16 ||
-        t->type == P36_TENSOR_BF16 || t->type == P36_TENSOR_Q8_0) {
+        t->type == P36_TENSOR_BF16 || t->type == P36_TENSOR_Q8_0 ||
+        p36_tensor_is_bcq(t)) {
         return p36_gpu_tensor_matmul_scaled(m, t, x, out, in_dim, out_dim, n_tok, scale);
     }
     return p36_gpu_tensor_matmul_q8_scaled(m, t, xq, out, in_dim, out_dim, n_tok, scale);

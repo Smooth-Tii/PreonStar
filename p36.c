@@ -27,6 +27,7 @@
 #include "core_14_forward_full_attn_batch.inc"
 #include "core_15_forward_tokens_cpu.inc"
 #include "core_16_next_pow2.inc"
+#include "core_bcq.inc"
 #include "core_17_sample_top_p_min_p.inc"
 #include "core_18_session_free.inc"
 #include "core_19_mtp_timing_report.inc"

@@ -300,6 +300,9 @@ int p36_gpu_init(void) {
     p36_vk.delta_qk = P36_VK_KERNEL("vulkan/delta_qk.spv", 3, 24, (1u << 1) | (1u << 2));
     p36_vk.delta_qkv = P36_VK_KERNEL("vulkan/delta_qkv.spv", 4, 24,
                                      (1u << 1) | (1u << 2) | (1u << 3));
+    p36_vk_delta_qk_hf = P36_VK_KERNEL("vulkan/delta_qk_hf.spv", 3, 24, (1u << 1) | (1u << 2));
+    p36_vk_delta_qkv_hf = P36_VK_KERNEL("vulkan/delta_qkv_hf.spv", 4, 24,
+                                        (1u << 1) | (1u << 2) | (1u << 3));
     p36_vk.delta_gates = P36_VK_KERNEL("vulkan/delta_gates.spv", 5, 8, 1u << 4);
     p36_vk.quantize_q8_0 = P36_VK_KERNEL("vulkan/quantize_q8_0.spv", 2, 12, 1u << 1);
     p36_vk.quantize_q8_k = P36_VK_KERNEL("vulkan/quantize_q8_k.spv", 2, 12, 1u << 1);

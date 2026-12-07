@@ -1553,6 +1553,7 @@ int p36_gpu_inkling2_f32_gemm_tensor(
  * Residual x is 4 streams per token, [n_tok][4][2048] f32.  See
  * src/vulkan/vk_15_qwen4.inc for the math of each step. */
 void p36_gpu_set_recurrent_gate_sigmoid(int on);
+void p36_gpu_set_recurrent_group_interleaved(int on);
 int p36_gpu_qwen4_hc_norm_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                                  const void *model_map, uint64_t model_size,
                                  uint64_t gamma_offset, uint32_t n_tok, float eps);
@@ -1571,5 +1572,28 @@ int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
                              uint64_t norm_key_off, uint64_t norm_query_off,
                              uint64_t norm_conv_off, uint64_t conv_w_off,
                              uint32_t n_tok, float eps);
+
+/* ---- BCQ (BC-250-native XCOAL weight format) ---- */
+void p36_gpu_bcq_reset(void);
+int p36_gpu_bcq_arena_plan(const uint64_t *sizes, uint32_t count);
+int p36_gpu_bcq_set_codebooks(const uint32_t cb_gu[128], const uint32_t cb_dn[128]);
+int p36_gpu_bcq_set_signs(const uint32_t *words, uint32_t n_words);
+int32_t p36_gpu_bcq_register_dense(const void *data, uint64_t bytes,
+                                   uint32_t codec_id, uint32_t N, uint32_t K,
+                                   uint32_t hi_off_w, uint32_t sc_off_w,
+                                   uint32_t lpr, uint32_t signs_off, bool rotate);
+int32_t p36_gpu_bcq_register_dense_merged_q8r(const void *data_a, uint32_t rows_a, uint32_t sc_off_a_w,
+                                              const void *data_b, uint32_t rows_b, uint32_t sc_off_b_w,
+                                              uint32_t K);
+int p36_gpu_bcq_register_moe_layer(uint32_t layer, const void *blob, uint64_t blob_bytes,
+                                   const uint32_t *et, uint32_t et_words,
+                                   uint32_t K, uint32_t I,
+                                   uint32_t gu_signs_off, bool gu_rot,
+                                   uint32_t dn_signs_off, bool dn_rot);
+int p36_gpu_bcq_dense_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                             int32_t dense_id, uint32_t M);
+int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                           const p36_gpu_tensor *topk_ids, const p36_gpu_tensor *topk_wts,
+                           uint32_t layer, uint32_t top_k, uint32_t M);
 
 #endif

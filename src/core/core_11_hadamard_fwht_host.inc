@@ -335,6 +335,17 @@ static void print_size(uint64_t bytes) {
 }
 
 static void model_summary(const p36_model *m) {
+    if (m->is_bcq) {
+        printf("model: %s\n", m->bcq_model_name ? m->bcq_model_name : "bcq");
+        printf("arch:  %s (BCQ v%u XCOAL)\n", g_p36_shape.arch, m->version);
+        printf("layers: %u\n", P36_N_LAYER);
+        printf("train context: %u\n", P36_CONTEXT_TRAIN);
+        printf("attention: heads=%u kv_heads=%u head_dim=%u full_interval=%u\n",
+               P36_N_HEAD, P36_N_HEAD_KV, P36_N_HEAD_DIM, P36_FULL_ATTENTION_INTERVAL);
+        printf("experts: count=%u used=%u ff=%u shared_ff=%u\n",
+               P36_N_EXPERT, P36_N_EXPERT_USED, P36_N_FF_EXP, P36_N_FF_SHARED);
+        return;
+    }
     p36_str name = {0};
     p36_str arch = {0};
     uint64_t ctx_train = 0;

@@ -96,7 +96,7 @@ static void p36_vk_delta_qk_rows(void *opaque, uint64_t row0, uint64_t row1) {
         float *qt = ctx->q + tok * ctx->head_floats;
         float *kt = ctx->k + tok * ctx->head_floats;
         for (uint32_t h = 0; h < ctx->n_heads; h++) {
-            uint32_t g = h % ctx->n_groups;
+            uint32_t g = p36_vk_group_interleaved ? (h / (ctx->n_heads / ctx->n_groups)) : (h % ctx->n_groups);
             memcpy(qt + (uint64_t)h * ctx->state_dim, ct + (uint64_t)g * ctx->state_dim,
                    (size_t)ctx->state_dim * sizeof(float));
             memcpy(kt + (uint64_t)h * ctx->state_dim, ct + ((uint64_t)ctx->n_groups + g) * ctx->state_dim,
@@ -144,7 +144,8 @@ int p36_gpu_delta_qk_l2_norm_tensor(p36_gpu_tensor *q_out,
         } push = { n_heads, n_groups, state_dim, conv_stride, n_tok, eps };
         const p36_gpu_tensor *bindings[3] = { conv, q_out, k_out };
         pthread_mutex_lock(&p36_vk_mu);
-        int ok = p36_vk_run_unlocked("delta_qk_l2", &p36_vk.delta_qk, bindings, &push, sizeof(push), n_heads, n_tok, 1);
+        p36_vk_kernel *k = p36_vk_group_interleaved ? &p36_vk_delta_qk_hf : &p36_vk.delta_qk;
+        int ok = p36_vk_run_unlocked("delta_qk_l2", k, bindings, &push, sizeof(push), n_heads, n_tok, 1);
         pthread_mutex_unlock(&p36_vk_mu);
         return ok;
     }
@@ -206,7 +207,8 @@ int p36_gpu_delta_qkv_l2_norm_tensor(p36_gpu_tensor *q_out,
     } push = { n_heads, n_groups, state_dim, conv_stride, n_tok, eps };
     const p36_gpu_tensor *bindings[4] = { conv, q_out, k_out, v_out };
     pthread_mutex_lock(&p36_vk_mu);
-    int ok = p36_vk_run_unlocked("delta_qkv_l2", &p36_vk.delta_qkv, bindings,
+    p36_vk_kernel *k = p36_vk_group_interleaved ? &p36_vk_delta_qkv_hf : &p36_vk.delta_qkv;
+    int ok = p36_vk_run_unlocked("delta_qkv_l2", k, bindings,
                                  &push, sizeof(push), n_heads, n_tok, 1);
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;

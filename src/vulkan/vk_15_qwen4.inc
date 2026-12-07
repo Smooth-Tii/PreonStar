@@ -57,6 +57,12 @@ void p36_gpu_set_recurrent_gate_sigmoid(int on) {
     pthread_mutex_unlock(&p36_vk_mu);
 }
 
+void p36_gpu_set_recurrent_group_interleaved(int on) {
+    pthread_mutex_lock(&p36_vk_mu);
+    p36_vk_group_interleaved = on != 0;
+    pthread_mutex_unlock(&p36_vk_mu);
+}
+
 /* Bind a small f32/bf16 weight that lives in the model mmap. */
 static p36_gpu_tensor *p36_vk_q4_weight_unlocked(const void *map, uint64_t size,
                                                  uint64_t off, uint64_t bytes) {

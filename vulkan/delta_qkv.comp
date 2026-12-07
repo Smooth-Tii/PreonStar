@@ -25,7 +25,11 @@ void main(void) {
     uint h = gl_WorkGroupID.x;
     uint tok = gl_WorkGroupID.y;
     if (h >= pc.n_heads || tok >= pc.n_tok) return;
+#ifdef P36_GROUP_INTERLEAVED
+    uint g = h / (pc.n_heads / pc.n_groups);
+#else
     uint g = h % pc.n_groups;
+#endif
     uint conv_base = tok * pc.conv_stride;
     uint q_base = (tok * pc.n_heads + h) * pc.state_dim;
     double sq_q = 0.0;

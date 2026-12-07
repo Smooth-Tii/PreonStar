@@ -142,8 +142,11 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_gdn_front);
     p36_vk_inkling2_cleanup_unlocked();
     p36_vk_qwen4_cleanup_unlocked();
+    p36_vk_bcq_cleanup_unlocked();
     p36_vk_kernel_destroy(&p36_vk_recur_norm_gate_sig);
     p36_vk_kernel_destroy(&p36_vk_recur_norm_gate_q8_k_sig);
+    p36_vk_kernel_destroy(&p36_vk_delta_qk_hf);
+    p36_vk_kernel_destroy(&p36_vk_delta_qkv_hf);
     p36_vk_kernel_destroy(&p36_vk.recur_norm_gate);
     p36_vk_kernel_destroy(&p36_vk.recur_norm_gate_q8_k);
     p36_vk_kernel_destroy(&p36_vk.moe_reduce);

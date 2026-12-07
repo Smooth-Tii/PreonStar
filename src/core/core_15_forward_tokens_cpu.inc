@@ -415,18 +415,24 @@ static bool p36_forward_ffn_vulkan_model(p36_vulkan_runtime *rt,
         }
         return true;
     }
-    gate.offset = l->ffn_gate_exps->abs_offset;
-    gate.type = l->ffn_gate_exps->type;
-    gate.scales_offset = l->ffn_gate_exps_scale ? l->ffn_gate_exps_scale->abs_offset : 0;
-    gate.has_scales = l->ffn_gate_exps_scale != NULL;
-    up.offset = l->ffn_up_exps->abs_offset;
-    up.type = l->ffn_up_exps->type;
-    up.scales_offset = l->ffn_up_exps_scale ? l->ffn_up_exps_scale->abs_offset : 0;
-    up.has_scales = l->ffn_up_exps_scale != NULL;
-    down.offset = l->ffn_down_exps->abs_offset;
-    down.type = l->ffn_down_exps->type;
-    down.scales_offset = l->ffn_down_exps_scale ? l->ffn_down_exps_scale->abs_offset : 0;
-    down.has_scales = l->ffn_down_exps_scale != NULL;
+    if (!m->is_bcq) {
+        gate.offset = l->ffn_gate_exps->abs_offset;
+        gate.type = l->ffn_gate_exps->type;
+        gate.scales_offset = l->ffn_gate_exps_scale ? l->ffn_gate_exps_scale->abs_offset : 0;
+        gate.has_scales = l->ffn_gate_exps_scale != NULL;
+        up.offset = l->ffn_up_exps->abs_offset;
+        up.type = l->ffn_up_exps->type;
+        up.scales_offset = l->ffn_up_exps_scale ? l->ffn_up_exps_scale->abs_offset : 0;
+        up.has_scales = l->ffn_up_exps_scale != NULL;
+        down.offset = l->ffn_down_exps->abs_offset;
+        down.type = l->ffn_down_exps->type;
+        down.scales_offset = l->ffn_down_exps_scale ? l->ffn_down_exps_scale->abs_offset : 0;
+        down.has_scales = l->ffn_down_exps_scale != NULL;
+    } else {
+        memset(&gate, 0, sizeof(gate));
+        memset(&up, 0, sizeof(up));
+        memset(&down, 0, sizeof(down));
+    }
     /* The router and the shared-expert gate scalar run on the host from the
      * host-written norm, and the shared-expert gate/up dispatches record
      * before the routed pass so the routed block's one flush completes them
@@ -447,6 +453,21 @@ static bool p36_forward_ffn_vulkan_model(p36_vulkan_runtime *rt,
             m, l->ffn_gate_inp_shexp, inp, rt->ffn_scalar,
             P36_N_EMBD, 1, n_tok, 1.0f)) {
         return false;
+    }
+    if (m->is_bcq) {
+        rt->inp_q8_valid = false;
+        return p36_gpu_tensor_matmul_scaled(m, l->ffn_gate_shexp, inp, rt->ffn_shared_gate,
+                                            P36_N_EMBD, P36_N_FF_SHARED, n_tok, 1.0f) &&
+               p36_gpu_tensor_matmul_scaled(m, l->ffn_up_shexp, inp, rt->ffn_shared_up,
+                                            P36_N_EMBD, P36_N_FF_SHARED, n_tok, 1.0f) &&
+               p36_gpu_swiglu_tensor(rt->ffn_shared_mid, rt->ffn_shared_gate, rt->ffn_shared_up,
+                                     n_tok * P36_N_FF_SHARED, 0.0f, 1.0f) &&
+               p36_gpu_tensor_matmul_scaled(m, l->ffn_down_shexp, rt->ffn_shared_mid, rt->ffn_shared_out,
+                                            P36_N_FF_SHARED, P36_N_EMBD, n_tok, 1.0f) &&
+               p36_gpu_bcq_moe_tensor(out, inp, rt->ffn_selected, rt->ffn_weights,
+                                      il, P36_N_EXPERT_USED, n_tok) != 0 &&
+               p36_gpu_ffn_tail_tensor(out, rt->ffn_shared_out, rt->ffn_scalar,
+                                       P36_N_EMBD, n_tok) != 0;
     }
     /* A non-Q8_0 shared expert never takes the fused decode branch below,
      * so record it before the routed pass: its gate/up only read the norm
@@ -707,11 +728,13 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         p36_hadamard_rotate_enabled(l->attn_v)) {
         if (!p36_hadamard_prepare(rt, inp, P36_N_EMBD, n_tok)) return false;
         qkv_q8 = rt->had_q8;
-    } else if ((l->attn_q->type != P36_TENSOR_Q8_0 || l->attn_k->type != P36_TENSOR_Q8_0 ||
-                l->attn_v->type != P36_TENSOR_Q8_0) &&
-               !rt->inp_q8_valid &&
-               !p36_gpu_quantize_q8_k_tensor(rt->inp_q8, inp, P36_N_EMBD, n_tok)) {
-        return false;
+    } else if ((!p36_tensor_is_bcq(l->attn_q) && l->attn_q->type != P36_TENSOR_Q8_0) ||
+               (!p36_tensor_is_bcq(l->attn_k) && l->attn_k->type != P36_TENSOR_Q8_0) ||
+               (!p36_tensor_is_bcq(l->attn_v) && l->attn_v->type != P36_TENSOR_Q8_0)) {
+        if (!rt->inp_q8_valid &&
+            !p36_gpu_quantize_q8_k_tensor(rt->inp_q8, inp, P36_N_EMBD, n_tok)) {
+            return false;
+        }
     }
     rt->inp_q8_valid = false;
     if (!p36_gpu_tensor_matmul_q8_or_float_scaled(m, l->attn_q, qkv_in, qkv_q8, rt->attn_qg,
@@ -872,7 +895,9 @@ static bool p36_forward_recurrent_vulkan(p36_session *s,
     const char *q8_pair_env = getenv("P36_VK_Q8_PAIR");
     bool q8_pair = !getenv("P36_VK_STRICT_PARITY") &&
                    (!q8_pair_env || q8_pair_env[0] != '0');
-    if ((l->attn_qkv->type != P36_TENSOR_Q8_0 || l->attn_gate->type != P36_TENSOR_Q8_0) &&
+    const bool recur_need_q8 = (!p36_tensor_is_bcq(l->attn_qkv) && l->attn_qkv->type != P36_TENSOR_Q8_0) ||
+                               (!p36_tensor_is_bcq(l->attn_gate) && l->attn_gate->type != P36_TENSOR_Q8_0);
+    if (recur_need_q8 &&
         !rt->inp_q8_valid &&
         !p36_gpu_quantize_q8_k_tensor(rt->inp_q8, inp, P36_N_EMBD, n_tok)) {
         return false;
@@ -881,8 +906,7 @@ static bool p36_forward_recurrent_vulkan(p36_session *s,
     /* rt->inp_q8 now holds q8_K(inp) and nothing below writes it before
      * the alpha/beta projections, so K-quant ones can read it directly
      * instead of quantizing inp again (MoE files route them float-side). */
-    const bool inp_q8_live = l->attn_qkv->type != P36_TENSOR_Q8_0 ||
-                             l->attn_gate->type != P36_TENSOR_Q8_0;
+    const bool inp_q8_live = recur_need_q8;
     const p36_gpu_tensor *qkv_in = inp;
     const p36_gpu_tensor *qkv_q8 = rt->inp_q8;
     if (p36_hadamard_rotate_enabled(l->attn_qkv) ||
@@ -1132,11 +1156,13 @@ recurrent_update:
         return false;
     }
     bool norm_gate_q8 = false;
-    norm_gate_q8 = !e->quality &&
-        p36_gpu_recurrent_norm_gate_q8_k_tensor(
-            rt->recur_proj, rt->inp_q8, rt->recur_z,
-            e->model.map, e->model.size, l->ssm_norm->abs_offset,
-            n_tok * P36_N_SSM_DT_RANK, P36_RMS_EPS);
+    if (!p36_tensor_is_bcq(l->ssm_out)) {
+        norm_gate_q8 = !e->quality &&
+            p36_gpu_recurrent_norm_gate_q8_k_tensor(
+                rt->recur_proj, rt->inp_q8, rt->recur_z,
+                e->model.map, e->model.size, l->ssm_norm->abs_offset,
+                n_tok * P36_N_SSM_DT_RANK, P36_RMS_EPS);
+    }
     bool norm_gate_fused = norm_gate_q8 || (!e->quality &&
         p36_gpu_recurrent_norm_gate_tensor(
             rt->recur_proj, rt->recur_z, e->model.map, e->model.size,
@@ -1264,10 +1290,27 @@ static void p36_qwen4_ple_fetch_worker(void *vctx, uint64_t t0, uint64_t t1) {
     for (uint64_t t = t0; t < t1; t++) {
         const uint64_t *rows = c->rows + t * P36_Q4_PLE_HEADS;
         for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
-            const p36_block_iq4_nl *blk = (const p36_block_iq4_nl *)
-                (q->ple_model.map + tab->abs_offset + rows[h] * row_bytes);
-            p36_dequantize_row_iq4_nl(blk, c->emb + t * e_dim + h * P36_Q4_PLE_DIM,
-                                      P36_Q4_PLE_DIM);
+            const uint8_t *raw = q->ple_model.map + tab->abs_offset + rows[h] * row_bytes;
+            float *dst = c->emb + t * e_dim + h * P36_Q4_PLE_DIM;
+            if (tab->type == P36_TENSOR_BCQ_PLE_Q4) {
+                uint16_t s16;
+                memcpy(&s16, raw, 2);
+                const float sc = p36_f16_to_f32(s16);
+                const uint8_t *nb = raw + 4;
+                for (uint32_t j = 0; j < P36_Q4_PLE_DIM / 2u; j++) {
+                    uint8_t b = nb[j];
+                    dst[2u * j]      = ((float)(int)(b & 0x0Fu) - 8.0f) * sc;
+                    dst[2u * j + 1u] = ((float)(int)(b >> 4u)   - 8.0f) * sc;
+                }
+            } else if (tab->type == P36_TENSOR_BCQ_PLE_Q8) {
+                uint16_t s16;
+                memcpy(&s16, raw, 2);
+                const float sc = p36_f16_to_f32(s16);
+                const int8_t *qb = (const int8_t *)(raw + 4);
+                for (uint32_t j = 0; j < P36_Q4_PLE_DIM; j++) dst[j] = (float)qb[j] * sc;
+            } else {
+                p36_dequantize_row_iq4_nl((const p36_block_iq4_nl *)raw, dst, P36_Q4_PLE_DIM);
+            }
         }
     }
 }
@@ -1276,6 +1319,7 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
                                  const int *tokens, uint32_t n_tok, uint32_t pos0) {
     p36_engine *e = s->engine;
     const p36_qwen4_weights *q = &g_p36_qwen4;
+    if (!q->ple_table) return true;
     const uint32_t e_dim = P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM;
     p36_gpu_tensor *stage = rt->q4_e_stage[rt->q4_e_flip & 1u];
     rt->q4_e_flip ^= 1u;

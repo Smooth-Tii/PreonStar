@@ -99,13 +99,17 @@ typedef struct p36_vk_weight {
 static p36_vk_kernel p36_gdn_front;
 static void p36_vk_inkling2_cleanup_unlocked(void);
 static void p36_vk_qwen4_cleanup_unlocked(void);
+static void p36_vk_bcq_cleanup_unlocked(void);
 /* Qwen4 (qwen4exp) gates its GatedDeltaNet output with sigmoid(z), not SiLU:
  * when set, the recurrent norm-gate wrappers dispatch the *_sigmoid builds of
  * the same shaders.  Off by default, so every other model runs the original
  * .spv files untouched. */
 static bool p36_vk_gate_sigmoid = false;
+static bool p36_vk_group_interleaved = false;
 static p36_vk_kernel p36_vk_recur_norm_gate_sig;
 static p36_vk_kernel p36_vk_recur_norm_gate_q8_k_sig;
+static p36_vk_kernel p36_vk_delta_qk_hf;
+static p36_vk_kernel p36_vk_delta_qkv_hf;
 
 typedef struct p36_vk_packed_weight {
     const void *source;

@@ -25,3 +25,4 @@
 #include "vk_13_moe_build_tiles.inc"
 #include "vk_14_inkling2.inc"
 #include "vk_15_qwen4.inc"
+#include "vk_16_bcq.inc"

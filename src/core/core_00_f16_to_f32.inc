@@ -410,6 +410,11 @@ enum {
     P36_TENSOR_Q2_0 = 42,
     P36_TENSOR_PQ2_0 = 142,
     P36_TENSOR_PTQ1_0 = 143,
+    P36_TENSOR_BCQ_NF4B = 206,
+    P36_TENSOR_BCQ_Q6R = 207,
+    P36_TENSOR_BCQ_Q8R = 208,
+    P36_TENSOR_BCQ_PLE_Q4 = 209,
+    P36_TENSOR_BCQ_PLE_Q8 = 210,
 };
 
 typedef struct {
@@ -433,7 +438,15 @@ typedef struct {
     bool from_q4_0;          /* file stores Q4_0; loader re-encodes it as Q8_0 in the arena */
     bool from_q4_1;          /* appended MTP block only: lossy Q4_1 -> Q8_0 for the draft head */
     bool clover_ssm_a;       /* clover_moe stores raw A_log in ssm_a; loader converts to -exp(A_log) */
+    int32_t bcq_id;          /* index into vk_16_bcq dense registry (-1 for non-BCQ) */
+    bool in_head_map;        /* host-mmap'd tensor in model->bcq_head_map (embed_tokens) */
 } p36_tensor;
+
+static bool p36_tensor_is_bcq(const p36_tensor *t) {
+    return t && (t->type == P36_TENSOR_BCQ_NF4B ||
+                 t->type == P36_TENSOR_BCQ_Q6R  ||
+                 t->type == P36_TENSOR_BCQ_Q8R);
+}
 
 typedef struct {
     int fd;
@@ -450,6 +463,14 @@ typedef struct {
     p36_kv *kv;
     p36_tensor *tensors;
     bool owned;
+    bool is_bcq;
+    char *bcq_dir;
+    int bcq_head_fd;
+    const uint8_t *bcq_head_map;
+    uint64_t bcq_head_size;
+    uint8_t *bcq_raw_arena;
+    uint64_t bcq_raw_size;
+    char *bcq_model_name;
 } p36_model;
 
 typedef struct {
@@ -622,6 +643,7 @@ typedef struct p36_vocab {
     bool add_bos;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
+    char *bcq_str_pool;
 } p36_vocab;
 
 typedef enum {

@@ -397,6 +397,7 @@ static void vocab_load(p36_vocab *vocab, const p36_model *model) {
 static void vocab_free(p36_vocab *vocab) {
     free(vocab->token);
     free(vocab->special);
+    free(vocab->bcq_str_pool);
     table_free(&vocab->token_to_id);
     table_free(&vocab->merge_rank);
     memset(vocab, 0, sizeof(*vocab));

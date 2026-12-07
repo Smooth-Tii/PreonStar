@@ -629,7 +629,7 @@ static bool p36_tensor_row_to_float(const p36_model *m, const p36_tensor *t, uin
     if (!m || !t || !dst || t->ndim == 0 || t->dim[0] != (uint64_t)n) return false;
     row_count = t->elements / t->dim[0];
     if (row >= row_count || !tensor_nbytes(t->type, t->dim[0], &row_bytes)) return false;
-    src = m->map + t->abs_offset + row * row_bytes;
+    src = (t->in_head_map ? m->bcq_head_map : m->map) + t->abs_offset + row * row_bytes;
     return p36_dequantize_row_from_ptr(t->type, src, dst, n);
 }
 

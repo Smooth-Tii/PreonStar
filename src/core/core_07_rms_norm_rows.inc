@@ -359,8 +359,14 @@ static bool model_get_array(const p36_model *m, const char *key, p36_array_ref *
     return true;
 }
 
+static void p36_bcq_model_close(p36_model *m);
+
 static void model_close(p36_model *m) {
     if (!m) return;
+    if (m->is_bcq) {
+        p36_bcq_model_close(m);
+        return;
+    }
     if (m->owned) {
         free(m->kv);
         free(m->tensors);
