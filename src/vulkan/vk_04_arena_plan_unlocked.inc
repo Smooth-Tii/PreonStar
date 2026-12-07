@@ -59,7 +59,10 @@ static p36_gpu_tensor *p36_vk_arena_alloc_unlocked(uint64_t bytes) {
         }
     }
     if (!block) {
-        uint64_t block_bytes = need > P36_VK_ARENA_BLOCK_BYTES ? need : P36_VK_ARENA_BLOCK_BYTES;
+        const char *tail_512 = getenv("P36_VK_ARENA_TAIL_512");
+        const uint64_t fallback = (p36_vk.arena_tail_exact && !(tail_512 && tail_512[0] == '1'))
+            ? need : P36_VK_ARENA_BLOCK_BYTES;
+        uint64_t block_bytes = need > fallback ? need : fallback;
         p36_gpu_tensor *base = p36_vk_tensor_alloc_kind_unlocked(block_bytes, true, false);
         if (!base && block_bytes > need) base = p36_vk_tensor_alloc_kind_unlocked(need, true, false);
         if (!base) base = p36_vk_tensor_alloc_kind_unlocked(need, false, false);

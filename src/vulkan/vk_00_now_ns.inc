@@ -377,6 +377,7 @@ typedef struct {
     uint64_t *arena_plan_sizes;
     uint32_t arena_plan_count;
     uint32_t arena_plan_next;
+    bool arena_tail_exact;
     p36_gpu_tensor *iq_tables;
     p36_gpu_tensor *attn_part;
     uint64_t attn_part_bytes;

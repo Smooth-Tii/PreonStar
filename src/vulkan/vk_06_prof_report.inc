@@ -756,6 +756,7 @@ int p36_gpu_finish_model_cache(void) {
     p36_vk.arena_plan_sizes = NULL;
     p36_vk.arena_plan_count = 0;
     p36_vk.arena_plan_next = 0;
+    p36_vk.arena_tail_exact = true;
     pthread_mutex_unlock(&p36_vk_mu);
     return 1;
 }

@@ -614,6 +614,7 @@ static void p36_vk_weight_cache_free_unlocked(void) {
     p36_vk.arena_plan_sizes = NULL;
     p36_vk.arena_plan_count = 0;
     p36_vk.arena_plan_next = 0;
+    p36_vk.arena_tail_exact = false;
 }
 
 /* Dense Qwen3.8-27B IQ4_XS is larger than the BC-250's practical resident
