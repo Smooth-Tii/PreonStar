@@ -28,7 +28,7 @@ Reference points: LAMQ 11.4 GB = KLD 0.092, LAMQ 14.7 GB = 0.050, LAMQ 19.1 GB =
 streaming cannot make up the gap on this board (see §2).
 
 Both builds come out of the same pipeline with a different byte budget (§6
-step 9). Building both is cheap once the pipeline exists.
+P3). Building both is cheap once the pipeline exists: only P3 and P4 rerun.
 
 ## 2. Settled facts (do not re-litigate)
 
@@ -118,8 +118,8 @@ tokenizer.json, chat_template.jinja, config.json
 | Source weights | `Qwen/Qwen4-35B-A3B` BF16 safetensors, 113.6 GB in 33 shards (incl. n-gram table, vision) | download to `/mnt/external/bcq/src`; shards 13/32/33 (layers 3-4 + trunk) already there (HDD has 400 GB free) |
 | Local disk | NVMe has **18 GB free**: final BCQ (~12 GB) + scratch need ~30 GB | free space on `/` before P8 |
 | GPU | **RTX 3080 10 GB + 32 GB RAM on the pc (owner decision 2026-12-07)**, layer-major per §5.1 | decided |
-| GPU budget (rough) | calibration + Hessians ~3-5 h, GPTQ ~2-4 h, blockwise distill ~8-15 h, end-to-end KL ~5-10 h, ×2 builds for the last stage | estimate; refine after step 4 |
-| Calibration corpus | ~2-5M tokens: chat, agent/tool, code, multilingual, long docs; reuse `gguf-tools/imatrix/dataset` + EVAL_DATA sources | assemble |
+| GPU budget (rough) | `--fast`: stats pass ~0.5-1 h, GPTQ pass ~1.5-3 h; polish ~0.5-1 h; overnight `--distill` only if gated in | estimate; refine after the first P1 run |
+| Calibration corpus | 128K-256K tokens (`--fast`; more only for `--distill`): chat, agent/tool, code, multilingual, long docs; reuse `gguf-tools/imatrix/dataset` + EVAL_DATA sources | assemble |
 | Eval corpus | ~32 × 1K tokens (short-bench rule) + 128K/500K needle; held out from calibration | assemble |
 | Python | numpy + safetensors on the BC-250; torch + CUDA on the pc | check on the pc |
 | p36 work | BCQ loader, codec kernels, fused MoE dispatch, QSA sparse attention, dispatch reduction | §6 P7 |
@@ -133,10 +133,10 @@ one BF16 layer (~1.7 GB) on the GPU at a time, read from mmap'd safetensors.
 | Step | Fits? | How |
 |---|---|---|
 | Teacher top-64 refs (eval, ~32K tokens) | yes | layer-major pass; head applied in chunks, keep top-64 only |
-| Calibration pass + Hessians | yes | 256K-1M tokens in sequences ≤ 2048 (QSA is dense there, so attention is exact); activations are 4 HC streams × 2048 f16 = 16 KB/token → 4-16 GB per layer boundary, kept in RAM or on NVMe; per-expert gate/up Hessians 256 × 2048² f32 = 4 GiB/layer, process in expert batches |
-| Sensitivity scan | yes, slow | per class, layer-major KLD on the eval set |
-| GPTQ | yes | ~10240 experts × 2 candidate codecs; overnight |
-| Blockwise distillation | yes | per layer: student layer + stored teacher in/out; teacher and student streams kept in lockstep |
+| Stats pass (P1) | yes | 128K-256K tokens in sequences ≤ 2048 (QSA is dense there, so attention is exact); 4 HC streams × 2048 f16 = 16 KB/token → 2-4 GiB per layer boundary in RAM |
+| Sensitivity recipe (P2) | yes, slow, once per architecture | per class, layer-major KLD on an eval subset |
+| GPTQ pass (P4) | yes | ~10240 experts × 1 codec; Hessians built per layer (per-expert gate/up 2048² f32 = 16 MiB, in expert batches) and dropped |
+| Polish / blockwise distillation (P5) | yes | per layer: student layer + stored teacher in/out; teacher and student streams kept in lockstep |
 | End-to-end KL | no (student ~11 GB > 10 GB VRAM) | skip, or rent an 80 GB GPU for ~5-10 h only if blockwise misses the KLD gate |
 
 Notes: cold experts see few routed tokens (1M tokens → ~32K average, a few
@@ -188,55 +188,74 @@ prefill chunk touches 30-50% of the context. No KV spill: KV stays fully residen
 0.5 Sustained clock at 40 CUs: 2-min p36-bench while logging `freq1_input`,
 temperature, power. Sets the prefill ceiling; decides whether cooling work pays.
 
-### P1 — source + reference (pc RTX 3080, layer-major + HDD)
+**Requirement (owner, 2026-12-07): quantizing must be cheap.** A fine-tune of a supported
+base, or a new model, must go through the pipeline in hours on the RTX 3080, not days.
+So the default path is `--fast`: two layer-major passes, one GPTQ per matrix on its chosen
+codec, no stored Hessians, and distillation only if the measured KLD asks for it. The
+quantizer is model-agnostic: it walks the HF model's layers from `AutoConfig` and
+quantizes `nn.Linear` / fused-expert parameters picked by name patterns from a per-
+architecture recipe file. Qwen4 specifics (HC streams, GDN, QSA, PLE) stay inside HF's
+modeling code. Budget for one Qwen4 run: ~2-4 h, then optional polish.
 
-1. `hf download Qwen/Qwen4-35B-A3B` → `/mnt/external/pq/src`; verify hashes.
-2. Teacher run (BF16, transformers or vLLM) over the eval corpus: store top-64
-   logprobs per position (`ref_top64.npz`). This is the KLD reference for every
-   later step.
-3. Same teacher over the calibration corpus, blockwise: for each layer save the
-   input activations needed for Hessians (per projection `H = XᵀX`, per expert
-   from the tokens routed to it), router logits, and per-expert routing mass.
-   Store Hessians, not activations: 2048² f32 = 16 MiB per input space.
+### P1 — reference + statistics pass (pc, layer-major, `bcq-quant stats`)
 
-### P2 — sensitivity scan (pc RTX 3080)
+1. Weights on the pc's NVMe (`hf download Qwen/Qwen4-35B-A3B`, all 33 shards:
+   vision shares shards with the LLM layers).
+2. One BF16 teacher pass, layer-major, with one layer on the GPU at a time:
+   - eval set (~32 × 1K tokens): store top-64 logprobs per position (`ref_top64.npz`),
+     the KLD reference for every later step;
+   - calibration set (**128K-256K tokens**, sequences ≤ 2048, multi-domain): per layer,
+     per-expert routing mass, and per input space the diagonal energy
+     `E[x²]` plus `||W||²_diag(E[x²])` per matrix. That is all the allocator needs. Size:
+     kilobytes per layer.
+   Teacher activations are kept for one layer boundary only (128K × 4 HC × 2048 × 2 B
+   ≈ 2 GiB, in RAM). Checkpoint after every layer.
 
-4. For each tensor class (HC down/up, GDN qkv/z/out, attn q/k/v/o, shared expert,
-   router, head, expert gate/up/down) quantise only that class to its candidate
-   low codec, measure KLD vs `ref_top64`. Output: KLD-per-byte table. This
-   decides which trunk tensors stay at `q6r`/`q8r` and whether down projections
-   get one tier above gate/up.
+### P2 — sensitivity recipe (once per base architecture, `bcq-quant sense`)
 
-### P3 — rotation + GPTQ (pc RTX 3080)
+3. For each tensor class (HC down/up, GDN qkv/z/out, attn q/k/v/o, shared expert,
+   router, head, expert gate/up/down), quantize only that class to its low codec and
+   measure KLD vs `ref_top64` on a short eval subset. Output: `recipe/<arch>.json`,
+   with each class's codec floor and KLD per byte. **Fine-tunes of the same base reuse
+   it and skip P2.** A new architecture without a recipe starts from the defaults
+   (trunk nf4b, router/head q8r) and can run P2 later.
 
-5. Apply the P0-chosen WHT (block-32, per-tensor seed) to trunk and gate_up weights; down stays unrotated.
-6. GPTQ each matrix against its Hessian for every candidate codec it may get
-   (`nf4b`, `pv25`, or `pv2`). For `pv*`, fit the per-tensor 2D codebook
-   with k-means on rotated weight pairs (Hessian-weighted), then GPTQ code
-   assignment. Store all candidates' Hessian-weighted error.
+### P3 — allocation (CPU, seconds, `bcq-quant alloc`)
 
-### P4 — bit allocation (CPU, minutes)
+4. Estimated error of expert e under codec c: `mass_e × ||W_e||²_H × r_c`, where r_c
+   is the codec's relative error measured in P0.3 (pv2 1.04e-1, pv25 5.4e-2, nf4b
+   7.8e-3 on rotated weights; down unrotated: 9.8e-2 / 5.1e-2 / 6.8e-3). P0.3
+   showed these ratios hold across experts within ~5%, so the allocator does not need
+   a GPTQ per candidate codec. Greedy knapsack over (expert, projection) upgrades by
+   error reduction per byte until the budget (§3) is met. Trunk floors come from the
+   recipe. Output `allocation.json`.
 
-7. Score per expert e and codec c: `routing_mass_e × err_{e,c}`, trunk from the
-   P2 table. Greedy knapsack: start everything at the lowest tier, repeatedly
-   upgrade the item with the best error reduction per byte until the budget
-   (§3) is hit. Constraints: one codec per (expert, projection); optional
-   prune/1-bit of the coldest 15-20% experts only if the 500K budget fails
-   (no bit-planes, no elastic fallback).
-8. Output `allocation.json`.
+### P4 — GPTQ pass (pc, layer-major, `bcq-quant gptq`)
 
-### P5 — distillation (pc RTX 3080, blockwise; the step that buys most of the quality)
+5. Second layer-major pass (teacher inputs, as in P1). Per layer: build the Hessians
+   in GPU/RAM from the calibration activations, apply WHT-32 (seeded) to trunk and
+   gate_up, keep down unrotated, run GPTQ **once per matrix on its allocated codec**,
+   write the packed result, discard the Hessians. Cold experts with few routed tokens
+   blend their Hessian with the layer-level one (dampening).
+   Codebooks: rotated pv2/pv25 start from a fixed Gaussian-optimal 2D codebook (rotated
+   weights are Gaussian, per P0.3). Down's per-tensor codebook is a k-means fit taking
+   seconds. nf4b starts at NF4.
+6. Measure KLD vs `ref_top64` right away (layer-major student forward on the eval set).
 
-9. Blockwise: per layer, with the teacher's layer input, minimise MSE of all 4
-   HC output streams of the quantised layer vs the teacher. Trainable: group
-   scales/mins, `pv*` codebook entries, norms. Codes frozen; re-assign codes
-   once after codebook updates, then re-fit scales.
-10. End-to-end: quantised student (~11 GB in torch, dequant on the fly) vs
-    cached teacher top-64 on ~20-50M tokens; KL loss; same trainable set.
-11. Run 9-10 for both budgets (10.2 and 11.7 GiB) from one P3 result.
-**Gate:** KLD vs `ref_top64` at or under the §1 target on the held-out set;
-otherwise widen the trainable set (add rank-8 adapters on the trunk) before
-spending more budget.
+### P5 — polish / distillation (optional, gated on step 6)
+
+7. `--polish` (~30-60 min): blockwise, per layer, with the teacher's layer input,
+   minimize the MSE of the 4 HC output streams vs the teacher. Trainable: group scales,
+   pv/nf4b codebook levels, norms. Codes are frozen, then re-assigned once.
+   ~64K-128K tokens, 1-2 epochs.
+8. `--distill` (overnight, flagship builds only): the same, with more tokens and
+   epochs, plus rank-8 trunk adapters if the gate still misses. End-to-end KL needs a
+   >10 GB GPU and stays out unless blockwise misses the gate.
+**Gate:** KLD vs `ref_top64` at or under the §1 target. Run the steps in order and stop
+at the first that passes.
+
+Cost for a fine-tune of a supported base: P1 + P3 + P4 (+ optional polish) ≈ 2-4 h on the
+3080. P2 is reused.
 
 ### P6 — pack + verify (BC-250, CPU)
 
