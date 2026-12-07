@@ -75,6 +75,30 @@ def layer_seed(L, K):
 # model: HF modules on the meta device, one layer materialized at a time
 # ======================================================================================
 
+class MmapEmbedding(nn.Module):
+    """Embedding lookup from a list of row shards kept on disk (page cache), output bf16 on the ids' device."""
+
+    def __init__(self, parts):
+        super().__init__()
+        self.parts = parts
+        self.starts = np.cumsum([0] + [p.shape[0] for p in parts])
+        self.register_buffer('weight', torch.empty(int(self.starts[-1]), parts[0].shape[1], device='meta'), persistent=False)
+
+    def forward(self, ids):
+        flat = ids.reshape(-1).cpu().numpy()
+        out = np.empty((flat.size, self.parts[0].shape[1]), np.uint16)
+        sh = np.searchsorted(self.starts, flat, side='right') - 1
+        for s in np.unique(sh):
+            m = sh == s
+            r = flat[m] - self.starts[s]
+            o = np.argsort(r)
+            rows = np.empty((len(r), out.shape[1]), np.uint16)
+            rows[o] = self.parts[s][r[o]]
+            out[m] = rows
+        t = torch.from_numpy(out.view(np.int16)).view(torch.bfloat16)
+        return t.reshape(*ids.shape, -1).to(ids.device)
+
+
 class LM:
     def __init__(self, src, dev='cuda'):
         from accelerate import init_empty_weights
@@ -106,11 +130,39 @@ class LM:
             self.files[f] = self.safe_open(f'{self.src}/{f}', 'pt', device='cpu')
         return self.files[f].get_tensor(name).to(device)
 
+    def mmap(self, name):
+        """numpy memmap (uint16 = bf16 bits) of one tensor in its safetensors file."""
+        path = f'{self.src}/{self.map[name]}'
+        with open(path, 'rb') as f:
+            n = int.from_bytes(f.read(8), 'little')
+            h = json.loads(f.read(n))[name]
+        assert h['dtype'] == 'BF16'
+        o0, o1 = h['data_offsets']
+        return np.memmap(path, np.uint16, 'r', 8 + n + o0, tuple(h['shape']))
+
+    def shape(self, name):
+        f = self.map[name]
+        if f not in self.files:
+            self.files[f] = self.safe_open(f'{self.src}/{f}', 'pt', device='cpu')
+        return self.files[f].get_slice(name).get_shape()
+
     def _load_module(self, mod, prefix, overrides=None):
-        for n in [k for k in self.map if k.startswith(prefix)]:
+        names = [k for k in self.map if k.startswith(prefix)]
+        shards = sorted((n for n in names if re.search(r'\.shard_\d+\.weight$', n)),
+                        key=lambda n: int(re.search(r'shard_(\d+)', n).group(1)))
+        if shards:  # sharded lookup table (PLE n-gram, 38 GiB BF16): serve rows from mmap'd shard files
+            mname = shards[0][len(prefix):].rsplit('.shard_', 1)[0]
+            parent, _, attr = mname.rpartition('.')
+            pm = mod.get_submodule(parent)
+            setattr(pm, attr, MmapEmbedding([self.mmap(n) for n in shards]))
+            names = [n for n in names if n not in shards]
+        for n in names:
             sub = n[len(prefix):]
             mname, _, pname = sub.rpartition('.')
             m = mod.get_submodule(mname) if mname else mod
+            if pname in m._buffers:
+                m._buffers[pname] = self.get(n, self.dev)
+                continue
             dev = 'cpu' if 'ngram_embedding' in sub else self.dev
             t = overrides[sub] if overrides is not None and sub in overrides else self.get(n, dev)
             m._parameters[pname] = nn.Parameter(t.to(dev), requires_grad=False)
@@ -209,7 +261,7 @@ def cmd_corpus(a):
     from transformers import AutoTokenizer
     from huggingface_hub import HfApi, hf_hub_download
     import pyarrow.parquet as pq
-    tok = AutoTokenizer.from_pretrained(a.src)
+    tok = AutoTokenizer.from_pretrained(os.path.join(a.src, 'tokenizer-compat'))  # same BPE vocab, no remote code
     eos = tok.convert_tokens_to_ids('<|endoftext|>')
     api = HfApi()
     rng = np.random.default_rng(0)
