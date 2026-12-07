@@ -1,10 +1,10 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
-**Status:** P0–P5 complete (2026-12-07, `tests/bcq_bench/RESULTS.md`).
+**Status:** P0–P6 complete (2026-12-07, `tests/bcq_bench/RESULTS.md`).
 - v3 pipeline (`bcq/recipes/qwen4_moe.json`: `q8r` attn/shared/HC/router, `q6r` GDN, WHT-32 on BOTH `gate_up` and `down`, adaptive per-expert GPTQ damping, P2-weighted normalized P3 allocation) runs P4 in **~23 min** on the local RTX 3080.
-- `allocshort_v2-v3` (`2.67 bpw` experts, ~11.68 GiB weights → fits **~180K–220K ctx** with Q4_1 KV on BC-250): **non-chat KLD 0.118** (reasoning `0.055`, docs `0.066`, code `0.075`, top1 `0.892`).
+- `allocshort_v2-v3` (`2.67 bpw` experts, ~11.98 GiB packed w/ `q8r` head / ~11.68 GiB bucketed → fits **~180K–220K ctx** with Q4_1 KV on BC-250): **non-chat KLD 0.118** (reasoning `0.055`, docs `0.066`, code `0.075`, top1 `0.892`).
 - `alloc500k_v2-v3` + P5 polish (`2.27 bpw` experts, ~10.2 GiB weights → full **500K ctx**): **non-chat KLD 0.176** (code `0.097`, reasoning `0.107`, docs `0.111`, top1 `0.867`; 40/40 polish layers kept).
-- Ready for **P6 (`bcq-pack` + NumPy verify)**.
+- **P6 PASS:** `gguf-tools/bcq_pack.py` packed `short_v3` in 90 s (`11.978 GiB` resident); `tests/bcq_decode.py` verified bit-exact XCOAL decode (`max_abs_diff ≤ 5.96e-7` across all 40 layers + 2,048 experts) and single-layer forward parity at pos 0 & 1 (`rel_err ≤ 2.0e-7` on L0 GDN & L3 IndexedAttn). Ready for **P7 (p36 Vulkan runtime)**.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
 designed around the BC-250 (RADV GFX1013, 40 CUs) instead of Apple/CUDA. It is

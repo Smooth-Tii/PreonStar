@@ -297,3 +297,18 @@ Takeaways:
   reaches **0.055 reasoning / 0.066 docs / 0.075 code / 0.118 non-chat KLD** in a 23-minute GPTQ pass with zero polish.
 - Raw: `runs/alloc500k_v2.json`, `runs/allocshort_v2.json`, `runs/p4_alloc500k_v3_kld.json`,
   `runs/p4_allocshort_v3_kld.json`, `runs/p5_polish_alloc500k_v3_kld.json`.
+
+## P6 pack + pure-NumPy verify (`short_v3`, 2026-12-07) — PASS
+
+Packer: `gguf-tools/bcq_pack.py`; pure-NumPy verifier: `tests/bcq_decode.py`.
+Packed `q_allocshort_v2-v3` on CPU in **90.3 s** into `~/bcq/packed/qwen4-35b-bcq-short-v3` on `pc`:
+- **Format v1 (`XCOAL` layout matching `bcq_gemv.comp`):** `bcq.json`, `trunk.safetensors` (`1.485 GiB`, 1002 tensors incl. packed 1-bit WHT-32 sign masks), 40 × `experts_LL.safetensors` (`10.013 GiB`, 64B-aligned blobs + device-side `expert_table[256, 8]` u32 in hot→cold routing order, `mlp.gate.weight` rows permuted to match), `head.safetensors` (`lm_head` `q8r` `0.481 GiB` + host-only BF16 `embed_tokens` `970 MiB`).
+- **Resident total:** **`11.978 GiB`** (`11.68 GiB` once `lm_head` is frequency-bucketed in P7).
+- **Norm convention verified vs HF `modeling_qwen4_moe.py`:** `Qwen4MoeTextRMSNorm` stored as `1.0 + w`; `Qwen4MoeTextRMSNormGated` (`linear_attn.norm.weight`) stays plain `w`.
+- **`verify-pack` (pure NumPy XCOAL unpack vs P4 `.pt`):**
+  - All 40 layers (`642` trunk tensors + `lm_head` + `560` sampled experts): `lm_head max_abs_diff = 0.00e+00`, trunk `4.77e-07`, experts `3.58e-07`.
+  - All 256 experts on L0, L1, L3, L39 (`2,048` expert matrices): `max_abs_diff = 5.96e-07`.
+- **`verify-forward` (container-only decode vs P4 torch forward at pos 0 & 1):**
+  - `embed_tokens` BCQ vs HF: `max_abs_diff = 0.00e+00`.
+  - Layer 0 (`linear_attention` GDN): pos 0 `rel_err = 1.64e-07`, pos 1 `2.03e-07`; standalone pure-NumPy MoE (permuted router + BCQ experts + shared) vs HF: `9.86e-07`.
+  - Layer 3 (`indexed_attention`): pos 0 `rel_err = 3.87e-08`, pos 1 `3.80e-08`; standalone pure-NumPy MoE vs HF: `9.93e-07`.
