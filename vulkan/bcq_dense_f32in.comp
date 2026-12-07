@@ -1,12 +1,13 @@
-#version 450
+#version 460
 /* BCQ direct-F32-input dense GEMV/GEMM (no separate F32->F16 pass needed for unrotated weights).
  * Compiled with -DCODEC= and -DBM=:
  *   8  = q8r (row-major signed int8, packed f16 scales per 128 weights)
  *   16 = raw F16 [N, K] (row-major 16-bit floats, e.g. output_hc_down/up)
- *   BM = 1 (decode) or 8 (prefill weight-reuse tile across BM tokens).
+ *   BM = 1 (decode) or 8 (small batch). Large M uses bcq_dense_q8r_mm (128x64 LDS GEMM).
  * Must run with requiredSubgroupSize = 32. */
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -61,22 +62,17 @@ void main() {
     for (uint li = j; li < nl; li += LPR) {
         const uvec4 w = w4[row_w4 + li];
         const float sc = read_scale_f16(row, li >> 3u, ng);
-        const int w0 = int(w.x), w1i = int(w.y), w2 = int(w.z), w3 = int(w.w);
-        const vec4 v0 = vec4(bitfieldExtract(w0,  0, 8), bitfieldExtract(w0,  8, 8),
-                             bitfieldExtract(w0, 16, 8), bitfieldExtract(w0, 24, 8)) * sc;
-        const vec4 v1 = vec4(bitfieldExtract(w1i, 0, 8), bitfieldExtract(w1i, 8, 8),
-                             bitfieldExtract(w1i,16, 8), bitfieldExtract(w1i,24, 8)) * sc;
-        const vec4 v2 = vec4(bitfieldExtract(w2,  0, 8), bitfieldExtract(w2,  8, 8),
-                             bitfieldExtract(w2, 16, 8), bitfieldExtract(w2, 24, 8)) * sc;
-        const vec4 v3 = vec4(bitfieldExtract(w3,  0, 8), bitfieldExtract(w3,  8, 8),
-                             bitfieldExtract(w3, 16, 8), bitfieldExtract(w3, 24, 8)) * sc;
+        const vec4 v0 = vec4(unpack8(int(w.x)));
+        const vec4 v1 = vec4(unpack8(int(w.y)));
+        const vec4 v2 = vec4(unpack8(int(w.z)));
+        const vec4 v3 = vec4(unpack8(int(w.w)));
         const uint li4 = li << 2u;
         [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
             const uint m = m0 + t;
             if (m < pc.M) {
                 const uint xb = m * k4 + li4;
-                acc[t] += dot(v0, x4[xb]) + dot(v1, x4[xb + 1u])
-                        + dot(v2, x4[xb + 2u]) + dot(v3, x4[xb + 3u]);
+                acc[t] += sc * (dot(v0, x4[xb]) + dot(v1, x4[xb + 1u])
+                              + dot(v2, x4[xb + 2u]) + dot(v3, x4[xb + 3u]));
             }
         }
     }
@@ -86,12 +82,8 @@ void main() {
     const uint row_w4 = (pc.base_w >> 2u) + row * nl;
     for (uint li = j; li < nl; li += LPR) {
         const uvec4 w = w4[row_w4 + li];
-        const vec2 h0 = unpackHalf2x16(w.x);
-        const vec2 h1 = unpackHalf2x16(w.y);
-        const vec2 h2 = unpackHalf2x16(w.z);
-        const vec2 h3 = unpackHalf2x16(w.w);
-        const vec4 v0 = vec4(h0, h1);
-        const vec4 v1 = vec4(h2, h3);
+        const vec4 v0 = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+        const vec4 v1 = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
         const uint li2 = li << 1u;
         [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
             const uint m = m0 + t;

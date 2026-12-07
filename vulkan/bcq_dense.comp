@@ -21,6 +21,7 @@
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W2 { uvec2 w2[]; };
 layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
 layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
@@ -123,20 +124,19 @@ void main() {
         }
     }
 #elif CODEC == 7
-    /* q6r: XCOAL LAYOUT=1, WPL=32, XPL=4, lo4 in w4 + hi2 in 2 u32/load */
+    /* q6r: XCOAL LAYOUT=1, WPL=32, XPL=4, lo4 in w4 + hi2 in 1 uvec2 (64-bit) load */
     const uint nl = pc.K >> 5u;
     const uint T = nl / LPR;
     const uint row_w4 = (pc.base_w >> 2u) + row * nl;
-    const uint row_hi = pc.base_w + pc.hi_off_w + row * (nl << 1u);
+    const uint row_hi2 = ((pc.base_w + pc.hi_off_w) >> 1u) + row * nl;
     for (uint t = 0u; t < T; t++) {
         const uint li = t * LPR + j;
         const uvec4 w = w4[row_w4 + li];
-        const uint h_lo = w1[row_hi + (li << 1u)];
-        const uint h_hi = w1[row_hi + (li << 1u) + 1u];
+        const uvec2 hv = w2[row_hi2 + li];
         const float sc = read_scale_f16(row, li >> 2u, ng);
         f16vec2 wv[16];
         [[unroll]] for (uint q = 0u; q < 4u; q++) {
-            const uint hw = (q < 2u) ? h_lo : h_hi;
+            const uint hw = (q < 2u) ? hv.x : hv.y;
             const uint qoff = (q & 1u) * 8u;
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
                 const int c0 = int(((w[q] >> (4u * s)) & 15u) | (((hw >> (qoff + 2u * s)) & 3u) << 4u)) - 32;

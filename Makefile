@@ -333,13 +333,19 @@ VULKAN_SHADERS := \
 	vulkan/bcq_wht32.spv \
 	vulkan/bcq_dense_nf4b.spv \
 	vulkan/bcq_dense_nf4b_m8.spv \
+	vulkan/bcq_dense_nf4b_m16.spv \
 	vulkan/bcq_dense_q6r.spv \
 	vulkan/bcq_dense_q6r_m8.spv \
+	vulkan/bcq_dense_q6r_m16.spv \
+	vulkan/bcq_dense_q6r_mm.spv \
 	vulkan/bcq_dense_q8r.spv \
 	vulkan/bcq_dense_q8r_f32.spv \
 	vulkan/bcq_dense_q8r_f32_m8.spv \
+	vulkan/bcq_dense_q8r_f32_m16.spv \
+	vulkan/bcq_dense_q8r_mm.spv \
 	vulkan/bcq_dense_f16_f32.spv \
 	vulkan/bcq_dense_f16_f32_m8.spv \
+	vulkan/bcq_dense_f16_f32_m16.spv \
 	vulkan/bcq_moe_gate_up.spv \
 	vulkan/bcq_moe_down.spv \
 	vulkan/delta_qk_hf.spv \
@@ -361,11 +367,23 @@ vulkan/bcq_dense_nf4b.spv: vulkan/bcq_dense.comp
 vulkan/bcq_dense_nf4b_m8.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=8 -o $@ $<
 
+vulkan/bcq_dense_nf4b_m16.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=16 -o $@ $<
+
 vulkan/bcq_dense_q6r.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=1 -o $@ $<
 
 vulkan/bcq_dense_q6r_m8.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=8 -o $@ $<
+
+vulkan/bcq_dense_q6r_m16.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=16 -o $@ $<
+
+vulkan/bcq_dense_q6r_mm.spv: vulkan/bcq_dense_q6r_mm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_q8r_mm.spv: vulkan/bcq_dense_q8r_mm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_dense_q8r.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=1 -o $@ $<
@@ -376,11 +394,17 @@ vulkan/bcq_dense_q8r_f32.spv: vulkan/bcq_dense_f32in.comp
 vulkan/bcq_dense_q8r_f32_m8.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=8 -o $@ $<
 
+vulkan/bcq_dense_q8r_f32_m16.spv: vulkan/bcq_dense_f32in.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=16 -o $@ $<
+
 vulkan/bcq_dense_f16_f32.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=16 -DBM=1 -o $@ $<
 
 vulkan/bcq_dense_f16_f32_m8.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=16 -DBM=8 -o $@ $<
+
+vulkan/bcq_dense_f16_f32_m16.spv: vulkan/bcq_dense_f32in.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=16 -DBM=16 -o $@ $<
 
 vulkan/bcq_moe_gate_up.spv: vulkan/bcq_moe_gate_up.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
