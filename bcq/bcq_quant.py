@@ -37,13 +37,13 @@ RATIO = {'gate_up': {'pv2': 0.104, 'pv25': 0.054, 'nf4b': 0.0078},
          'down': {'pv2': 0.098, 'pv25': 0.051, 'nf4b': 0.0068}}
 
 # tensor name (inside a layer) -> (codec, rotate). First match wins. Experts come from allocation.json.
+# Derived from P2 sensitivity (runs/p2_sense.json): shared_expert + attn -> q8r, gdn -> q6r, HC/router/ple -> q8r.
 RECIPE = [
     (r'mlp\.experts\.gate_up_proj$', 'alloc', True),
     (r'mlp\.experts\.down_proj$', 'alloc', False),
-    (r'mlp\.shared_expert\.(gate|up)_proj\.weight$', 'nf4b', True),
-    (r'mlp\.shared_expert\.down_proj\.weight$', 'nf4b', False),
-    (r'self_attn\.(q|k|v|o)_proj\.weight$', 'nf4b', True),
-    (r'linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$', 'nf4b', True),
+    (r'mlp\.shared_expert\.(gate|up|down)_proj\.weight$', 'q8r', False),
+    (r'self_attn\.(q|k|v|o)_proj\.weight$', 'q8r', False),
+    (r'linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$', 'q6r', True),
     (r'(mlp\.gate\.weight|shared_expert_gate|in_proj_a|in_proj_b|hyper_connection|indexer|ple\.(key|value)_proj)', 'q8r', False),
 ]
 CLASSES = {  # P2 sensitivity classes: pattern, low codec to try
@@ -56,6 +56,16 @@ CLASSES = {  # P2 sensitivity classes: pattern, low codec to try
     'router': (r'mlp\.gate\.weight$', 'nf4b'),
     'hc': (r'hyper_connection\..*weight$', 'nf4b'),
 }
+
+
+def load_recipe(path=None):
+    if path is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'recipes', 'qwen4_moe.json')
+        if not os.path.exists(p):
+            return RECIPE
+        path = p
+    d = json.load(open(path))
+    return [(r[0], r[1], bool(r[2])) for r in d['rules']]
 
 
 # Compute and stream dtype. bf16 compute is noisy here: batch composition alone moves each layer's output
@@ -398,7 +408,7 @@ def q8_head(lm):
     return Q.to(lm.dev), pk
 
 
-def final_eval(lm, streams, ids_eval, ref, head=None, bs=4):
+def final_eval(lm, streams, ids_eval, ref, head=None, bs=4, meta_eval=None):
     kls, t1s = [], []
     for b, h in batches(streams.h['eval'], bs):
         for i in range(h.shape[0]):
@@ -408,8 +418,19 @@ def final_eval(lm, streams, ids_eval, ref, head=None, bs=4):
             kls.append(kl.cpu())
             t1s.append(t1.cpu())
     kl, t1 = torch.stack(kls), torch.stack(t1s)
-    return {'kld_mean': kl.mean().item(), 'kld_p99': kl.flatten().quantile(0.99).item(),
-            'top1_agree': t1.mean().item(), 'kld_per_row': kl.mean(1).tolist()}
+    res = {'kld_mean': kl.mean().item(), 'kld_p99': kl.flatten().quantile(0.99).item(),
+           'top1_agree': t1.mean().item(), 'kld_per_row': kl.mean(1).tolist()}
+    if meta_eval is not None and len(meta_eval) == len(kl):
+        by_dom = {}
+        for dom in dict.fromkeys(meta_eval):
+            idx = [i for i, d in enumerate(meta_eval) if d == dom]
+            by_dom[dom] = {'kld': kl[idx].mean().item(), 'top1': t1[idx].mean().item()}
+        res['by_domain'] = by_dom
+        non_chat = [i for i, d in enumerate(meta_eval) if d != 'chat_agent']
+        if non_chat:
+            res['kld_non_chat_prompt'] = kl[non_chat].mean().item()
+            res['top1_non_chat_prompt'] = t1[non_chat].mean().item()
+    return res
 
 
 # ======================================================================================
@@ -484,7 +505,9 @@ def codebooks_for(W, codec, rotate, dev):
     if codec not in ('pv2', 'pv25'):
         return None
     k = 32 if codec == 'pv25' else 16
-    return C.gauss_codebook(k, dev) if rotate else C.fit_codebook(W, k, dev)
+    if rotate:
+        return C.gauss_codebook(k, dev)
+    return C.fit_codebook(W, k, dev, grp=C.xcoal_groups(W.shape[-1], codec))
 
 
 def quant_tensor(W3, codec, rotate, L, H=None, cb=None):
@@ -581,13 +604,26 @@ def cmd_sense(a):
 # ======================================================================================
 
 def cmd_alloc(a):
-    st = [torch.load(f'{a.work}/stats/layer{L:02d}.pt') for L in range(len(os.listdir(f'{a.work}/stats')))]
+    st_files = sorted(f for f in os.listdir(f'{a.work}/stats') if f.endswith('.pt'))
+    st = [torch.load(f'{a.work}/stats/{f}', map_location='cpu') for f in st_files]
+    n_layers = len(st)
     E = len(st[0]['mass'])
-    items = []  # (layer, expert, proj, importance, n_weights)
+    # Projection KLD weights from P2 sense.json (normalizes out cross-layer norm drift & gu/dn unit mismatch)
+    proj_kld = {'gate_up': 0.3345, 'down': 0.2680}
+    sense_path = f'{a.work}/sense.json'
+    if os.path.exists(sense_path):
+        sd = json.load(open(sense_path))
+        if 'experts_gate_up' in sd and 'experts_down' in sd:
+            proj_kld = {'gate_up': float(sd['experts_gate_up']['kld']),
+                        'down': float(sd['experts_down']['kld'])}
+    items = []  # (layer, expert, proj, kld_share, n_weights)
     for L, s in enumerate(st):
-        for e in range(E):
-            for proj, imp in (('gate_up', s['imp_gu'][e]), ('down', s['imp_dn'][e])):
-                items.append((L, e, proj, float(s['mass'][e]) * float(imp), 1024 * 2048 if proj == 'gate_up' else 2048 * 512))
+        for proj, key, nw in (('gate_up', 'imp_gu', 1024 * 2048), ('down', 'imp_dn', 2048 * 512)):
+            raw = s['mass'].double() * s[key].double()
+            denom = float(raw.sum().clamp_min(1e-30))
+            for e in range(E):
+                share = (proj_kld[proj] / n_layers) * (float(raw[e]) / denom)
+                items.append((L, e, proj, share, nw))
     ladder = ['pv2', 'pv25', 'nf4b']
     total_w = sum(it[4] for it in items)
     budget = a.bpw * total_w
@@ -596,9 +632,10 @@ def cmd_alloc(a):
     import heapq
 
     def gain(k):
-        L, e, proj, imp, n = items[k]
+        L, e, proj, share, n = items[k]
         c0, c1 = ladder[tier[k]], ladder[tier[k] + 1]
-        return imp * (RATIO[proj][c0] - RATIO[proj][c1]) / ((C.BITS[c1] - C.BITS[c0]) * n)
+        d_rel = (RATIO[proj][c0] - RATIO[proj][c1]) / RATIO[proj]['pv2']
+        return share * d_rel / ((C.BITS[c1] - C.BITS[c0]) * n)
 
     heap = [(-gain(k), k) for k in range(len(items))]
     heapq.heapify(heap)
@@ -612,13 +649,29 @@ def cmd_alloc(a):
         tier[k] += 1
         if tier[k] + 1 < len(ladder):
             heapq.heappush(heap, (-gain(k), k))
-    alloc = {str(L): {'gate_up': ['pv2'] * E, 'down': ['pv2'] * E} for L in range(len(st))}
-    for k, (L, e, proj, _, _) in enumerate(items):
-        alloc[str(L)][proj][e] = ladder[tier[k]]
+    alloc = {str(L): {'gate_up': ['pv2'] * E, 'down': ['pv2'] * E} for L in range(n_layers)}
+    gu_b = gu_w = dn_b = dn_w = early_b = early_w = late_b = late_w = 0.0
+    for k, (L, e, proj, _, nw) in enumerate(items):
+        c = ladder[tier[k]]
+        alloc[str(L)][proj][e] = c
+        b = C.BITS[c] * nw
+        if proj == 'gate_up':
+            gu_b += b; gu_w += nw
+        else:
+            dn_b += b; dn_w += nw
+        if L < n_layers // 2:
+            early_b += b; early_w += nw
+        else:
+            late_b += b; late_w += nw
     counts = {c: sum(1 for k in range(len(items)) if ladder[tier[k]] == c) for c in ladder}
-    out = {'bpw_target': a.bpw, 'bpw_experts': used / total_w, 'counts': counts, 'layers': alloc}
+    out = {'bpw_target': a.bpw, 'bpw_experts': used / total_w, 'counts': counts,
+           'proj_kld': proj_kld,
+           'summary': {'gu_bpw': gu_b / gu_w, 'dn_bpw': dn_b / dn_w,
+                       'early_bpw': early_b / early_w, 'late_bpw': late_b / late_w},
+           'layers': alloc}
     json.dump(out, open(f'{a.work}/{a.name}.json', 'w'))
-    log(f'P3 {a.name}: experts {used / total_w:.3f} bpw, {counts}')
+    log(f'P3 {a.name}: experts {used / total_w:.3f} bpw (gu {gu_b / gu_w:.3f}, dn {dn_b / dn_w:.3f}, '
+        f'early {early_b / early_w:.3f}, late {late_b / late_w:.3f}), {counts}')
 
 
 # ======================================================================================
@@ -629,15 +682,17 @@ def cmd_gptq(a):
     corp = torch.load(f'{a.work}/corpus.pt')
     ref = torch.load(f'{a.work}/ref_top64.pt')
     alloc = json.load(open(f'{a.work}/{a.alloc}.json'))['layers']
+    recipe = load_recipe(a.recipe)
     lm = LM(a.src)
     ids = {'calib': corp['calib'], 'eval': corp['eval']}
-    tag = a.alloc + ('-teacher' if a.teacher_inputs else '')
+    tag = a.alloc + ('-teacher' if a.teacher_inputs else '') + (f'-{a.tag}' if a.tag else '')
     S = Streams(f'{a.work}/ck_gptq_{tag}', lm, ids, {'calib': 'calib', 'eval': 'eval'})
     if a.teacher_inputs:
         raise SystemExit('--teacher-inputs: not implemented yet (sequential is the default)')
     outdir = f'{a.work}/q_{tag}'
     os.makedirs(outdir, exist_ok=True)
     E, Hd, I = lm.cfg.num_experts, lm.cfg.hidden_size, lm.cfg.moe_intermediate_size
+    eye_dn = torch.eye(I, device=lm.dev)
     for L in range(S.next, lm.n_layers):
         t0 = time.time()
         layer = lm.load_layer(L)
@@ -645,8 +700,8 @@ def cmd_gptq(a):
         al = alloc[str(L)]
         packed = {}
         newp = {}
-        # ---- trunk Hessians (nf4b tensors) ----
-        trunk = {n: recipe_of(n) for n in tens if recipe_of(n)[0] == 'nf4b' and tens[n][2].dim() == 2}
+        # ---- single forward pass to collect trunk Hessians and expert inputs (8x fewer GDN/attn/PLE passes) ----
+        trunk = {n: recipe_of(n, recipe) for n in tens if recipe_of(n, recipe)[0] in ('nf4b', 'q6r') and tens[n][2].dim() == 2}
         Hs = {}
 
         def lcb(name, x):
@@ -654,32 +709,58 @@ def cmd_gptq(a):
                 x = x.reshape(-1, x.shape[-1]).float()
                 Hs[name] = Hs.get(name, 0) + x.T @ x
 
-        # ---- expert Hessians in chunks of experts ----
+        ex = layer.mlp.experts
+        mlp_cache = []  # list of (hidden_cpu [N, Hd] fp32, topk_cpu [N, k] int16)
+        orig_ex_fwd = ex.forward
+
+        def cap_fwd(hidden, top_k_index, top_k_weights):
+            mlp_cache.append((hidden.detach().cpu(), top_k_index.detach().to(torch.int16).cpu()))
+            return orig_ex_fwd(hidden, top_k_index, top_k_weights)
+
+        ex.forward = cap_fwd
+        un2 = linear_hooks(layer, lcb, lambda n: n in trunk)
+        with torch.no_grad():
+            advance(lm, layer, S, 'calib', ids['calib'], a.bs, keep=False)
+        un2()
+        ex.__dict__.pop('forward', None)
+
+        # ---- expert Hessians in chunks of experts (computed directly from cached MLP inputs) ----
         ch = a.hchunk
         for e0 in range(0, E, ch):
             e1 = min(E, e0 + ch)
             Hgu = torch.zeros(e1 - e0, Hd, Hd, device=lm.dev)
             Hdn = torch.zeros(e1 - e0, I, I, device=lm.dev)
             cnt = torch.zeros(E)
-
-            def ecb(e, x, act, w):
-                cnt[e] += len(w)
-                if e0 <= e < e1:
-                    xf, af = x.float(), act.float()
-                    Hgu[e - e0] += xf.T @ xf
-                    Hdn[e - e0] += af.T @ af
-
-            un1 = patch_experts(layer, ecb)
-            un2 = linear_hooks(layer, lcb, lambda n: n in trunk) if e0 == 0 else (lambda: None)
             with torch.no_grad():
-                advance(lm, layer, S, 'calib', ids['calib'], a.bs, keep=False)
-            un1(), un2()
-            # blend cold experts with the chunk mean (prior worth a.prior tokens)
-            for Hx in (Hgu, Hdn):
-                n = cnt[e0:e1].to(lm.dev)
-                mean = Hx.sum(0) / n.sum().clamp_min(1)
-                Hx += (a.prior - n).clamp_min(0)[:, None, None] * mean
-            ex = layer.mlp.experts
+                for h_cpu, topk_cpu in mlp_cache:
+                    h_gpu = h_cpu.to(lm.dev)
+                    flat = topk_cpu.to(lm.dev, dtype=torch.long).reshape(-1)
+                    order = torch.argsort(flat, stable=True)
+                    counts = torch.bincount(flat, minlength=E).tolist()
+                    tok_all = order // topk_cpu.shape[1]
+                    start = 0
+                    for e, n_tok in enumerate(counts):
+                        if n_tok == 0:
+                            continue
+                        cnt[e] += n_tok
+                        if e0 <= e < e1:
+                            tok = tok_all[start:start + n_tok]
+                            xf = h_gpu[tok].float()
+                            g, u = F.linear(xf, ex.gate_up_proj[e]).chunk(2, dim=-1)
+                            af = (ex.act_fn(g) * u).float()
+                            Hgu[e - e0] += xf.T @ xf
+                            Hdn[e - e0] += af.T @ af
+                        start += n_tok
+                    del h_gpu
+            # Cold-expert prior:
+            # - Hgu shares the same input space across experts -> blend with chunk mean.
+            # - Hdn has expert-private intermediate channels -> isotropic diagonal prior (avoid cross-expert channel mixing).
+            n = cnt[e0:e1].to(lm.dev)
+            w_prior = (a.prior - n).clamp_min(0)[:, None, None]
+            mean_gu = Hgu.sum(0) / n.sum().clamp_min(1)
+            Hgu += w_prior * mean_gu
+            mean_dn_diag = torch.diagonal(Hdn, dim1=-2, dim2=-1).sum() / (I * n.sum().clamp_min(1))
+            Hdn += w_prior * mean_dn_diag * eye_dn
             for proj, Hx, rotate in (('gate_up', Hgu, True), ('down', Hdn, False)):
                 Wall = getattr(ex, proj + '_proj')
                 Qall = newp.setdefault(proj, Wall.detach().to('cpu', copy=True))  # fp32 copy does not fit the GPU
@@ -699,10 +780,11 @@ def cmd_gptq(a):
                     packed[f'experts.{proj}.{codec}.{e0}'] = dict(pk, experts=sel)
             del Hgu, Hdn, Wall
             torch.cuda.empty_cache()
+        del mlp_cache
         # ---- trunk ----
         with torch.no_grad():
             for name, (m, pname, p) in tens.items():
-                codec, rotate = recipe_of(name)
+                codec, rotate = recipe_of(name, recipe)
                 if codec in (None, 'alloc'):
                     continue
                 rotate = rotate and p.shape[-1] % 32 == 0
@@ -731,10 +813,11 @@ def cmd_gptq(a):
     with torch.no_grad():
         Hq, pk = q8_head(lm)
         torch.save({'lm_head': pk}, f'{outdir}/head.pt')
-        r = final_eval(lm, S, ids['eval'], ref, head=Hq[0])
+        r = final_eval(lm, S, ids['eval'], ref, head=Hq[0], meta_eval=corp.get('meta', {}).get('eval'))
     r['alloc'] = a.alloc
     json.dump(r, open(f'{outdir}/kld.json', 'w'), indent=1)
-    log(f'P4 {tag}: KLD {r["kld_mean"]:.4f} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f}')
+    nc = f' non_chat_kld {r["kld_non_chat_prompt"]:.4f}' if 'kld_non_chat_prompt' in r else ''
+    log(f'P4 {tag}: KLD {r["kld_mean"]:.4f}{nc} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f}')
 
 
 # ======================================================================================
@@ -744,7 +827,7 @@ def cmd_gptq(a):
 class QT(nn.Module):
     """Differentiable dequantizer for one packed entry: codes [n,R,K or K/2], scales [n,R,ng]."""
 
-    def __init__(self, pk, dev, cb_param=None):
+    def __init__(self, pk, dev, cb_param=None, trainable=True):
         super().__init__()
         m = pk['meta']
         self.codec, self.rotate, self.shape = m['codec'], m['rotate'], m['shape']
@@ -753,19 +836,27 @@ class QT(nn.Module):
         self.register_buffer('s0', pk['scales'].to(dev).float())
         self.register_buffer('grp', C.xcoal_groups(K, self.codec).to(dev))
         self.register_buffer('sg', C.signs(K, m['seed'], dev) if self.rotate else torch.ones(K, device=dev))
-        self.theta = nn.Parameter(torch.zeros_like(self.s0))
+        self.theta = nn.Parameter(torch.zeros_like(self.s0), requires_grad=trainable)
         self.cb = cb_param
         if self.codec == 'nf4b':
-            self.lv = nn.Parameter(C.NF4.to(dev).clone())
+            lv0 = pk['levels'].to(dev).float() if 'levels' in pk else C.NF4.to(dev).clone()
+            self.register_buffer('lv0', lv0.clone())
+            self.lv = nn.Parameter(lv0, requires_grad=trainable)
 
-    def forward(self, idx=None):
+    def forward(self, idx=None, fp16_round=False):
         codes = (self.codes if idx is None else self.codes[idx:idx + 1]).long()
         s = (self.s0 * self.theta.exp()) if idx is None else (self.s0[idx:idx + 1] * self.theta[idx:idx + 1].exp())
+        if fp16_round:
+            s = s.half().float()
         sk = s[..., self.grp]
         if self.codec in ('pv2', 'pv25'):
-            v = self.cb[codes].flatten(-2)
+            cb = self.cb.half().float() if fp16_round else self.cb
+            v = cb[codes].flatten(-2)
         elif self.codec == 'nf4b':
-            v = self.lv[codes]
+            lv = self.lv.half().float() if fp16_round else self.lv
+            v = lv[codes]
+        elif self.codec == 'q6r':
+            v = (codes - 32).float()
         else:
             v = (codes - 128).float()
         W = v * sk
@@ -775,13 +866,16 @@ class QT(nn.Module):
 def cmd_polish(a):
     corp = torch.load(f'{a.work}/corpus.pt')
     ref = torch.load(f'{a.work}/ref_top64.pt')
-    qdir = f'{a.work}/q_{a.alloc}'
+    qdir = f'{a.work}/q_{a.qdir or a.alloc}'
     outdir = f'{qdir}_{a.tag}'
     os.makedirs(outdir, exist_ok=True)
     lm = LM(a.src)
     ids = {'calib': corp['calib'], 'eval': corp['eval']}
-    S = Streams(f'{a.work}/ck_{a.tag}_{a.alloc}', lm, ids, {'calib': 'calib', 'eval': 'eval', 'teacher': 'calib'})
-    rows = list(range(min(a.rows, len(ids['calib']))))
+    S = Streams(f'{a.work}/ck_{a.tag}_{a.qdir or a.alloc}', lm, ids, {'calib': 'calib', 'eval': 'eval', 'teacher': 'calib'})
+    n_calib = len(ids['calib'])
+    val_rows = list(range(max(0, n_calib - a.val_rows), n_calib))
+    train_rows = list(range(min(a.rows, n_calib - len(val_rows))))
+    kept = 0
     for L in range(S.next, lm.n_layers):
         t0 = time.time()
         layer = lm.load_layer(L)
@@ -792,18 +886,24 @@ def cmd_polish(a):
         torch.cuda.empty_cache()
         pk = torch.load(f'{qdir}/layer{L:02d}.pt', map_location='cpu')
         tens = layer_tensors(layer)
-        params, mods = [], nn.ModuleDict()
+        cb_params, mods = [], nn.ModuleDict()
         cbs = {}
         for k, v in pk.items():
             if k.startswith('cb_') and v is not None:
                 cbs[k] = nn.Parameter(v.to(lm.dev).float())
-                params.append(cbs[k])
-        # trunk tensors
+                cb_params.append(cbs[k])
+        # trunk tensors: freeze high-precision q8r/q6r (training their scales at 1e-3 degrades MSE 3-5x!)
         trunk = {}
         for name, p in pk.items():
             if name.startswith(('cb_', 'experts.')):
                 continue
-            q = QT(p, lm.dev)
+            codec = p['meta']['codec']
+            if codec in ('q8r', 'q6r'):
+                with torch.no_grad():
+                    m, pname, orig = tens[name]
+                    set_param(m, pname, QT(p, lm.dev, trainable=False)()[0].reshape(orig.shape).to(orig.dtype))
+                continue
+            q = QT(p, lm.dev, trainable=True)
             mods[name.replace('.', '__')] = q
             trunk[name] = q
         # experts: expert -> (QT entry, row)
@@ -812,17 +912,25 @@ def cmd_polish(a):
             if not k.startswith('experts.'):
                 continue
             _, proj, codec, _ = k.split('.')
-            q = QT(p, lm.dev, cbs.get(f'cb_{proj}_{codec}'))
+            q = QT(p, lm.dev, cbs.get(f'cb_{proj}_{codec}'), trainable=True)
             mods[k.replace('.', '__')] = q
             for r, e in enumerate(p['experts']):
                 emap[proj][e] = (q, r)
         norms = [p for n, p in layer.named_parameters() if p.dim() == 1 and 'norm' in n]
+        orig_norms = [p.detach().clone() for p in norms]
         for p in norms:
             p.requires_grad_(True)
-        opt = torch.optim.Adam([{'params': [q.theta for q in mods.values()], 'lr': a.lr},
-                                {'params': [q.lv for q in mods.values() if hasattr(q, 'lv')] + params, 'lr': a.lr * 0.3},
-                                {'params': norms, 'lr': a.lr * 0.1}])
+        # Note: GPTQ codes stay frozen (naive RTN re-assignment destroys GPTQ's 3-5x error compensation).
+        opt = torch.optim.Adam([
+            {'params': [q.theta for q in mods.values() if q.theta.requires_grad], 'lr': a.lr},
+            {'params': [q.lv for q in mods.values() if hasattr(q, 'lv') and q.lv.requires_grad] + cb_params, 'lr': a.lr * 0.3},
+            {'params': norms, 'lr': a.lr * 0.1},
+        ])
+        total_steps = max(1, a.epochs * math.ceil(len(train_rows) / a.bs_train))
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=a.lr * 0.05)
+        all_train_params = [p for g in opt.param_groups for p in g['params']]
         ex = layer.mlp.experts
+        fp16_eval = [False]
 
         def fwd(hidden, top_k_index, top_k_weights):
             out = torch.zeros_like(hidden)
@@ -831,6 +939,7 @@ def cmd_polish(a):
             counts = torch.bincount(flat, minlength=ex.num_experts).tolist()
             tok_all, kp_all = order // top_k_index.shape[1], order % top_k_index.shape[1]
             st = 0
+            r16 = fp16_eval[0]
             for e, n in enumerate(counts):
                 if n == 0:
                     continue
@@ -839,9 +948,9 @@ def cmd_polish(a):
                 qg, rg = emap['gate_up'][e]
                 qd, rd = emap['down'][e]
 
-                def one(xs, qg=qg, rg=rg, qd=qd, rd=rd):
-                    g, u = F.linear(xs, qg(rg)[0].to(xs.dtype)).chunk(2, dim=-1)
-                    return F.linear(ex.act_fn(g) * u, qd(rd)[0].to(xs.dtype))
+                def one(xs, qg=qg, rg=rg, qd=qd, rd=rd, r16=r16):
+                    g, u = F.linear(xs, qg(rg, fp16_round=r16)[0].to(xs.dtype)).chunk(2, dim=-1)
+                    return F.linear(ex.act_fn(g) * u, qd(rd, fp16_round=r16)[0].to(xs.dtype))
 
                 # recompute the decoded expert in backward: keeping 256 decoded fp32 experts does not fit
                 y = torch.utils.checkpoint.checkpoint(one, hidden[tok], use_reentrant=False) if torch.is_grad_enabled() \
@@ -852,32 +961,68 @@ def cmd_polish(a):
 
         ex.forward = fwd
 
-        def bind():
+        def bind(r16=False):
             for name, q in trunk.items():
                 m, pname, p = tens[name]
-                W = q()[0].reshape(p.shape).to(p.dtype)
+                W = q(fp16_round=r16)[0].reshape(p.shape).to(p.dtype)
                 m._parameters.pop(pname, None)
                 setattr(m, pname, W)
 
+        def eval_val():
+            fp16_eval[0] = True
+            num, den = 0.0, 0.0
+            with torch.no_grad():
+                bind(r16=True)
+                for b in range(0, len(val_rows), a.bs):
+                    sel = val_rows[b:b + a.bs]
+                    x = torch.cat([S.h['calib'][i][:, :a.seq] for i in sel]).to(lm.dev)
+                    y = torch.cat([tgt[i][:, :a.seq] for i in sel]).to(lm.dev)
+                    out = lm.run_layer(layer, x, ids['calib'][sel][:, :a.seq].to(lm.dev))
+                    num += (out.float() - y.float()).pow(2).sum().item()
+                    den += y.float().pow(2).sum().item()
+            fp16_eval[0] = False
+            return num / max(den, 1e-30)
+
+        val_before = eval_val()
         for ep in range(a.epochs):
-            perm = torch.randperm(len(rows)).tolist()
+            perm = torch.randperm(len(train_rows)).tolist()
             tot = 0.0
             for b in range(0, len(perm), a.bs_train):
-                sel = [rows[i] for i in perm[b:b + a.bs_train]]
+                sel = [train_rows[i] for i in perm[b:b + a.bs_train]]
                 # causal model: a prefix's outputs equal the full run's, so train on a.seq-token prefixes
                 x = torch.cat([S.h['calib'][i][:, :a.seq] for i in sel]).to(lm.dev)
                 y = torch.cat([tgt[i][:, :a.seq] for i in sel]).to(lm.dev)
-                bind()
+                bind(r16=False)
                 out = lm.run_layer(layer, x, ids['calib'][sel][:, :a.seq].to(lm.dev))
                 loss = (out.float() - y.float()).pow(2).mean() / y.float().pow(2).mean()
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(all_train_params, 1.0)
                 opt.step()
+                sched.step()
                 tot += loss.item() * len(sel)
-            log(f'P5 layer {L} epoch {ep}: rel mse {tot / len(rows):.5f}')
-        # freeze, write back, advance student streams
+            log(f'P5 layer {L} epoch {ep}: train rel mse {tot / len(train_rows):.5f}')
+
+        val_after = eval_val()
+        keep = val_after < val_before
+        if keep:
+            kept += 1
+        else:
+            # rollback to exact P4 weights for this layer
+            with torch.no_grad():
+                for q in mods.values():
+                    q.theta.zero_()
+                    if hasattr(q, 'lv'):
+                        q.lv.copy_(q.lv0)
+                for k, p in cbs.items():
+                    p.copy_(pk[k].to(lm.dev).float())
+                for p, o in zip(norms, orig_norms):
+                    p.copy_(o)
+
+        # freeze with fp16-rounded scales/codebooks so student streams match the saved checkpoint exactly
+        fp16_eval[0] = True
         with torch.no_grad():
-            bind()
+            bind(r16=True)
             for name, q in trunk.items():
                 m, pname, p = tens[name]
                 set_param(m, pname, getattr(m, pname).detach())
@@ -890,7 +1035,11 @@ def cmd_polish(a):
                 if k.startswith('cb_'):
                     newpk[k] = None if v is None else cbs[k].detach().half().cpu()
                     continue
-                q = mods[k.replace('.', '__')]
+                mk = k.replace('.', '__')
+                if mk not in mods:
+                    newpk[k] = v  # frozen q8r tensor
+                    continue
+                q = mods[mk]
                 d = dict(v, scales=(q.s0 * q.theta.exp()).half().cpu())
                 if hasattr(q, 'lv'):
                     d['levels'] = q.lv.detach().half().cpu()
@@ -900,12 +1049,17 @@ def cmd_polish(a):
         ex.__dict__.pop('forward', None)
         lm.unload_layer(L)
         S.save(L + 1)
-        log(f'P5 layer {L}: {time.time() - t0:.0f}s')
+        log(f'P5 layer {L}: val {val_before:.5f} -> {val_after:.5f} ({"KEEP" if keep else "REVERT"}, {time.time() - t0:.0f}s)')
+    if os.path.exists(f'{qdir}/head.pt'):
+        import shutil
+        shutil.copy2(f'{qdir}/head.pt', f'{outdir}/head.pt')
     with torch.no_grad():
         Hq, _ = q8_head(lm)
-        r = final_eval(lm, S, ids['eval'], ref, head=Hq[0])
+        r = final_eval(lm, S, ids['eval'], ref, head=Hq[0], meta_eval=corp.get('meta', {}).get('eval'))
+    r['kept_layers'] = kept
     json.dump(r, open(f'{outdir}/kld.json', 'w'), indent=1)
-    log(f'P5 {a.tag} {a.alloc}: KLD {r["kld_mean"]:.4f} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f}')
+    nc = f' non_chat_kld {r["kld_non_chat_prompt"]:.4f}' if 'kld_non_chat_prompt' in r else ''
+    log(f'P5 {a.tag} {a.qdir or a.alloc}: KLD {r["kld_mean"]:.4f}{nc} p99 {r["kld_p99"]:.3f} top1 {r["top1_agree"]:.3f} (kept {kept}/{lm.n_layers})')
 
 
 # ======================================================================================
@@ -934,17 +1088,21 @@ def main():
     s.add_argument('--name', default='alloc500k')
     s = sp.add_parser('gptq')
     s.add_argument('--alloc', default='alloc500k')
+    s.add_argument('--recipe', default=None)
+    s.add_argument('--tag', default='')
     s.add_argument('--bs', type=int, default=4)
     s.add_argument('--hchunk', type=int, default=32)
     s.add_argument('--prior', type=float, default=256)
     s.add_argument('--teacher-inputs', action='store_true')
     s = sp.add_parser('polish')
     s.add_argument('--alloc', default='alloc500k')
+    s.add_argument('--qdir', default=None, help='input q_<qdir> suffix if different from --alloc')
     s.add_argument('--bs', type=int, default=4)
-    s.add_argument('--bs-train', type=int, default=1)
-    s.add_argument('--rows', type=int, default=48)
+    s.add_argument('--bs-train', type=int, default=2)
+    s.add_argument('--rows', type=int, default=56)
+    s.add_argument('--val-rows', type=int, default=8)
     s.add_argument('--seq', type=int, default=512)
-    s.add_argument('--tag', default='polish', help='output q_<alloc>_<tag>; distill = polish with more steps')
+    s.add_argument('--tag', default='polish', help='output q_<qdir>_<tag>; distill = polish with more steps')
     s.add_argument('--epochs', type=int, default=2)
     s.add_argument('--lr', type=float, default=1e-3)
     a = p.parse_args()

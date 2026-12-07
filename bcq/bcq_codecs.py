@@ -1,8 +1,9 @@
 """BCQ codecs, rotation, scale groups and GPTQ (torch; runs on the pc).
 
 Codecs (bits per weight incl. f16 scales):
-  q8r   8.125  int8 symmetric, g128 RTN (router, head, HC, small/sensitive tensors)
-  nf4b  4.125  NF4 levels x group scale (trunk, hot experts)
+  q8r   8.125  int8 symmetric, g128 RTN (router, head, HC, attn, shared_expert, small/sensitive tensors)
+  q6r   6.125  int6 symmetric (-31..31), g128 GPTQ (sensitive trunk: GDN)
+  nf4b  4.125  NF4 levels x group scale (hot experts, fallback trunk)
   pv25  2.625  2D pair-VQ, 32 entries (warm experts)
   pv2   2.125  2D pair-VQ, 16 entries (cold experts)
 Pairs are adjacent k (2i, 2i+1), as the GEMV shader reads them (f16vec2 of x).
@@ -13,14 +14,14 @@ group's k set may be strided.
 import math
 import torch
 
-BITS = {'q8r': 8.125, 'nf4b': 4.125, 'pv25': 2.625, 'pv2': 2.125}
+BITS = {'q8r': 8.125, 'q6r': 6.125, 'nf4b': 4.125, 'pv25': 2.625, 'pv2': 2.125}
 NF4 = torch.tensor([-1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
                     0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0])
 G = 128
 
 
 def wpl(codec):
-    return 32 if codec in ('nf4b', 'q8r') else 64
+    return 32 if codec in ('nf4b', 'q6r', 'q8r') else 64
 
 
 def xcoal_groups(K, codec):
@@ -29,6 +30,8 @@ def xcoal_groups(K, codec):
     if codec == 'q8r' or K % W:
         return torch.arange(K) // G
     LPR = min(32, K // W)
+    if K % (LPR * W):
+        return torch.arange(K) // G
     T = K // (LPR * W)
     XPL = W // 8
     g = torch.empty(K, dtype=torch.long)
@@ -98,8 +101,11 @@ def gauss_codebook(k, dev):
     return _GAUSS[k].half().float().to(dev)
 
 
-def fit_codebook(W, k, dev):
+def fit_codebook(W, k, dev, grp=None):
     """Per-tensor codebook (unrotated down): k-means on rms-normalized pairs of W [..., K]."""
+    if grp is not None:
+        order = torch.argsort(grp.to(W.device), stable=True)
+        W = W[..., order]
     v = W.reshape(-1, G)
     if len(v) > 8192:   # 8192 groups = 524K pairs
         v = v[torch.randperm(len(v), device=v.device)[:8192]]
@@ -110,7 +116,7 @@ def fit_codebook(W, k, dev):
 
 # ---------------- static group scales ----------------
 
-def group_scales(W, codec, grp, d):
+def group_scales(W, codec, grp, d, cb=None):
     """W [E, R, K] (rotated basis), grp [K] group ids, d [E, K] Hessian diagonal.
     Returns scales [E, R, ngroups] (f16-rounded)."""
     E, R, K = W.shape
@@ -120,6 +126,17 @@ def group_scales(W, codec, grp, d):
     a = d[:, order].reshape(E, 1, ng, -1)
     if codec == 'q8r':
         s = v.abs().amax(-1) / 127
+    elif codec == 'q6r':
+        amax = v.abs().amax(-1).clamp_min(1e-12) / 31.0
+        best = torch.full_like(amax, float('inf'))
+        s = amax.clone()
+        for f in torch.linspace(0.75, 1.05, 13).tolist():
+            sc = amax * f
+            q = torch.clamp(torch.round(v / sc[..., None]), -31, 31) * sc[..., None]
+            e = (a * (v - q) ** 2).sum(-1)
+            m = e < best
+            best = torch.where(m, e, best)
+            s = torch.where(m, sc, s)
     elif codec == 'nf4b':
         lv = NF4.to(W.device)
         amax = v.abs().amax(-1).clamp_min(1e-12)
@@ -132,8 +149,23 @@ def group_scales(W, codec, grp, d):
             m = e < best
             best = torch.where(m, e, best)
             s = torch.where(m, sc, s)
-    else:  # pv: weighted rms of the group
-        s = ((a * v * v).sum(-1) / a.sum(-1).clamp_min(1e-30)).sqrt()
+    else:  # pv: weighted rms init + 3-iter weighted LS scale refine (matches P0.3 q_pv)
+        s = ((a * v * v).sum(-1) / a.sum(-1).clamp_min(1e-30)).sqrt().clamp_min(1e-10)
+        if cb is not None:
+            gs = v.shape[-1]
+            s_out = torch.empty_like(s)
+            for e in range(E):
+                pe = v[e].reshape(R, ng, gs // 2, 2)
+                ae = a[e, 0].reshape(1, ng, gs // 2, 2)
+                se = s[e]
+                for _ in range(3):
+                    te = (pe / se[..., None, None]).reshape(-1, 2)
+                    idx = torch.cdist(te, cb).argmin(-1).reshape(R, ng, gs // 2)
+                    qe = cb[idx]
+                    se = (ae * pe * qe).sum((-2, -1)) / (ae * qe * qe).sum((-2, -1)).clamp_min(1e-20)
+                    se = se.clamp_min(1e-10)
+                s_out[e] = se
+            s = s_out
     return s.clamp_min(1e-10).half().float()
 
 
@@ -148,6 +180,8 @@ def q_col(w, s, codec):
     """w [E,R], s [E,R] -> dequantized column."""
     if codec == 'q8r':
         return torch.clamp(torch.round(w / s), -127, 127) * s
+    if codec == 'q6r':
+        return torch.clamp(torch.round(w / s), -31, 31) * s
     return nearest_levels(w / s, NF4.to(w.device)) * s
 
 
@@ -171,7 +205,7 @@ def gptq(W, H, codec, grp, cb=None, damp=0.01, block=128):
     dead = diag <= 0
     diag[dead] = 1.0
     W[dead[:, None, :].expand_as(W)] = 0
-    s = group_scales(W, codec, grp.to(W.device), diag.clone())
+    s = group_scales(W, codec, grp.to(W.device), diag.clone(), cb=cb)
     lam = damp * diag.mean(-1)
     H += torch.diag_embed(lam[:, None].expand(E, K))
     L = torch.linalg.cholesky(H)
@@ -182,6 +216,7 @@ def gptq(W, H, codec, grp, cb=None, damp=0.01, block=128):
     pair = codec in ('pv2', 'pv25')
     Q = torch.zeros_like(W)
     codes = torch.zeros(E, R, K // 2 if pair else K, dtype=torch.uint8, device=W.device)
+    nf4_mid = (NF4.to(W.device)[1:] + NF4.to(W.device)[:-1]) / 2 if codec == 'nf4b' else None
     for i1 in range(0, K, block):
         i2 = min(i1 + block, K)
         W1 = W[:, :, i1:i2].clone()
@@ -205,8 +240,10 @@ def gptq(W, H, codec, grp, cb=None, damp=0.01, block=128):
                 q = q_col(W1[:, :, j], sc, codec)
                 if codec == 'q8r':
                     codes[:, :, k] = (torch.round(q / sc) + 128).clamp(0, 255).to(torch.uint8)
+                elif codec == 'q6r':
+                    codes[:, :, k] = (torch.round(q / sc) + 32).clamp(1, 63).to(torch.uint8)
                 else:
-                    codes[:, :, k] = torch.bucketize((q / sc).contiguous(), (NF4.to(W.device)[1:] + NF4.to(W.device)[:-1]) / 2).to(torch.uint8)
+                    codes[:, :, k] = torch.bucketize((q / sc).contiguous(), nf4_mid).to(torch.uint8)
                 e = (W1[:, :, j] - q) / U1[:, j, j][:, None]
                 W1[:, :, j:] -= e[:, :, None] * U1[:, j, j:][:, None, :]
                 Q[:, :, k] = q
@@ -220,7 +257,7 @@ def rtn(W, codec, grp, cb=None):
     """Round-to-nearest with the same static scales (no Hessian): for small tensors and P2 scans."""
     E, R, K = W.shape
     d = torch.ones(E, K, device=W.device)
-    s = group_scales(W, codec, grp.to(W.device), d)
+    s = group_scales(W, codec, grp.to(W.device), d, cb=cb)
     sk = s[:, :, grp.to(W.device)]                          # [E,R,K]
     if codec in ('pv2', 'pv25'):
         t = (W / sk).reshape(E, R, K // 2, 2)
@@ -230,6 +267,9 @@ def rtn(W, codec, grp, cb=None):
     if codec == 'q8r':
         c = torch.clamp(torch.round(W / sk), -127, 127)
         return c * sk, (c + 128).to(torch.uint8), s.half()
+    if codec == 'q6r':
+        c = torch.clamp(torch.round(W / sk), -31, 31)
+        return c * sk, (c + 32).to(torch.uint8), s.half()
     lv = NF4.to(W.device)
     c = torch.bucketize((W / sk).contiguous(), (lv[1:] + lv[:-1]) / 2)
     return lv[c] * sk, c.to(torch.uint8), s.half()
@@ -247,16 +287,21 @@ def _selftest():
     Hr = rot_hessian(H, s)
     Wr = rot(W, s)
     ref = lambda Wh: (((W - Wh) @ X.transpose(1, 2)) ** 2).mean() / ((W @ X.transpose(1, 2)) ** 2).mean()
-    for codec in ('nf4b', 'pv25', 'pv2'):
+    for codec in ('q6r', 'nf4b', 'pv25', 'pv2'):
         grp = xcoal_groups(K, codec)
+        # verify stable argsort keeps (2i, 2i+1) adjacent
+        order = torch.argsort(grp, stable=True)
+        assert (order[1::2] - order[0::2] == 1).all(), f'pair broken for {codec}'
         cb = gauss_codebook(32 if codec == 'pv25' else 16, dev) if codec.startswith('pv') else None
-        Qg, _, _ = gptq(Wr, Hr, codec, grp, cb)
+        Qg, codes, sc = gptq(Wr, Hr, codec, grp, cb)
         Qr, _, _ = rtn(Wr, codec, grp, cb)
         eg, er = ref(unrot(Qg, s)).item(), ref(unrot(Qr, s)).item()
-        print(f'{codec}: rtn {er:.4f} gptq {eg:.4f}')
+        print(f'{codec}: rtn {er:.5f} gptq {eg:.5f}')
         assert eg < er, codec
-    g = xcoal_groups(2048, 'pv2')
-    assert torch.bincount(g).eq(128).all()
+    for Ktest in (512, 2048, 4096, 1536):
+        for codec in ('q6r', 'nf4b', 'pv2', 'pv25'):
+            g = xcoal_groups(Ktest, codec)
+            assert torch.bincount(g).eq(128).all(), (Ktest, codec)
     print('selftest ok')
 
 
