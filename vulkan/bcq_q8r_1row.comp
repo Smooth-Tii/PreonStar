@@ -45,7 +45,29 @@ void main() {
     const uint xb_row = m * k4;
 
     float acc = 0.0;
-    for (uint li = lid; li < nl; li += 128u) {
+    uint li = lid;
+    for (; li + 128u < nl; li += 256u) {
+        const uint li1 = li + 128u;
+        const uvec4 wA = w4[row_w4 + li];
+        const uint siA = row * ng + (li >> 3u);
+        const f16vec2 spA = unpackFloat2x16(w1[sc_base + (siA >> 1u)]);
+        const float scA = float((siA & 1u) == 0u ? spA.x : spA.y);
+        const uvec4 wB = w4[row_w4 + li1];
+        const uint siB = row * ng + (li1 >> 3u);
+        const f16vec2 spB = unpackFloat2x16(w1[sc_base + (siB >> 1u)]);
+        const float scB = float((siB & 1u) == 0u ? spB.x : spB.y);
+        const uint xbA = xb_row + (li << 2u);
+        acc += scA * (dot(vec4(unpack8(int(wA.x))), x4[xbA])
+                    + dot(vec4(unpack8(int(wA.y))), x4[xbA + 1u])
+                    + dot(vec4(unpack8(int(wA.z))), x4[xbA + 2u])
+                    + dot(vec4(unpack8(int(wA.w))), x4[xbA + 3u]));
+        const uint xbB = xb_row + (li1 << 2u);
+        acc += scB * (dot(vec4(unpack8(int(wB.x))), x4[xbB])
+                    + dot(vec4(unpack8(int(wB.y))), x4[xbB + 1u])
+                    + dot(vec4(unpack8(int(wB.z))), x4[xbB + 2u])
+                    + dot(vec4(unpack8(int(wB.w))), x4[xbB + 3u]));
+    }
+    if (li < nl) {
         const uvec4 w = w4[row_w4 + li];
         const uint si = row * ng + (li >> 3u);
         const f16vec2 sp = unpackFloat2x16(w1[sc_base + (si >> 1u)]);

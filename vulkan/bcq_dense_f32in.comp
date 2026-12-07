@@ -62,6 +62,36 @@ void main() {
     const uint ng = pc.K >> 7u; /* K / 128 */
     const uint nl = pc.K >> 4u; /* K / 16 (uvec4s per row) */
     const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+#if BM == 1
+    const uint xb_row = m0 * k4;
+    uint li = j;
+    for (; li + LPR < nl; li += LPR * 2u) {
+        const uint li1 = li + LPR;
+        const uvec4 wA = w4[row_w4 + li];
+        const float scA = read_scale_f16(row, li >> 3u, ng);
+        const uvec4 wB = w4[row_w4 + li1];
+        const float scB = read_scale_f16(row, li1 >> 3u, ng);
+        const uint xbA = xb_row + (li << 2u);
+        acc[0] += scA * (dot(vec4(unpack8(int(wA.x))), x4[xbA])
+                       + dot(vec4(unpack8(int(wA.y))), x4[xbA + 1u])
+                       + dot(vec4(unpack8(int(wA.z))), x4[xbA + 2u])
+                       + dot(vec4(unpack8(int(wA.w))), x4[xbA + 3u]));
+        const uint xbB = xb_row + (li1 << 2u);
+        acc[0] += scB * (dot(vec4(unpack8(int(wB.x))), x4[xbB])
+                       + dot(vec4(unpack8(int(wB.y))), x4[xbB + 1u])
+                       + dot(vec4(unpack8(int(wB.z))), x4[xbB + 2u])
+                       + dot(vec4(unpack8(int(wB.w))), x4[xbB + 3u]));
+    }
+    if (li < nl) {
+        const uvec4 w = w4[row_w4 + li];
+        const float sc = read_scale_f16(row, li >> 3u, ng);
+        const uint xb = xb_row + (li << 2u);
+        acc[0] += sc * (dot(vec4(unpack8(int(w.x))), x4[xb])
+                      + dot(vec4(unpack8(int(w.y))), x4[xb + 1u])
+                      + dot(vec4(unpack8(int(w.z))), x4[xb + 2u])
+                      + dot(vec4(unpack8(int(w.w))), x4[xb + 3u]));
+    }
+#else
     for (uint li = j; li < nl; li += LPR) {
         const uvec4 w = w4[row_w4 + li];
         const float sc = read_scale_f16(row, li >> 3u, ng);
@@ -79,6 +109,7 @@ void main() {
             }
         }
     }
+#endif
 #elif CODEC == 16
     /* Raw F16 [N, K]: 8 halves per uvec4 load */
     const uint nl = pc.K >> 3u; /* K / 8 */

@@ -32,13 +32,18 @@ const uint B_STRIDE = BN / 2u; /* 32 token pairs = 128 B */
 shared f16vec4 buf_a[BM * KK];
 shared f16vec2 buf_b[BK * B_STRIDE];
 
-f16vec4 decode_q6_4(uint wq, uint hw, uint qoff, uint s0, float d) {
-    const uint s1 = s0 + 1u;
-    const int c0 = int(((wq >> (4u * s0)) & 15u) | (((hw >> (qoff + 2u * s0)) & 3u) << 4u)) - 32;
-    const int c1 = int(((wq >> (16u + 4u * s0)) & 15u) | (((hw >> (16u + qoff + 2u * s0)) & 3u) << 4u)) - 32;
-    const int c2 = int(((wq >> (4u * s1)) & 15u) | (((hw >> (qoff + 2u * s1)) & 3u) << 4u)) - 32;
-    const int c3 = int(((wq >> (16u + 4u * s1)) & 15u) | (((hw >> (16u + qoff + 2u * s1)) & 3u) << 4u)) - 32;
-    return f16vec4(vec4(c0, c1, c2, c3) * d);
+f16vec4 decode_q6_lo4(uint wq, uint h, f16vec2 d16) {
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    const f16vec2 v0 = (unpackFloat2x16(( wq        & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v1 = (unpackFloat2x16(((wq >> 4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    return f16vec4(v0, v1);
+}
+
+f16vec4 decode_q6_hi4(uint wq, uint h, f16vec2 d16) {
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    const f16vec2 v0 = (unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v1 = (unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    return f16vec4(v0, v1);
 }
 
 void main(void) {
@@ -110,18 +115,20 @@ void main(void) {
 
             const uint si0 = row * ng + (li0 >> 2u);
             const f16vec2 sp0 = unpackFloat2x16(w1[sc_base + (si0 >> 1u)]);
-            const float d0 = float((si0 & 1u) == 0u ? sp0.x : sp0.y);
+            const f16vec2 d16 = f16vec2((si0 & 1u) == 0u ? sp0.x : sp0.y);
 
             const uint wq0 = w1[row_w1 + (li0 << 2u) + q];
             const uint hw0 = w1[row_hi + (li0 << 1u) + (q >> 1u)];
-            buf_a[a_dst0] = decode_q6_4(wq0, hw0, qoff, 0u, d0);
-            buf_a[a_dst1] = decode_q6_4(wq0, hw0, qoff, 2u, d0);
+            const uint h0  = (qoff != 0u) ? (hw0 >> 8u) : hw0;
+            buf_a[a_dst0] = decode_q6_lo4(wq0, h0, d16);
+            buf_a[a_dst1] = decode_q6_hi4(wq0, h0, d16);
 
             /* Note: li0 and li1 have j0 even and j0+1 odd -> same (li >> 2u) scale group! */
             const uint wq1 = w1[row_w1 + (li1 << 2u) + q];
             const uint hw1 = w1[row_hi + (li1 << 1u) + (q >> 1u)];
-            buf_a[a_dst2] = decode_q6_4(wq1, hw1, qoff, 0u, d0);
-            buf_a[a_dst3] = decode_q6_4(wq1, hw1, qoff, 2u, d0);
+            const uint h1  = (qoff != 0u) ? (hw1 >> 8u) : hw1;
+            buf_a[a_dst2] = decode_q6_lo4(wq1, h1, d16);
+            buf_a[a_dst3] = decode_q6_hi4(wq1, h1, d16);
         } else {
             buf_a[a_dst0] = f16vec4(0.0hf);
             buf_a[a_dst1] = f16vec4(0.0hf);
