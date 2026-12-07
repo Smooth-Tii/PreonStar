@@ -1,7 +1,7 @@
 # BCQ — a BC-250-native weight format for Qwen4-35B-A3B
 
-**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3 done
-(`tests/bcq_bench/RESULTS.md`), P0.4-P0.5 open. Reviewed by two agents; green-lit pending the
+**Status:** P0 in progress (2026-12-06): P0.1 PASS, P0.2 PASS, P0.3 done, P0.5 done
+(`tests/bcq_bench/RESULTS.md`), P0.4 open. Reviewed by two agents; green-lit pending the
 owner's decision on renting a GPU for distillation.
 
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
@@ -33,7 +33,7 @@ step 9). Building both is cheap once the pipeline exists.
 | Fact | Evidence |
 |---|---|
 | No int8 dot product, no cooperative matrix; packed FP16 + `v_fma_mix_f32` is the fast path | vulkaninfo 2026-12-06; `vulkan/inkling2_attn_decode.comp:28-33` already ships the `0x64006400` Q4_1 unpack and `v_fma_mix_f32` |
-| 40 CUs, 2000 MHz burst, ~1.75 GHz sustained under the 66 W cap (measured on 24-CU math; re-measure at 40 CU) | `RADV_DEBUG=info`; lamq-opt PLAN E39b |
+| 40 CUs, 2000 MHz burst; P0.5 at 40 CU: decode holds 1.9-2.0 GHz, sustained prefill falls to ~1.6 GHz after ~2 min (thermal, 85 C edge) | `RADV_DEBUG=info`; `tests/bcq_bench/RESULTS.md` P0.5 |
 | DRAM 437.5 GB/s seq, 53.6 GB/s random | memory `bc250-measured-bandwidth` |
 | NVMe link is PCIe Gen2 x2, pread ceiling ~0.8 GB/s | sysfs `current_link_speed`; LAMQ commit `82ceca5` |
 | Every weight a token touches must be resident; no per-token expert streaming | the two lines above |
@@ -288,4 +288,4 @@ no new semantic flags.
 | Prefill selection union wide | KV must stay resident (already the default) | budget already assumes resident KV |
 | Dispatch gap does not shrink | decode capped ~110 t/s | P7 step 16 is in scope, measured per step |
 | Disk space | NVMe 93% full | work on `/mnt/external`, free ~30 GB on `/` before P8 |
-| 40-CU sustained clock lower than 1.75 GHz | prefill ~750 t/s | cooling/undervolt (P9) |
+| 40-CU sustained clock lower than 1.75 GHz — **fired in P0.5 (~1.6 GHz, thermal)** | prefill ~10% below the 1.75 GHz estimate | cooling/undervolt (P9) |

@@ -122,3 +122,22 @@ Decisions:
 Not done: in-register WHT timing (block-32 is the cheapest case and is folded into the
 norm / gate_up epilogue). Cold-expert imatrix weights come from only 11-22 tokens. The
 full 3+3 expert run was skipped: two experts agree within ~5% and the rankings do not move.
+
+## P0.5 sustained clock at 40 CUs — prefill is thermally limited at ~1.6 GHz
+
+p36-bench, NanoPlus V3 GGUF, governor active, `freq1_input` / `temp1_input` / PPT
+logged every 0.5 s (`~/q36-runs/pq-p0/p0.5-*`).
+
+| load | 0-60 s | 60-90 s | 90-120 s | 120-140 s |
+|---|---|---|---|---|
+| decode, 9000 tokens at ctx 1K-10K (88.7 t/s) | 2000 MHz, 72-78 C | 2000, 78-82 C | 1987, 84 C | 1942 (min 1900), 85 C (max 92) |
+| prefill-only sweep 4K→48K | 2000→1950, 76-84 C | 1775 (min 1420) | 1660 | **1590**, 84-85 C |
+
+PPT stays ~110-115 W while the prefill clock falls and the edge temperature holds at
+84-85 C: the limit is thermal, not power. Decode is bandwidth bound and barely feels
+it; prefill does. Prefill t/s in the sweep: 749 at 8K, 432 at 32K, 333 at 48K (mixes
+attention growth and the clock drop).
+
+Consequences: plan prefill numbers at **~1.6 GHz sustained**, not 1.75 (the risk row
+"40-CU sustained clock lower than 1.75 GHz" fired). Cooling (P9) pays for prefill:
+each 100 MHz is ~6% of compute-bound prefill. Decode estimates are unchanged.
