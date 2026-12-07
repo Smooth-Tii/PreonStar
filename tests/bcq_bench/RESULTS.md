@@ -163,3 +163,19 @@ planned, which is what forces the 500K build's ~2.37 bpw experts.
 
 128K not run: at 32K the box had 1.9 GiB headroom and 128K adds ~1.1 GiB of q8 KV plus
 larger masks. The per-step churn is flat from 16K to 32K and the decision does not need it.
+
+## P1 teacher reference + stats (pc RTX 3080, 2026-12-07) — DONE
+
+`bcq/bcq_quant.py corpus` + `stats`. Layer-major BF16 pass, one decoder layer on the GPU at a
+time; the layer loop matches HF's own forward bit-exactly on layers 0-1 (`bcq/test_lm.py`).
+The PLE n-gram table is 38 GiB in BF16 (128 shards x 1.25M x 128), more than the pc's RAM: it is
+served from mmap'd shard files (`MmapEmbedding`); BCQ will need its own n-gram table codec
+later (p36's GGUF ships it at 10.7 GiB).
+
+Corpus: calib 64 x 2048 = 131K tokens (chat/agent 18, code 14, reasoning 10 (OpenR1-Math),
+multilingual 10 (wiki pt/es/zh/de/ja/fr), wiki_en 6, local docs 6 rows); eval 32 x 1024 from
+disjoint documents of the same sources. Whole P1 pass: ~4 min (5 s per layer).
+
+Teacher sanity (eval, next-token): top-1 code 0.81, reasoning 0.81, wiki_en 0.70, docs 0.67,
+chat/agent 0.53, multilingual 0.51. Routing (BF16 router, mixed corpus): top 20% of experts take
+0.39-0.55 of selections per layer (P0.1's 0.61 was chat-only on a quantized router).
