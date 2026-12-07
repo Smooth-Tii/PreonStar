@@ -224,7 +224,7 @@ def rtn(W, codec, grp, cb=None):
     sk = s[:, :, grp.to(W.device)]                          # [E,R,K]
     if codec in ('pv2', 'pv25'):
         t = (W / sk).reshape(E, R, K // 2, 2)
-        idx = torch.cdist(t.reshape(-1, 2), cb).argmin(1).reshape(E, R, K // 2)
+        idx = torch.stack([torch.cdist(t[e].reshape(-1, 2), cb).argmin(1) for e in range(E)]).reshape(E, R, K // 2)
         Q = cb[idx].reshape(E, R, K) * sk
         return Q, idx.to(torch.uint8), s.half()
     if codec == 'q8r':

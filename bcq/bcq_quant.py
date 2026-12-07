@@ -46,6 +46,7 @@ RECIPE = [
     (r'(mlp\.gate\.weight|shared_expert_gate|in_proj_a|in_proj_b|hyper_connection|indexer|ple\.(key|value)_proj)', 'q8r', False),
 ]
 CLASSES = {  # P2 sensitivity classes: pattern, low codec to try
+    'none': (r'^$', 'nf4b'),   # control: nothing quantized, KLD must be ~0
     'experts_gate_up': (r'mlp\.experts\.gate_up_proj$', 'pv2'),
     'experts_down': (r'mlp\.experts\.down_proj$', 'pv2'),
     'attn': (r'self_attn\.(q|k|v|o)_proj\.weight$', 'nf4b'),
@@ -54,6 +55,13 @@ CLASSES = {  # P2 sensitivity classes: pattern, low codec to try
     'router': (r'mlp\.gate\.weight$', 'nf4b'),
     'hc': (r'hyper_connection\..*weight$', 'nf4b'),
 }
+
+
+# Compute and stream dtype. bf16 compute is noisy here: batch composition alone moves each layer's output
+# ~1% and the 40-layer result by KLD 0.06 (P2 control), so the teacher and every student run in fp32.
+DT = getattr(torch, os.environ.get('BCQ_DTYPE', 'float32'))
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
 
 
 def log(*a):
@@ -96,7 +104,7 @@ class MmapEmbedding(nn.Module):
             rows[o] = self.parts[s][r[o]]
             out[m] = rows
         t = torch.from_numpy(out.view(np.int16)).view(torch.bfloat16)
-        return t.reshape(*ids.shape, -1).to(ids.device)
+        return t.reshape(*ids.shape, -1).to(ids.device).to(DT)
 
 
 class LM:
@@ -163,8 +171,11 @@ class LM:
             if pname in m._buffers:
                 m._buffers[pname] = self.get(n, self.dev)
                 continue
+
             dev = 'cpu' if 'ngram_embedding' in sub else self.dev
             t = overrides[sub] if overrides is not None and sub in overrides else self.get(n, dev)
+            if t.is_floating_point():
+                t = t.to(DT)
             m._parameters[pname] = nn.Parameter(t.to(dev), requires_grad=False)
         for m in mod.modules():
             for b, v in list(m._buffers.items()):
@@ -187,19 +198,19 @@ class LM:
 
     def head(self):
         if self.lm_head is None:
-            self.lm_head = self.get('lm_head.weight', self.dev)
+            self.lm_head = self.get('lm_head.weight', self.dev).to(DT)
         return self.lm_head
 
     # ---- streams ----
     def embed_ids(self, ids):
-        e = F.embedding(ids, self.embed).to(self.dev)
+        e = F.embedding(ids, self.embed).to(self.dev).to(DT)
         return e.repeat(1, 1, self.cfg.hc_count)
 
     def run_layer(self, layer, h, ids):
         """h [B, L, hc*H] on GPU, ids [B, L] on GPU -> next h."""
         M = self.M
         B, L, _ = h.shape
-        dummy = torch.empty(B, L, self.cfg.hidden_size, device=self.dev, dtype=torch.bfloat16)
+        dummy = torch.empty(B, L, self.cfg.hidden_size, device=self.dev, dtype=DT)
         pos = torch.arange(L, device=self.dev).view(1, 1, -1).expand(3, B, -1)
         pe = self.model.rotary_emb(dummy, pos)
         mask_idx = M.create_compression_mask(config=self.cfg, inputs_embeds=dummy, attention_mask=None, cache=None)
@@ -450,7 +461,7 @@ def cmd_stats(a):
                 lg = lm.logits(h.to(lm.dev))[0]
                 lp = torch.log_softmax(lg, -1)
                 v, i = lp.topk(64, -1)
-                lps.append(v.half().cpu())
+                lps.append(v.float().cpu())
                 idsr.append(i.int().cpu())
         torch.save({'lp': torch.stack(lps), 'id': torch.stack(idsr)}, f'{a.work}/ref_top64.pt')
     log('P1 done')
