@@ -23,6 +23,13 @@
   directories now hash each file. `--vision` was silently ignored for BCQ (the
   sidecar load ran after the BCQ early return) and now loads; BCQ rejects
   `--directional-steering` instead of ignoring it.
+- **Qwen-VL vision weights no longer pinned on the GPU:** the resident mmproj
+  copy (`586 MiB` for the Qwen4 `Q8_0` sidecar) stayed in GTT from the first
+  image until shutdown. It is now released after each encode and re-uploaded
+  with readahead hints (the mapping is `MADV_RANDOM`, which faulted the copy in
+  4 KiB at a time). BCQ + MTP + vision at 64K: MemAvailable after an image
+  `~0.6 → ~1.2 GiB`; image requests `2.0 s` each (was `4.4 s` first, `0.74 s`
+  after; NVMe re-read ~0.8 GB/s). Inkling-2 vision is unchanged.
 
 ## 2026-12-02
 
