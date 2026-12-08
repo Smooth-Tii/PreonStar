@@ -108,6 +108,7 @@ static bool p36_forward_tokens_cpu(p36_session *s,
         }
         s->logits_host_valid = true;
         s->gpu_top2_valid = false;
+        s->spec_bonus_valid = false;
     }
     return true;
 }
@@ -1482,6 +1483,7 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     if (!q->mtp_bcq_ready || !rt->mtp_enabled || !n_tok) return false;
     rt->q4_mtp_fh_valid = false;
+    rt->q4_mtp_fh_topk_valid = false;
 
     /* A prompt-fill slice copies its embedding rows from the main pass's staging buffer
      * (emb_rows: same values, no host write).  The host path below maps a staging buffer and
@@ -1564,6 +1566,16 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
         if (tp && tp[0]) {
             long v = strtol(tp, NULL, 10);
             if (v >= 1 && v <= 64) top_p = (uint32_t)v;
+        }
+        if (rt->q4_mtp_fh_want_topk) {
+            int n = p36_gpu_bcq_flashhead_topk(rt->mtp_head, top_p,
+                                               rt->q4_mtp_fh_topk_ids,
+                                               rt->q4_mtp_fh_topk_vals,
+                                               P36_GPU_FH_TOPK);
+            if (n <= 0) return false;
+            rt->q4_mtp_fh_topk_n = n;
+            rt->q4_mtp_fh_topk_valid = true;
+            return true;
         }
         int32_t t1 = -1, t2 = -1;
         float margin = 0.0f;
@@ -2397,6 +2409,7 @@ static bool p36_sessions_eval_batch_vulkan(p36_decode_item *items, int count) {
         }
         items[i].session->logits_host_valid = true;
         items[i].session->gpu_top2_valid = false;
+        items[i].session->spec_bonus_valid = false;
     }
     return true;
 }
@@ -2439,6 +2452,7 @@ static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_
     if (compute_logits) {
         s->gpu_top2_valid = false;
         s->logits_host_valid = false;
+        s->spec_bonus_valid = false;
         /* Alternate buffers per token: the reader can still be waiting on
          * this result while the next token's dispatch writes the other. */
         p36_gpu_tensor *top2 = rt->top2[rt->top2_flip & 1u];
@@ -2489,6 +2503,7 @@ static bool p36_forward_embeddings_vulkan(p36_session *s, const int *tokens,
     if (compute_logits) {
         s->gpu_top2_valid = false;
         s->logits_host_valid = false;
+        s->spec_bonus_valid = false;
     }
     return true;
 }
@@ -2545,6 +2560,26 @@ static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
     return true;
 }
 
+static bool p36_vulkan_verify_suffix_forward(p36_session *s,
+                                             const int *tokens,
+                                             uint32_t n_tok,
+                                             uint32_t pos0) {
+    p36_vulkan_runtime *rt;
+    if (!s || !tokens || n_tok == 0 || n_tok > P36_MTP_MAX_DRAFT) return false;
+    rt = (p36_vulkan_runtime *)s->runtime;
+    if (!rt || !rt->spec_logits) return false;
+    p36_gpu_set_micro_batch(true);
+    rt->qsa_split_verify = true;   /* QSA layers: split-K attention per verify row */
+    /* Project every row through the graph's own output path: it applies
+     * the Hadamard rotation of the output weight when the loader pre-
+     * rotated it, which a plain matmul on rt->norm would miss. */
+    bool fwd = p36_forward_tokens_vulkan_into(s, tokens, NULL, NULL,
+                                              n_tok, pos0, rt->spec_logits, true);
+    rt->qsa_split_verify = false;
+    p36_gpu_set_micro_batch(false);
+    return fwd;
+}
+
 static bool p36_vulkan_verify_suffix_tops(p36_session *s,
                                           const int *tokens,
                                           uint32_t n_tok,
@@ -2557,18 +2592,7 @@ static bool p36_vulkan_verify_suffix_tops(p36_session *s,
     const bool timed = getenv("P36_LOOKUP_TIME") != NULL;
     struct timespec t_start;
     if (timed) clock_gettime(CLOCK_MONOTONIC, &t_start);
-    p36_gpu_set_micro_batch(true);
-    {
-        rt->qsa_split_verify = true;   /* QSA layers: split-K attention per verify row */
-        /* Project every row through the graph's own output path: it applies
-         * the Hadamard rotation of the output weight when the loader pre-
-         * rotated it, which a plain matmul on rt->norm would miss. */
-        bool fwd = p36_forward_tokens_vulkan_into(s, tokens, NULL, NULL,
-                                                  n_tok, pos0, rt->spec_logits, true);
-        rt->qsa_split_verify = false;
-        p36_gpu_set_micro_batch(false);
-        if (!fwd) return false;
-    }
+    if (!p36_vulkan_verify_suffix_forward(s, tokens, n_tok, pos0)) return false;
     /* Top-2 of every row on the device, then one small read: pulling each
      * vocabulary row back on the host drains the queue once per draft and
      * costs more than the drafts can save.  The helper also leaves rt->logits
@@ -2590,7 +2614,9 @@ static bool p36_vulkan_verify_suffix_tops(p36_session *s,
         s->gpu_top2[0] = tops[2u * (n_tok - 1u)];
         s->gpu_top2[1] = tops[2u * (n_tok - 1u) + 1u];
         s->gpu_top2_valid = s->gpu_top2[0] >= 0 && s->gpu_top2[1] >= 0;
+        s->spec_tail_tops_raw = true;
         s->logits_host_valid = false;
+        s->spec_bonus_valid = false;
         return true;
     }
     for (uint32_t i = 0; i + 1u < n_tok; i++) {
@@ -2607,6 +2633,8 @@ static bool p36_vulkan_verify_suffix_tops(p36_session *s,
     if (ok) {
         s->logits_host_valid = true;
         s->gpu_top2_valid = false;
+        s->spec_tail_tops_raw = false;
+        s->spec_bonus_valid = false;
     }
     return ok;
 }
@@ -2619,9 +2647,11 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
     e = s->engine;
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!e || !rt || !rt->recur_conv_fused || !rt->spec_logits || !rt->spec_tops) return false;
-    if (!p36_gpu_tensor_read(rt->spec_tops,
-                             (uint64_t)(commit_n - 1u) * 2u * sizeof(int32_t),
-                             ids, sizeof(ids))) return false;
+    if (s->spec_tail_tops_raw) {
+        if (!p36_gpu_tensor_read(rt->spec_tops,
+                                 (uint64_t)(commit_n - 1u) * 2u * sizeof(int32_t),
+                                 ids, sizeof(ids))) return false;
+    }
     if (!p36_vulkan_spec_frontier_restore(rt)) return false;
     /* Restore Qwen4 PLE state directly to after commit_n tokens (1 copy, 0 recompute) */
     if (rt->q4_ple_state && rt->q4_ple_spec_seq) {
@@ -2670,8 +2700,9 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
                              (uint64_t)P36_N_VOCAB * sizeof(float))) return false;
     s->gpu_top2[0] = ids[0];
     s->gpu_top2[1] = ids[1];
-    s->gpu_top2_valid = ids[0] >= 0 && ids[1] >= 0;
+    s->gpu_top2_valid = s->spec_tail_tops_raw && ids[0] >= 0 && ids[1] >= 0;
     s->logits_host_valid = false;
+    s->spec_bonus_valid = false;
     return true;
 }
 
@@ -2688,6 +2719,7 @@ static bool p36_vulkan_spec_rewind(p36_session *s, uint32_t keep_n) {
     if (!rt || !p36_vulkan_spec_frontier_restore(rt)) return false;
     s->gpu_top2_valid = false;
     s->logits_host_valid = false;
+    s->spec_bonus_valid = false;
     s->logits_stale = true;
     return true;
 }
@@ -2878,6 +2910,7 @@ static int p36_mtp_pick(p36_session *s, float *margin) {
     if (!rt) return -1;
     if (rt->q4_mtp_fh_valid) {
         rt->q4_mtp_fh_valid = false;
+        rt->q4_mtp_fh_topk_valid = false;
         if (margin) *margin = rt->q4_mtp_fh_margin;
         return rt->q4_mtp_fh_top1;
     }
@@ -2980,6 +3013,7 @@ static bool p36_forward_token_cpu(p36_session *s, int token, uint32_t pos, bool 
         }
         s->logits_host_valid = true;
         s->gpu_top2_valid = false;
+        s->spec_bonus_valid = false;
     }
     return true;
 }

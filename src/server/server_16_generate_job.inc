@@ -428,20 +428,32 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int toks[17];
         int ntok = 0;
         const int block_start = p36_session_pos(slot->session);
-        if (!multimodal && !s->batched_mode && temperature <= 0.0f &&
+        /* Sampling, penalties and logit_bias are verified exactly inside the
+         * speculative step (rejection sampling + GPU penalty/bias rows), so MTP
+         * no longer needs plain greedy.  Without an MTP head only prompt lookup
+         * drafts, and that is greedy-only: sample plainly then. */
+        const bool plain_greedy = temperature <= 0.0f &&
             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
-            repeat_penalty == 1.0f && bias.n == 0 &&
+            repeat_penalty == 1.0f && bias.n == 0;
+        if (!multimodal && !s->batched_mode &&
+            (plain_greedy || p36_engine_has_mtp(s->engine)) &&
             p36_engine_spec_enabled(s->engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL)
         {
-            ntok = p36_session_eval_speculative_argmax(slot->session,
-                                                       token,
-                                                       max_tokens - completion,
-                                                       p36_token_eos(s->engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
+            const p36_spec_params sp = {
+                temperature, top_k, top_p, min_p,
+                generated_tokens.v, (int)generated_tokens.len,
+                presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng,
+            };
+            ntok = p36_session_eval_speculative(slot->session,
+                                                token,
+                                                max_tokens - completion,
+                                                p36_token_eos(s->engine),
+                                                &sp,
+                                                toks,
+                                                (int)(sizeof(toks) / sizeof(toks[0])),
+                                                err,
+                                                sizeof(err));
             if (ntok < 0) {
                 finish = "error";
                 break;

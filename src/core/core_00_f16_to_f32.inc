@@ -859,8 +859,24 @@ struct p36_session {
      * GDN inputs are still on the device, so a cut block can be rolled back to a kept
      * prefix with p36_vulkan_spec_commit_partial instead of re-prefilling the context. */
     bool spec_tail_valid;
+    bool spec_tail_tops_raw;    /* true iff rt->spec_tops holds raw unpenalized top-2 */
     uint32_t spec_tail_start;   /* position of the first verified token */
     int spec_tail_commit;       /* verified tokens committed after it */
+    bool spec_bonus_valid;
+    int spec_bonus_token;
+    float spec_bonus_temp;
+    int spec_bonus_top_k;
+    float spec_bonus_top_p;
+    float spec_bonus_min_p;
+    float spec_bonus_presence;
+    float spec_bonus_frequency;
+    float spec_bonus_repeat;
+    int spec_bonus_n_history;
+    int spec_bonus_last_hist;
+    int spec_bonus_n_bias;
+    const int *spec_bonus_bias_ids;
+    const float *spec_bonus_bias_vals;
+    int32_t *spec_pen_map;      /* lazy [P36_N_VOCAB] map initialized to -1 */
     bool logits_stale;          /* state rolled back without recomputing logits */
     bool vision_state;
     p36_vision_span *vision_spans;
@@ -1066,6 +1082,7 @@ typedef struct {
     /* Top-2 of every speculative logits row, so verification reads n_draft
      * ints instead of n_draft full vocab rows. */
     p36_gpu_tensor *spec_tops;
+    p36_gpu_tensor *spec_pack;
     p36_gpu_tensor *mtp_tok_embd;
     p36_gpu_tensor *mtp_e_norm;
     p36_gpu_tensor *mtp_h_norm;
@@ -1107,8 +1124,13 @@ typedef struct {
     p36_gpu_tensor *q4_mtp_tok_embd;   /* [prefill_cap * 2048] MTP token embeddings */
     p36_gpu_tensor *q4_mtp_e_norm;     /* [prefill_cap * 2048] MTP pre_fc_norm_embedding(e) */
     bool q4_mtp_fh_valid;
+    bool q4_mtp_fh_want_topk;
+    bool q4_mtp_fh_topk_valid;
+    int q4_mtp_fh_topk_n;
     int32_t q4_mtp_fh_top1;
     float q4_mtp_fh_margin;
+    int32_t q4_mtp_fh_topk_ids[P36_GPU_FH_TOPK];
+    float q4_mtp_fh_topk_vals[P36_GPU_FH_TOPK];
 } p36_vulkan_runtime;
 #endif
 

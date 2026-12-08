@@ -633,16 +633,22 @@ static int run_sampled_generation(p36_engine *engine, const cli_config *cfg, con
 
         int toks[17];
         int ntok = 0;
-        if (cfg->gen.temperature <= 0.0f && p36_engine_spec_enabled(engine) &&
+        if ((cfg->gen.temperature <= 0.0f || p36_engine_has_mtp(engine)) &&
+            p36_engine_spec_enabled(engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL) {
-            ntok = p36_session_eval_speculative_argmax(session,
-                                                       token,
-                                                       max_tokens - generated,
-                                                       p36_token_eos(engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
+            const p36_spec_params sp = {
+                cfg->gen.temperature, cfg->gen.top_k, cfg->gen.top_p, cfg->gen.min_p,
+                NULL, 0, 0.0f, 0.0f, 1.0f, NULL, &rng,
+            };
+            ntok = p36_session_eval_speculative(session,
+                                                token,
+                                                max_tokens - generated,
+                                                p36_token_eos(engine),
+                                                &sp,
+                                                toks,
+                                                (int)(sizeof(toks) / sizeof(toks[0])),
+                                                err,
+                                                sizeof(err));
             if (ntok < 0) {
                 fprintf(stderr, "p36: decode failed: %s\n", err);
                 p36_session_free(session);
@@ -1256,16 +1262,22 @@ static int run_chat_turn(p36_engine *engine, cli_config *cfg, repl_chat *chat,
 
         int toks[17];
         int ntok = 0;
-        if (cfg->gen.temperature <= 0.0f && p36_engine_spec_enabled(engine) &&
+        if ((cfg->gen.temperature <= 0.0f || p36_engine_has_mtp(engine)) &&
+            p36_engine_spec_enabled(engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL) {
-            ntok = p36_session_eval_speculative_argmax(chat->session,
-                                                       token,
-                                                       max_tokens - generated,
-                                                       p36_token_eos(engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
+            const p36_spec_params sp = {
+                cfg->gen.temperature, cfg->gen.top_k, cfg->gen.top_p, cfg->gen.min_p,
+                NULL, 0, 0.0f, 0.0f, 1.0f, NULL, &rng,
+            };
+            ntok = p36_session_eval_speculative(chat->session,
+                                                token,
+                                                max_tokens - generated,
+                                                p36_token_eos(engine),
+                                                &sp,
+                                                toks,
+                                                (int)(sizeof(toks) / sizeof(toks[0])),
+                                                err,
+                                                sizeof(err));
             if (ntok < 0) {
                 fprintf(stderr, "p36: decode failed: %s\n", err);
                 return 1;

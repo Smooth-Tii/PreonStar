@@ -13,6 +13,7 @@ void p36_session_free(p36_session *s) {
     free(s->logits);
     free(s->sample_probs);
     free(s->mtp_logits);
+    free(s->spec_pen_map);
     free(s->vision_spans);
     free(s);
 }
@@ -555,8 +556,54 @@ static int p36_session_sample_packed(p36_session *s, float temperature,
 #endif
 }
 
+static int p36_session_try_consume_spec_bonus(p36_session *s,
+                                              float temperature, int top_k,
+                                              float top_p, float min_p,
+                                              const int *tokens, int n_tokens,
+                                              float presence_penalty,
+                                              float frequency_penalty,
+                                              float repeat_penalty,
+                                              const p36_logit_bias *bias) {
+    if (!s || !s->spec_bonus_valid) return -1;
+    s->spec_bonus_valid = false;
+    const bool pen_active = (presence_penalty != 0.0f || frequency_penalty != 0.0f ||
+                             repeat_penalty != 1.0f);
+    const bool bonus_pen_active = (s->spec_bonus_presence != 0.0f ||
+                                   s->spec_bonus_frequency != 0.0f ||
+                                   s->spec_bonus_repeat != 1.0f);
+    if (pen_active != bonus_pen_active) return -1;
+    if (temperature <= 0.0f) {
+        if (s->spec_bonus_temp > 0.0f) return -1;
+    } else {
+        if (s->spec_bonus_temp != temperature ||
+            s->spec_bonus_top_k != top_k ||
+            s->spec_bonus_top_p != top_p ||
+            s->spec_bonus_min_p != min_p) return -1;
+    }
+    if (pen_active) {
+        const int last_hist = (tokens && n_tokens > 0) ? tokens[n_tokens - 1] : -1;
+        if (s->spec_bonus_presence != presence_penalty ||
+            s->spec_bonus_frequency != frequency_penalty ||
+            s->spec_bonus_repeat != repeat_penalty ||
+            s->spec_bonus_n_history != n_tokens ||
+            s->spec_bonus_last_hist != last_hist) return -1;
+    }
+    const int n_bias = bias ? bias->n : 0;
+    const int *b_ids = (bias && n_bias > 0) ? bias->ids : NULL;
+    const float *b_vals = (bias && n_bias > 0) ? bias->vals : NULL;
+    if (s->spec_bonus_n_bias != n_bias ||
+        s->spec_bonus_bias_ids != b_ids ||
+        s->spec_bonus_bias_vals != b_vals) return -1;
+    return s->spec_bonus_token;
+}
+
 int p36_session_sample(p36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
     if (!s || !s->logits) return -1;
+    {
+        const int bonus = p36_session_try_consume_spec_bonus(
+            s, temperature, top_k, top_p, min_p, NULL, 0, 0.0f, 0.0f, 1.0f, NULL);
+        if (bonus >= 0) return bonus;
+    }
     if (!rng || temperature <= 0.0f) return p36_session_argmax(s);
 #ifndef P36_NO_GPU
     /* top_k in [1,8]: skip the full P36_N_VOCAB logits readback entirely.
@@ -601,6 +648,12 @@ int p36_session_sample_penalized(p36_session *s,
                                  const p36_logit_bias *bias,
                                  uint64_t *rng) {
     if (!s || !s->logits || !rng) return -1;
+    {
+        const int bonus = p36_session_try_consume_spec_bonus(
+            s, temperature, top_k, top_p, min_p, tokens, n_tokens,
+            presence_penalty, frequency_penalty, repeat_penalty, bias);
+        if (bonus >= 0) return bonus;
+    }
     /* Penalties and logit_bias need the full host logits; without either, keep
      * the GPU top-k/min-p fast paths untouched. */
     if ((!bias || bias->n <= 0) &&
@@ -745,6 +798,7 @@ static int p36_session_eval_internal(p36_session *s, int token, bool update_mtp,
         return 1;
     }
     s->mtp_draft_valid = false;
+    s->spec_bonus_valid = false;
     pos = (uint32_t)s->checkpoint.len;
     if (!(p36_engine_uses_vulkan_runtime(s->engine)
 #ifndef P36_NO_GPU

@@ -86,3 +86,11 @@ files only with memory headroom.
 - [ ] Drop the padded third 128-row tile of the HC down GEMM — **tried and rejected, reverted** (`ac7eb39`): the 4-row kernel re-read the activation vector per row and the weight rows per token (~5.4 GB DRAM per 512-token chunk, 69.7 ms) and slowed the 256-row GEMM (62.8 → 79.2 ms); the padded tile is free while its 24 WGs fit 40 CUs. Retry only with 64-token tiling and `gx*gy > CUs`
 - [ ] int8-dot HC matmuls (267 ms / 1024 tok, lossy); fold `hc_mean` into `hc_up`; overlap PLE fetch with layer-0 GPU work; **find where decode's ~1.1 µs/mix overhead goes** (1428 dispatches/token, yet 81 fewer dispatches made decode slower)
 - [ ] PLE state in spec rollback and KV disk save; QSA sparse attention past 2048 tokens
+
+## Server & telemetry
+
+- [ ] `p36-server` MTP speed reporting & telemetry fixes (`src/server/server_16_generate_job.inc`, `src/server/server_14_telemetry.inc`):
+  - Stop charging `p36_session_rewind` (on early block stop / drafted EOS where `kept < ntok`) into `j->req.decode_s`, `timings.decode_ms`, final `log_decode_progress`, and `/metrics` `tokens_predicted_seconds_total` (on GGUF MTP where `spec_tail_valid` is false, this includes a full context re-prefill); also validate/enable cheap `spec_tail_valid` rewind on GGUF MTP
+  - Move `log_decode_progress` (`completion >= next_decode_log`) out of the per-token `ti < ntok` speculative-block loop so mid-block 50-token crossings don't skew `chunk=` / `avg=` or produce bogus microsecond-interval `chunk=` rates on the final log line
+  - Hold `s->inference_mu` around `p36_session_eval_speculative_argmax` (matching `server_eval_token`) to prevent `/metrics` and `/slots` scrapes from racing on `checkpoint.len` or counting an uncommitted drafted EOS; expose real `speculative` / `speculative.types` state in `/slots`
+

@@ -727,7 +727,7 @@ int p36_gpu_spec_verify_tops(p36_gpu_tensor *last_logits, p36_gpu_tensor *out_id
     const uint64_t row_bytes = (uint64_t)count * sizeof(float);
     if (rows == 0u || count == 0u) return 0;
     if (!p36_gpu_tensor_range_ok(spec_logits, 0, (uint64_t)rows * row_bytes) ||
-        !p36_gpu_tensor_range_ok(last_logits, 0, row_bytes) ||
+        (last_logits && !p36_gpu_tensor_range_ok(last_logits, 0, row_bytes)) ||
         !p36_gpu_tensor_range_ok(out_ids, 0, (uint64_t)rows * 2u * sizeof(int32_t))) return 0;
     /* One pair of dispatches for the whole batch: the row-wise reduction
      * writes every row's ids in place, so the host reads the 128-byte result
@@ -762,13 +762,187 @@ int p36_gpu_spec_verify_tops(p36_gpu_tensor *last_logits, p36_gpu_tensor *out_id
     }
     pthread_mutex_unlock(&p36_vk_mu);
     if (!ok) return 0;
-    {
+    if (last_logits) {
         p36_gpu_tensor last = *spec_logits;
         last.offset += (uint64_t)(rows - 1u) * row_bytes;
         last.bytes -= (uint64_t)(rows - 1u) * row_bytes;
         if (!p36_gpu_tensor_copy(last_logits, 0, &last, 0, row_bytes)) return 0;
     }
     return 1;
+}
+
+int p36_gpu_logits_penalize_upload(const p36_gpu_penalty_entry *entries,
+                                   uint32_t n_entries) {
+    if (n_entries == 0u) return 1;
+    if (!entries) return 0;
+    const uint64_t bytes = (uint64_t)n_entries * sizeof(*entries);
+    p36_gpu_tensor *buf = NULL;
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.pen_entries || p36_vk.pen_entries_bytes < bytes) {
+        uint64_t cap = p36_vk.pen_entries_bytes ? p36_vk.pen_entries_bytes * 2u : 4096u;
+        while (cap < bytes) cap *= 2u;
+        p36_vk_tensor_release_unlocked(p36_vk.pen_entries);
+        p36_vk.pen_entries = p36_vk_tensor_alloc_kind_unlocked(cap, true, true);
+        if (!p36_vk.pen_entries)
+            p36_vk.pen_entries = p36_vk_tensor_alloc_kind_unlocked(cap, false, true);
+        p36_vk.pen_entries_bytes = p36_vk.pen_entries ? cap : 0u;
+    }
+    buf = p36_vk.pen_entries;
+    pthread_mutex_unlock(&p36_vk_mu);
+    if (!buf) return 0;
+    return p36_gpu_tensor_write(buf, 0, entries, bytes);
+}
+
+int p36_gpu_logits_penalize_rows_apply(p36_gpu_tensor *logits,
+                                       uint32_t rows,
+                                       uint32_t n_vocab,
+                                       uint32_t n_entries,
+                                       float repeat_penalty,
+                                       float presence_penalty,
+                                       float frequency_penalty,
+                                       bool apply_penalties) {
+    if (n_entries == 0u) return 1;
+    if (!logits || rows == 0u || rows > 16u || n_vocab == 0u) return 0;
+    const uint64_t logits_bytes = (uint64_t)rows * (uint64_t)n_vocab * sizeof(float);
+    const uint64_t ent_bytes = (uint64_t)n_entries * sizeof(p36_gpu_penalty_entry);
+    const uint64_t save_bytes = (uint64_t)rows * (uint64_t)n_entries * sizeof(float);
+    if (!p36_gpu_tensor_range_ok(logits, 0, logits_bytes)) return 0;
+
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.pen_entries || p36_vk.pen_entries_bytes < ent_bytes) {
+        pthread_mutex_unlock(&p36_vk_mu);
+        return 0;
+    }
+    if (!p36_vk.pen_saved || p36_vk.pen_saved_bytes < save_bytes) {
+        uint64_t cap = p36_vk.pen_saved_bytes ? p36_vk.pen_saved_bytes * 2u : 16384u;
+        while (cap < save_bytes) cap *= 2u;
+        p36_vk_tensor_release_unlocked(p36_vk.pen_saved);
+        p36_vk.pen_saved = p36_vk_tensor_alloc_scratch_unlocked(cap);
+        p36_vk.pen_saved_bytes = p36_vk.pen_saved ? cap : 0u;
+    }
+    int ok = 0;
+    if (p36_vk.pen_saved) {
+        const p36_gpu_tensor *bindings[3] = {
+            logits, p36_vk.pen_entries, p36_vk.pen_saved,
+        };
+        struct {
+            uint32_t n_vocab;
+            uint32_t n_entries;
+            uint32_t pass;
+            float    repeat_penalty;
+            float    presence_penalty;
+            float    frequency_penalty;
+            uint32_t apply_penalties;
+        } push = {
+            n_vocab, n_entries, 0u,
+            repeat_penalty, presence_penalty, frequency_penalty,
+            apply_penalties ? 1u : 0u,
+        };
+        const uint32_t gx = (n_entries + 255u) / 256u;
+        ok = p36_vk_run_unlocked("logits_penalize_apply", &p36_vk.logits_penalize_rows,
+                                 bindings, &push, sizeof(push), gx, rows, 1);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
+int p36_gpu_logits_penalize_rows_restore(p36_gpu_tensor *logits,
+                                         uint32_t rows,
+                                         uint32_t n_vocab,
+                                         uint32_t n_entries) {
+    if (n_entries == 0u) return 1;
+    if (!logits || rows == 0u || rows > 16u || n_vocab == 0u) return 0;
+    const uint64_t logits_bytes = (uint64_t)rows * (uint64_t)n_vocab * sizeof(float);
+    const uint64_t ent_bytes = (uint64_t)n_entries * sizeof(p36_gpu_penalty_entry);
+    const uint64_t save_bytes = (uint64_t)rows * (uint64_t)n_entries * sizeof(float);
+    if (!p36_gpu_tensor_range_ok(logits, 0, logits_bytes)) return 0;
+
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = 0;
+    if (p36_vk.pen_entries && p36_vk.pen_entries_bytes >= ent_bytes &&
+        p36_vk.pen_saved && p36_vk.pen_saved_bytes >= save_bytes) {
+        const p36_gpu_tensor *bindings[3] = {
+            logits, p36_vk.pen_entries, p36_vk.pen_saved,
+        };
+        struct {
+            uint32_t n_vocab;
+            uint32_t n_entries;
+            uint32_t pass;
+            float    repeat_penalty;
+            float    presence_penalty;
+            float    frequency_penalty;
+            uint32_t apply_penalties;
+        } push = { n_vocab, n_entries, 1u, 1.0f, 0.0f, 0.0f, 0u };
+        const uint32_t gx = (n_entries + 255u) / 256u;
+        ok = p36_vk_run_unlocked("logits_penalize_restore", &p36_vk.logits_penalize_rows,
+                                 bindings, &push, sizeof(push), gx, rows, 1);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
+int p36_gpu_spec_logits_pack(p36_gpu_tensor *out,
+                             const p36_gpu_tensor *spec_logits,
+                             uint32_t rows,
+                             uint32_t count,
+                             float temperature,
+                             float cut_scaled,
+                             bool need_full_sum) {
+    if (!p36_vk_env_default_on("P36_VK_SPEC_PACK")) return 0;
+    if (!out || !spec_logits || rows == 0u || count == 0u || !(temperature > 0.0f)) return 0;
+    const uint64_t in_bytes = (uint64_t)rows * (uint64_t)count * sizeof(float);
+    const uint64_t out_bytes = P36_GPU_SPEC_PACK_BYTES(rows);
+    if (!p36_gpu_tensor_range_ok(spec_logits, 0, in_bytes) ||
+        !p36_gpu_tensor_range_ok(out, 0, out_bytes)) return 0;
+
+    const uint32_t groups = count < 32768u ? (count + 255u) / 256u : 128u;
+    const uint64_t part_bytes = (uint64_t)groups * rows * 16u;
+    if (groups == 0u || groups > 256u) return 0;
+
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.spec_pack_part || p36_vk.spec_pack_part_bytes < part_bytes) {
+        p36_vk_tensor_release_unlocked(p36_vk.spec_pack_part);
+        p36_vk.spec_pack_part = p36_vk_tensor_alloc_scratch_unlocked(part_bytes);
+        p36_vk.spec_pack_part_bytes = p36_vk.spec_pack_part ? part_bytes : 0u;
+    }
+    int ok = 0;
+    if (p36_vk.spec_pack_part) {
+        const p36_gpu_tensor *bindings[3] = {
+            spec_logits, p36_vk.spec_pack_part, out,
+        };
+        struct {
+            uint32_t count;
+            uint32_t rows;
+            uint32_t groups;
+            uint32_t cap;
+            uint32_t pass;
+            uint32_t need_full_sum;
+            float    temperature;
+            float    cut_scaled;
+        } push = {
+            count, rows, groups, P36_GPU_SPEC_PACK_CAP, 0u,
+            need_full_sum ? 1u : 0u, temperature, cut_scaled,
+        };
+        ok = p36_vk_run_unlocked("spec_pack_max0", &p36_vk.spec_logits_pack,
+                                 bindings, &push, sizeof(push), groups, rows, 1);
+        if (ok) {
+            push.pass = 1u;
+            ok = p36_vk_run_unlocked("spec_pack_max1", &p36_vk.spec_logits_pack,
+                                     bindings, &push, sizeof(push), 1, rows, 1);
+        }
+        if (ok) {
+            push.pass = 2u;
+            ok = p36_vk_run_unlocked("spec_pack_filter", &p36_vk.spec_logits_pack,
+                                     bindings, &push, sizeof(push), groups, rows, 1);
+        }
+        if (ok && need_full_sum) {
+            push.pass = 3u;
+            ok = p36_vk_run_unlocked("spec_pack_sum", &p36_vk.spec_logits_pack,
+                                     bindings, &push, sizeof(push), 1, rows, 1);
+        }
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
 }
 
 int p36_gpu_logits_minp_pack(p36_gpu_tensor *out, const p36_gpu_tensor *logits,

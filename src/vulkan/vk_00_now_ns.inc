@@ -252,6 +252,8 @@ typedef struct {
     p36_vk_kernel rms_norm_rope_kv_quant;
     p36_vk_kernel top2;
     p36_vk_kernel argmax_rows;
+    p36_vk_kernel logits_penalize_rows;
+    p36_vk_kernel spec_logits_pack;
     p36_vk_kernel topk8;
     p36_vk_kernel logits_minp;
     p36_vk_kernel moe_gate_up_f32b;
@@ -382,6 +384,12 @@ typedef struct {
     uint64_t top2_part_bytes;
     p36_gpu_tensor *argmax_rows_part;
     uint64_t argmax_rows_part_bytes;
+    p36_gpu_tensor *pen_entries;
+    uint64_t pen_entries_bytes;
+    p36_gpu_tensor *pen_saved;
+    uint64_t pen_saved_bytes;
+    p36_gpu_tensor *spec_pack_part;
+    uint64_t spec_pack_part_bytes;
     p36_gpu_tensor *topk8_part;
     uint64_t topk8_part_bytes;
 } p36_vulkan_runtime;

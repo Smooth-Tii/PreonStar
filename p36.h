@@ -372,6 +372,14 @@ int p36_test_sample_logits_penalized(float *logits, uint32_t n_vocab,
                                      float repeat_penalty,
                                      const p36_logit_bias *bias,
                                      uint64_t *rng, float *prob_scratch);
+int p36_test_spec_reject_step(const float *target_logits, uint32_t n_vocab,
+                              const int *draft_ids, const float *draft_probs, int n_draft,
+                              int draft_token,
+                              float temperature, int top_k, float top_p, float min_p,
+                              const int *history, int n_history,
+                              float presence_penalty, float frequency_penalty,
+                              float repeat_penalty, const p36_logit_bias *bias,
+                              uint64_t *rng, int *out_bonus);
 uint32_t p36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
 #endif
 bool p36_session_in_think(p36_session *s);
@@ -393,6 +401,25 @@ int p36_sessions_eval_batch_with_prefill(
         p36_decode_item *items, int count,
         p36_session *prefill_session, const p36_tokens *prefill_prompt,
         char *err, size_t errlen);
+typedef struct {
+    float temperature;
+    int top_k;
+    float top_p;
+    float min_p;
+    const int *history;
+    int n_history;
+    float presence_penalty;
+    float frequency_penalty;
+    float repeat_penalty;
+    const p36_logit_bias *bias;
+    uint64_t *rng;
+} p36_spec_params;
+
+int p36_session_eval_speculative(p36_session *s, int first_token,
+                                 int max_tokens, int eos_token,
+                                 const p36_spec_params *params,
+                                 int *accepted, int accepted_cap,
+                                 char *err, size_t errlen);
 int p36_session_eval_speculative_argmax(p36_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,
