@@ -1365,6 +1365,10 @@ int p36_engine_routed_quant_bits(p36_engine *e) {
     return e ? e->routed_quant_bits : 0;
 }
 
+bool p36_engine_is_qwen4(p36_engine *e) {
+    return e && e->variant == P36_VARIANT_QWEN4EXP;
+}
+
 bool p36_engine_has_mtp(p36_engine *e) {
     return e && p36_backend_uses_graph(e->backend) && e->mtp_ready;
 }
@@ -1563,6 +1567,98 @@ static int p36_payload_read_recurrent_state(p36_gpu_tensor *tensor, FILE *fp,
 }
 #endif
 
+/* Qwen4 (qwen4exp: GGUF and BCQ) carries state outside the Qwen3.5 layout:
+ * the PLE conv history, the last-row residuals (MTP input), the QSA pooled
+ * index keys of every full-attention layer (+ the MTP layer) and the MTP KV.
+ * None of it can be rebuilt from the attention KV.  Without this section a
+ * restored session ran with another prompt's PLE/QSA state (different logits
+ * from the first decoded token, wrong sparse-attention picks past 2048) and
+ * an empty MTP history.  One walker sizes, writes and reads it so the three
+ * cannot drift apart. */
+enum { P36_PAYLOAD_Q4_MAGIC = 0x54533451u }; /* "Q4ST" */
+enum { P36_Q4W_SIZE, P36_Q4W_WRITE, P36_Q4W_READ };
+
+#ifndef P36_NO_GPU
+static bool p36_payload_has_q4(const p36_session *s) {
+    return s && s->engine && s->engine->variant == P36_VARIANT_QWEN4EXP &&
+           p36_engine_uses_vulkan_runtime(s->engine) && s->runtime &&
+           ((const p36_vulkan_runtime *)s->runtime)->q4_ple_state;
+}
+
+static uint32_t p36_q4_payload_flags(const p36_vulkan_runtime *rt) {
+    return (rt->qsa_max_blocks ? 1u : 0u) | (rt->mtp_full.k ? 2u : 0u) |
+           (rt->last_h_raw ? 4u : 0u) | (rt->qsa_kpool_q8[P36_N_LAYER] ? 8u : 0u);
+}
+
+static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp,
+                               uint64_t *bytes, uint64_t *remaining,
+                               char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    const uint32_t flags = p36_q4_payload_flags(rt);
+    if (mode == P36_Q4W_SIZE) {
+        *bytes += 3u * sizeof(uint32_t);
+    } else if (mode == P36_Q4W_WRITE) {
+        if (p36_payload_write_u32(fp, P36_PAYLOAD_Q4_MAGIC, err, errlen) != 0 ||
+            p36_payload_write_u32(fp, flags, err, errlen) != 0 ||
+            p36_payload_write_u32(fp, rows, err, errlen) != 0) return 1;
+    } else {
+        uint32_t magic = 0, saved_flags = 0, saved_rows = 0;
+        if (p36_payload_read_u32(fp, &magic, remaining, err, errlen) != 0 ||
+            p36_payload_read_u32(fp, &saved_flags, remaining, err, errlen) != 0 ||
+            p36_payload_read_u32(fp, &saved_rows, remaining, err, errlen) != 0) return 1;
+        if (magic != P36_PAYLOAD_Q4_MAGIC || saved_rows != rows) {
+            p36_payload_set_err(err, errlen, "KV checkpoint lacks Qwen4 PLE/QSA/MTP state");
+            return 1;
+        }
+        if (saved_flags != flags) {
+            p36_payload_set_err(err, errlen, "KV checkpoint Qwen4 state layout differs (QSA/MTP settings)");
+            return 1;
+        }
+    }
+
+    const uint32_t nblk_all = (rows + 3u) / 4u;
+    const uint32_t nblk = nblk_all < rt->qsa_max_blocks ? nblk_all : rt->qsa_max_blocks;
+    struct { p36_gpu_tensor *t; uint64_t n; } part[8 + 3 * (P36_MAX_LAYER + 1)];
+    int np = 0;
+    part[np].t = rt->q4_ple_state; part[np++].n = p36_gpu_tensor_bytes(rt->q4_ple_state);
+    part[np].t = rt->q4_last_h;    part[np++].n = p36_gpu_tensor_bytes(rt->q4_last_h);
+    part[np].t = rt->last_h;       part[np++].n = (uint64_t)P36_N_EMBD * sizeof(float);
+    if (rt->last_h_raw) { part[np].t = rt->last_h_raw; part[np++].n = (uint64_t)P36_N_EMBD * sizeof(float); }
+    for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
+        if (!rt->qsa_kpool_q8[il]) continue;
+        part[np].t = rt->qsa_kpool_q8[il];  part[np++].n = (uint64_t)nblk * 128u;
+        part[np].t = rt->qsa_kpool_sc[il];  part[np++].n = (uint64_t)nblk * sizeof(float);
+        part[np].t = rt->qsa_kraw_tail[il]; part[np++].n = 4u * 128u * sizeof(float);
+    }
+    if (rt->mtp_full.k) {
+        if (rt->mtp_full.cap < rows) {
+            p36_payload_set_err(err, errlen, "Vulkan MTP KV cache is shorter than checkpoint");
+            return 1;
+        }
+        part[np].t = rt->mtp_full.k; part[np++].n = (uint64_t)rows * rt->mtp_full.k_row_bytes;
+        part[np].t = rt->mtp_full.v; part[np++].n = (uint64_t)rows * rt->mtp_full.v_row_bytes;
+    }
+    for (int i = 0; i < np; i++) {
+        if (!part[i].t || part[i].n > p36_gpu_tensor_bytes(part[i].t)) {
+            p36_payload_set_err(err, errlen, "Qwen4 session state tensor missing or too small");
+            return 1;
+        }
+        if (mode == P36_Q4W_SIZE) *bytes += part[i].n;
+        else if (mode == P36_Q4W_WRITE) {
+            if (p36_payload_write_tensor(fp, part[i].t, part[i].n, err, errlen) != 0) return 1;
+        } else if (p36_payload_read_tensor(part[i].t, fp, part[i].n, remaining, err, errlen) != 0) {
+            return 1;
+        }
+    }
+    if (mode == P36_Q4W_READ) {
+        rt->q4_mtp_fh_valid = false;
+        rt->q4_mtp_fh_topk_valid = false;
+        rt->q4_mtp_fh_want_topk = false;
+    }
+    return 0;
+}
+#endif
+
 uint64_t p36_session_payload_bytes(p36_session *s) {
     if (!s || s->vision_state) return 0;
     uint32_t rows = (uint32_t)s->checkpoint.len;
@@ -1598,6 +1694,10 @@ uint64_t p36_session_payload_bytes(p36_session *s) {
             bytes += p36_recurrent_conv_bytes() + p36_recurrent_state_bytes();
         }
     }
+#ifndef P36_NO_GPU
+    if (p36_payload_has_q4(s) &&
+        p36_q4_payload_walk(s, rows, P36_Q4W_SIZE, NULL, &bytes, NULL, NULL, 0) != 0) return 0;
+#endif
     return bytes;
 }
 
@@ -1833,6 +1933,8 @@ int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen)
                 return 1;
         }
     }
+    if (p36_payload_has_q4(s) &&
+        p36_q4_payload_walk(s, rows, P36_Q4W_WRITE, fp, NULL, NULL, err, errlen) != 0) return 1;
     return 0;
 #endif
 }
@@ -2025,6 +2127,9 @@ static int p36_session_load_payload_impl(p36_session *s, FILE *fp, uint64_t payl
                         return 1;
                 }
             }
+            if (p36_payload_has_q4(s) &&
+                p36_q4_payload_walk(s, n_tokens, P36_Q4W_READ, fp, NULL, &remaining, err, errlen) != 0)
+                return 1;
         }
 #endif
     }

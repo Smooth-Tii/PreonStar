@@ -431,6 +431,8 @@ int p36_session_pos(p36_session *s);
 int p36_session_ctx(p36_session *s);
 int p36_engine_routed_quant_bits(p36_engine *e);
 bool p36_engine_has_mtp(p36_engine *e);
+/* Qwen4 (qwen4exp, GGUF or BCQ): its session payload carries PLE/QSA/MTP state. */
+bool p36_engine_is_qwen4(p36_engine *e);
 int p36_engine_mtp_draft_tokens(p36_engine *e);
 int p36_engine_lookup_k(p36_engine *e);
 bool p36_engine_spec_enabled(p36_engine *e);
