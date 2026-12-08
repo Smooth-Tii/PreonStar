@@ -33,27 +33,84 @@ static void sha1_update_file_range(sha1_ctx *c, FILE *fp, uint64_t off, size_t n
 /* Content fingerprint of a GGUF without reading all of it: size, the first
  * 16 MiB (metadata incl. tokenizer and tensor table), 32 spread 64 KiB samples
  * of the weights and the last MiB, plus an optional steering file in full.
- * Any re-quantization, fine-tune or tokenizer edit changes it. */
+ * Any re-quantization, fine-tune or tokenizer edit changes it.
+ *
+ * A BCQ model is a directory: fopen() succeeds on it, but its "size" is
+ * LLONG_MAX and every read fails, so all BCQ models used to share one identity.
+ * Directories hash each regular file in name order: name, size, the first and
+ * last MiB (safetensors headers, codebooks, bcq.json/config.json in full). */
+static int kv_fingerprint_name_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static bool kv_fingerprint_dir(sha1_ctx *c, const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return false;
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            names = xrealloc(names, cap * sizeof(*names));
+        }
+        names[n++] = xstrdup(de->d_name);
+    }
+    closedir(d);
+    qsort(names, n, sizeof(*names), kv_fingerprint_name_cmp);
+    bool ok = n > 0;
+    sha1_update(c, "bcq-dir", 7);
+    for (size_t i = 0; i < n; i++) {
+        char path[PATH_MAX];
+        struct stat st;
+        if (ok && (size_t)snprintf(path, sizeof(path), "%s/%s", dir_path, names[i]) < sizeof(path) &&
+            stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            FILE *fp = fopen(path, "rb");
+            if (!fp) {
+                ok = false;
+            } else {
+                const uint64_t size = (uint64_t)st.st_size;
+                const size_t part = 1u << 20;
+                sha1_update(c, names[i], strlen(names[i]) + 1);
+                sha1_update(c, &size, sizeof(size));
+                sha1_update_file_range(c, fp, 0, size < part ? (size_t)size : part);
+                if (size > 2ull * part) sha1_update_file_range(c, fp, size - part, part);
+                else if (size > part) sha1_update_file_range(c, fp, part, (size_t)(size - part));
+                fclose(fp);
+            }
+        }
+        free(names[i]);
+    }
+    free(names);
+    return ok;
+}
+
 static bool kv_model_fingerprint(const char *model_path, const char *steering_path,
                                  char out[41]) {
-    FILE *fp = model_path ? fopen(model_path, "rb") : NULL;
-    if (!fp) return false;
-    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
-    const uint64_t size = (uint64_t)ftello(fp);
     sha1_ctx c;
     sha1_init(&c);
     sha1_update(&c, KV_KEY_VERSION, strlen(KV_KEY_VERSION));
-    sha1_update(&c, &size, sizeof(size));
-    const size_t head = size < (16u << 20) ? (size_t)size : (16u << 20);
-    sha1_update_file_range(&c, fp, 0, head);
-    if (size > head + (1u << 20)) {
-        for (int i = 0; i < 32; i++) {
-            uint64_t off = head + (size - head - 65536) / 31 * (uint64_t)i;
-            sha1_update_file_range(&c, fp, off, 65536);
+    struct stat mst;
+    if (model_path && stat(model_path, &mst) == 0 && S_ISDIR(mst.st_mode)) {
+        if (!kv_fingerprint_dir(&c, model_path)) return false;
+    } else {
+        FILE *fp = model_path ? fopen(model_path, "rb") : NULL;
+        if (!fp) return false;
+        if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+        const uint64_t size = (uint64_t)ftello(fp);
+        sha1_update(&c, &size, sizeof(size));
+        const size_t head = size < (16u << 20) ? (size_t)size : (16u << 20);
+        sha1_update_file_range(&c, fp, 0, head);
+        if (size > head + (1u << 20)) {
+            for (int i = 0; i < 32; i++) {
+                uint64_t off = head + (size - head - 65536) / 31 * (uint64_t)i;
+                sha1_update_file_range(&c, fp, off, 65536);
+            }
+            sha1_update_file_range(&c, fp, size - (1u << 20), 1u << 20);
         }
-        sha1_update_file_range(&c, fp, size - (1u << 20), 1u << 20);
+        fclose(fp);
     }
-    fclose(fp);
     if (steering_path && steering_path[0]) {
         FILE *sp = fopen(steering_path, "rb");
         if (!sp) return false;

@@ -611,6 +611,18 @@ static void server_kv_set_identity(server *s, const char *model_path) {
         kv_cache_close(&s->kv);
         return;
     }
+    if (s->engine && p36_engine_is_qwen4(s->engine)) {
+        /* Qwen4 payloads gained PLE/QSA/MTP state (2026-12-08).  Older files
+         * cannot load, and a stale file is never replaced (the store sees the
+         * same text as already cached), so give the new format new keys. */
+        sha1_ctx c;
+        uint8_t digest[20];
+        sha1_init(&c);
+        sha1_update(&c, s->kv.ident, 40);
+        sha1_update(&c, "qwen4-state-v1", 14);
+        sha1_final(&c, digest);
+        hex20(digest, s->kv.ident);
+    }
     server_log(P36_LOG_KVCACHE, "p36-server: KV cache identity %s", s->kv.ident);
 }
 

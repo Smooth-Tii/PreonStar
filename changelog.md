@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-08
+
+### Qwen4 disk KV checkpoints (GGUF + BCQ), deterministic QSA top-k, BCQ vision
+
+- **Qwen4 checkpoints carry the full session state:** the disk/staged payload
+  saved only the Qwen3.5 layout (full-attention KV, GDN conv/state), so a
+  restored Qwen4 session resumed with another prompt's PLE conv history, QSA
+  pooled index keys and MTP KV (logits off by up to `6.3`; GGUF NanoPlus V3 and
+  BCQ alike). A `Q4ST` section now adds PLE state, last-row residuals, QSA
+  pools/tails (+ MTP layer) and MTP KV; one walker sizes, writes and reads it.
+  Qwen4 KV keys are salted (`qwen4-state-v1`) so old-format files are never
+  matched. New `tests/test_payload_roundtrip`: bit-identical continuation after
+  restore on BCQ (with/without MTP), GGUF Qwen4 and Axion (payload unchanged).
+- **Deterministic QSA top-512 selection:** `qsa_topk.comp` compacted with
+  `atomicAdd`, giving a run-dependent block order and a racy tie pick, so Qwen4
+  sparse attention (`> 2048` tokens) varied by up to `2.8` logits run to run.
+  Ordered prefix-scan compaction makes replays bit-identical at the same speed
+  (BCQ decode `96.2–96.9` vs `95.7–96.3 t/s`, ctx 4K–8K).
+- **BCQ model directories:** the KV fingerprint read a directory as size
+  `LLONG_MAX` with failed reads, so every BCQ model shared one cache identity;
+  directories now hash each file. `--vision` was silently ignored for BCQ (the
+  sidecar load ran after the BCQ early return) and now loads; BCQ rejects
+  `--directional-steering` instead of ignoring it.
+
 ## 2026-12-02
 
 ### Inkling-2-Mini native batched decode, disk KV checkpoints, vision batching & `chunk=2048/4096` (PRs #1–#5)

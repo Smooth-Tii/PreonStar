@@ -3006,6 +3006,22 @@ static void test_kv_model_fingerprint_detects_changes(void) {
     TEST_ASSERT(kv_model_fingerprint(m1, st1, fs1) && kv_model_fingerprint(m1, st2, fs2));
     TEST_ASSERT(strcmp(fs1, fs2) != 0 && strcmp(fs1, f1) != 0);   /* steering is part of the identity */
     TEST_ASSERT(!kv_model_fingerprint("/nonexistent/model.gguf", NULL, f1));
+    /* BCQ model directories: content-keyed (they all used to hash alike). */
+    char b1[128], b2[128], j1[160], j2[160], t1[160], t2[160];
+    snprintf(b1, sizeof(b1), "%s/bcq1", dir); snprintf(b2, sizeof(b2), "%s/bcq2", dir);
+    TEST_ASSERT(mkdir(b1, 0700) == 0 && mkdir(b2, 0700) == 0);
+    char fb1[41], fb1b[41], fb2[41];
+    TEST_ASSERT(!kv_model_fingerprint(b1, NULL, fb1));                    /* empty dir */
+    snprintf(j1, sizeof(j1), "%s/bcq.json", b1); snprintf(j2, sizeof(j2), "%s/bcq.json", b2);
+    snprintf(t1, sizeof(t1), "%s/trunk.safetensors", b1); snprintf(t2, sizeof(t2), "%s/trunk.safetensors", b2);
+    write_fake_model(t1, 3u << 20, 0, false);
+    write_fake_model(t2, 3u << 20, 0, false);
+    fp = fopen(j1, "wb"); fputs("{\"codec\":\"short-v3\"}", fp); fclose(fp);
+    fp = fopen(j2, "wb"); fputs("{\"codec\":\"short-v4\"}", fp); fclose(fp);
+    TEST_ASSERT(kv_model_fingerprint(b1, NULL, fb1) && kv_model_fingerprint(b1, NULL, fb1b));
+    TEST_ASSERT(!strcmp(fb1, fb1b));
+    TEST_ASSERT(kv_model_fingerprint(b2, NULL, fb2) && strcmp(fb1, fb2) != 0);
+    unlink(j1); unlink(j2); unlink(t1); unlink(t2); rmdir(b1); rmdir(b2);
     unlink(m1); unlink(m2); unlink(m3); unlink(m4); unlink(st1); unlink(st2); rmdir(dir);
 }
 
