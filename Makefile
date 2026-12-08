@@ -1611,7 +1611,7 @@ test: all p36_agent_test $(WEB_STATE_TEST) $(SAMPLING_TEST) $(TOPK8_TEST) test-q
 	python3 tests/test_agent_workspace_jail.py ./p36-agent
 	./tests/test_sampling
 	./$(TOPK8_TEST)
-	./p36_test --quant-primitives --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --server
+	./p36_test --quant-primitives --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --qwen3vl-image-preprocess --server
 
 test-quick: test
 
@@ -1627,6 +1627,7 @@ check: all $(WEB_STATE_TEST)
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
 	./p36_test --vector-fixtures
+	./p36_test --qwen3vl-image-preprocess
 	./p36_test --server
 	@echo "check: ok"
 
