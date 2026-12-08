@@ -213,6 +213,10 @@ static bool p36_vision_ensure_resident_gpu(p36_engine *e) {
     if (e->vision_gpu_buf && e->vision_gpu_offsets) return true;
     p36_model *m = &e->vision_model;
     if (!m->n_tensors || !m->map) return false;
+    /* The sidecar is mapped MADV_RANDOM (no readahead): copying it that way
+     * faults it in 4 KiB at a time. */
+    madvise((void *)m->map, (size_t)m->size, MADV_SEQUENTIAL);
+    madvise((void *)m->map, (size_t)m->size, MADV_WILLNEED);
     uint64_t *offs = calloc((size_t)m->n_tensors, sizeof(*offs));
     if (!offs) return false;
     uint64_t total = 0;
@@ -241,6 +245,17 @@ static bool p36_vision_ensure_resident_gpu(p36_engine *e) {
     e->vision_gpu_buf = buf;
     e->vision_gpu_offsets = offs;
     return true;
+}
+
+/* The resident copy is pinned GPU memory (586 MiB for the Qwen4 Q8_0 mmproj),
+ * so it is dropped after each encode instead of living as long as the server.
+ * The next image re-uploads it from the page cache, which the kernel can
+ * reclaim under pressure, unlike GTT. */
+static void p36_vision_release_resident_gpu(p36_engine *e) {
+    p36_gpu_tensor_free(e->vision_gpu_buf);
+    free(e->vision_gpu_offsets);
+    e->vision_gpu_buf = NULL;
+    e->vision_gpu_offsets = NULL;
 }
 
 static p36_gpu_tensor *p36_vision_resident_view(p36_engine *e, const p36_tensor *t) {
@@ -1114,6 +1129,9 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         p36_gpu_tensor_free(gnorm);  p36_gpu_tensor_free(gqkv);
         p36_gpu_tensor_free(gwork);  p36_gpu_tensor_free(gwide);
         p36_gpu_tensor_free(gmerg);  p36_gpu_tensor_free(gout);
+        /* ponytail: re-upload per image (~0.6 GB copy); a multi-image request
+         * pays it per image.  Release once per request if that ever shows up. */
+        p36_vision_release_resident_gpu(e);
         if (ok) goto done;
         /* fall through: the staged host path below is the memory-tight fallback */
     }
