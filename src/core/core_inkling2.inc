@@ -1762,6 +1762,7 @@ static bool p36_inkling2_batch_read_logits(p36_ink_batch_state *b, const p36_ink
         return false;
     s->logits_host_valid = true;
     s->gpu_top2_valid = false;
+    s->spec_bonus_valid = false;
     return true;
 }
 

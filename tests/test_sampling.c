@@ -402,6 +402,46 @@ int main(int argc, char **argv) {
     CHECK(bias_logits[0] == 5.0f && bias_logits[1] == 4.0f,
           "bias+penalty did not restore logits");
 
+    /* Speculative rejection sampling is lossless: draft d ~ q, emit d if
+     * accepted else the residual bonus, and the emitted token must follow the
+     * target p (penalties + bias + top_k applied) whatever q is -- including a
+     * q that puts mass outside p's top_k support. */
+    {
+        const float spec_logits[5] = {2.0f, 1.0f, 0.5f, 0.0f, -1.0f};
+        const int spec_hist[] = {1};
+        const int spec_bias_ids[] = {0};
+        const float spec_bias_vals[] = {-1.0f};
+        const p36_logit_bias spec_bias = {spec_bias_ids, spec_bias_vals, 1};
+        const int q_ids[5] = {0, 1, 2, 3, 4};
+        const float q_probs[5] = {0.1f, 0.6f, 0.1f, 0.1f, 0.1f};
+        /* Penalized logits: {1.0, 0.5, 0.5, 0.0, -1.0} (presence 0.5 on id 1, bias -1 on id 0). */
+        const float pen[5] = {1.0f, 0.5f, 0.5f, 0.0f, -1.0f};
+        for (int top_k = 0; top_k <= 3; top_k += 3) {
+            const int n_supp = top_k ? top_k : 5;
+            double want[5] = {0}, z = 0.0;
+            for (int i = 0; i < n_supp; i++) z += exp(pen[i]);
+            for (int i = 0; i < n_supp; i++) want[i] = exp(pen[i]) / z;
+            int count[5] = {0};
+            uint64_t rng = 99, draw = 12345;
+            const int trials = 200000;
+            for (int t = 0; t < trials; t++) {
+                float u = (float)((rng_next(&draw) >> 40) * (1.0 / 16777216.0));
+                int d = 4;
+                for (int i = 0; i < 5; i++) { u -= q_probs[i]; if (u <= 0.0f) { d = i; break; } }
+                int out = -1;
+                p36_test_spec_reject_step(spec_logits, 5, q_ids, q_probs, 5, d,
+                                          1.0f, top_k, 1.0f, 0.0f, spec_hist, 1,
+                                          0.5f, 0.0f, 1.0f, &spec_bias, &rng, &out);
+                if (out >= 0 && out < 5) count[out]++;
+            }
+            for (int i = 0; i < 5; i++) {
+                const double got = (double)count[i] / trials;
+                CHECK(fabs(got - want[i]) < 0.006,
+                      "spec reject top_k=%d id %d: got %.4f want %.4f", top_k, i, got, want[i]);
+            }
+        }
+    }
+
     free(logits);
     free(scratch);
 

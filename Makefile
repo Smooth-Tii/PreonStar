@@ -132,6 +132,8 @@ VULKAN_SHADERS := \
 	vulkan/rms_norm_rope_kv_qwen_quant.spv \
 	vulkan/top2.spv \
 	vulkan/argmax_rows.spv \
+	vulkan/logits_penalize_rows.spv \
+	vulkan/spec_logits_pack.spv \
 	vulkan/topk8.spv \
 	vulkan/logits_minp_pack.spv \
 	vulkan/moe_gate_up_f32b.spv \
@@ -375,6 +377,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_fh_topp.spv \
 	vulkan/bcq_fh_lmhead.spv \
 	vulkan/bcq_fh_top2.spv \
+	vulkan/bcq_fh_topk.spv \
 	vulkan/qwen4_mtp_add.spv \
 	vulkan/bcq_moe_gate_up.spv \
 	vulkan/bcq_moe_down.spv \
@@ -508,6 +511,9 @@ vulkan/bcq_fh_lmhead.spv: vulkan/bcq_fh_lmhead.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_fh_top2.spv: vulkan/bcq_fh_top2.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_fh_topk.spv: vulkan/bcq_fh_topk.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/qwen4_mtp_add.spv: vulkan/qwen4_mtp_add.comp
@@ -813,6 +819,12 @@ vulkan/top2.spv: vulkan/top2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/argmax_rows.spv: vulkan/argmax_rows.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/logits_penalize_rows.spv: vulkan/logits_penalize_rows.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/spec_logits_pack.spv: vulkan/spec_logits_pack.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/topk8.spv: vulkan/topk8.comp

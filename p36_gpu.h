@@ -888,6 +888,57 @@ int p36_gpu_spec_verify_tops(
         const p36_gpu_tensor *spec_logits,
         uint32_t              rows,
         uint32_t              count);
+
+/* Sparse penalty + logit_bias entry uploaded once per speculative step. */
+typedef struct {
+    uint32_t id;
+    uint32_t base_count;
+    float    bias_val;
+    uint32_t verify_mask;
+} p36_gpu_penalty_entry;
+
+/* Upload unique sparse penalty/bias entries into internal device scratch. */
+int p36_gpu_logits_penalize_upload(
+        const p36_gpu_penalty_entry *entries,
+        uint32_t                     n_entries);
+
+/* Save raw logits and apply penalties/bias in place across `rows` rows of
+ * `logits` ([rows, n_vocab]).  Call restore afterwards to restore exact bits. */
+int p36_gpu_logits_penalize_rows_apply(
+        p36_gpu_tensor *logits,
+        uint32_t        rows,
+        uint32_t        n_vocab,
+        uint32_t        n_entries,
+        float           repeat_penalty,
+        float           presence_penalty,
+        float           frequency_penalty,
+        bool            apply_penalties);
+
+int p36_gpu_logits_penalize_rows_restore(
+        p36_gpu_tensor *logits,
+        uint32_t        rows,
+        uint32_t        n_vocab,
+        uint32_t        n_entries);
+
+/* Multi-row GPU candidate packer for stochastic speculative verification.
+ * Layout (uint32 words):
+ *   hdr[r] = out_u[4*r + 0..3]: {max_v_bits, full_sum_bits, count, best_id}
+ *   ids[r][k]  = out_u[4*rows + r*CAP + k]
+ *   vals[r][k] = out_u[4*rows + rows*CAP + r*CAP + k] (f32 bits of raw logit) */
+#define P36_GPU_SPEC_PACK_CAP 512u
+#define P36_GPU_SPEC_PACK_WORDS(rows) \
+    ((uint32_t)(rows) * (4u + 2u * P36_GPU_SPEC_PACK_CAP))
+#define P36_GPU_SPEC_PACK_BYTES(rows) \
+    ((uint64_t)P36_GPU_SPEC_PACK_WORDS(rows) * sizeof(uint32_t))
+
+int p36_gpu_spec_logits_pack(
+        p36_gpu_tensor       *out,
+        const p36_gpu_tensor *spec_logits,
+        uint32_t              rows,
+        uint32_t              count,
+        float                 temperature,
+        float                 cut_scaled,
+        bool                  need_full_sum);
 /* Exact top-8 F32 entries on the GPU, descending by value (ties broken by
  * lower index, matching the CPU top-k sampler). `out` is one 64-byte buffer:
  * int32 ids[8] at offset 0, then float32 vals[8] at offset 32. Unsupported
@@ -1632,8 +1683,11 @@ int p36_gpu_bcq_set_moe_signs(uint32_t layer, const uint32_t *words, uint32_t n_
 int p36_gpu_bcq_register_flashhead(int32_t lm_dense_id, const uint32_t *perm, uint32_t V,
                                    const void *centroids_f16, uint32_t C, uint32_t K);
 int p36_gpu_bcq_has_flashhead(void);
+#define P36_GPU_FH_TOPK 32u
 int p36_gpu_bcq_flashhead_top2(const p36_gpu_tensor *h, uint32_t top_p,
                                int32_t *out_top1, int32_t *out_top2, float *out_margin);
+int p36_gpu_bcq_flashhead_topk(const p36_gpu_tensor *h, uint32_t top_p,
+                               int32_t *out_ids, float *out_vals, uint32_t max_k);
 int p36_gpu_qwen4_mtp_add_tensor(p36_gpu_tensor *res_hc, const p36_gpu_tensor *e_proj,
                                  uint32_t n_tok);
 

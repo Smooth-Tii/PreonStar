@@ -109,6 +109,610 @@ static int p36_sample_logits_penalized(float *logits, uint32_t n_vocab,
     return sampled;
 }
 
+#if !defined(P36_NO_GPU) || defined(P36_TEST_HOOKS)
+typedef struct {
+    int   *ids;
+    float *probs;
+    int    n;
+    int    cap;
+    int    top1_id;
+} p36_spec_dist;
+
+static void p36_spec_dist_free(p36_spec_dist *d) {
+    if (!d) return;
+    free(d->ids);
+    free(d->probs);
+    memset(d, 0, sizeof(*d));
+}
+
+static bool p36_spec_dist_ensure(p36_spec_dist *d, int need) {
+    if (need <= d->cap) return true;
+    int cap = d->cap ? d->cap * 2 : 64;
+    while (cap < need) cap *= 2;
+    int *ni = realloc(d->ids, (size_t)cap * sizeof(*ni));
+    if (!ni) return false;
+    d->ids = ni;
+    float *np = realloc(d->probs, (size_t)cap * sizeof(*np));
+    if (!np) return false;
+    d->probs = np;
+    d->cap = cap;
+    return true;
+}
+
+static bool p36_spec_dist_set_onehot(p36_spec_dist *d, int token) {
+    if (!d || token < 0 || !p36_spec_dist_ensure(d, 1)) return false;
+    d->ids[0] = token;
+    d->probs[0] = 1.0f;
+    d->n = 1;
+    d->top1_id = token;
+    return true;
+}
+
+static int p36_spec_cand_cmp_desc(const void *a, const void *b) {
+    const p36_sample_candidate *ca = (const p36_sample_candidate *)a;
+    const p36_sample_candidate *cb = (const p36_sample_candidate *)b;
+    if (cb->logit > ca->logit) return 1;
+    if (cb->logit < ca->logit) return -1;
+    return (ca->id > cb->id) - (ca->id < cb->id);
+}
+
+static int p36_spec_cand_cmp_id(const void *a, const void *b) {
+    const p36_sample_candidate *ca = (const p36_sample_candidate *)a;
+    const p36_sample_candidate *cb = (const p36_sample_candidate *)b;
+    return (ca->id > cb->id) - (ca->id < cb->id);
+}
+
+static void p36_spec_dist_sort_by_id(p36_spec_dist *d) {
+    if (!d || d->n <= 1) return;
+    /* Insertion sort: n is typically 1..64; if larger, fall back to qsort. */
+    if (d->n <= 64) {
+        for (int i = 1; i < d->n; i++) {
+            int id = d->ids[i];
+            float p = d->probs[i];
+            int j = i;
+            while (j > 0 && d->ids[j - 1] > id) {
+                d->ids[j] = d->ids[j - 1];
+                d->probs[j] = d->probs[j - 1];
+                j--;
+            }
+            d->ids[j] = id;
+            d->probs[j] = p;
+        }
+        return;
+    }
+    p36_sample_candidate *tmp = xmalloc((size_t)d->n * sizeof(*tmp));
+    for (int i = 0; i < d->n; i++) {
+        tmp[i].id = d->ids[i];
+        tmp[i].logit = 0.0f;
+        tmp[i].prob = d->probs[i];
+    }
+    qsort(tmp, (size_t)d->n, sizeof(*tmp), p36_spec_cand_cmp_id);
+    for (int i = 0; i < d->n; i++) {
+        d->ids[i] = tmp[i].id;
+        d->probs[i] = tmp[i].prob;
+    }
+    free(tmp);
+}
+
+/* Lookup prob in a distribution whose ids[] are sorted ascending. */
+static float p36_spec_dist_lookup_sorted(const p36_spec_dist *d, int token) {
+    if (!d || d->n <= 0) return 0.0f;
+    if (d->n <= 8) {
+        for (int i = 0; i < d->n; i++) {
+            if (d->ids[i] == token) return d->probs[i];
+        }
+        return 0.0f;
+    }
+    int lo = 0, hi = d->n - 1;
+    while (lo <= hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (d->ids[mid] == token) return d->probs[mid];
+        if (d->ids[mid] < token) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0.0f;
+}
+
+static float p36_spec_dist_lookup_any(const p36_spec_dist *d, int token) {
+    if (!d || d->n <= 0) return 0.0f;
+    for (int i = 0; i < d->n; i++) {
+        if (d->ids[i] == token) return d->probs[i];
+    }
+    return 0.0f;
+}
+
+static int p36_spec_dist_sample(const p36_spec_dist *d, uint64_t *rng) {
+    if (!d || d->n <= 0) return d ? d->top1_id : -1;
+    if (d->n == 1) return d->ids[0];
+    double sum = 0.0;
+    for (int i = 0; i < d->n; i++) sum += (double)d->probs[i];
+    if (!(sum > 0.0) || !isfinite(sum)) return d->top1_id;
+    double r = (double)p36_sample_rng_f32(rng) * sum;
+    for (int i = 0; i < d->n; i++) {
+        r -= (double)d->probs[i];
+        if (r <= 0.0) return d->ids[i];
+    }
+    return d->ids[d->n - 1];
+}
+
+/* Exact retreated logf(min_p) cutoff matching p36_sample_full_vocab. */
+static bool p36_spec_retreat_minp_cutoff(float min_p, float *out_cutoff) {
+    if (!(min_p > 0.0f) || !(min_p <= 1.0f) || !isfinite(min_p)) return false;
+    float cutoff = logf(min_p);
+    for (int i = 0; i < 8 && isfinite(cutoff); i++) {
+        cutoff = nextafterf(cutoff, -FLT_MAX);
+        if (expf(cutoff) < min_p) {
+            if (out_cutoff) *out_cutoff = cutoff;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Build normalized filtered distribution from candidates already sorted
+ * descending by logit (tie-break ascending id).  Matches
+ * p36_sample_from_sorted_topk exactly. */
+static bool p36_spec_dist_from_sorted_cands(p36_spec_dist *out,
+                                            const int *ids, const float *vals,
+                                            int n, float temperature,
+                                            int top_k, float top_p, float min_p) {
+    if (!out || !ids || !vals || n <= 0) return false;
+    if (temperature <= 0.0f) return p36_spec_dist_set_onehot(out, ids[0]);
+    if (top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
+    if (min_p < 0.0f) min_p = 0.0f;
+    if (top_k > 0 && top_k < n) n = top_k;
+    if (!p36_spec_dist_ensure(out, n)) return false;
+
+    const float max_logit = vals[0];
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) {
+        out->probs[i] = expf((vals[i] - max_logit) / temperature);
+        sum += out->probs[i];
+    }
+    if (sum <= 0.0f || !isfinite(sum)) return p36_spec_dist_set_onehot(out, ids[0]);
+
+    const float min_prob = (out->probs[0] / sum) * min_p;
+    float filtered_sum = 0.0f;
+    int filtered = 0;
+    for (int i = 0; i < n; i++) {
+        float p = out->probs[i] / sum;
+        if (i > 0 && p < min_prob) break;
+        filtered_sum += out->probs[i];
+        filtered++;
+        if (filtered_sum / sum >= top_p) break;
+    }
+    if (filtered <= 0 || filtered_sum <= 0.0f || !isfinite(filtered_sum))
+        return p36_spec_dist_set_onehot(out, ids[0]);
+
+    for (int i = 0; i < filtered; i++) {
+        out->ids[i] = ids[i];
+        out->probs[i] = out->probs[i] / filtered_sum;
+    }
+    out->n = filtered;
+    out->top1_id = ids[0];
+    return true;
+}
+
+/* Exact target distribution from full host logits (with optional penalties and
+ * logit_bias), leaving `logits` bit-for-bit restored on return. */
+static bool p36_spec_dist_from_full_logits(p36_spec_dist *out,
+                                           float *logits, uint32_t n_vocab,
+                                           float temperature, int top_k,
+                                           float top_p, float min_p,
+                                           const int *tokens, int n_tokens,
+                                           float presence_penalty,
+                                           float frequency_penalty,
+                                           float repeat_penalty,
+                                           const p36_logit_bias *bias,
+                                           float *scratch) {
+    if (!out || !logits || n_vocab == 0u) return false;
+    const int n_bias = bias ? bias->n : 0;
+    if (!tokens || (presence_penalty == 0.0f && frequency_penalty == 0.0f &&
+                    repeat_penalty == 1.0f)) n_tokens = 0;
+
+    struct { int id; float logit; } *saved = NULL;
+    int n_saved = 0;
+    bool owned_scratch = (scratch == NULL);
+    if (owned_scratch) scratch = xmalloc((size_t)n_vocab * sizeof(*scratch));
+
+    if (n_tokens > 0 || n_bias > 0) {
+        saved = xmalloc((size_t)(n_tokens + n_bias) * sizeof(*saved));
+        memset(scratch, 0, (size_t)n_vocab * sizeof(*scratch));
+        for (int i = 0; i < n_tokens; i++) {
+            int token = tokens[i];
+            if (token < 0 || (uint32_t)token >= n_vocab) continue;
+            if (scratch[token] != 0.0f) continue;
+            scratch[token] = 1.0f;
+            saved[n_saved].id = token;
+            saved[n_saved].logit = logits[token];
+            n_saved++;
+        }
+        for (int k = 0; k < n_saved; k++) {
+            float *l = &logits[saved[k].id];
+            if (repeat_penalty != 1.0f) *l = *l > 0.0f ? *l / repeat_penalty : *l * repeat_penalty;
+        }
+        memset(scratch, 0, (size_t)n_vocab * sizeof(*scratch));
+        for (int i = 0; i < n_tokens; i++) {
+            int token = tokens[i];
+            if (token < 0 || (uint32_t)token >= n_vocab) continue;
+            if (scratch[token] == 0.0f) logits[token] -= presence_penalty;
+            scratch[token] += 1.0f;
+            logits[token] -= frequency_penalty;
+        }
+        for (int i = 0; i < n_bias; i++) {
+            const int id = bias->ids[i];
+            if (id < 0 || (uint32_t)id >= n_vocab) continue;
+            saved[n_saved].id = id;
+            saved[n_saved].logit = logits[id];
+            n_saved++;
+            logits[id] += bias->vals[i];
+        }
+    }
+
+    bool ok = false;
+    if (temperature <= 0.0f) {
+        ok = p36_spec_dist_set_onehot(out, sample_argmax(logits, n_vocab));
+    } else {
+        if (top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
+        if (min_p < 0.0f) min_p = 0.0f;
+        if (top_k > 0) {
+            if (top_k > 1024) top_k = 1024;
+            if ((uint32_t)top_k > n_vocab) top_k = (int)n_vocab;
+            int ids[1024];
+            float vals[1024];
+            int n = 0;
+            for (uint32_t i = 0; i < n_vocab; i++) {
+                float v = logits[i];
+                if (!isfinite(v)) continue;
+                if (n == top_k && v <= vals[n - 1]) continue;
+                int j = n < top_k ? n++ : n - 1;
+                while (j > 0 && vals[j - 1] < v) {
+                    vals[j] = vals[j - 1];
+                    ids[j] = ids[j - 1];
+                    j--;
+                }
+                vals[j] = v;
+                ids[j] = (int)i;
+            }
+            if (n == 0) ok = p36_spec_dist_set_onehot(out, sample_argmax(logits, n_vocab));
+            else ok = p36_spec_dist_from_sorted_cands(out, ids, vals, n, temperature,
+                                                      top_k, top_p, min_p);
+        } else {
+            float max_logit = P36_NEG_INF;
+            int best = 0;
+            uint32_t finite = 0;
+            for (uint32_t i = 0; i < n_vocab; i++) {
+                const float v = logits[i];
+                if (!isfinite(v)) continue;
+                finite++;
+                if (v > max_logit) { max_logit = v; best = (int)i; }
+            }
+            if (finite == 0) {
+                ok = p36_spec_dist_set_onehot(out, sample_argmax(logits, n_vocab));
+            } else if (top_p >= 1.0f) {
+                if (min_p > 1.0f) {
+                    ok = p36_spec_dist_set_onehot(out, best);
+                } else {
+                    float reject_scaled = P36_NEG_INF;
+                    bool have_reject = p36_spec_retreat_minp_cutoff(min_p, &reject_scaled);
+                    float sum = 0.0f;
+                    int count = 0;
+                    for (uint32_t i = 0; i < n_vocab; i++) {
+                        const float v = logits[i];
+                        scratch[i] = -1.0f;
+                        if (!isfinite(v)) continue;
+                        const float scaled = (v - max_logit) / temperature;
+                        if (have_reject && scaled <= reject_scaled) continue;
+                        const float p = expf(scaled);
+                        if (p < min_p) continue;
+                        scratch[i] = p;
+                        sum += p;
+                        count++;
+                    }
+                    if (count == 0 || sum <= 0.0f || !isfinite(sum)) {
+                        ok = p36_spec_dist_set_onehot(out, best);
+                    } else if (p36_spec_dist_ensure(out, count)) {
+                        int k = 0;
+                        for (uint32_t i = 0; i < n_vocab; i++) {
+                            if (scratch[i] < 0.0f) continue;
+                            out->ids[k] = (int)i;
+                            out->probs[k] = scratch[i] / sum;
+                            k++;
+                        }
+                        out->n = k;
+                        out->top1_id = best;
+                        ok = true;
+                    }
+                }
+            } else {
+                uint32_t n = 0;
+                float sum = 0.0f;
+                p36_sample_candidate *cand = NULL;
+                if (min_p > 0.0f && min_p <= 1.0f) {
+                    for (uint32_t i = 0; i < n_vocab; i++) {
+                        const float v = logits[i];
+                        scratch[i] = -1.0f;
+                        if (!isfinite(v)) continue;
+                        const float p = expf((v - max_logit) / temperature);
+                        scratch[i] = p;
+                        sum += p;
+                    }
+                    if (sum > 0.0f && isfinite(sum)) {
+                        const float min_prob = (1.0f / sum) * min_p;
+                        for (uint32_t i = 0; i < n_vocab; i++) {
+                            if (scratch[i] >= 0.0f && scratch[i] / sum >= min_prob) n++;
+                        }
+                        if (n > 0) {
+                            cand = xmalloc((size_t)n * sizeof(*cand));
+                            uint32_t k = 0;
+                            for (uint32_t i = 0; i < n_vocab; i++) {
+                                if (scratch[i] < 0.0f || scratch[i] / sum < min_prob) continue;
+                                cand[k++] = (p36_sample_candidate){ (int)i, logits[i], scratch[i] };
+                            }
+                        }
+                    }
+                } else {
+                    cand = xmalloc((size_t)finite * sizeof(*cand));
+                    for (uint32_t i = 0; i < n_vocab; i++) {
+                        const float v = logits[i];
+                        if (!isfinite(v)) continue;
+                        const float p = expf((v - max_logit) / temperature);
+                        cand[n++] = (p36_sample_candidate){ (int)i, v, p };
+                        sum += p;
+                    }
+                }
+                if (!cand || n == 0 || sum <= 0.0f || !isfinite(sum)) {
+                    free(cand);
+                    ok = p36_spec_dist_set_onehot(out, best);
+                } else {
+                    qsort(cand, (size_t)n, sizeof(*cand), p36_spec_cand_cmp_desc);
+                    const float min_prob = (cand[0].prob / sum) * min_p;
+                    float filtered_sum = 0.0f;
+                    uint32_t filtered = 0;
+                    for (uint32_t i = 0; i < n; i++) {
+                        const float p = cand[i].prob / sum;
+                        if (i > 0 && p < min_prob) break;
+                        filtered_sum += cand[i].prob;
+                        filtered++;
+                        if (filtered_sum / sum >= top_p) break;
+                    }
+                    if (filtered == 0 || filtered_sum <= 0.0f || !isfinite(filtered_sum)) {
+                        ok = p36_spec_dist_set_onehot(out, best);
+                    } else if (p36_spec_dist_ensure(out, (int)filtered)) {
+                        for (uint32_t i = 0; i < filtered; i++) {
+                            out->ids[i] = cand[i].id;
+                            out->probs[i] = cand[i].prob / filtered_sum;
+                        }
+                        out->n = (int)filtered;
+                        out->top1_id = best;
+                        ok = true;
+                    }
+                    free(cand);
+                }
+            }
+        }
+    }
+
+    for (int k = n_saved - 1; k >= 0; k--) logits[saved[k].id] = saved[k].logit;
+    free(saved);
+    if (owned_scratch) free(scratch);
+    return ok;
+}
+
+#ifndef P36_NO_GPU
+/* Decode one row of vulkan/spec_logits_pack.comp into an exact p36_spec_dist.
+ * Returns false whenever the packed candidate list cannot prove exactness
+ * (overflow, incomplete nucleus/top-k), telling the caller to fall back to
+ * full-row host readback for that row. */
+static bool p36_spec_dist_from_packed(p36_spec_dist *out,
+                                      const uint32_t *pack_u,
+                                      uint32_t row, uint32_t rows, uint32_t cap,
+                                      uint32_t n_vocab,
+                                      float temperature, int top_k,
+                                      float top_p, float min_p,
+                                      float cut_scaled, bool need_full_sum) {
+    if (!out || !pack_u || row >= rows || !(temperature > 0.0f)) return false;
+    if (top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
+    if (min_p < 0.0f) min_p = 0.0f;
+    if (top_k > 1024) top_k = 1024;
+    if (top_k > 0 && (uint32_t)top_k > n_vocab) top_k = (int)n_vocab;
+
+    float max_v = 0.0f, full_sum = 0.0f;
+    memcpy(&max_v, &pack_u[4u * row + 0u], sizeof(max_v));
+    memcpy(&full_sum, &pack_u[4u * row + 1u], sizeof(full_sum));
+    const uint32_t raw_count = pack_u[4u * row + 2u];
+    const int best_id = (int)pack_u[4u * row + 3u];
+    if (best_id < 0 || !isfinite(max_v)) return false;
+
+    if (top_k <= 0 && top_p >= 1.0f && min_p > 1.0f) {
+        return p36_spec_dist_set_onehot(out, best_id);
+    }
+    if (raw_count == 0u || raw_count > cap) return false;
+
+    const uint32_t n = raw_count;
+    const uint32_t ids_base = 4u * rows + row * cap;
+    const uint32_t vals_base = 4u * rows + rows * cap + row * cap;
+    p36_sample_candidate cands[P36_GPU_SPEC_PACK_CAP];
+    if (n > P36_GPU_SPEC_PACK_CAP) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        float v = 0.0f;
+        memcpy(&v, &pack_u[vals_base + i], sizeof(v));
+        cands[i].id = (int)pack_u[ids_base + i];
+        cands[i].logit = v;
+        cands[i].prob = 0.0f;
+    }
+
+    if (top_k <= 0 && top_p >= 1.0f) {
+        /* Exact min-p mode: cut_scaled must be <= retreated logf(min_p). */
+        float reject_scaled = P36_NEG_INF;
+        if (!p36_spec_retreat_minp_cutoff(min_p, &reject_scaled) ||
+            cut_scaled > reject_scaled) return false;
+        qsort(cands, (size_t)n, sizeof(*cands), p36_spec_cand_cmp_id);
+        float sum = 0.0f;
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            float p = expf((cands[i].logit - max_v) / temperature);
+            if (p < min_p) continue;
+            cands[kept].id = cands[i].id;
+            cands[kept].logit = cands[i].logit;
+            cands[kept].prob = p;
+            sum += p;
+            kept++;
+        }
+        if (kept == 0u || sum <= 0.0f || !isfinite(sum))
+            return p36_spec_dist_set_onehot(out, best_id);
+        if (!p36_spec_dist_ensure(out, (int)kept)) return false;
+        for (uint32_t i = 0; i < kept; i++) {
+            out->ids[i] = cands[i].id;
+            out->probs[i] = cands[i].prob / sum;
+        }
+        out->n = (int)kept;
+        out->top1_id = best_id;
+        return true;
+    }
+
+    qsort(cands, (size_t)n, sizeof(*cands), p36_spec_cand_cmp_desc);
+
+    if (top_k > 0) {
+        int ids[P36_GPU_SPEC_PACK_CAP];
+        float vals[P36_GPU_SPEC_PACK_CAP];
+        for (uint32_t i = 0; i < n; i++) {
+            ids[i] = cands[i].id;
+            vals[i] = cands[i].logit;
+        }
+        if ((int)n >= top_k) {
+            return p36_spec_dist_from_sorted_cands(out, ids, vals, (int)n,
+                                                   temperature, top_k, top_p, min_p);
+        }
+        /* Fewer than top_k candidates passed cut_scaled (peaked row). */
+        const float cut_prob = expf(cut_scaled);
+        if (top_p >= 1.0f && min_p > 0.0f && cut_prob < min_p) {
+            return p36_spec_dist_from_sorted_cands(out, ids, vals, (int)n,
+                                                   temperature, (int)n, top_p, min_p);
+        }
+        if (top_p < 1.0f) {
+            float probs[P36_GPU_SPEC_PACK_CAP];
+            float s_cand = 0.0f;
+            for (uint32_t i = 0; i < n; i++) {
+                probs[i] = expf((vals[i] - vals[0]) / temperature);
+                s_cand += probs[i];
+            }
+            if (!(s_cand > 0.0f) || !isfinite(s_cand)) return false;
+            const float s_hi = s_cand + (float)(top_k - (int)n) * cut_prob;
+            const float min_prob_lo = (probs[0] / s_cand) * min_p;
+            const float min_prob_hi = (probs[0] / s_hi) * min_p;
+            uint32_t f_lo = 0, f_hi = 0;
+            float fs_lo = 0.0f, fs_hi = 0.0f;
+            bool stopped_hi = false;
+            for (uint32_t i = 0; i < n; i++) {
+                if (i > 0 && probs[i] / s_cand < min_prob_lo) break;
+                fs_lo += probs[i];
+                f_lo++;
+                if (fs_lo / s_cand >= top_p) break;
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                if (i > 0 && probs[i] / s_hi < min_prob_hi) { stopped_hi = true; break; }
+                fs_hi += probs[i];
+                f_hi++;
+                if (fs_hi / s_hi >= top_p) { stopped_hi = true; break; }
+            }
+            if (!stopped_hi && min_p > 0.0f && cut_prob < min_p) stopped_hi = true;
+            if (f_lo > 0u && f_lo == f_hi && stopped_hi) {
+                if (!p36_spec_dist_ensure(out, (int)f_lo)) return false;
+                for (uint32_t i = 0; i < f_lo; i++) {
+                    out->ids[i] = ids[i];
+                    out->probs[i] = probs[i] / fs_lo;
+                }
+                out->n = (int)f_lo;
+                out->top1_id = ids[0];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* top_k <= 0 && top_p < 1.0f */
+    if (!need_full_sum || !(full_sum > 0.0f) || !isfinite(full_sum)) return false;
+    float cand_sum = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        cands[i].prob = expf((cands[i].logit - max_v) / temperature);
+        cand_sum += cands[i].prob;
+    }
+    const float sum = full_sum > cand_sum ? full_sum : cand_sum;
+    const float min_prob = (cands[0].prob / sum) * min_p;
+    float filtered_sum = 0.0f;
+    uint32_t filtered = 0;
+    bool hit_stop = false;
+    for (uint32_t i = 0; i < n; i++) {
+        const float p = cands[i].prob / sum;
+        if (i > 0 && p < min_prob) { hit_stop = true; break; }
+        filtered_sum += cands[i].prob;
+        filtered++;
+        if (filtered_sum / sum >= top_p) { hit_stop = true; break; }
+    }
+    if (!hit_stop) {
+        if (min_p > 0.0f && expf(cut_scaled) < min_p) hit_stop = true;
+        else return false;
+    }
+    if (filtered == 0u || filtered_sum <= 0.0f || !isfinite(filtered_sum))
+        return p36_spec_dist_set_onehot(out, best_id);
+    if (!p36_spec_dist_ensure(out, (int)filtered)) return false;
+    for (uint32_t i = 0; i < filtered; i++) {
+        out->ids[i] = cands[i].id;
+        out->probs[i] = cands[i].prob / filtered_sum;
+    }
+    out->n = (int)filtered;
+    out->top1_id = best_id;
+    return true;
+}
+#endif
+
+/* Exact lossless speculative rejection sampling (Leviathan et al. / Chen et al.):
+ *   Accept draft_token with probability min(1, p(d) / q(d)).
+ *   On rejection, draw *out_bonus from norm(max(0, p(x) - q(x))).
+ * `q` must have its ids[] sorted ascending (see p36_spec_dist_sort_by_id). */
+static bool p36_spec_reject_and_resample(const p36_spec_dist *p,
+                                         const p36_spec_dist *q,
+                                         int draft_token,
+                                         uint64_t *rng,
+                                         int *out_bonus) {
+    const float q_d = p36_spec_dist_lookup_sorted(q, draft_token);
+    const float p_d = p36_spec_dist_lookup_any(p, draft_token);
+    const float u = p36_sample_rng_f32(rng);
+    if (q_d > 0.0f && p_d > 0.0f &&
+        (p_d >= q_d || (double)u * (double)q_d < (double)p_d)) {
+        return true;
+    }
+    if (out_bonus) {
+        double res_sum = 0.0;
+        int last_pos = -1;
+        for (int k = 0; k < p->n; k++) {
+            float q_val = p36_spec_dist_lookup_sorted(q, p->ids[k]);
+            float diff = p->probs[k] - q_val;
+            if (diff > 0.0f) {
+                res_sum += (double)diff;
+                last_pos = k;
+            }
+        }
+        if (res_sum > 0.0 && isfinite(res_sum) && last_pos >= 0) {
+            double r = (double)p36_sample_rng_f32(rng) * res_sum;
+            int chosen = p->ids[last_pos];
+            for (int k = 0; k < p->n; k++) {
+                float q_val = p36_spec_dist_lookup_sorted(q, p->ids[k]);
+                float diff = p->probs[k] - q_val;
+                if (diff <= 0.0f) continue;
+                r -= (double)diff;
+                if (r <= 0.0) { chosen = p->ids[k]; break; }
+            }
+            *out_bonus = chosen;
+        } else {
+            *out_bonus = p36_spec_dist_sample(p, rng);
+        }
+    }
+    return false;
+}
+#endif /* !P36_NO_GPU || P36_TEST_HOOKS */
+
 #ifdef P36_TEST_HOOKS
 int p36_test_sample_logits(const float *logits, uint32_t n_vocab,
                            float temperature, int top_k,
@@ -133,6 +737,50 @@ int p36_test_sample_logits_penalized(float *logits, uint32_t n_vocab,
         logits, n_vocab, temperature, top_k, top_p, min_p,
         tokens, n_tokens, presence_penalty, frequency_penalty,
         repeat_penalty, bias, rng, prob_scratch);
+}
+
+int p36_test_spec_reject_step(const float *target_logits, uint32_t n_vocab,
+                              const int *draft_ids, const float *draft_probs, int n_draft,
+                              int draft_token,
+                              float temperature, int top_k, float top_p, float min_p,
+                              const int *history, int n_history,
+                              float presence_penalty, float frequency_penalty,
+                              float repeat_penalty, const p36_logit_bias *bias,
+                              uint64_t *rng, int *out_bonus) {
+    if (!target_logits || !rng || n_vocab == 0u) return -1;
+    float *copy = xmalloc((size_t)n_vocab * sizeof(*copy));
+    memcpy(copy, target_logits, (size_t)n_vocab * sizeof(*copy));
+    p36_spec_dist p = {0}, q = {0};
+    bool ok = p36_spec_dist_from_full_logits(
+        &p, copy, n_vocab, temperature, top_k, top_p, min_p,
+        history, n_history, presence_penalty, frequency_penalty,
+        repeat_penalty, bias, NULL);
+    free(copy);
+    if (!ok) {
+        p36_spec_dist_free(&p);
+        return -1;
+    }
+    if (draft_ids && draft_probs && n_draft > 0) {
+        if (!p36_spec_dist_ensure(&q, n_draft)) {
+            p36_spec_dist_free(&p);
+            return -1;
+        }
+        for (int i = 0; i < n_draft; i++) {
+            q.ids[i] = draft_ids[i];
+            q.probs[i] = draft_probs[i];
+        }
+        q.n = n_draft;
+        q.top1_id = draft_ids[0];
+        p36_spec_dist_sort_by_id(&q);
+    } else {
+        p36_spec_dist_set_onehot(&q, draft_token);
+    }
+    int bonus = p.top1_id;
+    bool accepted = p36_spec_reject_and_resample(&p, &q, draft_token, rng, &bonus);
+    if (out_bonus) *out_bonus = accepted ? draft_token : bonus;
+    p36_spec_dist_free(&p);
+    p36_spec_dist_free(&q);
+    return accepted ? 1 : 0;
 }
 
 uint32_t p36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit) {

@@ -314,6 +314,8 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
         if (rt->qsa_kraw_tail[il] && !p36_gpu_tensor_zero(rt->qsa_kraw_tail[il])) return false;
     }
     rt->q4_mtp_fh_valid = false;
+    rt->q4_mtp_fh_topk_valid = false;
+    rt->q4_mtp_fh_want_topk = false;
     return true;
 }
 
@@ -377,6 +379,7 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->mtp_full.v);
     p36_gpu_tensor_free(rt->spec_logits);
     p36_gpu_tensor_free(rt->spec_tops);
+    p36_gpu_tensor_free(rt->spec_pack);
     p36_gpu_tensor_free(rt->mtp_tok_embd);
     p36_gpu_tensor_free(rt->mtp_e_norm);
     p36_gpu_tensor_free(rt->mtp_h_norm);
@@ -674,7 +677,8 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     if (spec_scratch) {
         rt->spec_logits = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * P36_N_VOCAB * sizeof(float));
         rt->spec_tops = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * 2u * sizeof(int32_t));
-        if (!rt->spec_logits || !rt->spec_tops) goto fail;
+        rt->spec_pack = p36_gpu_tensor_alloc(P36_GPU_SPEC_PACK_BYTES(P36_MTP_MAX_DRAFT));
+        if (!rt->spec_logits || !rt->spec_tops || !rt->spec_pack) goto fail;
     }
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         if (p36_layer_is_full_attention(il)) {
