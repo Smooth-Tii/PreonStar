@@ -101,6 +101,11 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "image_max_tokens")) {
+            if (!json_image_max_tokens(&p, &r->image_max_tokens)) {
+                free(key);
+                goto bad;
+            }
         } else if (!strcmp(key, "max_tokens")) {
             if (!json_int(&p, &r->max_tokens)) {
                 free(key);
@@ -236,7 +241,7 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
         r, &msgs, active_tool_schemas, err, errlen);
     if (!r->prompt_text) goto image_error;
     request_note_tool_continuation(r, &msgs, active_tool_schemas);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) goto image_error;
+    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, ctx_size, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(system);
     free(tool_schemas);
@@ -332,6 +337,11 @@ static bool parse_completion_request(p36_engine *e, server *s, const char *body,
             prompt = value;
         } else if (!strcmp(key, "model")) {
             if (!json_string_replace(&p, &r->model)) {
+                free(key);
+                goto bad;
+            }
+        } else if (!strcmp(key, "image_max_tokens")) {
+            if (!json_image_max_tokens(&p, &r->image_max_tokens)) {
                 free(key);
                 goto bad;
             }

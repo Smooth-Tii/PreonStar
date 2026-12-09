@@ -986,8 +986,20 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
     p36_image_patches patches = {0};
     float *x = NULL, *norm = NULL, *qkv = NULL, *work = NULL, *wide = NULL;
     int ok = 0;
-    if (!e->vision_ready || !p36_image_preprocess_qwen3vl(
-            &patches, image, 4096u, err, errlen)) return 0;
+    /* The cap is the server's --image-min-tokens/--image-max-tokens (default 8..4096), lowered for this request by the
+     * body field "image_max_tokens" (see p36_image_cap_*). */
+    uint32_t vmin_tok = 0, vmax_tok = 0;
+    p36_image_cap_effective(&vmin_tok, &vmax_tok);
+    if (!e->vision_ready || !p36_image_preprocess_qwen3vl_ex(
+            &patches, image, vmin_tok, vmax_tok, err, errlen)) return 0;
+    {   /* one line per image, so a resize is never silent */
+        const double scale_w = (double)patches.content_width / (double)patches.src_width;
+        const double scale_h = (double)patches.content_height / (double)patches.src_height;
+        fprintf(stderr, "p36: image %ux%u -> %ux%u scale=%.4fx%.4f tokens=%u (cap %u..%u)%s\n",
+                patches.src_width, patches.src_height, patches.content_width, patches.content_height,
+                scale_w, scale_h, patches.image_token_count, vmin_tok, vmax_tok,
+                (scale_w < 0.999 || scale_h < 0.999) ? " DOWNSCALED" : "");
+    }
     uint32_t rows = patches.patch_count;
     uint32_t merged = rows / 4u;
     uint64_t base_values = (uint64_t)rows * 1152u;

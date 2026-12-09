@@ -1621,8 +1621,12 @@ test-unit: test
 # model nor a Vulkan device, so a red run means the tree is broken rather than
 # the machine is bare.  This is what .github/workflows/ci.yml runs; the
 # model-backed suites in "test" stay on a workstation.
-check: all $(WEB_STATE_TEST)
+tests/test_image_cap: tests/test_image_cap.c p36_image.o p36_image.h
+	$(CC) $(CPU_CFLAGS) -I. -o $@ tests/test_image_cap.c p36_image.o -lm
+
+check: all $(WEB_STATE_TEST) tests/test_image_cap
 	./$(WEB_STATE_TEST)
+	./tests/test_image_cap
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
