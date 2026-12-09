@@ -433,6 +433,55 @@ static bool parse_stream_options(const char **p, bool *include_usage) {
     return true;
 }
 
+/* OpenAI response_format: {"type":"text"|"json_object"|"json_schema","json_schema":{...}}, or null.
+ * mode: 0 text (no change), 1 json_object, 2 json_schema (enforced as json_object, schema NOT enforced). */
+static bool parse_response_format(const char **p, int *mode) {
+    json_ws(p);
+    if (!strncmp(*p, "null", 4)) { *p += 4; *mode = 0; return true; }
+    if (**p != '{') return false;
+    (*p)++;
+    json_ws(p);
+    int m = 0;
+    while (**p && **p != '}') {
+        char *key = NULL;
+        if (!json_string(p, &key)) return false;
+        json_ws(p);
+        if (**p != ':') {
+            free(key);
+            return false;
+        }
+        (*p)++;
+        if (!strcmp(key, "type")) {
+            char *t = NULL;
+            json_ws(p);
+            if (!json_string(p, &t)) {
+                free(key);
+                return false;
+            }
+            if (!strcmp(t, "text")) m = 0;
+            else if (!strcmp(t, "json_object")) m = 1;
+            else if (!strcmp(t, "json_schema")) m = 2;
+            else {
+                free(t);
+                free(key);
+                return false;
+            }
+            free(t);
+        } else if (!json_skip_value(p)) {
+            free(key);
+            return false;
+        }
+        free(key);
+        json_ws(p);
+        if (**p == ',') (*p)++;
+        json_ws(p);
+    }
+    if (**p != '}') return false;
+    (*p)++;
+    *mode = m;
+    return true;
+}
+
 static bool parse_function_call(const char **p, tool_call *tc) {
     json_ws(p);
     if (**p != '{') return false;

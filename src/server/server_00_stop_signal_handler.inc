@@ -893,6 +893,7 @@ typedef struct {
     bool stream_include_usage;
     bool ignore_eos;
     bool cache_prompt_off;     /* "cache_prompt": false: no prefix reuse, same answer whatever ran before */
+    int json_mode;             /* response_format: 0 text, 1 json_object, 2 json_schema (not enforced) */
     p36_think_mode think_mode;
     int thinking_budget;
     /* Agent-control extensions (chat only, all off by default). */

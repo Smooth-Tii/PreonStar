@@ -2719,6 +2719,41 @@ static void test_chat_agent_budget_fields_parse(void) {
         "{\"messages\":[],\"stop_after_tool_call\":3}", 128, 4096, &r, err, sizeof(err)));
 }
 
+/* response_format shapes.  The full parsers tokenize on success and need an engine, so the accept path
+ * of parse_response_format is tested directly and the full parsers only on their reject path (which proves the
+ * key is now parsed, not skipped). */
+static void test_response_format_parse(void) {
+    request r;
+    char err[160];
+    const char *shapes[] = {
+        "{\"type\":\"text\"}",
+        "{\"type\":\"json_object\"}",
+        "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"strict\":true,"
+        "\"schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":[\"string\",\"null\"]}}}}}",
+        "{\"json_schema\":{\"name\":\"a\"},\"type\":\"json_schema\"}",
+        "null",
+        "{}",
+    };
+    const int want[] = {0, 1, 2, 2, 0, 0};
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        const char *p = shapes[i];
+        int mode = -1;
+        TEST_ASSERT(parse_response_format(&p, &mode));
+        TEST_ASSERT(mode == want[i]);
+        TEST_ASSERT(*p == '\0');
+    }
+    const char *bad[] = {"{\"type\":\"xml\"}", "3", "\"json_object\"", "{\"type\":3}", "{\"type\":\"json_object\""};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        const char *p = bad[i];
+        int mode = 0;
+        TEST_ASSERT(!parse_response_format(&p, &mode));
+    }
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[],\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(!parse_completion_request(NULL, NULL,
+        "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
+}
+
 static void test_api_parsers_reject_nonfinite_numbers(void) {
     request r;
     char err[160];
@@ -5452,6 +5487,7 @@ static void test_server_audit_regressions(void) {
 }
 
 static void p36_server_unit_tests_run(void) {
+    test_response_format_parse();
     test_inkling2_prompt_and_tool_round();
     test_anthropic_live_stream_normal_golden();
     test_anthropic_live_stream_incomplete_tool_in_thinking_terminates();
