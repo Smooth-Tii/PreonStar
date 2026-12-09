@@ -1,0 +1,167 @@
+#version 450
+
+/* Card #274: tiled (flash-style) vision attention, full (non-causal, unmasked) attention over all patches.
+ *
+ * One workgroup = one (32-query tile, head). K/V go through LDS in 32-row tiles, softmax is online (running max m and
+ * running sum l per query row), accumulation is f32. Wave-agnostic: no subgroup operations, only LDS + barrier(), so it
+ * is correct at subgroup size 32 and 64.
+ *
+ * Compile-time variants (Makefile -D):
+ *   HD=72 (Qwen4 / Gyro-S ViT) or HD=64 (Inkling). HD must be a multiple of 4.
+ *   KV_F32 defined: K/V tiles in LDS as f32. Otherwise f16 in LDS (Q, scores, P and accumulators stay f32).
+ *
+ * Layout is given by strides in floats, so one shader serves both producers:
+ *   element (part p in {0=Q,1=K,2=V}, head h, row r, dim d) = qkv[p*part_stride + h*head_stride + r*row_stride + d]
+ *   row-major interleaved [rows, 3, n_heads, HD]: part_stride = n_heads*HD, head_stride = HD, row_stride = 3*n_heads*HD
+ *   head-major [3, n_heads, rows, HD]:            part_stride = n_heads*rows*HD, head_stride = rows*HD, row_stride = HD
+ * Output is row-major [rows, out_row_stride], head h at columns h*HD .. h*HD+HD-1.
+ * All strides and offsets must be multiples of 4 floats (they are, since HD % 4 == 0); buffers are read as vec4.
+ *
+ * Dispatch: (ceil(n_query_rows / 32), n_heads, 1), query rows start at row0. Every key row 0..rows-1 is visited. */
+
+#ifndef HD
+#define HD 72
+#endif
+#if (HD % 4) != 0
+#error HD must be a multiple of 4
+#endif
+
+#ifndef KV_F32
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define KVEC f16vec4
+#else
+#define KVEC vec4
+#endif
+
+#define HD4 (HD / 4)
+#define BQ 32u
+#define BK 32u
+#define LS (HD4 + 1)          /* LDS row stride in vec4: +1 pad breaks the 2-way bank conflict of the score loop */
+#define SS (BK + 1u)          /* score tile row stride */
+#define ACC_N ((HD4 + 3) / 4) /* vec4 accumulators per thread in the P*V phase (4 threads per query row) */
+#define NEG (-3.402823466e38)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QKV { vec4 qkv4[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { vec4 out4[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;            /* key rows (and total query rows) */
+    uint n_heads;
+    float scale;
+    uint row0;            /* first query row of this dispatch */
+    uint row_stride;      /* floats */
+    uint part_stride;     /* floats */
+    uint head_stride;     /* floats */
+    uint out_row_stride;  /* floats */
+} pc;
+
+shared vec4 sQ[BQ * LS];
+shared KVEC sK[BK * LS];
+shared KVEC sV[BK * LS];
+shared float sS[BQ * SS];
+shared float sRed[128];
+shared float sSum[128];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint q0 = pc.row0 + gl_WorkGroupID.x * BQ;
+    const uint rs4 = pc.row_stride >> 2u;
+    const uint qb4 = (head * pc.head_stride) >> 2u;
+    const uint kb4 = (pc.part_stride + head * pc.head_stride) >> 2u;
+    const uint vb4 = (2u * pc.part_stride + head * pc.head_stride) >> 2u;
+
+    /* Q tile, pre-scaled */
+    for (uint i = t; i < BQ * HD4; i += 128u) {
+        uint r = i / HD4, c = i - r * HD4;
+        uint row = q0 + r;
+        sQ[r * LS + c] = row < pc.rows ? qkv4[qb4 + row * rs4 + c] * pc.scale : vec4(0.0);
+    }
+
+    /* score phase mapping: rows 2*sr, 2*sr+1, columns sc + 8*i */
+    const uint sr = t >> 3u, sc = t & 7u;
+    /* softmax / PV mapping: query row pr, quarter pq */
+    const uint pr = t >> 2u, pq = t & 3u;
+
+    vec4 acc[ACC_N];
+    for (uint j = 0u; j < ACC_N; j++) acc[j] = vec4(0.0);
+    float m_run = NEG, l_run = 0.0;
+
+    for (uint kb = 0u; kb < pc.rows; kb += BK) {
+        for (uint i = t; i < BK * HD4; i += 128u) {
+            uint r = i / HD4, c = i - r * HD4;
+            uint row = kb + r;
+            bool ok = row < pc.rows;
+            sK[r * LS + c] = ok ? KVEC(qkv4[kb4 + row * rs4 + c]) : KVEC(0.0);
+            sV[r * LS + c] = ok ? KVEC(qkv4[vb4 + row * rs4 + c]) : KVEC(0.0);
+        }
+        barrier();
+
+        /* S = (Q*scale) K^T, 2x4 per thread */
+        {
+            float s00 = 0.0, s01 = 0.0, s02 = 0.0, s03 = 0.0;
+            float s10 = 0.0, s11 = 0.0, s12 = 0.0, s13 = 0.0;
+            const uint qa = (2u * sr) * LS, qbb = (2u * sr + 1u) * LS;
+            for (uint c = 0u; c < HD4; c++) {
+                vec4 a = sQ[qa + c], b = sQ[qbb + c];
+                vec4 k0 = vec4(sK[(sc) * LS + c]);
+                vec4 k1 = vec4(sK[(sc + 8u) * LS + c]);
+                vec4 k2 = vec4(sK[(sc + 16u) * LS + c]);
+                vec4 k3 = vec4(sK[(sc + 24u) * LS + c]);
+                s00 += dot(a, k0); s01 += dot(a, k1); s02 += dot(a, k2); s03 += dot(a, k3);
+                s10 += dot(b, k0); s11 += dot(b, k1); s12 += dot(b, k2); s13 += dot(b, k3);
+            }
+            const uint ra = (2u * sr) * SS, rb = (2u * sr + 1u) * SS;
+            bool v0 = kb + sc < pc.rows, v1 = kb + sc + 8u < pc.rows;
+            bool v2 = kb + sc + 16u < pc.rows, v3 = kb + sc + 24u < pc.rows;
+            sS[ra + sc] = v0 ? s00 : NEG;       sS[rb + sc] = v0 ? s10 : NEG;
+            sS[ra + sc + 8u] = v1 ? s01 : NEG;  sS[rb + sc + 8u] = v1 ? s11 : NEG;
+            sS[ra + sc + 16u] = v2 ? s02 : NEG; sS[rb + sc + 16u] = v2 ? s12 : NEG;
+            sS[ra + sc + 24u] = v3 ? s03 : NEG; sS[rb + sc + 24u] = v3 ? s13 : NEG;
+        }
+        barrier();
+
+        /* online softmax: thread (pr, pq) owns columns pq*8 .. pq*8+7 of row pr */
+        float sv[8];
+        float pmax = NEG;
+        for (uint i = 0u; i < 8u; i++) { sv[i] = sS[pr * SS + pq * 8u + i]; pmax = max(pmax, sv[i]); }
+        sRed[t] = pmax;
+        barrier();
+        float m_tile = max(max(sRed[pr * 4u], sRed[pr * 4u + 1u]), max(sRed[pr * 4u + 2u], sRed[pr * 4u + 3u]));
+        float m_new = max(m_run, m_tile);
+        float alpha = exp(m_run - m_new);      /* first tile: exp(NEG - finite) = 0 */
+        float psum = 0.0;
+        for (uint i = 0u; i < 8u; i++) {
+            float p = exp(sv[i] - m_new);      /* masked key: exp(NEG - m) = 0 */
+            sS[pr * SS + pq * 8u + i] = p;
+            psum += p;
+        }
+        sSum[t] = psum;
+        barrier();
+        l_run = l_run * alpha + (sSum[pr * 4u] + sSum[pr * 4u + 1u]) + (sSum[pr * 4u + 2u] + sSum[pr * 4u + 3u]);
+        m_run = m_new;
+
+        /* O = O*alpha + P V; thread (pr, pq) owns vec4 columns pq + 4*j */
+        for (uint j = 0u; j < ACC_N; j++) acc[j] *= alpha;
+        for (uint c = 0u; c < BK; c++) {
+            float p = sS[pr * SS + c];
+            for (uint j = 0u; j < ACC_N; j++) {
+                uint d4 = pq + 4u * j;
+                if (d4 < HD4) acc[j] += p * vec4(sV[c * LS + d4]);
+            }
+        }
+        barrier();
+    }
+
+    const uint row = q0 + pr;
+    if (row < pc.rows) {
+        const float inv = 1.0 / l_run;
+        const uint ob4 = (row * pc.out_row_stride + head * HD) >> 2u;
+        for (uint j = 0u; j < ACC_N; j++) {
+            uint d4 = pq + 4u * j;
+            if (d4 < HD4) out4[ob4 + d4] = acc[j] * inv;
+        }
+    }
+}

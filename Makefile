@@ -45,6 +45,8 @@ VULKAN_SHADERS := \
 	vulkan/vision_attention.spv \
 	vulkan/vision_attention_hd64.spv \
 	vulkan/vision_attention_hd72.spv \
+	vulkan/vision_attention_tiled_hd72.spv \
+	vulkan/vision_attention_tiled_hd72_f32.spv \
 	vulkan/vision_ops.spv \
 	vulkan/matmul_f32.spv \
 	vulkan/matmul_f32_fast.spv \
@@ -594,6 +596,13 @@ vulkan/vision_attention_hd64.spv: vulkan/vision_attention_hd64.comp
 
 vulkan/vision_attention_hd72.spv: vulkan/vision_attention_hd72.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+# card #274: tiled flash vision attention, head_dim 72. K/V in LDS as f32 (default) or f16 (P36_VIS_ATTN_F32=0).
+# The same source builds head_dim 64 with -DHD=64 (not wired yet).
+vulkan/vision_attention_tiled_hd72.spv: vulkan/vision_attention_tiled.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DHD=72 -o $@ $<
+
+vulkan/vision_attention_tiled_hd72_f32.spv: vulkan/vision_attention_tiled.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DHD=72 -DKV_F32=1 -o $@ $<
 
 vulkan/vision_ops.spv: vulkan/vision_ops.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -1601,7 +1610,13 @@ test-unit: test
 # model nor a Vulkan device, so a red run means the tree is broken rather than
 # the machine is bare.  This is what .github/workflows/ci.yml runs; the
 # model-backed suites in "test" stay on a workstation.
-check: all $(WEB_STATE_TEST)
+# tiled vision flash attention (head_dim 72): host helpers + CPU emulation of the shader tiling vs a
+# double reference
+tests/test_vis_attn_tiled: tests/test_vis_attn_tiled.c p36_vis_attn_tiled.h
+	$(CC) $(CPU_CFLAGS) -I. -o $@ tests/test_vis_attn_tiled.c -lm
+
+check: all $(WEB_STATE_TEST) tests/test_vis_attn_tiled
+	./tests/test_vis_attn_tiled
 	./$(WEB_STATE_TEST)
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink

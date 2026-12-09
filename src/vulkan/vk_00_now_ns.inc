@@ -172,6 +172,8 @@ typedef struct {
     p36_vk_kernel vision_attention;
     p36_vk_kernel vision_attention_hd64;
     p36_vk_kernel vision_attention_hd72;
+    p36_vk_kernel vision_attention_tiled_hd72;      /* card #274 */
+    p36_vk_kernel vision_attention_tiled_hd72_f32;  /* card #274, P36_VIS_ATTN_F32=1 */
     p36_vk_kernel vision_ops;
     p36_vk_kernel matmul_f32;
     p36_vk_kernel matmul_f32_fast;
