@@ -1,9 +1,9 @@
 #version 450
 /* BCQ fused MoE gate_up + SwiGLU across all top_k active experts (device-side expert_table).
- * Supports mixed pv2 (2), pv25 (3), nf4b (6) with 100% uniform codec per workgroup.
+ * Supports mixed pv2 (2), pv25 (3), pv3 (4), nf4b (6) with 100% uniform codec per workgroup.
  * Dispatch: local_size_x = 256 (8 wave32s = 8 output rows/WG), grid = (I / 8, top_k, M).
  * K = 2048 (LPR=32: pv2/pv25 T=1, nf4b T=2), I = 512 (gate rows 0..511, up rows 512..1023).
- * Codebooks buffer layout: CB[0..15] = nf4, CB[32..47] = pv2, CB[64..95] = pv25.
+ * Codebooks buffer layout: CB[0..15] = nf4, CB[32..47] = pv2, CB[64..95] = pv25, CB[128..191] = pv3.
  * Must run with requiredSubgroupSize = 32. */
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -30,15 +30,25 @@ float read_scale(uint base_sc, uint row, uint g, uint ng) {
     return float((si & 1u) == 0u ? sp.x : sp.y);
 }
 
-float dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool is_pv25) {
+/* Pair index = 4-bit code | hi plane bit 4 (pv25, pv3) | second hi plane bit 5 (pv3).
+ * pv3's 64 entries do not fit one wave32 register: entries 0..31 live in cbreg, 32..63 in cbreg2,
+ * so pv3 shuffles both and keeps the one bit 5 names. is_pv3 is uniform, so the branch is too.
+ * ponytail: 2 shuffles per pv3 pair; an LDS table would be 1 read if pv3 decode ever shows up hot. */
+float dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint hv2, uint cbreg, uint cbreg2, bool has_hi, bool is_pv3) {
     f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
     [[unroll]] for (uint q = 0u; q < 4u; q++) {
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
                 const uint p = (h << 2u) + s;
+                const uint bit = (q << 3u) + p;
                 uint idx = (w[q] >> (4u * p)) & 15u;
-                if (is_pv25) idx |= ((hv >> ((q << 3u) + p)) & 1u) << 4u;
-                const f16vec2 v = unpackFloat2x16(subgroupShuffle(cbreg, idx));
+                if (has_hi) idx |= ((hv >> bit) & 1u) << 4u;
+                uint e = subgroupShuffle(cbreg, idx);
+                if (is_pv3) {
+                    const uint e2 = subgroupShuffle(cbreg2, idx);
+                    e = ((hv2 >> bit) & 1u) != 0u ? e2 : e;
+                }
+                const f16vec2 v = unpackFloat2x16(e);
                 a[s] = fma(v, unpackFloat2x16(xv[(q << 1u) + h][s]), a[s]);
             }
         }
@@ -81,11 +91,14 @@ void main() {
 
     float ag = 0.0, au = 0.0;
 
-    if (cid == 2u || cid == 3u) {
-        /* pv2 / pv25: WPL=64, LPR=32, nl=K/64 (32 for K=2048 -> T=1) */
-        const bool is_pv25 = (cid == 3u);
-        const uint cbreg = is_pv25 ? cb[64u + j] : cb[32u + (j & 15u)];
+    if (cid >= 2u && cid <= 4u) {
+        /* pv2 / pv25 / pv3: WPL=64, LPR=32, nl=K/64 (32 for K=2048 -> T=1) */
+        const bool has_hi = (cid >= 3u);
+        const bool is_pv3 = (cid == 4u);
+        const uint cbreg  = is_pv3 ? cb[128u + j] : (has_hi ? cb[64u + j] : cb[32u + (j & 15u)]);
+        const uint cbreg2 = is_pv3 ? cb[160u + j] : 0u;
         const uint nl = pc.K >> 6u;
+        const uint hi2 = 2u * pc.I * nl; /* pv3 bit-5 plane follows the bit-4 plane (rows = 2I) */
         const uint T = nl >> 5u;
         const uint bw4 = base_w >> 2u;
         for (uint t = 0u; t < T; t++) {
@@ -94,12 +107,14 @@ void main() {
             [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = x4[xb8 + ((t << 3u) + e) * 32u + j];
             const uvec4 wg = w4[bw4 + r    * nl + li];
             const uvec4 wu = w4[bw4 + r_up * nl + li];
-            const uint hvg = is_pv25 ? w1[base_w + hi_w + r    * nl + li] : 0u;
-            const uint hvu = is_pv25 ? w1[base_w + hi_w + r_up * nl + li] : 0u;
+            const uint hvg = has_hi ? w1[base_w + hi_w + r    * nl + li] : 0u;
+            const uint hvu = has_hi ? w1[base_w + hi_w + r_up * nl + li] : 0u;
+            const uint hvg2 = is_pv3 ? w1[base_w + hi_w + hi2 + r    * nl + li] : 0u;
+            const uint hvu2 = is_pv3 ? w1[base_w + hi_w + hi2 + r_up * nl + li] : 0u;
             const float sg = read_scale(base_sc, r,    li >> 1u, ng);
             const float su = read_scale(base_sc, r_up, li >> 1u, ng);
-            ag += sg * dot_pv(wg, xv, hvg, cbreg, is_pv25);
-            au += su * dot_pv(wu, xv, hvu, cbreg, is_pv25);
+            ag += sg * dot_pv(wg, xv, hvg, hvg2, cbreg, cbreg2, has_hi, is_pv3);
+            au += su * dot_pv(wu, xv, hvu, hvu2, cbreg, cbreg2, has_hi, is_pv3);
         }
     } else {
         /* nf4b (cid == 6): WPL=32, LPR=32, nl=K/32 (64 for K=2048 -> T=2) */

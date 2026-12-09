@@ -1604,7 +1604,9 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
 /* ---- BCQ (BC-250-native XCOAL weight format) ---- */
 void p36_gpu_bcq_reset(void);
 int p36_gpu_bcq_arena_plan(const uint64_t *sizes, uint32_t count);
-int p36_gpu_bcq_set_codebooks(const uint32_t cb_gu[128], const uint32_t cb_dn[128]);
+/* BCQ global codebooks, u32 each: [0..15] nf4 (lo16), [32..47] pv2, [64..95] pv25, [128..191] pv3 (f16vec2). */
+#define P36_BCQ_CB_WORDS 192u
+int p36_gpu_bcq_set_codebooks(const uint32_t cb_gu[P36_BCQ_CB_WORDS], const uint32_t cb_dn[P36_BCQ_CB_WORDS]);
 int p36_gpu_bcq_set_signs(const uint32_t *words, uint32_t n_words);
 int32_t p36_gpu_bcq_register_dense(const void *data, uint64_t bytes,
                                    uint32_t codec_id, uint32_t N, uint32_t K,

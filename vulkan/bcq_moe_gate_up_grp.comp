@@ -43,6 +43,18 @@ f16vec2 read_scale_f16(uint base_sc, uint row, uint g, uint ng) {
     return f16vec2((si & 1u) == 0u ? sp.x : sp.y);
 }
 
+/* Pair index = 4-bit code | bit 4 plane (pv25, pv3) | bit 5 plane (pv3). pv3's 64 entries span two
+ * wave32 registers (cbreg: 0..31, cbreg2: 32..63): shuffle both, keep the one bit 5 names. */
+uint pv_entry(uint cbreg, uint cbreg2, uint idx, uint hv, uint hv2, uint bit, bool has_hi, bool is_pv3) {
+    if (has_hi) idx |= ((hv >> bit) & 1u) << 4u;
+    uint e = subgroupShuffle(cbreg, idx);
+    if (is_pv3) {
+        const uint e2 = subgroupShuffle(cbreg2, idx);
+        e = ((hv2 >> bit) & 1u) != 0u ? e2 : e;
+    }
+    return e;
+}
+
 void main(void) {
     const uint tile_id = gl_WorkGroupID.y;
     if (tile_id >= tile_hdr[0]) return;
@@ -119,22 +131,27 @@ void main(void) {
 
     const uint sglane = gl_SubgroupInvocationID;
 
-    if (cid == 2u || cid == 3u) {
-        const bool is_pv25 = (cid == 3u);
-        const uint cbreg = cb[is_pv25 ? (64u + sglane) : (32u + (sglane & 15u))];
+    if (cid >= 2u && cid <= 4u) {
+        const bool has_hi = (cid >= 3u);
+        const bool is_pv3 = (cid == 4u);
+        const uint cbreg  = cb[is_pv3 ? (128u + sglane) : (has_hi ? (64u + sglane) : (32u + (sglane & 15u)))];
+        const uint cbreg2 = is_pv3 ? cb[160u + sglane] : 0u;
         const uint nl = pc.K >> 6u; /* 32 for K=2048 */
         const uint n_tg = nl >> 2u; /* 8 groups of 4 lanes */
         uint w4_g = (base_w >> 2u) + r_g_s * nl + lane_li;
         uint w4_u = (base_w >> 2u) + r_u_s * nl + lane_li;
         uint hv_g = base_w + hi_w + r_g_s * nl + lane_li;
         uint hv_u = base_w + hi_w + r_u_s * nl + lane_li;
+        const uint hi2 = 2u * pc.I * nl; /* pv3 bit-5 plane follows the bit-4 plane */
 
         for (uint tg = 0u; tg < n_tg; tg++) {
             const uint li = (tg << 2u) + lane_li;
             const uvec4 wg = w4[w4_g];
             const uvec4 wu = w4[w4_u];
-            const uint hvg = is_pv25 ? w1[hv_g] : 0u;
-            const uint hvu = is_pv25 ? w1[hv_u] : 0u;
+            const uint hvg = has_hi ? w1[hv_g] : 0u;
+            const uint hvu = has_hi ? w1[hv_u] : 0u;
+            const uint hvg2 = is_pv3 ? w1[hv_g + hi2] : 0u;
+            const uint hvu2 = is_pv3 ? w1[hv_u + hi2] : 0u;
             const f16vec2 d16g = row_ok ? read_scale_f16(base_sc, r_g_s, li >> 1u, ng) : f16vec2(0.0hf);
             const f16vec2 d16u = row_ok ? read_scale_f16(base_sc, r_u_s, li >> 1u, ng) : f16vec2(0.0hf);
             w4_g += 4u; w4_u += 4u;
@@ -155,14 +172,10 @@ void main(void) {
 
                 f16vec2 gv[4], uv[4];
                 [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                    uint ig = (w0s >> (4u * s)) & 15u;
-                    uint iu = (w1s >> (4u * s)) & 15u;
-                    if (is_pv25) {
-                        ig |= ((hvg >> (hb + s)) & 1u) << 4u;
-                        iu |= ((hvu >> (hb + s)) & 1u) << 4u;
-                    }
-                    gv[s] = unpackFloat2x16(subgroupShuffle(cbreg, ig)) * d16g;
-                    uv[s] = unpackFloat2x16(subgroupShuffle(cbreg, iu)) * d16u;
+                    const uint ig = (w0s >> (4u * s)) & 15u;
+                    const uint iu = (w1s >> (4u * s)) & 15u;
+                    gv[s] = unpackFloat2x16(pv_entry(cbreg, cbreg2, ig, hvg, hvg2, hb + s, has_hi, is_pv3)) * d16g;
+                    uv[s] = unpackFloat2x16(pv_entry(cbreg, cbreg2, iu, hvu, hvu2, hb + s, has_hi, is_pv3)) * d16u;
                 }
                 buf_a[a_dst_g0] = f16vec4(gv[0], gv[1]);
                 buf_a[a_dst_g1] = f16vec4(gv[2], gv[3]);

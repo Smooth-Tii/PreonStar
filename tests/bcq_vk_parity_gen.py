@@ -11,11 +11,14 @@ from bcq_decode import BCQContainer, silu  # noqa: E402
 
 
 def pack_cb_u32(bcq):
-    """Global codebook buffer CB[128] u32: [0..15]=nf4 (lo16), [32..47]=pv2 (f16vec2), [64..95]=pv25 (f16vec2)."""
-    cb = np.zeros(128, dtype=np.uint32)
+    """Global codebook buffer CB[192] u32 (P36_BCQ_CB_WORDS): [0..15]=nf4 (lo16), [32..47]=pv2,
+    [64..95]=pv25, [128..191]=pv3 (f16vec2). Rotated experts share the Gaussian codebooks, so gate_up's serve down too."""
+    cb = np.zeros(192, dtype=np.uint32)
     nf4 = np.array(bcq.meta['codebooks']['nf4'], dtype=np.float16).view(np.uint16).astype(np.uint32)
     cb[0:16] = nf4
-    for base, key in [(32, 'cb_gate_up_pv2'), (64, 'cb_gate_up_pv25')]:
+    for base, key in [(32, 'cb_gate_up_pv2'), (64, 'cb_gate_up_pv25'), (128, 'cb_gate_up_pv3')]:
+        if key not in bcq.meta['codebooks']:
+            continue  # v3 containers have no pv3
         arr = np.array(bcq.meta['codebooks'][key], dtype=np.float16).view(np.uint16).astype(np.uint32)  # [k, 2]
         cb[base:base + len(arr)] = arr[:, 0] | (arr[:, 1] << 16)
     return cb
@@ -85,7 +88,7 @@ def main():
         meta_rows.append([cid, N, K, M, hi_w, sc_w, lpr, do_rot])
     np.array(meta_rows, dtype=np.uint32).tofile(f'{out_dir}/dense_meta.bin')
 
-    # ---- Fused MoE test on Layer 0: pick 8 experts covering nf4b + pv25 + pv2 on BOTH gate_up and down! ----
+    # ---- Fused MoE test on Layer 0: pick 8 experts covering every expert codec (nf4b, pv3, pv25, pv2) ----
     L = 0
     lm = bcq.meta['layers'][L]
     fe = bcq._open(lm['experts_file'])
@@ -93,14 +96,16 @@ def main():
     et = fe.get_tensor('expert_table')
     gu_c = lm['gate_up']['codecs']
     dn_c = lm['down']['codecs']
+    quota = {'nf4b': 2, 'pv3': 2, 'pv25': 2, 'pv2': 2} if 'pv3' in gu_c else {'nf4b': 2, 'pv25': 3, 'pv2': 3}
     picks = []
-    for want in ('nf4b', 'pv25', 'pv2'):
-        for e in range(len(gu_c)):
-            if gu_c[e] == want and e not in picks:
-                picks.append(e)
-                if len([x for x in picks if gu_c[x] == want]) >= (2 if want == 'nf4b' else 3):
-                    break
+    for want, n in quota.items():
+        # prefer experts whose down codec matches, so down covers the same codecs as gate_up
+        cand = sorted((e for e in range(len(gu_c)) if gu_c[e] == want), key=lambda e: dn_c[e] != want)
+        picks += cand[:n]
+    # v4 layers can hold fewer nf4b experts than the quota: top up with the remaining codecs
+    picks += [e for e in range(len(gu_c)) if e not in picks and gu_c[e] != 'nf4b'][:8 - len(picks)]
     assert len(picks) == 8, picks
+    assert set(gu_c[e] for e in picks) == set(quota), picks
     print(f'MoE L0 mixed 8 experts: {[(e, gu_c[e], dn_c[e]) for e in picks]}')
 
     M, K, I, top_k = 4, 2048, 512, 8
