@@ -567,6 +567,488 @@ static char *render_inkling2_chat_prompt_text(const chat_msgs *msgs,
     return buf_take(&out);
 }
 
+/* ---- Qwen4 (P36_VARIANT_QWEN4EXP): the official encoder's prompt ----
+ * Reference: Qwen4-35B-A3B encoding_qwen4.py, Qwen4ChatEncoder.encode() :255-318.
+ *  - effort system turn first, "Reasoning effort is set to <e>." (:275-278), tools appended to that
+ *    turn after "\n\n" (:280-287, :369-380); every system/developer message is its own turn, untrimmed;
+ *  - user / tool turns untrimmed, tool as "<|im_start|>tool\n<content>\n<|im_end|>\n" (:387-391),
+ *    runs of tool results reordered by tool_call_id (:512-561);
+ *  - assistant "<think>{reasoning.strip()}</think>{content.strip()}{calls}<|im_end|>\n" (:393-453),
+ *    reasoning dropped before the last user turn only with preserve_thinking=false (:236-249);
+ *  - generation prompt "<|im_start|>assistant\n<think>" with no newline, "</think>" added when off (:309-317).
+ * JSON in the tools block and in non-string tool arguments is json.dumps(ensure_ascii=False) form. */
+
+static void py_json_put_string(buf *b, const char *s) {
+    buf_putc(b, '"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"': buf_puts(b, "\\\""); break;
+        case '\\': buf_puts(b, "\\\\"); break;
+        case '\n': buf_puts(b, "\\n"); break;
+        case '\r': buf_puts(b, "\\r"); break;
+        case '\t': buf_puts(b, "\\t"); break;
+        case '\b': buf_puts(b, "\\b"); break;
+        case '\f': buf_puts(b, "\\f"); break;
+        default:
+            if (*p < 0x20) buf_printf(b, "\\u%04x", *p);
+            else buf_putc(b, (char)*p);
+        }
+    }
+    buf_putc(b, '"');
+}
+
+/* Python repr() of a float (json.dumps of a JSON number with '.', 'e' or 'E'). */
+static void py_json_put_float(buf *b, double v) {
+    if (v == 0.0) {
+        buf_puts(b, signbit(v) ? "-0.0" : "0.0");
+        return;
+    }
+    char tmp[64];
+    int prec = 0;
+    for (; prec < 17; prec++) {
+        snprintf(tmp, sizeof(tmp), "%.*e", prec, v);
+        if (strtod(tmp, NULL) == v) break;
+    }
+    snprintf(tmp, sizeof(tmp), "%.*e", prec, v);
+    char digits[40];
+    int nd = 0;
+    const char *q = tmp;
+    bool neg = *q == '-';
+    if (neg) q++;
+    for (; *q && *q != 'e'; q++)
+        if (*q >= '0' && *q <= '9' && nd < (int)sizeof(digits) - 1) digits[nd++] = *q;
+    digits[nd] = '\0';
+    int exp10 = *q == 'e' ? atoi(q + 1) : 0;
+    while (nd > 1 && digits[nd - 1] == '0') digits[--nd] = '\0';
+    int decpt = exp10 + 1;
+    if (neg) buf_putc(b, '-');
+    if (decpt <= -4 || decpt > 16) {
+        buf_putc(b, digits[0]);
+        if (nd > 1) {
+            buf_putc(b, '.');
+            buf_puts(b, digits + 1);
+        }
+        buf_printf(b, "e%c%02d", exp10 < 0 ? '-' : '+', exp10 < 0 ? -exp10 : exp10);
+    } else if (decpt <= 0) {
+        buf_puts(b, "0.");
+        for (int i = 0; i < -decpt; i++) buf_putc(b, '0');
+        buf_puts(b, digits);
+    } else if (decpt >= nd) {
+        buf_puts(b, digits);
+        for (int i = nd; i < decpt; i++) buf_putc(b, '0');
+        buf_puts(b, ".0");
+    } else {
+        buf_append(b, digits, (size_t)decpt);
+        buf_putc(b, '.');
+        buf_puts(b, digits + decpt);
+    }
+}
+
+/* Re-serialize one raw JSON value the way json.dumps(json.loads(raw), ensure_ascii=False) does. */
+static bool py_json_dump_value(buf *b, const char **p, int depth) {
+    json_ws(p);
+    if (depth > JSON_MAX_NESTING) return false;
+    char c = **p;
+    if (c == '"') {
+        char *s = NULL;
+        if (!json_string(p, &s)) return false;
+        py_json_put_string(b, s);
+        free(s);
+        return true;
+    }
+    if (c == '{' || c == '[') {
+        char close = c == '{' ? '}' : ']';
+        (*p)++;
+        buf_putc(b, c);
+        json_ws(p);
+        bool first = true;
+        while (**p && **p != close) {
+            if (!first) buf_puts(b, ", ");
+            first = false;
+            if (c == '{') {
+                char *key = NULL;
+                if (!json_string(p, &key)) return false;
+                py_json_put_string(b, key);
+                free(key);
+                json_ws(p);
+                if (**p != ':') return false;
+                (*p)++;
+                buf_puts(b, ": ");
+            }
+            if (!py_json_dump_value(b, p, depth + 1)) return false;
+            json_ws(p);
+            if (**p == ',') (*p)++;
+            json_ws(p);
+        }
+        if (**p != close) return false;
+        (*p)++;
+        buf_putc(b, close);
+        return true;
+    }
+    if (json_lit(p, "true")) { buf_puts(b, "true"); return true; }
+    if (json_lit(p, "false")) { buf_puts(b, "false"); return true; }
+    if (json_lit(p, "null")) { buf_puts(b, "null"); return true; }
+    const char *start = *p;
+    bool is_float = false;
+    while (**p && strchr("+-0123456789.eE", **p)) {
+        if (**p == '.' || **p == 'e' || **p == 'E') is_float = true;
+        (*p)++;
+    }
+    if (*p == start) return false;
+    if (is_float) {
+        py_json_put_float(b, strtod(start, NULL));
+    } else {
+        const char *d = start;
+        bool neg = *d == '-';
+        if (neg) d++;
+        while (*d == '0' && d + 1 < *p) d++;
+        if (neg && !(*d == '0' && d + 1 == *p)) buf_putc(b, '-');
+        buf_append(b, d, (size_t)(*p - d));
+    }
+    return true;
+}
+
+static bool py_json_dump_raw(buf *b, const char *raw) {
+    const char *p = raw ? raw : "";
+    size_t mark = b->len;
+    if (py_json_dump_value(b, &p, 0)) return true;
+    b->len = mark;
+    if (b->ptr) b->ptr[mark] = '\0';
+    return false;
+}
+
+/* _normalize_tools() (:672-685) for one raw tool entry, then json.dumps. */
+static void append_qwen4_one_tool(buf *b, const char *raw) {
+    const char *p = raw;
+    json_ws(&p);
+    bool is_object = *p == '{';
+    bool type_function = false;
+    char *function_raw = NULL;
+    if (is_object) {
+        p++;
+        json_ws(&p);
+        while (*p && *p != '}') {
+            char *key = NULL;
+            if (!json_string(&p, &key)) break;
+            json_ws(&p);
+            if (*p != ':') { free(key); break; }
+            p++;
+            json_ws(&p);
+            if (!strcmp(key, "type") && *p == '"') {
+                char *type = NULL;
+                if (json_string(&p, &type)) type_function = !strcmp(type, "function");
+                free(type);
+            } else if (!strcmp(key, "function")) {
+                free(function_raw);
+                function_raw = NULL;
+                if (!json_raw_value(&p, &function_raw)) { free(key); break; }
+            } else if (!json_skip_value(&p)) {
+                free(key);
+                break;
+            }
+            free(key);
+            json_ws(&p);
+            if (*p == ',') p++;
+            json_ws(&p);
+        }
+    }
+    if (is_object && type_function && function_raw) {
+        py_json_dump_raw(b, raw);
+    } else {
+        buf_puts(b, "{\"type\": \"function\", \"function\": ");
+        if (!py_json_dump_raw(b, function_raw ? function_raw : raw))
+            buf_puts(b, function_raw ? function_raw : raw);
+        buf_putc(b, '}');
+    }
+    free(function_raw);
+}
+
+/* tools_raw: the request's "tools" array as sent (client order).  Without it
+ * (Anthropic requests) the minified function schemas, one per line, are used. */
+static void append_qwen4_tools_block(buf *b, const char *tools_raw, const char *tool_schemas) {
+    buf_puts(b, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    const char *p = tools_raw;
+    if (p) json_ws(&p);
+    if (p && *p == '[') {
+        p++;
+        json_ws(&p);
+        while (*p && *p != ']') {
+            char *raw = NULL;
+            if (!json_raw_value(&p, &raw)) break;
+            append_qwen4_one_tool(b, raw);
+            buf_putc(b, '\n');
+            free(raw);
+            json_ws(&p);
+            if (*p == ',') p++;
+            json_ws(&p);
+        }
+    } else {
+        for (const char *s = tool_schemas ? tool_schemas : ""; *s;) {
+            const char *nl = strchr(s, '\n');
+            size_t len = nl ? (size_t)(nl - s) : strlen(s);
+            if (len) {
+                char *line = xstrndup(s, len);
+                append_qwen4_one_tool(b, line);
+                buf_putc(b, '\n');
+                free(line);
+            }
+            if (!nl) break;
+            s = nl + 1;
+        }
+    }
+    buf_puts(b, "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+}
+
+static void append_qwen4_parameter(buf *b, const char *key, const char *raw_value) {
+    buf_puts(b, "<parameter=");
+    buf_puts(b, key ? key : "");
+    buf_puts(b, ">\n");
+    const char *v = raw_value ? raw_value : "";
+    json_ws(&v);
+    if (*v == '"') {
+        char *s = NULL;
+        if (json_string(&v, &s)) buf_puts(b, s);
+        free(s);
+    } else if (!py_json_dump_raw(b, v)) {
+        buf_puts(b, v);
+    }
+    buf_puts(b, "\n</parameter>\n");
+}
+
+/* _normalize_arguments() (:570-605, non-strict fallback): an object's items in order, a list of
+ * objects expanded, anything else one parameter with an empty name. */
+static void append_qwen4_object_params(buf *b, const char **p) {
+    (*p)++;
+    json_ws(p);
+    while (**p && **p != '}') {
+        char *key = NULL;
+        char *val = NULL;
+        if (!json_string(p, &key)) { free(key); return; }
+        json_ws(p);
+        if (**p != ':') { free(key); return; }
+        (*p)++;
+        if (!json_raw_value(p, &val)) { free(key); return; }
+        append_qwen4_parameter(b, key, val);
+        free(key);
+        free(val);
+        json_ws(p);
+        if (**p == ',') (*p)++;
+        json_ws(p);
+    }
+    if (**p == '}') (*p)++;
+}
+
+static void append_qwen4_arguments(buf *b, const char *arguments) {
+    const char *start = arguments ? arguments : "";
+    const char *end = start + strlen(start);
+    while (start < end && isspace((unsigned char)*start)) start++;
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+    if (start == end) return;
+    char *args = xstrndup(start, (size_t)(end - start));
+    const char *p = args;
+    if (!json_raw_value_is_complete(args)) {   /* json.loads failed: the raw string is the value */
+        buf_puts(b, "<parameter=>\n");
+        buf_puts(b, args);
+        buf_puts(b, "\n</parameter>\n");
+    } else if (*p == '{') {
+        append_qwen4_object_params(b, &p);
+    } else if (*p == '[') {
+        p++;
+        json_ws(&p);
+        while (*p && *p != ']') {
+            if (*p == '{') append_qwen4_object_params(b, &p);
+            else if (!json_skip_value(&p)) break;
+            json_ws(&p);
+            if (*p == ',') p++;
+            json_ws(&p);
+        }
+    } else {
+        append_qwen4_parameter(b, "", args);
+    }
+    free(args);
+}
+
+static void append_qwen4_tool_calls_text(buf *b, const tool_calls *calls) {
+    if (!calls) return;
+    for (int i = 0; i < calls->len; i++) {
+        const tool_call *tc = &calls->v[i];
+        buf_puts(b, "<tool_call>\n<function=");
+        buf_puts(b, tc->name ? tc->name : "");
+        buf_puts(b, ">\n");
+        append_qwen4_arguments(b, tc->arguments);
+        buf_puts(b, "</function>\n</tool_call>");
+    }
+}
+
+static const char *qwen4_effort_name(p36_think_mode mode) {
+    switch (mode) {
+    case P36_THINK_NONE: return "off";
+    case P36_THINK_LOW: return "low";
+    case P36_THINK_XHIGH:
+    case P36_THINK_MAX: return "xhigh";
+    case P36_THINK_MEDIUM:   /* the Qwen4 protocol has no medium (xhigh/high/low/off) */
+    case P36_THINK_HIGH:
+    default: return "high";
+    }
+}
+
+/* chat_content_text() without the trim: the encoder renders system/user/tool content as is. */
+static char *qwen4_content_text(const char *s, bool controls) {
+    static const char *marks[] = {"<|think_off|>", "<|think_on|>"};
+    buf out = {0};
+    s = s ? s : "";
+    if (!controls) {
+        buf_puts(&out, s);
+        return buf_take(&out);
+    }
+    while (*s) {
+        const char *hit = NULL;
+        size_t hit_len = 0;
+        for (size_t k = 0; k < 2; k++) {
+            const char *h = strstr(s, marks[k]);
+            if (h && (!hit || h < hit)) { hit = h; hit_len = strlen(marks[k]); }
+        }
+        if (!hit) break;
+        buf_append(&out, s, (size_t)(hit - s));
+        s = hit + hit_len;
+    }
+    buf_puts(&out, s);
+    return buf_take(&out);
+}
+
+static bool qwen4_is_user_turn(const chat_msg *m) {
+    if (strcmp(m->role, "user")) return false;
+    return m->result_count == 0 || text_has_trimmed_content(m->other_text);
+}
+
+static void qwen4_put_tool_turn(buf *out, const char *content) {
+    buf_puts(out, "<|im_start|>tool\n");
+    buf_puts(out, content ? content : "");
+    buf_puts(out, "\n<|im_end|>\n");
+}
+
+static bool qwen4_is_tool_role(const char *role) {
+    return !strcmp(role, "tool") || !strcmp(role, "function");
+}
+
+/* _reorder_tool_results() (:512-561): render order of the message list. */
+static int *qwen4_message_order(const chat_msgs *msgs) {
+    int *order = xmalloc((size_t)(msgs->len > 0 ? msgs->len : 1) * sizeof(int));
+    const tool_calls *ids = NULL;
+    int i = 0;
+    while (i < msgs->len) {
+        const chat_msg *m = &msgs->v[i];
+        if (!qwen4_is_tool_role(m->role)) {
+            if (!strcmp(m->role, "assistant")) ids = &m->calls;
+            order[i] = i;
+            i++;
+            continue;
+        }
+        int run_start = i;
+        while (i < msgs->len && qwen4_is_tool_role(msgs->v[i].role)) i++;
+        int n = i - run_start;
+        int *pos = xmalloc((size_t)n * sizeof(int));
+        bool resolved = true;
+        for (int k = 0; k < n && resolved; k++) {
+            const char *cid = msgs->v[run_start + k].tool_call_id;
+            pos[k] = -1;
+            for (int c = 0; cid && ids && c < ids->len; c++) {
+                if (ids->v[c].id && !strcmp(ids->v[c].id, cid)) { pos[k] = c; break; }
+            }
+            if (pos[k] < 0) resolved = false;
+        }
+        for (int k = 0; k < n; k++) order[run_start + k] = run_start + k;
+        if (resolved) {   /* stable insertion sort by call position */
+            for (int a = 1; a < n; a++) {
+                int key_pos = pos[a], key_idx = order[run_start + a], b2 = a - 1;
+                while (b2 >= 0 && pos[b2] > key_pos) {
+                    pos[b2 + 1] = pos[b2];
+                    order[run_start + b2 + 1] = order[run_start + b2];
+                    b2--;
+                }
+                pos[b2 + 1] = key_pos;
+                order[run_start + b2 + 1] = key_idx;
+            }
+        }
+        free(pos);
+    }
+    return order;
+}
+
+static char *render_qwen4_chat_prompt_text(const chat_msgs *msgs, const char *tools_raw,
+                                           const char *tool_schemas, p36_think_mode think_mode,
+                                           bool preserve_thinking) {
+    const char *effort = qwen4_effort_name(think_mode);
+    bool off = !strcmp(effort, "off");
+    int last_user = -1;
+    if (!preserve_thinking)
+        for (int i = 0; i < msgs->len; i++)
+            if (qwen4_is_user_turn(&msgs->v[i])) last_user = i;
+
+    buf out = {0};
+    buf_puts(&out, "<|im_start|>system\nReasoning effort is set to ");
+    buf_puts(&out, effort);
+    buf_putc(&out, '.');
+    if ((tools_raw && tools_raw[0]) || (tool_schemas && tool_schemas[0])) {
+        buf_puts(&out, "\n\n");
+        append_qwen4_tools_block(&out, tools_raw, tool_schemas);
+    }
+    buf_puts(&out, "<|im_end|>\n");
+
+    int *order = qwen4_message_order(msgs);
+    for (int oi = 0; oi < msgs->len; oi++) {
+        int i = order[oi];
+        const chat_msg *m = &msgs->v[i];
+        if (role_is_system(m->role)) {
+            char *content = qwen4_content_text(m->content, true);
+            buf_puts(&out, "<|im_start|>system\n");
+            buf_puts(&out, content);
+            buf_puts(&out, "<|im_end|>\n");
+            free(content);
+        } else if (!strcmp(m->role, "user")) {
+            if (m->result_count > 0) {   /* Anthropic tool_result blocks are tool turns */
+                for (size_t k = 0; k < m->result_count; k++)
+                    qwen4_put_tool_turn(&out, m->result_texts ? m->result_texts[k] : "");
+                if (!text_has_trimmed_content(m->other_text)) continue;
+            }
+            char *content = qwen4_content_text(m->result_count > 0 ? m->other_text : m->content, true);
+            buf_puts(&out, "<|im_start|>user\n");
+            buf_puts(&out, content);
+            buf_puts(&out, "<|im_end|>\n");
+            free(content);
+        } else if (qwen4_is_tool_role(m->role)) {
+            qwen4_put_tool_turn(&out, m->content);
+        } else if (!strcmp(m->role, "assistant")) {
+            char *reasoning = NULL;
+            char *content = assistant_message_parts(m, &reasoning);
+            buf_puts(&out, "<|im_start|>assistant\n<think>");
+            if (preserve_thinking || i > last_user) buf_puts(&out, reasoning);
+            buf_puts(&out, "</think>");
+            buf_puts(&out, content);
+            append_qwen4_tool_calls_text(&out, &m->calls);
+            buf_puts(&out, "<|im_end|>\n");
+            free(reasoning);
+            free(content);
+        } else {
+            char *content = chat_content_text(m->content, false, NULL);
+            buf_puts(&out, "<|im_start|>user\n[");
+            buf_puts(&out, m->role);
+            buf_puts(&out, "]: ");
+            buf_puts(&out, content);
+            buf_puts(&out, "<|im_end|>\n");
+            free(content);
+        }
+    }
+    free(order);
+
+    buf_puts(&out, "<|im_start|>assistant\n<think>");
+    if (off) buf_puts(&out, "</think>");
+    return buf_take(&out);
+}
+
 static char *render_chat_prompt_text_profile(const chat_msgs *msgs,
                                              const char *tool_schemas,
                                              const tool_schema_orders *tool_orders,
@@ -608,6 +1090,10 @@ static char *render_request_chat_prompt_text(request *r,
     if (r->inkling2) {
         return render_inkling2_chat_prompt_text(msgs, tool_schemas,
                                                 r->think_mode, r->preserve_thinking);
+    }
+    if (r->qwen4) {
+        return render_qwen4_chat_prompt_text(msgs, tool_schemas ? r->tools_raw : NULL,
+                                             tool_schemas, r->think_mode, r->preserve_thinking);
     }
     return render_chat_prompt_text_model(msgs, tool_schemas, &r->tool_orders,
                                          r->think_mode, r->kat_coder, r->qwen38,

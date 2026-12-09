@@ -36,10 +36,14 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
             free(tool_schemas);
             tool_schemas = NULL;
             tool_schema_orders_free(&r->tool_orders);
+            json_ws(&p);
+            const char *tools_start = p;
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
             }
+            free(r->tools_raw);   /* client order and form, for the Qwen4 renderer */
+            r->tools_raw = xstrndup(tools_start, (size_t)(p - tools_start));
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
             if (*p == '"') {
@@ -475,10 +479,14 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
             free(tool_schemas);
             tool_schemas = NULL;
             tool_schema_orders_free(&r->tool_orders);
+            json_ws(&p);
+            const char *tools_start = p;
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
             }
+            free(r->tools_raw);   /* client order and form, for the Qwen4 renderer */
+            r->tools_raw = xstrndup(tools_start, (size_t)(p - tools_start));
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
             if (*p == '"') {

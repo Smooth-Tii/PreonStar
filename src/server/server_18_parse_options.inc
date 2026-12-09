@@ -5451,7 +5451,39 @@ static void test_server_audit_regressions(void) {
     chat_msgs_free(&amsgs);
 }
 
+/* Qwen4 renders the official encoder's prompt (encoding_qwen4.py). */
+static void test_qwen4_official_prompt(void) {
+    chat_msgs msgs = {0};
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("system"), .content = xstrdup("Be precise.")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("user"), .content = xstrdup("Hello")});
+    request r = {.qwen4 = true, .think_mode = P36_THINK_HIGH, .preserve_thinking = true};
+    char *on = render_request_chat_prompt_text(&r, &msgs, NULL, NULL, 0);
+    TEST_ASSERT(on && !strcmp(on,
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+        "<|im_start|>system\nBe precise.<|im_end|>\n"
+        "<|im_start|>user\nHello<|im_end|>\n"
+        "<|im_start|>assistant\n<think>"));
+    r.think_mode = P36_THINK_MEDIUM;
+    char *medium = render_request_chat_prompt_text(&r, &msgs, NULL, NULL, 0);
+    TEST_ASSERT(medium && !strcmp(medium, on));
+    r.think_mode = P36_THINK_NONE;
+    char *off = render_request_chat_prompt_text(&r, &msgs, NULL, NULL, 0);
+    TEST_ASSERT(off && strstr(off, "Reasoning effort is set to off.<|im_end|>") &&
+                strstr(off, "<|im_start|>assistant\n<think></think>") &&
+                off[strlen(off) - 1] == '>');
+    r.qwen4 = false;   /* other archs keep the built-in Qwen prompt */
+    r.think_mode = P36_THINK_HIGH;
+    char *qwen = render_request_chat_prompt_text(&r, &msgs, NULL, NULL, 0);
+    TEST_ASSERT(qwen && !strstr(qwen, "Reasoning effort") && strstr(qwen, "<think>\n"));
+    free(on);
+    free(medium);
+    free(off);
+    free(qwen);
+    chat_msgs_free(&msgs);
+}
+
 static void p36_server_unit_tests_run(void) {
+    test_qwen4_official_prompt();
     test_inkling2_prompt_and_tool_round();
     test_anthropic_live_stream_normal_golden();
     test_anthropic_live_stream_incomplete_tool_in_thinking_terminates();

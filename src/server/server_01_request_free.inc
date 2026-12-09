@@ -14,6 +14,7 @@ static void request_free(request *r) {
     free(r->bias_ids);
     free(r->bias_vals);
     free(r->tool_schema_key);
+    free(r->tools_raw);
     tool_schema_orders_free(&r->tool_orders);
     for (size_t i = 0; i < r->tmpl_kwarg_count; i++) {
         free((char *)r->tmpl_kwargs[i].name);
