@@ -209,6 +209,7 @@ typedef struct {
     p36_vk_kernel shared_down_tail_decode;
     p36_vk_kernel matmul_q8_0_mm;
     p36_vk_kernel matmul_q8_0_mm_f16;
+    p36_vk_kernel matmul_q8_0_mm_f16_block;
     p36_vk_kernel matmul_q8_0_mm_f16_out32;
     p36_vk_kernel matmul_q8_0_f32b_nx;
     p36_vk_kernel matmul_q8_0_decode;

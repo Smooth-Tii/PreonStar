@@ -322,6 +322,7 @@ int p36_gpu_init(void) {
     p36_vk.shared_down_tail_decode = P36_VK_KERNEL("vulkan/shared_down_tail_decode.spv", 4, 12, 1u << 3);
     p36_vk.matmul_q8_0_mm = P36_VK_KERNEL("vulkan/matmul_q8_0_mm.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_mm_f16 = P36_VK_KERNEL("vulkan/matmul_q8_0_mm_f16.spv", 3, 20, 1u << 2);
+    p36_vk.matmul_q8_0_mm_f16_block = P36_VK_KERNEL("vulkan/matmul_q8_0_mm_f16_block.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_mm_f16_out32 = P36_VK_KERNEL("vulkan/matmul_q8_0_mm_f16_out32.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_f32b_nx = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_nx.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_decode = P36_VK_KERNEL("vulkan/matmul_q8_0_decode.spv", 3, 20, 1u << 2);
@@ -617,6 +618,11 @@ int p36_gpu_init(void) {
     }
     fprintf(stderr, "p36: Vulkan generic backend%s, subgroup %u\n",
             p36_vk.bc250 ? ", BC-250 fast path" : "", p36_vk.subgroup_size);
+    {
+        char acc_line[512];
+        p36_vk_acc_format(p36_vk_acc_modes(), acc_line, sizeof(acc_line));
+        fprintf(stderr, "%s\n", acc_line);
+    }
     if (p36_vk.bc250) {
         fprintf(stderr, "p36: Vulkan queue family %u: %s (%u queue%s exposed)\n",
                 p36_vk.queue_family,

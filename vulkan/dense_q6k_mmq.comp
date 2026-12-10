@@ -17,7 +17,10 @@
  *  - Derives quadrant/lane indices directly from gl_LocalInvocationID.x so it
  *    is subgroup-size independent (identical results under wave32 and wave64).
  *  - Preserves the exact k accumulation order of dense_kquant_mmq.comp
- *    (bit-identical logits on Inkling-2-Mini-MiniPlus-R2). */
+ *    (bit-identical logits on Inkling-2-Mini-MiniPlus-R2).
+ *  - Accumulates in f16 by default (dense_q6k_mmq.spv). The f32
+ *    accumulator path is built with -DP36_ACC_F32 into
+ *    dense_q6k_mmq_f32acc.spv and selected by P36_VK_ACC_Q6K=f32. */
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -61,8 +64,18 @@ void main(void) {
     uint tp0 = wave_n * 32u + lane_tok * 4u;
     uint a_row_base = (wave_m * 32u + lane_row * 4u) * 8u;
 
+#ifndef P36_ACC_F32
+    /* Default path: f16 partial sums over all in_dim
+     * terms. Error grows with in_dim (about 4.5e-2 L2rel at K=10240). */
     f16vec2 sum[16];
     [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = f16vec2(0.0hf);
+#else
+    /* P36_ACC_F32 (P36_VK_ACC_Q6K=f32): f16 operands, f32 partial sums. The product of two f16 values
+     * is exact in f32 (11+11 significand bits <= 24), so each fma rounds
+     * once in f32. Same k order as the f16 path. */
+    vec2 sum[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = vec2(0.0);
+#endif
     bool wave_live = tok0 + wave_n * 64u + ((lane_tok >> 2u) * 32u) < pc.n_tok;
 
     /* Scale + A staging: 64 rows x 4 groups per row = 256 threads */
@@ -174,9 +187,16 @@ void main(void) {
                     }
                     [[unroll]] for (uint r = 0u; r < 4u; r++) {
                         f16vec2 a = subk == 0u ? av4[r].xy : av4[r].zw;
+#ifndef P36_ACC_F32
                         [[unroll]] for (uint tp = 0u; tp < 4u; tp++)
                             sum[r * 4u + tp] = fma(f16vec2(a.x), be[tp],
                                 fma(f16vec2(a.y), bo[tp], sum[r * 4u + tp]));
+#else
+                        vec2 af = vec2(a);
+                        [[unroll]] for (uint tp = 0u; tp < 4u; tp++)
+                            sum[r * 4u + tp] = fma(vec2(af.x), vec2(be[tp]),
+                                fma(vec2(af.y), vec2(bo[tp]), sum[r * 4u + tp]));
+#endif
                     }
                 }
             }

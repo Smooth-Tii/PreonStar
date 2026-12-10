@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -95,11 +102,11 @@ void main(void) {
         Bs[ar][a_k1] = b_live ? f16vec4(xv[b_row_base + kb + 1u]) : f16vec4(0.0hf);
         barrier();
 
-        f16vec2 p0[4];
-        f16vec2 p1[4];
+        P36_ACC2 p0[4];
+        P36_ACC2 p1[4];
         [[unroll]] for (uint i = 0u; i < 4u; i++) {
-            p0[i] = f16vec2(0.0hf);
-            p1[i] = f16vec2(0.0hf);
+            p0[i] = P36_ACC2(0.0hf);
+            p1[i] = P36_ACC2(0.0hf);
         }
 
         if (hi_live) {
@@ -109,8 +116,8 @@ void main(void) {
                 f16vec4 bv1 = Bs[sl + 16u][bk_idx];
                 [[unroll]] for (uint i = 0u; i < 4u; i++) {
                     f16vec4 av = As[ry + 8u * i][kk];
-                    p0[i] = fma(av.zw, bv0.zw, fma(av.xy, bv0.xy, p0[i]));
-                    p1[i] = fma(av.zw, bv1.zw, fma(av.xy, bv1.xy, p1[i]));
+                    p0[i] = P36_ACC_FMA(av.zw, bv0.zw, P36_ACC_FMA(av.xy, bv0.xy, p0[i]));
+                    p1[i] = P36_ACC_FMA(av.zw, bv1.zw, P36_ACC_FMA(av.xy, bv1.xy, p1[i]));
                 }
             }
             [[unroll]] for (uint i = 0u; i < 4u; i++) {
@@ -123,7 +130,7 @@ void main(void) {
                 f16vec4 bv0 = Bs[sl][bk_idx];
                 [[unroll]] for (uint i = 0u; i < 4u; i++) {
                     f16vec4 av = As[ry + 8u * i][kk];
-                    p0[i] = fma(av.zw, bv0.zw, fma(av.xy, bv0.xy, p0[i]));
+                    p0[i] = P36_ACC_FMA(av.zw, bv0.zw, P36_ACC_FMA(av.xy, bv0.xy, p0[i]));
                 }
             }
             [[unroll]] for (uint i = 0u; i < 4u; i++) {

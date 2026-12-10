@@ -88,6 +88,7 @@ VULKAN_SHADERS := \
 	vulkan/shared_down_tail_decode.spv \
 	vulkan/matmul_q8_0_mm.spv \
 	vulkan/matmul_q8_0_mm_f16.spv \
+	vulkan/matmul_q8_0_mm_f16_block.spv \
 	vulkan/matmul_q8_0_mm_f16_out32.spv \
 	vulkan/matmul_q8_0_f32b_nx.spv \
 	vulkan/matmul_q8_0_decode.spv \
@@ -606,6 +607,46 @@ vulkan/recur_norm_gate_sigmoid.spv: vulkan/recur_norm_gate.comp
 vulkan/recur_norm_gate_q8_k_sigmoid.spv: vulkan/recur_norm_gate_q8_k.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_GATE_SIGMOID -o $@ $<
 
+# f32-accumulate builds, selected at run time by P36_VK_ACC_<KERNEL>=f32 (see
+# p36_vk_acc in src/vulkan/vk_02_use_attn_qtile2.inc). Each default build X
+# of a packed-f16 GEMM gets vulkan/X_f32acc.spv: same source, same flags,
+# plus -DP36_ACC_F32 (vulkan/p36_acc.glsl). The default .spv do not change.
+# p36_acc_rule: <spv stem>,<source stem>,<target env>,<defines>,<extra deps>
+define p36_acc_rule
+vulkan/$(1)_f32acc.spv: vulkan/$(2).comp vulkan/p36_acc.glsl $(5)
+	$$(GLSLC) -O --target-env=$(3) $(4) -DP36_ACC_F32 -o $$@ $$<
+P36_ACC_SPV += vulkan/$(1)_f32acc.spv
+endef
+# MoE GEMMs: <suffix>:<define> per type ("." = no suffix, "-" = no define),
+# each with its _t16 twin (-DP36_SLOT_TILE=16u).
+p36_acc_sfx = $(patsubst .,,$(word 1,$(subst :, ,$(1))))
+p36_acc_def = $(patsubst -D-,,-D$(word 2,$(subst :, ,$(1))))
+p36_acc_moe = $(foreach e,$(3),\
+    $(eval $(call p36_acc_rule,$(1)$(call p36_acc_sfx,$(e)),$(2),vulkan1.1,$(call p36_acc_def,$(e)),))\
+    $(eval $(call p36_acc_rule,$(1)$(call p36_acc_sfx,$(e))_t16,$(2),vulkan1.1,$(call p36_acc_def,$(e)) -DP36_SLOT_TILE=16u,)))
+P36_ACC_SPV :=
+$(call p36_acc_moe,moe_gate_up_gemm,moe_gate_up_gemm,.:- _iq2s:P36_MOE_IQ2S _iq3xxs:P36_MOE_IQ3XXS \
+    _iq3s:P36_MOE_IQ3S _q3k:P36_MOE_Q3K _iq2s_iq2xxs:P36_MOE_MIX_IQ2S_IQ2XXS)
+$(call p36_acc_moe,moe_down_gemm,moe_down_gemm,.:- _iq2s:P36_MOE_IQ2S _iq3s:P36_MOE_IQ3S \
+    _iq3xxs:P36_MOE_IQ3XXS _q3k:P36_MOE_Q3K)
+$(eval $(call p36_acc_rule,dense_q6k_mmq,dense_q6k_mmq,vulkan1.1,,))
+$(eval $(call p36_acc_rule,matmul_q8_0_mm_f16,matmul_q8_0_mm_f16,vulkan1.1,,))
+$(eval $(call p36_acc_rule,dense_kquant_mmq,dense_kquant_mmq,vulkan1.1,,))
+$(eval $(call p36_acc_rule,dense_iq3_xxs_mmq,dense_iq3_xxs_mmq,vulkan1.1,,))
+$(eval $(call p36_acc_rule,dense_iq3_xxs_mmq_pair,dense_iq3_xxs_mmq_pair,vulkan1.1,,))
+$(eval $(call p36_acc_rule,dense_iq3_s_mmq,dense_iq3_s_mmq,vulkan1.1,,p36_iq3s_grid_values.inc))
+$(eval $(call p36_acc_rule,dense_iq3_s_bm64_mmq,dense_iq3_s_mmq,vulkan1.1,-DP36_BM=64,p36_iq3s_grid_values.inc))
+$(eval $(call p36_acc_rule,dense_iq3_s_mmq_r4,dense_iq3_s_mmq,vulkan1.1,-DP36_BM=4 -DP36_BK=64,p36_iq3s_grid_values.inc))
+$(eval $(call p36_acc_rule,dense_iq4_xs_mmq,dense_iq4_xs_mmq,vulkan1.1,,))
+$(eval $(call p36_acc_rule,dense_extra_mmq,dense_extra_mmq,vulkan1.1,,))
+$(eval $(call p36_acc_rule,dense_extra_mmq_q2_0,dense_extra_mmq,vulkan1.1,-DP36_Q2_0_ONLY=1,))
+$(eval $(call p36_acc_rule,dense_extra_mmq_pq2_0,dense_extra_mmq,vulkan1.1,-DP36_Q2_0_ONLY=1 -DP36_PQ2_0=1,))
+$(eval $(call p36_acc_rule,dense_extra_mmq_iq2s,dense_extra_mmq,vulkan1.1,-DP36_IQ2S_ONLY=1,))
+$(eval $(call p36_acc_rule,matmul_q8_0_mm_f16_out32,matmul_q8_0_mm_f16_out32,vulkan1.1,,))
+$(eval $(call p36_acc_rule,inkling2_f32_gemm,inkling2_f32_gemm,vulkan1.3,,))
+$(eval $(call p36_acc_rule,inkling2_control_gate,inkling2_control_gate,vulkan1.3,,))
+VULKAN_SHADERS += $(P36_ACC_SPV)
+
 vulkan/inkling2_mix.spv: vulkan/inkling2_mix.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
@@ -1060,6 +1101,9 @@ vulkan/matmul_q8_0_mm.spv: vulkan/matmul_q8_0_mm.comp
 vulkan/matmul_q8_0_mm_f16.spv: vulkan/matmul_q8_0_mm_f16.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
+vulkan/matmul_q8_0_mm_f16_block.spv: vulkan/matmul_q8_0_mm_f16.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q8MM_ACC=2 -o $@ $<
+
 vulkan/matmul_q8_0_mm_f16_out32.spv: vulkan/matmul_q8_0_mm_f16_out32.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
@@ -1448,7 +1492,7 @@ cpu: p36_cli_cpu.o linenoise_cpu.o p36_server_cpu.o rax_cpu.o p36_bench_cpu.o p3
 p36_gpu_core.o: p36.c p36.h p36_image.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36.c
 
-p36_vulkan.o: p36_vulkan.c p36_gpu.h p36_quant.h p36_iq2_tables_vulkan.inc p36_iq_tables.h p36_iq3s_grid_values.inc $(VULKAN_SHADERS) $(VK_INCS)
+p36_vulkan.o: p36_vulkan.c p36_gpu.h p36_quant.h p36_iq2_tables_vulkan.inc p36_iq_tables.h p36_iq3s_grid_values.inc $(VULKAN_SHADERS) $(VK_INCS) src/vulkan/p36_vk_acc.h
 	$(CC) $(GPU_CFLAGS) $(VULKAN_CFLAGS) -c -o $@ p36_vulkan.c
 
 p36_cli.o: p36_prompt_prefix.h p36_cli.c p36.h p36_cli_args.h p36_ssd.h linenoise.h
@@ -1480,6 +1524,9 @@ p36_web.o: p36_web.c p36_web.h
 
 p36_remote.o: p36_remote.c p36_remote.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36_remote.c
+
+tests/test_vk_acc: tests/test_vk_acc.c src/vulkan/p36_vk_acc.h
+	$(CC) $(CPU_CFLAGS) -o $@ tests/test_vk_acc.c $(LDLIBS)
 
 p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
@@ -1621,8 +1668,9 @@ test-unit: test
 # model nor a Vulkan device, so a red run means the tree is broken rather than
 # the machine is bare.  This is what .github/workflows/ci.yml runs; the
 # model-backed suites in "test" stay on a workstation.
-check: all $(WEB_STATE_TEST)
+check: all $(WEB_STATE_TEST) tests/test_vk_acc
 	./$(WEB_STATE_TEST)
+	./tests/test_vk_acc vulkan
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
@@ -1768,7 +1816,7 @@ p36_agent_test: p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_p
 	$(CC) $(GPU_CFLAGS) -o $@ p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_prefix.o p36_web.o p36_remote.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 clean:
-	rm -f p36 p36-server p36-perplexity p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f p36 p36-server p36-perplexity p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_vk_acc tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
 p36_prompt_prefix.o: p36_prompt_prefix.c p36_prompt_prefix.h p36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_prompt_prefix.c

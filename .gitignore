@@ -41,6 +41,7 @@ TODO.md
 
 /tests/test_prompt_prefix
 /tests/test_quality_api
+/tests/test_vk_acc
 /tests/test_topk8
 /tests/test_attn_decode
 /tests/test_attn_prefill_qtile2

@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -435,8 +442,8 @@ void main(void) {
         }
         barrier();
 
-        f16vec2 pkg[4][2];
-        f16vec2 pku[4][2];
+        P36_ACC2 pkg[4][2];
+        P36_ACC2 pku[4][2];
 #if defined(P36_MOE_IQ2S) || defined(P36_MOE_MIX_IQ2S_IQ2XXS) || defined(P36_MOE_Q3K)
         /* Two 4-bit scales per 32-element group: the xor swizzle only permutes
          * the low three bits, so the four slots carrying the low nibble are
@@ -447,8 +454,8 @@ void main(void) {
         for (uint h = 0u; h < 2u; h++) {
             for (uint i = 0u; i < 4u; i++) {
                 for (uint j = 0u; j < 2u; j++) {
-                    pkg[i][j] = f16vec2(0.0hf);
-                    pku[i][j] = f16vec2(0.0hf);
+                    pkg[i][j] = P36_ACC2(0.0hf);
+                    pku[i][j] = P36_ACC2(0.0hf);
                 }
             }
             if (hi_live) {
@@ -462,10 +469,10 @@ void main(void) {
                 for (uint i = 0u; i < 4u; i++) {
                     f16vec4 ag = Ag[arow[i]][kka];
                     f16vec4 au = Au[arow[i]][kka];
-                    pkg[i][0] = fma(ag.zw, b0.zw, fma(ag.xy, b0.xy, pkg[i][0]));
-                    pkg[i][1] = fma(ag.zw, b1.zw, fma(ag.xy, b1.xy, pkg[i][1]));
-                    pku[i][0] = fma(au.zw, b0.zw, fma(au.xy, b0.xy, pku[i][0]));
-                    pku[i][1] = fma(au.zw, b1.zw, fma(au.xy, b1.xy, pku[i][1]));
+                    pkg[i][0] = P36_ACC_FMA(ag.zw, b0.zw, P36_ACC_FMA(ag.xy, b0.xy, pkg[i][0]));
+                    pkg[i][1] = P36_ACC_FMA(ag.zw, b1.zw, P36_ACC_FMA(ag.xy, b1.xy, pkg[i][1]));
+                    pku[i][0] = P36_ACC_FMA(au.zw, b0.zw, P36_ACC_FMA(au.xy, b0.xy, pku[i][0]));
+                    pku[i][1] = P36_ACC_FMA(au.zw, b1.zw, P36_ACC_FMA(au.xy, b1.xy, pku[i][1]));
                 }
             }
             } else {
@@ -478,8 +485,8 @@ void main(void) {
                 for (uint i = 0u; i < 4u; i++) {
                     f16vec4 ag = Ag[arow[i]][kka];
                     f16vec4 au = Au[arow[i]][kka];
-                    pkg[i][0] = fma(ag.zw, b0.zw, fma(ag.xy, b0.xy, pkg[i][0]));
-                    pku[i][0] = fma(au.zw, b0.zw, fma(au.xy, b0.xy, pku[i][0]));
+                    pkg[i][0] = P36_ACC_FMA(ag.zw, b0.zw, P36_ACC_FMA(ag.xy, b0.xy, pkg[i][0]));
+                    pku[i][0] = P36_ACC_FMA(au.zw, b0.zw, P36_ACC_FMA(au.xy, b0.xy, pku[i][0]));
                 }
             }
             }
@@ -502,8 +509,8 @@ void main(void) {
 #else
         for (uint i = 0u; i < 4u; i++) {
             for (uint j = 0u; j < 2u; j++) {
-                pkg[i][j] = f16vec2(0.0hf);
-                pku[i][j] = f16vec2(0.0hf);
+                pkg[i][j] = P36_ACC2(0.0hf);
+                pku[i][j] = P36_ACC2(0.0hf);
             }
         }
         if (hi_live) {
@@ -516,10 +523,10 @@ void main(void) {
             for (uint i = 0u; i < 4u; i++) {
                 f16vec4 ag = Ag[arow[i]][kka];
                 f16vec4 au = Au[arow[i]][kka];
-                pkg[i][0] = fma(ag.zw, b0.zw, fma(ag.xy, b0.xy, pkg[i][0]));
-                pkg[i][1] = fma(ag.zw, b1.zw, fma(ag.xy, b1.xy, pkg[i][1]));
-                pku[i][0] = fma(au.zw, b0.zw, fma(au.xy, b0.xy, pku[i][0]));
-                pku[i][1] = fma(au.zw, b1.zw, fma(au.xy, b1.xy, pku[i][1]));
+                pkg[i][0] = P36_ACC_FMA(ag.zw, b0.zw, P36_ACC_FMA(ag.xy, b0.xy, pkg[i][0]));
+                pkg[i][1] = P36_ACC_FMA(ag.zw, b1.zw, P36_ACC_FMA(ag.xy, b1.xy, pkg[i][1]));
+                pku[i][0] = P36_ACC_FMA(au.zw, b0.zw, P36_ACC_FMA(au.xy, b0.xy, pku[i][0]));
+                pku[i][1] = P36_ACC_FMA(au.zw, b1.zw, P36_ACC_FMA(au.xy, b1.xy, pku[i][1]));
             }
         }
         } else {
@@ -531,8 +538,8 @@ void main(void) {
             for (uint i = 0u; i < 4u; i++) {
                 f16vec4 ag = Ag[arow[i]][kka];
                 f16vec4 au = Au[arow[i]][kka];
-                pkg[i][0] = fma(ag.zw, b0.zw, fma(ag.xy, b0.xy, pkg[i][0]));
-                pku[i][0] = fma(au.zw, b0.zw, fma(au.xy, b0.xy, pku[i][0]));
+                pkg[i][0] = P36_ACC_FMA(ag.zw, b0.zw, P36_ACC_FMA(ag.xy, b0.xy, pkg[i][0]));
+                pku[i][0] = P36_ACC_FMA(au.zw, b0.zw, P36_ACC_FMA(au.xy, b0.xy, pku[i][0]));
             }
         }
         }
