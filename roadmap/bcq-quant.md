@@ -411,6 +411,8 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
 | v4b-cal4c (P5b Hessian pair-flip on `down`) | 12.57 GiB | | | | | **0.0555** | −0.0002 [−0.0012, +0.0008]: **rejected** |
 | v4a-cal2 | 11.97 GiB | 0.0345 | 0.0682 | 0.0738 | 0.0875 | **0.0731** / 92.46% | |
 | **v4a-cal4a** | 11.97 GiB | 0.0314 | 0.0572 | 0.0690 | 0.0833 | **0.0674** / 92.65% | −0.0057 [−0.0079, −0.0035]: **daily-driver candidate** |
+| v4a-cal4a + 1E route (teacher top-32 KL, full-rank ΔW) | 11.97 GiB | | | | | **0.0729** | +0.0055 [+0.0037, +0.0076]: **rejected** |
+| v4a-cal4a + 1E route8 (top-8 KL, rank-16 ΔW, overlap gate) | 11.97 GiB | | | | | **0.0670** | −0.0004 [−0.0013, +0.0005]: **noise, rejected** |
 
 - **cal4a recipe** (kept, both levers significant): `bcq-quant/bench/make_cal4a.py` builds cal2's exact 64 calib rows
   (labelled repack asserted equal) + SWE rows matching cal3's 13,353 SWE calib tokens, with per-token domain
@@ -434,6 +436,16 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
 - **Trunk q6r ablation** (v4a-cal4a, attn q/k/o + shared_expert + lm_head as `q6r` RTN, `attn_v` kept `q8r`,
   ~220 MiB): +0.0011 [+0.0002, +0.0019], just over the +0.001 bar. RTN is an upper bound (P4 would GPTQ the
   trunk); re-test only as a P4 rerun, and `lm_head` alone stays step 1A.
+- **1E router alignment rejected, twice** (`bcq-quant route`, v4a-cal4a, `bench/make_routerset.py` rows):
+  run 1 (`--topk 32` loss *and* gate, full-rank `ΔW`, 100 rows / 87 train): 40/40 routers kept, held-out KLtop
+  −23.5%, but weighted top-8 overlap 0.8415 → 0.8298 (worse in 25/40 layers) and eval6 **0.0729** (+0.0055).
+  The loss scored ranks 9–32, which the runtime never selects, and `‖ΔW‖/‖W0‖` reached 16–21% at depth.
+  Run 2 (`--topk 8`, rank-16 `ΔW` with a hard 6% norm cap, early stop *and* keep gate on held-out top-8
+  weighted overlap, +0.0005 margin): 7/40 kept (L0–5, L9), mean overlap 0.8449 → 0.8452 (**+0.00025, 0.3% of
+  the 0.08–0.13 gap**), `‖ΔW‖/‖W0‖` 0.48% mean / 2.2% max, eval6 **0.0670** (−0.0004, noise). From L15 on the
+  fit picks step 0: no rank-16 correction clears the margin. Conclusion: the oracle gap is **not linearly
+  recoverable in router space** (the `q8r` router is 0.99 clean on teacher inputs), so the drift `X_q − X_t`
+  must be fixed where it is produced — `1D` GPTAQ in P4. Tools kept as the negative result.
 - **Per-layer expert bpw** (v4a-cal4a): flat L00–14 2.70 / L15–29 2.69 / L30–34 2.66, then L35–39 2.53
   (`down` 2.36, L36–37 2.44). No mid-depth peak like Ora's L15–29 sensitivity; the late `down` drop matches.
 - `p36-bench` speed baseline v4b-cal2 (`tests/long_context_security_prompt.txt`, `-n 128`): 2K 927.3 / 89.2,
@@ -487,8 +499,11 @@ p36 log lacks `PLE n-gram table mapped` and WikiText PPL is 62.98 instead of ~7.
      unchanged until it wins. Order: v4a-cal4a first (daily driver), then v4b-cal4a.
    - **Bar:** eval6 assistant KL vs the same build with `ci.py`; capturing half the oracle (~−0.010) would put
      v4a-cal4a near v4b-cal4a at 0.6 GiB less. Cost ~2 h on the 3080 (three passes over ~400 rows).
-   - Status: a first implementation attempt was stopped before completion; partial code (fit/metric
-     helpers, not wired) is parked in `bcq-quant/code/bcq_quant.py.route-wip`.
+   - **Status: REJECTED (2026-12-09), twice.** Implemented and run on v4a-cal4a (40 layers, 100 disjoint rows):
+     0.0729 as specified (+0.0055), then 0.0670 with top-8 loss + rank-16 ΔW + overlap gate (−0.0004, noise,
+     7/40 kept). The bar was "improves both overlap and eval6 KL outside the CI"; run 2 improved overlap by
+     0.00025 (0.3% of the gap) and moved eval6 within noise. `route`, `--router` and `bench/make_routerset.py`
+     stay in the tree as the recorded negative result; `1D` (GPTAQ) moves into this slot.
 2. **1A — `lm_head` `q8r → q6r`:** FlashHead `q6r` layout; frees ~121 MiB (~15K more interactive context)
    and ~3.5% decode. If rare-token KL rises, add an importance-weighted clip-range search per group (0 bytes,
    0 shader changes). Keep the bytes as headroom, do not reinvest in experts. (8.1's frequency-bucketed head
@@ -582,6 +597,11 @@ flipping expert routes, even though the `q8r` router itself is 0.99 clean on tea
 - **Re-quantize** the tuned routers back to `q8r` before scoring.
 - **Gate:** must improve **both** layer-wise weighted routing overlap and held-out eval6 assistant KL outside the
   `ci.py` 95% CI on `v4a-cal4a` (and `v4b-cal4a`).
+- **Verdict: REJECTED, gate missed twice.** v4a-cal4a: `0.0729` (+0.0055, top-32 KL loss/gate, full-rank ΔW,
+  ‖ΔW‖/‖W0‖ 16–21%) and `0.0670` (−0.0004 noise; `--topk 8`, rank-16 ΔW capped at 6%, held-out overlap gate
+  7/40 kept, overlap +0.00025). A rank-16 map of the student's MoE inputs recovers ≤0.3% of the routing gap and
+  nothing from L15 on, so the accumulated drift belongs to the hidden states: this slot is now `1D` (GPTAQ),
+  which applies the asymmetric `X_q`/`X_t` correction inside P4 instead of patching the router downstream.
 
 #### V5-1B — Trunk `q6r` arbitrage (−220 MiB UMA, +6–9% decode, §9.3 item 2, `1A`)
 
@@ -685,7 +705,7 @@ wiring it into `p36`.
 
 | Stage | Required pass criteria |
 |---|---|
-| **V5-1A** sequential router align | Improves both weighted overlap and eval6 KL outside the 95% CI after `q8r` re-quantization. |
+| **V5-1A** sequential router align | **Rejected 2026-12-09** (0.0670 vs 0.0674, noise; overlap +0.00025). Gate unchanged: improves both weighted overlap and eval6 KL outside the 95% CI after `q8r` re-quantization. |
 | **V5-1B** trunk `q6r` | Bit-exact pack; eval6 KL delta `≤ +0.001`; measured BC-250 `MemAvailable` gain & `p36-bench` speed. |
 | **V5-1C** EA-CDB / KronQ / GPTAQ | Each clears eval6 + `ci.py` individually; GPTAQ passes 16K–32K long-context KL; WikiText drift controlled. |
 | **V5-2A–2B** `u8` scales + per-layer CB | Python simulation beats `v4a` on eval6 after byte reinvestment; 0% tok/s regression on `p36-bench`. |
