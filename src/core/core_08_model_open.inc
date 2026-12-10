@@ -405,6 +405,33 @@ static void p36_vision_gelu_bias(float *x, const float *bias,
     }
 }
 
+/* Qwen-VL vision encoders (vision_kind 1) use the tanh-approximated GELU in the
+ * ViT MLP and in the merger: the HF vision config says hidden_act
+ * "gelu_pytorch_tanh" (Qwen4-35B-A3B config.json vision_config), and
+ * llama.cpp mtmd uses ggml_gelu (tanh) for these projectors.  Inkling-2 keeps
+ * the erf GELU.  P36_VISION_GELU_TANH=0 restores erf for Qwen-VL (A/B and
+ * parity diagnostics). */
+static int p36_vision_qwen_gelu_tanh(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *t = getenv("P36_VISION_GELU_TANH");
+        mode = !(t && t[0] == '0');
+    }
+    return mode;
+}
+
+static void p36_vision_qwen_gelu_bias(float *x, const float *bias,
+                                      uint32_t rows, uint32_t width) {
+    if (!p36_vision_qwen_gelu_tanh()) {
+        p36_vision_gelu_bias(x, bias, rows, width);
+        return;
+    }
+    for (uint64_t i = 0, n = (uint64_t)rows * width; i < n; i++) {
+        float v = x[i] + (bias ? bias[i % width] : 0.0f);
+        x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * v * (1.0f + 0.044715f * v * v)));
+    }
+}
+
 typedef struct {
     const float *qkv;
     float *out;
@@ -1021,6 +1048,8 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         const uint32_t gx_f = (uint32_t)(((uint64_t)rows * 4304u + 255u) / 256u);
         const uint32_t gx_q = (uint32_t)(((uint64_t)rows * 3456u + 255u) / 256u);
         const uint32_t gx_m = (uint32_t)(((uint64_t)merged * 4608u + 255u) / 256u);
+        /* vision_ops op 10 = tanh GELU + bias, op 3 = erf GELU + bias */
+        const uint32_t gelu_op = p36_vision_qwen_gelu_tanh() ? 10u : 3u;
         int gpu_ok = gpatch && gx && gnorm && gqkv && gwork && gwide && gmerg && gout &&
                      p36_gpu_tensor_write(gpatch, 0, patches.patches,
                                           (uint64_t)rows * 768u * sizeof(float));
@@ -1070,7 +1099,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                                        0u, 0u, 0u, 1.0e-6f, rows) &&
                      p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "ffn_up.weight"),
                                        gnorm, gwide, rows, 1152u, 4304u) &&
-                     p36_gpu_vision_op(3u, gwide, NULL, upb, NULL, rows, 4304u,
+                     p36_gpu_vision_op(gelu_op, gwide, NULL, upb, NULL, rows, 4304u,
                                        1u, 0u, 0u, 0.0f, gx_f) &&
                      p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "ffn_down.weight"),
                                        gwide, gnorm, rows, 4304u, 1152u) &&
@@ -1092,7 +1121,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                                        patches.grid_width, 2u, 1152u, 0.0f, gx_m) &&
                      p36_vision_mm_gpu(e, model_find_tensor(m, "mm.0.weight"),
                                        gmerg, gwide, merged, 4608u, 4608u) &&
-                     p36_gpu_vision_op(3u, gwide, NULL, mm0b, NULL, merged, 4608u,
+                     p36_gpu_vision_op(gelu_op, gwide, NULL, mm0b, NULL, merged, 4608u,
                                        1u, 0u, 0u, 0.0f, gx_m) &&
                      p36_vision_mm_gpu(e, model_find_tensor(m, "mm.2.weight"),
                                        gwide, gout, merged, 4608u, P36_N_EMBD);
@@ -1236,7 +1265,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         if (!p36_vision_mm(e, upw, norm, wide, rows, 1152u, 4304u, false)) goto bad_mm;
         P36_VPHASE_END(1);
         P36_VPHASE_BEGIN();
-        p36_vision_gelu_bias(wide, upbp, rows, 4304u);
+        p36_vision_qwen_gelu_bias(wide, upbp, rows, 4304u);
         P36_VPHASE_END(2);
         P36_VPHASE_BEGIN();
         if (!p36_vision_mm(e, downw, wide, norm, rows, 4304u, 1152u, false)) goto bad_mm;
@@ -1272,7 +1301,7 @@ bad_mm:
                     rows, vphase[0], vphase[1], vphase[2], vphase[3]);
         }
         if (!p36_vision_mm(e, mm0, merged_in, wide, merged, 4608u, 4608u, false)) goto merger_bad;
-        p36_vision_gelu_bias(wide, mm0b, merged, 4608u);
+        p36_vision_qwen_gelu_bias(wide, mm0b, merged, 4608u);
         out->data = malloc((uint64_t)merged * P36_N_EMBD * sizeof(*out->data));
         if (!out->data) {
             if (err && errlen) snprintf(err, errlen, "unable to allocate vision embedding");

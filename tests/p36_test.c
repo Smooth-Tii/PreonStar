@@ -4704,6 +4704,59 @@ static void test_vulkan_swiglu_add(void) {
 #endif
 }
 
+/* vision_ops GELU + bias: op 3 (erf, Inkling-2 and P36_VISION_GELU_TANH=0)
+ * and op 10 (tanh, Qwen-VL) against the HF formulas on the CPU, including
+ * |v| = 30 where a naive tanh(z) = sinh / cosh overflows. */
+static void test_vulkan_vision_gelu(void) {
+#ifdef P36_NO_GPU
+    test_skip("vulkan-kernels", "CPU-only build");
+    return;
+#else
+    const uint32_t rows = 3u, width = 343u, n = rows * width;
+    const uint64_t bytes = (uint64_t)n * sizeof(float);
+    p36_gpu_tensor *a = p36_gpu_tensor_alloc(bytes);
+    p36_gpu_tensor *bias = p36_gpu_tensor_alloc((uint64_t)width * sizeof(float));
+    float *x = malloc((size_t)bytes);
+    float *b = malloc((size_t)width * sizeof(float));
+    float *got = malloc((size_t)bytes);
+    TEST_ASSERT(a != NULL && bias != NULL && x != NULL && b != NULL && got != NULL);
+    if (!a || !bias || !x || !b || !got) {
+        free(got); free(b); free(x);
+        p36_gpu_tensor_free(bias); p36_gpu_tensor_free(a);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) x[i] = (float)((int)((i * 29u) % 97u) - 48) / 8.0f;
+    x[0] = 30.0f;
+    x[1] = -30.0f;
+    for (uint32_t i = 0; i < width; i++) b[i] = (float)((int)((i * 13u) % 23u) - 11) / 16.0f;
+    TEST_ASSERT(p36_gpu_tensor_write(bias, 0, b, (uint64_t)width * sizeof(float)) != 0);
+    const uint32_t gx = (n + 255u) / 256u;
+    for (int tanh_mode = 0; tanh_mode < 2; tanh_mode++) {
+        TEST_ASSERT(p36_gpu_tensor_write(a, 0, x, bytes) != 0);
+        TEST_ASSERT(p36_gpu_vision_op(tanh_mode ? 10u : 3u, a, NULL, bias, NULL, rows, width,
+                                      1u, 0u, 0u, 0.0f, gx) != 0);
+        TEST_ASSERT(p36_gpu_tensor_read(a, 0, got, bytes) != 0);
+        double max_err = 0.0;
+        int finite = 1;
+        for (uint32_t i = 0; i < n; i++) {
+            const double v = (double)x[i] + (double)b[i % width];
+            const double ref = tanh_mode
+                ? 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+                : 0.5 * v * (1.0 + erf(v * 0.7071067811865475));
+            if (!isfinite(got[i])) finite = 0;
+            const double err = fabs((double)got[i] - ref) / (1.0 + fabs(ref));
+            if (err > max_err) max_err = err;
+        }
+        TEST_ASSERT(finite);
+        TEST_ASSERT(max_err < 2.0e-6);
+        if (max_err >= 2.0e-6)
+            fprintf(stderr, "vision gelu op %u: max rel err %.3g\n", tanh_mode ? 10u : 3u, max_err);
+    }
+    free(got); free(b); free(x);
+    p36_gpu_tensor_free(bias); p36_gpu_tensor_free(a);
+#endif
+}
+
 static void test_vulkan_directional_steering(void) {
 #ifdef P36_NO_GPU
     test_skip("vulkan-kernels", "CPU-only build");
@@ -5025,6 +5078,7 @@ static void test_vulkan_kernels(void) {
     test_vulkan_moe_q4();
     test_vulkan_moe_gemm_case();
     test_vulkan_swiglu_add();
+    test_vulkan_vision_gelu();
     test_vulkan_directional_steering();
     test_vulkan_attn_decode_fused();
 }
