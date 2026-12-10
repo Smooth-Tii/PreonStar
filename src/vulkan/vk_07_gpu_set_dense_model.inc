@@ -586,7 +586,9 @@ int p36_gpu_vision_attention_ex(p36_gpu_tensor *out,
      * short. */
     p36_vk_kernel *tiled = NULL;
     if (head_dim == 72u && p36_vis_attn_env_flag(getenv("P36_VIS_ATTN_TILED"), 1)) {
-        const int want_f32 = p36_vis_attn_env_flag(getenv("P36_VIS_ATTN_F32"), 1) || !p36_vk.have_f16;
+        /* card #274 R187: f16 K/V (as llama.cpp FA) is the default: A4 encode 24.7 s vs 42.2 s with f32 K/V, output vs the
+         * staged path relL2 0.0112 vs 0.0111. P36_VIS_ATTN_F32=1 restores f32 K/V. */
+        const int want_f32 = p36_vis_attn_env_flag(getenv("P36_VIS_ATTN_F32"), 0) || !p36_vk.have_f16;
         tiled = want_f32 ? &p36_vk.vision_attention_tiled_hd72_f32 : &p36_vk.vision_attention_tiled_hd72;
         if (!p36_vk_kernel_init(tiled)) {
             fprintf(stderr, "p36: vision attention tiled kernel unavailable, scalar fallback\n");
