@@ -4764,6 +4764,51 @@ static void test_batched_slot_scoring(void) {
                 job_slot_score_values(false, false, 4, 800));
 }
 
+static void test_batched_wait_for_finishing_slot(void) {
+    int prev_v[40], next_v[60], other_v[60];
+    for (int i = 0; i < 40; i++) prev_v[i] = 1000 + i;
+    for (int i = 0; i < 60; i++) {
+        next_v[i] = 1000 + i;                  /* extends prev_v */
+        other_v[i] = i < 4 ? 1000 + i : 7;     /* shares a 4-token header */
+    }
+    p36_tokens prev = {.v = prev_v, .len = 40, .cap = 40};
+    p36_tokens next = {.v = next_v, .len = 60, .cap = 60};
+    p36_tokens other = {.v = other_v, .len = 60, .cap = 60};
+    TEST_ASSERT(tokens_common_prefix(&prev, &next) == 40);
+    TEST_ASSERT(tokens_common_prefix(&prev, &other) == 4);
+    TEST_ASSERT(tokens_common_prefix(NULL, &next) == 0);
+
+    TEST_ASSERT(job_wait_for_finishing_slot(40, 0));
+    TEST_ASSERT(!job_wait_for_finishing_slot(40, 30));
+    TEST_ASSERT(!job_wait_for_finishing_slot(4, 0));
+    TEST_ASSERT(!job_wait_for_finishing_slot(40, INT_MAX));
+    /* A free slot that the prompt fully extends is never passed over */
+    TEST_ASSERT(!job_wait_for_finishing_slot(1 << 20, INT_MAX / 2 + 40));
+    TEST_ASSERT(job_wait_for_finishing_slot(40, INT_MIN));
+
+    server s = {0};
+    server_slot slots[2] = {0};
+    s.slots = slots;
+    s.slot_count = 2;
+    job j = {0};
+    j.req.prompt = next;
+    slots[0].busy = true;
+    slots[0].active_prompt = &prev;
+    /* Still generating: do not wait, it may run for a long time */
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 0));
+    /* Answer sent, canonicalizing: wait instead of taking the empty slot */
+    slots[0].finishing = true;
+    TEST_ASSERT(job_finishing_slot_holds_locked(&s, &j, 0));
+    /* A free slot that already shares as much: no wait */
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 40));
+    /* An unrelated conversation does not wait */
+    j.req.prompt = other;
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 0));
+    slots[0].active_prompt = NULL;
+    j.req.prompt = next;
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 0));
+}
+
 static void test_batched_decode_cancellation(void) {
     server s = {0};
     server_slot slots[2] = {0};
@@ -5515,6 +5560,7 @@ static void p36_server_unit_tests_run(void) {
     test_tool_only_continuation_binding();
     test_batched_prefill_round_robin();
     test_batched_slot_scoring();
+    test_batched_wait_for_finishing_slot();
     test_batched_decode_cancellation();
     test_batched_eval_stop_withdraws_pending_decode();
     test_read_http_request_rejects_chunked_body();

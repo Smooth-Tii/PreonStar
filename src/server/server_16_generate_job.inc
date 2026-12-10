@@ -860,6 +860,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
     slot_remember_vision_tools(s, slot, &j->req, &parsed_calls);
 
+    /* From here the client has its answer and may send the next turn while
+     * this slot still canonicalizes its checkpoint.  dispatch_jobs_locked()
+     * waits for a finishing slot that holds that conversation. */
+    pthread_mutex_lock(&s->mu);
+    slot->finishing = true;
+    pthread_mutex_unlock(&s->mu);
+
     if (j->req.stream) {
         bool response_ok = true;
         if (j->req.api == API_RESPONSES) {
@@ -1022,6 +1029,34 @@ static int job_slot_score(server_slot *slot, const job *j) {
             p36_session_pos(slot->session));
 }
 
+static int tokens_common_prefix(const p36_tokens *a, const p36_tokens *b) {
+    if (!a || !b) return 0;
+    const int n = a->len < b->len ? a->len : b->len;
+    int i = 0;
+    while (i < n && a->v[i] == b->v[i]) i++;
+    return i;
+}
+
+/* A busy slot that is finishing (its client has the answer, the slot still
+ * canonicalizes its checkpoint) will hold the conversation that the next
+ * turn extends.  Wait for it when its prompt shares clearly more with the
+ * job than the best free slot does.  Written so that it cannot overflow
+ * for the INT_MAX scores of job_slot_score(). */
+static bool job_wait_for_finishing_slot(int finishing_common, int best_score) {
+    return finishing_common - SERVER_SLOT_MIN_REUSE > best_score;
+}
+
+static bool job_finishing_slot_holds_locked(const server *s, const job *j, int best_score) {
+    for (int i = 0; i < s->slot_count; i++) {
+        const server_slot *o = &s->slots[i];
+        if (!o->busy || !o->finishing || !o->active_prompt) continue;
+        if (job_wait_for_finishing_slot(tokens_common_prefix(o->active_prompt, &j->req.prompt),
+                                        best_score))
+            return true;
+    }
+    return false;
+}
+
 static void dispatch_jobs_locked(server *s) {
     if (!s || !s->batched_mode) return;
     for (;;) {
@@ -1038,6 +1073,9 @@ static void dispatch_jobs_locked(server *s) {
                     best = &s->slots[i];
                 }
             }
+            /* The job stays queued; the finishing slot dispatches again
+             * when it is free. */
+            if (best && job_finishing_slot_holds_locked(s, j, best_score)) continue;
             if (best) {
                 chosen = j;
                 chosen_prev = prev;
@@ -1051,6 +1089,8 @@ static void dispatch_jobs_locked(server *s) {
         if (s->tail == chosen) s->tail = chosen_prev;
         chosen->next = NULL;
         chosen_slot->assigned = chosen;
+        chosen_slot->active_prompt = &chosen->req.prompt;
+        chosen_slot->finishing = false;
         chosen_slot->busy = true;
         s->active_requests++;
         telemetry_mark_processing(s, chosen_slot, &chosen->req);
@@ -1104,6 +1144,7 @@ static void *worker_main(void *arg) {
         generate_job(s, &s->slots[0], j);
         telemetry_finish_request(s, &s->slots[0]);
         pthread_mutex_lock(&s->mu);
+        s->slots[0].finishing = false;
         s->slots[0].busy = false;
         if (s->active_requests > 0) s->active_requests--;
         pthread_mutex_unlock(&s->mu);
@@ -1138,6 +1179,8 @@ static void *slot_worker_main(void *arg) {
          * prefills the whole conversation again. */
         pthread_mutex_lock(&s->mu);
         if (s->active_requests > 0) s->active_requests--;
+        slot->active_prompt = NULL;   /* the job's request is freed after j->done */
+        slot->finishing = false;
         slot->busy = false;
         dispatch_jobs_locked(s);
         pthread_mutex_unlock(&s->mu);
