@@ -1249,7 +1249,7 @@ SERVER_INCS := $(wildcard src/server/*.inc)
 AGENT_INCS := $(wildcard src/agent/*.inc)
 VK_INCS := $(wildcard src/vulkan/*.inc)
 
-.PHONY: test-state-machine test-quality test-cli all help cpu gpu vulkan vulkan-generic vulkan-bc250 p36-quality-score test test-qwen27b-vulkan-parity test-qwen27b-llama-parity test-quick test-all test-unit test-vulkan test-streaming test-mtp test-model test-session-batch test-server-live test-server-batching test-release release-build-check benchmark-gate benchmark-session-batch benchmark-qwen27b benchmark-qwen27b-gate benchmark-qwen27b-vulkan benchmark-qwen27b-llama test-reference test-reference-local test-vectors-local reference-openrouter test-llama test-llama-long test-llama-batch test-llama-all clean
+.PHONY: test-rpc test-distributed test-state-machine test-quality test-cli all help cpu gpu vulkan vulkan-generic vulkan-bc250 p36-quality-score test test-qwen27b-vulkan-parity test-qwen27b-llama-parity test-quick test-all test-unit test-vulkan test-streaming test-mtp test-model test-session-batch test-server-live test-server-batching test-release release-build-check benchmark-gate benchmark-session-batch benchmark-qwen27b benchmark-qwen27b-gate benchmark-qwen27b-vulkan benchmark-qwen27b-llama test-reference test-reference-local test-vectors-local reference-openrouter test-llama test-llama-long test-llama-batch test-llama-all clean
 
 all: p36 p36-server p36-bench p36-agent p36-eval p36_test p36-stage
 
@@ -1397,6 +1397,18 @@ tests/test_qwen4_kernels.o: tests/test_qwen4_kernels.c p36_gpu.h p36_cli_args.h
 tests/test_qwen4_kernels: tests/test_qwen4_kernels.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
+tests/test_inkling2_stage_split.o: tests/test_inkling2_stage_split.c p36.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+tests/test_inkling2_stage_split: tests/test_inkling2_stage_split.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
+tests/test_ckpt_stage.o: tests/test_ckpt_stage.c p36.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+tests/test_ckpt_stage: tests/test_ckpt_stage.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
 tests/test_moe_down.o: tests/test_moe_down.c p36_gpu.h p36_cli_args.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
@@ -1499,6 +1511,29 @@ p36_ckpt.o: p36_ckpt.c p36_ckpt.h
 
 p36_ckpt_rep.o: p36_ckpt_rep.c p36_ckpt_rep.h p36_ckpt.h p36_rpc.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36_ckpt_rep.c
+
+tests/test_rpc_boundary_codec: tests/test_rpc_boundary_codec.c src/core/p36_rpc_boundary.h
+	$(CC) $(GPU_CFLAGS) -o $@ tests/test_rpc_boundary_codec.c $(LDLIBS)
+
+tests/test_rpc_transport: tests/test_rpc_transport.c p36_rpc.o p36_rpc.h src/core/p36_rpc_boundary.h
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_rpc_transport.c p36_rpc.o $(LDLIBS)
+
+tests/test_ckpt_store: tests/test_ckpt_store.c p36_ckpt.o p36_ckpt.h
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_ckpt_store.c p36_ckpt.o $(LDLIBS)
+
+tests/test_ckpt_rep: tests/test_ckpt_rep.c p36_ckpt.o p36_ckpt_rep.o p36_rpc.o p36_ckpt_rep.h p36_ckpt.h
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_ckpt_rep.c p36_ckpt.o p36_ckpt_rep.o p36_rpc.o $(LDLIBS)
+
+test-rpc: tests/test_rpc_boundary_codec tests/test_rpc_transport
+	./tests/test_rpc_boundary_codec
+	./tests/test_rpc_transport
+
+# No model and no GPU needed; `check` runs it.  The model-backed stage gates
+# are tests/test_inkling2_stage_split and tests/test_ckpt_stage (set
+# P36_TEST_MODEL and P36_TEST_CORPUS, otherwise they print "skipped").
+test-distributed: test-rpc tests/test_ckpt_store tests/test_ckpt_rep
+	./tests/test_ckpt_store
+	./tests/test_ckpt_rep
 
 p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
@@ -1646,6 +1681,7 @@ check: all $(WEB_STATE_TEST)
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
 	./p36_test --vector-fixtures
+	$(MAKE) test-distributed
 	./p36_test --server
 	@echo "check: ok"
 
@@ -1787,7 +1823,7 @@ p36_agent_test: p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_p
 	$(CC) $(GPU_CFLAGS) -o $@ p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_prefix.o p36_web.o p36_remote.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 clean:
-	rm -f p36 p36-server p36-perplexity p36-stage p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
 p36_prompt_prefix.o: p36_prompt_prefix.c p36_prompt_prefix.h p36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_prompt_prefix.c
