@@ -995,11 +995,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_tokens_free(&effective_prompt);
 }
 
+/* A shared prefix shorter than this is a chat-template header, not shared
+ * conversation state: reusing the slot for it would evict a live
+ * conversation to save a few tokens of prefill. */
+#define SERVER_SLOT_MIN_REUSE 16
+
 static int job_slot_score_values(bool busy, bool assigned,
                                  int common, int live) {
     if (busy || assigned) return INT_MIN;
     if (common == live && live > 0) return INT_MAX / 2 + live;
-    return common;
+    if (common >= SERVER_SLOT_MIN_REUSE) return common;
+    /* No useful prefix: an empty slot first, then the live slot with the
+     * least state, so a new conversation does not evict a long one. */
+    return live == 0 ? 0 : common - SERVER_SLOT_MIN_REUSE - live;
 }
 
 static int job_slot_score(server_slot *slot, const job *j) {

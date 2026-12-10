@@ -4745,6 +4745,23 @@ static void test_batched_slot_scoring(void) {
     TEST_ASSERT(job_slot_score_values(true, false, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, true, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, false, 0, 0) == 0);
+    /* An empty slot is taken before a live slot is evicted ... */
+    TEST_ASSERT(job_slot_score_values(false, false, 0, 0) >
+                job_slot_score_values(false, false, 0, 80));
+    /* ... also when the live slot shares only a template header */
+    TEST_ASSERT(job_slot_score_values(false, false, 0, 0) >
+                job_slot_score_values(false, false, 15, 80));
+    /* A real shared prefix still beats an empty slot */
+    TEST_ASSERT(job_slot_score_values(false, false, 16, 80) >
+                job_slot_score_values(false, false, 0, 0));
+    /* A short live slot that the prompt fully extends still wins */
+    TEST_ASSERT(job_slot_score_values(false, false, 8, 8) >
+                job_slot_score_values(false, false, 0, 0));
+    /* With no empty slot, the live slot with the least state is evicted */
+    TEST_ASSERT(job_slot_score_values(false, false, 0, 50) >
+                job_slot_score_values(false, false, 0, 800));
+    TEST_ASSERT(job_slot_score_values(false, false, 4, 50) >
+                job_slot_score_values(false, false, 4, 800));
 }
 
 static void test_batched_decode_cancellation(void) {
