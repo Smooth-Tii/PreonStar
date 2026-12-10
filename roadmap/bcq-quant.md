@@ -712,8 +712,9 @@ wiring it into `p36`.
   (11.05 GiB, Apache-2.0) on the llama-eval6 harness (122,880 tokens) to measure the exact KL gap between BCQ and
   a 97.9%-retention public release.
 - **Tiny drafter vs native MTP (§9.3 item 6):** benchmark LAMQ's 51.9 MB Eagle-3 drafter and Nefon's 116 MB
-  DFly2 acceptance rate in Python against native MTP (490 MiB resident, 135–143 t/s). If acceptance matches, keep
-  140+ t/s while saving ~375–440 MiB of UMA — which is what makes MTP fit inside the 64K interactive margin.
+  DFly2 acceptance rate in Python against native MTP (135–143 t/s). If acceptance matches, keep 140+ t/s while
+  saving **~145–208 MiB** of UMA (`mtp.safetensors` is 259.6 MiB resident, not the 490 MiB the earlier estimate
+  used) — which is what makes MTP fit inside the 64K interactive margin.
 - **Optional 4-bit trunk pass (`gdn` + `attn` `q`/`k`), same lever as §8.1 item 4:** following Ora 2.6bpw
   (`IQ4_XS` on `attn_qkv_gate`, early `ssm_out`, `attn` `q`/`k`), a 4-bit trunk kernel reclaims another ~250 MiB
   and lifts total decode +12–16% (~100–115 t/s base / ~155–165+ t/s MTP).
