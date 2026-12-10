@@ -21,6 +21,7 @@ running. Everything else lives here.
 | [benchmarks.md](benchmarks.md) | how to measure throughput, the A/B protocol, result tables |
 | [troubleshooting.md](troubleshooting.md) | steering, debugging switches, common failure modes |
 | [hardware/bc250.md](hardware/bc250.md) | AMD BC-250 reference setup: RADV, UMA split, governor, optional unlocks |
+| [distributed-inference.md](distributed-inference.md) | optional, outside the release scope: one Inkling-2-Mini model over two machines |
 
 ## Working on it
 
