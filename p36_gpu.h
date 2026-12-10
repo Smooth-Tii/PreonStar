@@ -1669,6 +1669,7 @@ int32_t p36_gpu_bcq_register_dense_merged_q8r(const void *data_a, uint32_t rows_
 int p36_gpu_bcq_register_moe_layer(uint32_t layer, const void *blob, uint64_t blob_bytes,
                                    const uint32_t *et, uint32_t et_words,
                                    uint32_t K, uint32_t I,
+                                   uint64_t gu_bytes, uint64_t dn_bytes,
                                    uint32_t gu_signs_off, bool gu_rot,
                                    uint32_t dn_signs_off, bool dn_rot);
 int p36_gpu_bcq_dense_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,

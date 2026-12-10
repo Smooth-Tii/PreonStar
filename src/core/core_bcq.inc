@@ -1762,6 +1762,17 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 bcq_st_close(&est, true); free(epath); free(sign_tab); free(mf.tensors);
                 return false;
             }
+            /* Per-expert byte spans from the table itself: expert `ex` owns words [gu, dn) for gate_up
+             * and [dn, next expert's gu) for down, so the layer totals are exact without a second
+             * metadata pass. Profiler accounting only; the dedup gate_up kernel reads fewer. */
+            uint64_t gu_bytes = 0, dn_bytes = 0;
+            for (uint32_t ex = 0; ex < P36_N_EXPERT; ex++) {
+                const uint64_t gu_w = eptr[ex * 8u + 1u];
+                const uint64_t dn_w = eptr[ex * 8u + 5u];
+                const uint64_t nx_w = (ex + 1u < P36_N_EXPERT) ? eptr[(ex + 1u) * 8u + 1u] : (bbytes >> 2u);
+                gu_bytes += (dn_w - gu_w) * 4u;
+                dn_bytes += (nx_w - dn_w) * 4u;
+            }
             /* Strict expert codec validation. Bit 8 of the codec id is the V5-2A expert-scale flag (u8 group
              * scales + f16 row super-scale); the low byte stays the codec id. */
             for (uint32_t ex = 0; ex < P36_N_EXPERT; ex++) {
@@ -1780,6 +1791,7 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
             uint32_t dn_soff = lm->dn_rot ? bcq_find_signs_off(sign_tab, n_signs, lm->dn_signs_key, true) : 0u;
             int rok = p36_gpu_bcq_register_moe_layer(il, bptr, bbytes, eptr, P36_N_EXPERT * 8u,
                                                      P36_N_EMBD, P36_N_FF_EXP,
+                                                     gu_bytes, dn_bytes,
                                                      gu_soff, lm->gu_rot, dn_soff, lm->dn_rot);
             bcq_st_close(&est, true);
             if (!rok) {
@@ -1865,8 +1877,18 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
             uint32_t mtp_signs[80];
             memcpy(mtp_signs,      gptr, 64u * sizeof(uint32_t));
             memcpy(mtp_signs + 64, dptr, 16u * sizeof(uint32_t));
+            /* The MTP layer's expert blob is split the same way: gate_up [gu, dn), down [dn, next gu). */
+            uint64_t mtp_gu_bytes = 0, mtp_dn_bytes = 0;
+            for (uint32_t ex = 0; ex < P36_N_EXPERT; ex++) {
+                const uint64_t gu_w = eptr[ex * 8u + 1u];
+                const uint64_t dn_w = eptr[ex * 8u + 5u];
+                const uint64_t nx_w = (ex + 1u < P36_N_EXPERT) ? eptr[(ex + 1u) * 8u + 1u] : (bbytes >> 2u);
+                mtp_gu_bytes += (dn_w - gu_w) * 4u;
+                mtp_dn_bytes += (nx_w - dn_w) * 4u;
+            }
             if (!p36_gpu_bcq_register_moe_layer(P36_N_LAYER, bptr, bbytes, eptr, P36_N_EXPERT * 8u,
-                                                P36_N_EMBD, P36_N_FF_EXP, 0u, true, 64u, true) ||
+                                                P36_N_EMBD, P36_N_FF_EXP,
+                                                mtp_gu_bytes, mtp_dn_bytes, 0u, true, 64u, true) ||
                 !p36_gpu_bcq_set_moe_signs(P36_N_LAYER, mtp_signs, 80u)) {
                 p36_die("BCQ MTP: GPU upload failed for MTP experts");
             }
