@@ -54,7 +54,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
     char *disk_cache_path = NULL;
-    if (cached == 0 && !j->req.cache_prompt_off) {
+    /* Qwen4: no text-prefix reuse.  A text-prefix match can keep sampled tokens whose split differs from
+     * the prompt's canonical tokenization, so reuse is the exact token prefix or a snapshot rollback to it. */
+    const bool exact_prefix_only = j->req.qwen4;
+    if (cached == 0 && !j->req.cache_prompt_off && !exact_prefix_only) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
             cached = text_cached;
