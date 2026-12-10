@@ -1095,10 +1095,12 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
             gpu_ok = postw && postb && mm0b &&
                      p36_gpu_vision_op(0u, gnorm, gx, postw, postb, rows, 1152u,
                                        0u, 0u, 0u, 1.0e-6f, rows) &&
-                     p36_gpu_vision_op(8u, gmerg, gnorm, NULL, NULL, merged, 4608u,
-                                       patches.grid_width, 2u, 1152u, 0.0f, gx_m) &&
+                     /* card #274: p36_image_preprocess_qwen3vl emits patches in 2x2 merge order (by, bx, my, mx),
+                      * and op 9 decodes rows that way, so the merged matrix [merged, 4 * 1152] is the post-LN rows
+                      * as they are. Op 8 re-indexed them as row-major (py * grid_w + px) and built every merged token
+                      * from the wrong 4 patches (R182: relL2 1.03 vs the staged path, best-match row cos 0.91). */
                      p36_vision_mm_gpu(e, model_find_tensor(m, "mm.0.weight"),
-                                       gmerg, gwide, merged, 4608u, 4608u) &&
+                                       gnorm, gwide, merged, 4608u, 4608u) &&
                      p36_gpu_vision_op(3u, gwide, NULL, mm0b, NULL, merged, 4608u,
                                        1u, 0u, 0u, 0.0f, gx_m) &&
                      p36_vision_mm_gpu(e, model_find_tensor(m, "mm.2.weight"),
