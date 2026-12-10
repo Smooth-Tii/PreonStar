@@ -5330,6 +5330,37 @@ static void test_inkling2_prompt_and_tool_round(void) {
     TEST_ASSERT(strstr(stripped.ptr, "<|content_thinking|>") == NULL);
     TEST_ASSERT(strstr(stripped.ptr, "<|content_invoke_tool_json|>") != NULL);
 
+    /* A cancelled or max_tokens-cut Inkling-2 turn (no <|end_message|>) is
+     * kept, so the live text no longer matches a prompt without that turn.
+     * A closed reasoning block before it is still stripped. */
+    {
+        static const char head[] = "<|message_user|><|content_text|>hi<|end_message|>";
+        static const char done[] = "<|message_model|><|content_thinking|>ok<|end_message|>"
+                                   "<|message_model|><|content_text|>hello<|end_message|>"
+                                   "<|message_user|><|content_text|>again<|end_message|>";
+        static const char cut[] = "<|message_model|><|content_thinking|>The user asks";
+        buf in = {0};
+        buf_append(&in, head, strlen(head));
+        buf_append(&in, cut, strlen(cut));
+        buf kept = {0};
+        strip_assistant_reasoning_blocks(&kept, in.ptr, in.len);
+        TEST_ASSERT(kept.ptr && kept.len == in.len && !memcmp(kept.ptr, in.ptr, in.len));
+        buf_free(&kept);
+
+        in.len = 0;
+        buf_append(&in, head, strlen(head));
+        buf_append(&in, done, strlen(done));
+        buf_append(&in, cut, strlen(cut));
+        buf mixed = {0};
+        strip_assistant_reasoning_blocks(&mixed, in.ptr, in.len);
+        TEST_ASSERT(mixed.ptr && strstr(mixed.ptr, "<|content_thinking|>ok") == NULL);
+        TEST_ASSERT(mixed.ptr && strstr(mixed.ptr, "<|content_text|>hello") != NULL);
+        TEST_ASSERT(mixed.ptr && mixed.len >= strlen(cut) &&
+                    !memcmp(mixed.ptr + mixed.len - strlen(cut), cut, strlen(cut)));
+        buf_free(&mixed);
+        buf_free(&in);
+    }
+
     /* Default server thinking_budget reserve scales with max_tokens and caps reserve at 4096 */
     TEST_ASSERT(server_default_thinking_budget(16) == 0);
     TEST_ASSERT(server_default_thinking_budget(64) == 43);

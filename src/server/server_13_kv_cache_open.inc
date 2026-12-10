@@ -698,7 +698,16 @@ static void strip_assistant_reasoning_blocks(buf *out, const char *text, size_t 
             const char *body = ink_block + sizeof(ink_open) - 1;
             const char *close_at = memmem(body, (size_t)(end - body),
                                           ink_close, sizeof(ink_close) - 1);
-            p = close_at ? close_at + sizeof(ink_close) - 1 : end;
+            if (!close_at) {
+                /* No <|end_message|>: the turn was cancelled or cut by
+                 * max_tokens.  It is not history that a client resends, so
+                 * keep it.  Stripped, the live text matched a prompt without
+                 * this turn while its sampled tokens stayed in the KV. */
+                buf_append(out, ink_block, (size_t)(end - ink_block));
+                p = end;
+                break;
+            }
+            p = close_at + sizeof(ink_close) - 1;
             continue;
         }
         const char *block = qwen_block;
