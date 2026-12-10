@@ -415,20 +415,27 @@ int main(int argc, char **argv) {
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;
+    /* Worker threads run the KV save/open paths, which have 64 KiB stack frames. musl (Alpine) defaults a
+     * created thread's stack to 128 KiB, so those frames overflow and land as a segfault right after prefill;
+     * glibc's 8 MiB default hides it. Ask for 8 MiB explicitly on every libc. */
+    pthread_attr_t thattr;
+    pthread_attr_init(&thattr);
+    pthread_attr_setstacksize(&thattr, (size_t)8u * 1024u * 1024u);
     if (s.batched_mode) {
-        if (pthread_create(&s.decode_thread, NULL, decode_worker_main, &s) != 0)
+        if (pthread_create(&s.decode_thread, &thattr, decode_worker_main, &s) != 0)
             die("failed to start decode coordinator");
         decode_thread_started = true;
         for (int i = 0; i < slot_count; i++) {
-            if (pthread_create(&s.slot_threads[i], NULL, slot_worker_main,
+            if (pthread_create(&s.slot_threads[i], &thattr, slot_worker_main,
                                &s.slots[i]) != 0)
                 die("failed to start session worker");
             slot_threads_started++;
         }
-    } else if (pthread_create(&worker, NULL, worker_main, &s) != 0) {
+    } else if (pthread_create(&worker, &thattr, worker_main, &s) != 0) {
         die("failed to start worker");
     }
 
+    pthread_attr_destroy(&thattr);
     int lfd = listen_on(cfg.host, cfg.port);
     if (lfd < 0) {
         server_log(P36_LOG_DEFAULT, "p36-server: failed to listen on %s:%d: %s", cfg.host, cfg.port, strerror(errno));
