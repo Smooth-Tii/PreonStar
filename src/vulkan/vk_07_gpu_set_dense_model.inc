@@ -590,9 +590,25 @@ int p36_gpu_vision_attention_ex(p36_gpu_tensor *out,
             uint32_t rows;
             uint32_t n_heads;
             float scale;
-        } push = {rows, n_heads, 1.0f / sqrtf(72.0f)};
-        ok = p36_vk_run_unlocked("vision_attention_hd72", &p36_vk.vision_attention_hd72,
-                                 bindings, &push, sizeof(push), (rows + 15u) / 16u, n_heads, 1u);
+            uint32_t row0;
+        } push = {rows, n_heads, 1.0f / sqrtf(72.0f), 0u};
+        /* card #274: an A4 page (16112 rows) in one dispatch ran past the amdgpu job timeout on node3 (R177, ring
+         * gfx_0.0.0 timeout). Above 4096 rows the query rows go in 2048-row chunks (multiple of 16), each its own
+         * queue submission. Same arithmetic per row. P36_VIS_ATTN_CHUNK overrides the chunk (0 = one dispatch). */
+        uint32_t chunk = rows > 4096u ? 2048u : rows;
+        {
+            const char *ce = getenv("P36_VIS_ATTN_CHUNK");
+            if (ce && ce[0]) { uint32_t c = (uint32_t)strtoul(ce, NULL, 10); chunk = c ? ((c + 15u) / 16u) * 16u : rows; }
+        }
+        ok = 1;
+        for (uint32_t r0 = 0; ok && r0 < rows; r0 += chunk) {
+            const uint32_t n = rows - r0 < chunk ? rows - r0 : chunk;
+            push.row0 = r0;
+            ok = p36_vk_run_unlocked("vision_attention_hd72", &p36_vk.vision_attention_hd72,
+                                     bindings, &push, sizeof(push), (n + 15u) / 16u, n_heads, 1u);
+            if (ok && chunk < rows && p36_vk_batch_recording && p36_vk_batch_count > 0)
+                ok = p36_vk_submit_eager_unlocked();
+        }
     } else {
         struct {
             uint32_t rows;
