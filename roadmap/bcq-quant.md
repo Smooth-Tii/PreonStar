@@ -356,6 +356,39 @@ Ordered levers:
 3. **HC dispatch reduction:** fuse `qwen4_hc_combine` into preceding projections / cut small-matrix barriers. Saves **0.4–0.6 ms/tok**.
 4. *(Quality-gated)* **GDN `q6r` → `nf4b`:** saves ~250 MiB and **~0.7 ms/tok** if held-out KLD stays within budget.
 
+#### 2026-12-10 measurement refresh (u8 pack 11.978 GiB, `main` `e6c1ace`, 40 CU)
+
+Baseline with the new harness `tests/bcq_decode_ab.sh 2048 5 [CAND.spv ...]` (interleaved arms, per-arm CWD so
+only the `.spv` under test differs, medians over reps): prefill **1264 t/s**, decode **90.6 t/s**. A/A noise floor
+over 5 reps is decode `90.37..91.31` (±0.5 %) and prefill ±1.4 %, so a lever needs ≥1.1 % decode to read.
+
+Achieved DRAM bandwidth from the dispatch timeline (`P36_VK_PROF_KERNEL`, weight bytes from
+`p36_vk_prof_next_bytes`, 64-token decode):
+
+| kernel | ms/tok | MiB/tok | GB/s | % of 437.5 |
+|---|---:|---:|---:|---:|
+| `bcq_dense_q8r_f32` (attn/shared/router/indexer) | 2.46 | 764 | 326 | 75 % |
+| `bcq_dense_q6r` (GDN) | 2.33 | 720 | 324 | 74 % |
+| `bcq_hc_down_lo` | 0.70 | 162 | 243 | 56 % |
+| `bcq_hc_up_mean` | 0.56 | 159 | 299 | 68 % |
+| `bcq_dense_q8r_f32_w64` | 0.44 | 123 | 297 | 68 % |
+
+What that changes in the ordered levers above (measured, not modelled):
+
+- **Item 2 (`q6r` 68 % → 80 %) is closed as unsupported.** `q6r` already runs at 324 GB/s — the same as `q8r`
+  (326) — so there is no q6r-specific deficit to fix; 437.5 GB/s is a theoretical peak and the practical GDDR6
+  ceiling is ~85–90 % of it. A 4-deep prefetch (`Q6R_PIPE=4`, bit-identical logits, 38 KB vs 18 KB SPIR-V)
+  measured **90.47 vs 90.71 t/s = flat**: the kernel is not load-latency limited either. Reverted. Only a pack
+  layout change (fewer streams per 128 B line) could move it; out of scope here.
+- **Item 3 (HC dispatch trim) is ~0.1 ms, not 0.4–0.6.** The two mix matvecs are 260 and 128 workgroups wide, so
+  they are not launch-starved; they lose ~25 % to being 9 µs kernels. `qwen4_hc_norm` (2.1 µs dispatch, 40×)
+  is the only sliver a fusion (norm into `bcq_hc_down_lo`) recovers.
+- **Item 1 (bucketed `lm_head`) is the only trunk lever with real money left**, because it deletes bytes
+  (−300 MiB ≈ −0.7 ms/token at 324 GB/s) instead of making the same bytes faster.
+- The profiler's byte counter is **wrong on the MoE path** (643 GB reported for a 64-token run), so expert-side
+  efficiency (items 2/4 on `gate_up`/`down_tail`) cannot be judged from this trace. Fixing
+  `p36_vk_prof_next_bytes` for the MoE dispatches is a prerequisite for any MoE bandwidth verdict.
+
 ### 8.2 MTP speculative decode levers (`verify n=4` ~19–22 ms + draft ~4–5 ms)
 
 1. **Small-`M` grouped MoE for verify (`M=2..8`) — #1 MTP lever:** `src/vulkan/vk_16_bcq.inc` currently sets `use_grp = (M >= 16u && top_k <= 16u)`. Consequently `verify n=4` runs ungrouped across `4 × 8 = 32` expert slots, re-reading shared hot experts up to 4× from DRAM (typically only ~14–18 unique experts out of 32). A lightweight small-`M` expert-dedup/grouped MoE path cuts **~2.0–2.5 ms per verify step** (+10–15% MTP decode at all contexts).
