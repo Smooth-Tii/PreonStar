@@ -411,6 +411,23 @@ What that changes in the ordered levers above (measured, not modelled):
 
 ### 8.2 MTP speculative decode levers (`verify n=4` ~19–22 ms + draft ~4–5 ms)
 
+1. **Small-`M` grouped MoE for verify (`M=2..8`) — #1 MTP lever.** *2026-12-10 measured (profiled MTP-on bench, 2K,
+   `--mtp-draft 5 --mtp-margin 1.0`, `P36_BENCH_SPEC_TRACE=1`: 19 cycles, acceptance `1:2 2:2 3:2 4:13`, avg 3.37):
+   decode is 118.7 t/s and a verify cycle is 28.4 ms, of which `gate_up` 3.63 ms + `down` 2.28 ms + reduce
+   0.14 ms = **6.05 ms (21 %) is expert work**.* Per-dispatch cost by verify width (µs, 40 layers each):
+
+   | M | `gate_up` | GB/s | `down` (slot split) | GB/s |
+   |---:|---:|---:|---:|---:|
+   | 1 | 28.0 | 175 | 19.1 | 133 |
+   | 2 | 49.0 | 224 | 31.4 | 186 |
+   | 3 | 71.4 | 230 | 43.9 | 199 |
+   | 4 | 90.8 | 242 | 57.0 | 205 |
+
+   So dedup is worth ~1.5–2.0 ms per verify cycle (32 slots → ~16–18 unique halves the *weight read + pair-VQ
+   decode* half of those 6 ms, not the FMA half) ⇒ **+5–8 % MTP (~125–128 t/s)**, not the +10–15 % the DRAM-bound
+   model predicted. It still survives, but it is a real grouped-tile kernel (`bcq_moe_tiles` already emits the
+   `(expert, pair)` list; the work is a BM≤4 register path for `gate_up` and for the slot-split `down`), not a
+   dispatch tweak — gate it on this projection, not on the old one.
 1. **Small-`M` grouped MoE for verify (`M=2..8`) — #1 MTP lever:** `src/vulkan/vk_16_bcq.inc` currently sets `use_grp = (M >= 16u && top_k <= 16u)`. Consequently `verify n=4` runs ungrouped across `4 × 8 = 32` expert slots, re-reading shared hot experts up to 4× from DRAM (typically only ~14–18 unique experts out of 32). A lightweight small-`M` expert-dedup/grouped MoE path cuts **~2.0–2.5 ms per verify step** (+10–15% MTP decode at all contexts).
 2. **Frequency-bucketed `lm_head` on verify rows:** cuts the 4-row `lm_head` verify pass by ~60% (**-1.2 to -1.5 ms/verify**).
 3. **Tighter `M=2..4` verify dense shaders (`q6r_m4`, `q8r_m4`, HC fusion):** **-1.5 to -2.0 ms/verify**.
