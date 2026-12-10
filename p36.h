@@ -119,6 +119,17 @@ typedef struct {
     uint32_t stage_il2_end;
     bool stage_keep_head;       /* keep the final mix and LM head weights although no range reaches the last layer (head-local coordinator) */
     bool stage_drop_head;       /* drop them although a range reaches the last layer (head-local worker) */
+    /* Pool client (Inkling only, docs/distributed-inference.md): run layers [0,pool_cut) plus the head here, the rest on a remote worker. */
+    const char *pool_connect;     /* HOST:PORT of the worker, NULL = off */
+    const char *pool_spare;       /* HOST:PORT of the spare, optional */
+    const char *pool_secret_file; /* shared secret file, optional */
+    int pool_budget_s;            /* recovery budget in seconds, 0 = default 120 */
+    int pool_grace_s;             /* seconds before the spare is tried, -1 = default 10 */
+    uint32_t pool_cut;            /* 0 = 6 */
+    uint32_t pool_cut_end;        /* 0 or n_logical = single cut (the worker holds [cut,n)); a legal cut below n = ring: the master also holds [cut_end,n) and the head */
+    const char *pool_ckpt_dir;    /* per-stage NVMe checkpoints of the local slice, NULL = off; the worker needs --ckpt-dir too */
+    int pool_ckpt_interval;       /* tokens between checkpoints of a session, 0 = 4096 */
+    double pool_ckpt_max_gb;      /* disk budget of the local checkpoint directory, 0 = no cap (soft: one checkpoint may overshoot) */
 } p36_engine_options;
 
 typedef struct {
@@ -328,6 +339,8 @@ int p36_session_set_directional_steering_ffn(p36_session *s, float scale);
 void p36_session_set_progress(p36_session *s, p36_session_progress_fn fn, void *ud);
 void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn, void *ud);
 void p36_session_set_cancel(p36_session *s, p36_session_cancel_fn fn, void *ud);
+/* Pool client only (no effect elsewhere): the slice about to be synced is not the last of its prompt, its logits are not needed. Set before each slice, false for the last. */
+void p36_session_set_prefill_more(p36_session *s, bool more);
 
 typedef enum {
     P36_SESSION_REWRITE_ERROR = -1,

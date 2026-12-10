@@ -7,6 +7,7 @@ static server_config parse_options(int argc, char **argv) {
             .mtp_margin = 3.0f,
             .lookup_order = 3,
             .lookup_k = 0,
+            .pool_grace_s = -1,
         },
         .host = "127.0.0.1",
         .port = 8000,
@@ -28,6 +29,26 @@ static server_config parse_options(int argc, char **argv) {
             show_help = true;
         } else if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.engine.model_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--pool-connect")) {
+            c.engine.pool_connect = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--pool-spare")) {
+            c.engine.pool_spare = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--pool-auth-secret-file")) {
+            c.engine.pool_secret_file = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--pool-budget-s")) {
+            c.engine.pool_budget_s = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--pool-grace-s")) {
+            c.engine.pool_grace_s = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--pool-ckpt-dir")) {
+            c.engine.pool_ckpt_dir = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--pool-ckpt-interval")) {
+            c.engine.pool_ckpt_interval = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--pool-ckpt-max-gb")) {
+            c.engine.pool_ckpt_max_gb = atof(need_arg(&i, argc, argv, arg));
+        } else if (!strcmp(arg, "--pool-cut-end")) {
+            c.engine.pool_cut_end = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--pool-cut")) {
+            c.engine.pool_cut = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chat-template")) {
             c.engine.chat_template = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--vision")) {
@@ -219,6 +240,33 @@ static server_config parse_options(int argc, char **argv) {
             usage(stderr);
             exit(2);
         }
+    }
+    if (c.engine.pool_connect && !show_help) {
+        if (c.engine.mtp_path || c.engine.mtp_draft_tokens > 1 || c.engine.lookup_k > 1 || c.kv_disk_dir || c.n_models_dirs) {
+            server_log(P36_LOG_DEFAULT, "p36-server: --pool-connect cannot be combined with --mtp, --mtp-draft, --lookup-k, --kv-disk-dir or --models-dir "
+                       "(they roll sessions back or save engine state that also lives on the worker)");
+            exit(2);
+        }
+        if (c.engine.pool_cut != 0 && c.engine.pool_cut != 6 && c.engine.pool_cut != 42) {
+            server_log(P36_LOG_DEFAULT, "p36-server: --pool-cut must be 6 or 42");
+            exit(2);
+        }
+        if (c.engine.pool_cut_end != 0 && c.engine.pool_cut_end != 42 && c.engine.pool_cut_end != 48) {
+            server_log(P36_LOG_DEFAULT, "p36-server: --pool-cut-end must be 42 (ring) or 48 (single cut)");
+            exit(2);
+        }
+        if (c.engine.pool_cut_end == 42 && c.engine.pool_cut > 6) {
+            server_log(P36_LOG_DEFAULT, "p36-server: --pool-cut-end 42 needs --pool-cut 6");
+            exit(2);
+        }
+        if (c.batched_sessions > 8) {
+            server_log(P36_LOG_DEFAULT, "p36-server: the pool supports at most 8 sessions (--batched-session)");
+            exit(2);
+        }
+    }
+    if (c.engine.pool_spare && !c.engine.pool_connect && !show_help) {
+        server_log(P36_LOG_DEFAULT, "p36-server: --pool-spare needs --pool-connect");
+        exit(2);
     }
     if (c.kv_cache.system_checkpoint && !c.kv_disk_dir && !show_help) {
         server_log(P36_LOG_DEFAULT, "p36-server: --kv-system-checkpoint requires --kv-disk-dir DIR");

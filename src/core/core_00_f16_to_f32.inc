@@ -854,6 +854,7 @@ struct p36_engine {
     uint32_t stage_il2_end;
     bool stage_keep_head;
     bool stage_drop_head;
+    void *pool;                 /* p36_ink_pool, NULL when the engine runs every layer itself */
 };
 
 struct p36_session {

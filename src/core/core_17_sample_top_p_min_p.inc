@@ -938,10 +938,21 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     e->warm_weights = opt->warm_weights;
     e->stage_il_start = opt->stage_il_start;
     e->stage_il_end = opt->stage_il_end;
+    if (opt->pool_connect) {   /* pool client: only the first layers and the head are needed here, uploaded up front */
+        e->stage_il_start = 0u;
+        e->stage_il_end = opt->pool_cut ? opt->pool_cut : 6u;
+        e->warm_weights = true;
+    }
     e->stage_il2_start = opt->stage_il2_start;
     e->stage_il2_end = opt->stage_il2_end;
-    e->stage_keep_head = opt->stage_keep_head;
+    /* A pool client always keeps the final mix and LM head resident (uploaded up front, not on first use). */
+    e->stage_keep_head = opt->stage_keep_head || opt->pool_connect != NULL;
     e->stage_drop_head = opt->stage_drop_head;
+    if (opt->pool_connect && opt->pool_cut_end > 0u && opt->pool_cut_end < 48u) {   /* ring: the master runs [0,cut) and [cut_end,48) and the head */
+        e->stage_il2_start = opt->pool_cut_end;
+        e->stage_il2_end = 48u;
+        e->stage_keep_head = true;
+    }
     e->n_threads = p36_resolve_thread_count(opt->n_threads);
     e->cpu_prefill_cap = opt->prefill_chunk ? opt->prefill_chunk : p36_default_cpu_prefill_cap();
     e->prefill_cap_override = opt->prefill_chunk;
@@ -1318,12 +1329,17 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         }
     }
 #endif
+    if (opt->pool_connect && !p36_ink_pool_open(e, opt)) {
+        p36_engine_close(e);
+        return 1;
+    }
     *out = e;
     return 0;
 }
 
 void p36_engine_close(p36_engine *e) {
     if (!e) return;
+    p36_ink_pool_close(e);
 #ifndef P36_NO_GPU
     p36_gpu_tensor_free(e->vision_gpu_buf);
     free(e->vision_gpu_offsets);
@@ -1773,6 +1789,11 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     p36_session_reset_runtime(s);
     e->session_bytes += reserved;
     e->live_sessions++;
+    if (e->pool && !p36_ink_pool_register(e, s)) {
+        fprintf(stderr, "p36: the pool supports at most 8 sessions\n");
+        p36_session_free(s);
+        return 1;
+    }
     *out = s;
     return 0;
 }

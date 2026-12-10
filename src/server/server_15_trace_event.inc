@@ -306,7 +306,9 @@ static int server_session_sync(server *s, server_slot *slot,
         p36_tokens prefix = *prompt;
         prefix.len = target;
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
+        p36_session_set_prefill_more(slot->session, target < prompt->len);   /* pool: the logits of a slice that is not the last are not needed */
         int rc = p36_session_sync(slot->session, &prefix, err, errlen);
+        p36_session_set_prefill_more(slot->session, false);
         telemetry_note_decode(s, 1);
         if (rc == 0) done = p36_session_pos(slot->session);
         server_prefill_leave(s);

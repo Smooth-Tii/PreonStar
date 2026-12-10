@@ -1238,7 +1238,7 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 
 # Vulkan is the default backend. CORE_OBJS holds the GPU engine; CPU_CORE_OBJS
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
-CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_ckpt.o
+CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o
 CPU_CORE_OBJS := p36_cpu.o p36_image.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
@@ -1313,8 +1313,8 @@ tests/test_payload_roundtrip: tests/test_payload_roundtrip.c p36_ssd.o p36_promp
 p36_stage.o: p36_stage.c p36.h p36_rpc.h p36_ckpt.h p36_ckpt_rep.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
-p36-stage: p36_stage.o p36_rpc.o p36_ckpt_rep.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
-	$(CC) $(GPU_CFLAGS) -o $@ p36_stage.o p36_rpc.o p36_ckpt_rep.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+p36-stage: p36_stage.o p36_ckpt_rep.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ p36_stage.o p36_ckpt_rep.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 p36_test: p36_test.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_test.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)

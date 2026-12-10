@@ -1,5 +1,6 @@
 void p36_session_free(p36_session *s) {
     if (!s) return;
+    p36_ink_pool_unregister(s->engine, s);
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     p36_tokens_free(&s->checkpoint);
@@ -84,6 +85,29 @@ void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn
     if (!s) return;
     s->display_progress = fn;
     s->display_progress_ud = ud;
+}
+
+/* Server hint for the pool client: more of the prompt follows after the slice that is about to be synced, so its logits are not needed and the pool may keep its pipeline full across slices. */
+void p36_session_set_prefill_more(p36_session *s, bool more) {
+#ifndef P36_NO_GPU
+    if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
+    if (ink) ink->pool_more = more;
+#else
+    (void)s; (void)more;
+#endif
+}
+
+static bool p36_session_logits_deferred(const p36_session *s) {
+#ifndef P36_NO_GPU
+    if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return false;
+    const p36_vulkan_runtime *rt = (const p36_vulkan_runtime *)s->runtime;
+    const p36_inkling2_runtime *ink = (const p36_inkling2_runtime *)rt->ink;
+    return ink && ink->logits_deferred;
+#else
+    (void)s; return false;
+#endif
 }
 
 void p36_session_set_cancel(p36_session *s, p36_session_cancel_fn fn, void *ud) {
@@ -216,6 +240,7 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     if (!s->vision_state && s->checkpoint_valid &&
         prompt->len >= s->checkpoint.len &&
         !(s->logits_stale && prompt->len == s->checkpoint.len) &&
+        !(p36_session_logits_deferred(s) && prompt->len == s->checkpoint.len) &&
         p36_tokens_starts_with(prompt, &s->checkpoint))
     {
         return p36_session_prefill_range(s, prompt, s->checkpoint.len, err, errlen);

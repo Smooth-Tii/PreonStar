@@ -370,6 +370,9 @@ typedef struct {
 } p36_inkling2_scratch;
 
 typedef struct {
+    int32_t pool_slot;                 /* worker slot of this session when the engine runs as a pool client, else -1 */
+    bool pool_more;                    /* set by the server before a prefill slice that is not the last one: the logits of this slice are not needed (pool pipelining) */
+    bool logits_deferred;              /* the last prefill call skipped its logits: the session's logits are NOT valid */
     uint32_t prefill_cap;
     uint32_t full_kv_cap;
     uint32_t full_kv_init_cap;
@@ -778,6 +781,7 @@ static void p36_inkling2_vulkan_runtime_free(p36_vulkan_runtime *rt) {
 static p36_vulkan_runtime *p36_inkling2_vulkan_runtime_create(int ctx_size, uint32_t prefill_cap) {
     p36_vulkan_runtime *rt = xcalloc(1, sizeof(*rt));
     p36_inkling2_runtime *ink = xcalloc(1, sizeof(*ink));
+    ink->pool_slot = -1;
     rt->ink = ink;
     if (prefill_cap < 1u) prefill_cap = 1u;
     if (prefill_cap > 4096u) prefill_cap = 4096u;
@@ -1012,6 +1016,7 @@ typedef struct {
     uint32_t prelude_n_blocks;
     uint32_t bank_n;
     bool skip_head;                              /* stop at n_logical_layer before the final mix and LM head (P36_STAGE_NO_HEAD) */
+    void *pool;                                  /* p36_ink_pool of the engine, NULL = every layer runs here */
 } p36_ink_fwd;
 
 static inline p36_gpu_tensor *p36_ink_rv(const p36_ink_fwd *f, p36_gpu_tensor *base,
@@ -1621,13 +1626,17 @@ static bool p36_inkling2_stage_rows(p36_ink_fwd *f,
     return true;
 }
 
-/* Full forward: every layer on this process. */
+static bool p36_ink_pool_forward(p36_ink_fwd *f, const int *tokens, const float *embeddings, p36_gpu_tensor *stage,
+                                 p36_gpu_tensor *logits_out, bool all_rows);
+
+/* Full forward: every layer on this process, or the pool client when the engine has one. */
 static bool p36_inkling2_forward_rows(p36_ink_fwd *f,
                                       const int *tokens,
                                       const float *embeddings,
                                       p36_gpu_tensor *stage,
                                       p36_gpu_tensor *logits_out,
                                       bool logits_all_rows) {
+    if (f->pool) return p36_ink_pool_forward(f, tokens, embeddings, stage, logits_out, logits_all_rows);
     return p36_inkling2_stage_rows(f, 0u, f->hp->n_logical_layer, tokens, embeddings, stage,
                                    logits_out, logits_all_rows);
 }
@@ -1695,6 +1704,7 @@ static bool p36_forward_tokens_inkling2_vulkan(p36_session *s,
         .m = m, .hp = hp, .w = w, .sc = sc,
         .row = &row, .n_row = 1u, .n_tok = n_tok, .rv = NULL,
     };
+    f.pool = e->pool;
     return p36_inkling2_forward_rows(&f, tokens, embeddings, stage, logits_out, logits_all_rows);
 }
 
@@ -1824,6 +1834,7 @@ static bool p36_inkling2_batch_forward(p36_ink_batch_state *b, p36_engine *e,
         .sc = &b->sc, .row = row, .n_row = (uint32_t)count, .n_tok = (uint32_t)count,
         .rv = b->rv,
     };
+    f.pool = e->pool;
     return p36_inkling2_forward_rows(&f, tokens, NULL, stage, b->logits, true);
 }
 
@@ -2405,7 +2416,16 @@ void p36_inkling2_stage_release_prefill(p36_session *s) {
 }
 #undef P36_INK_STAGE_FAIL
 #undef INK_CHK
+#include "core_inkling2_pool.inc"
 #else  /* P36_NO_GPU */
+static bool p36_ink_pool_open(p36_engine *e, const p36_engine_options *opt) {
+    (void)e; (void)opt;
+    fprintf(stderr, "p36 pool: --pool-connect needs the Vulkan backend\n");
+    return false;
+}
+static void p36_ink_pool_close(p36_engine *e) { (void)e; }
+static bool p36_ink_pool_register(p36_engine *e, p36_session *s) { (void)e; (void)s; return true; }
+static void p36_ink_pool_unregister(p36_engine *e, p36_session *s) { (void)e; (void)s; }
 void p36_inkling2_stage_release_prefill(p36_session *s) { (void)s; }
 int p36_inkling2_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows,
                              const int *tokens, uint32_t il_start, uint32_t il_end,
