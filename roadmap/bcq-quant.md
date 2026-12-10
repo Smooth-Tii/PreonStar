@@ -385,9 +385,29 @@ What that changes in the ordered levers above (measured, not modelled):
   is the only sliver a fusion (norm into `bcq_hc_down_lo`) recovers.
 - **Item 1 (bucketed `lm_head`) is the only trunk lever with real money left**, because it deletes bytes
   (−300 MiB ≈ −0.7 ms/token at 324 GB/s) instead of making the same bytes faster.
-- The profiler's byte counter is **wrong on the MoE path** (643 GB reported for a 64-token run), so expert-side
-  efficiency (items 2/4 on `gate_up`/`down_tail`) cannot be judged from this trace. Fixing
-  `p36_vk_prof_next_bytes` for the MoE dispatches is a prerequisite for any MoE bandwidth verdict.
+- **MoE byte accounting fixed 2026-12-10** (`p36_vk_prof_next_bytes` was never set on the expert dispatches, so
+  the trace reported 643 GB for a 64-token run). The host now derives each layer's exact `gate_up`/`down` byte
+  totals from the expert table itself — expert *e* owns words `[gu, dn)` for `gate_up` and `[dn, next gu)` for
+  `down` — and reports `slots × mean-expert bytes`. First real numbers, 2K decode, u8 pack:
+
+  | kernel | ms/tok | MiB/tok | GB/s |
+  |---|---:|---:|---:|
+  | `bcq_dense_q8r_f32` | 2.47 | 764 | 325 |
+  | `bcq_dense_q6r` | 2.33 | 720 | 324 |
+  | `bcq_moe_gate_up` | 1.09 | 205 | 198 |
+  | `bcq_moe_down_tail` | 1.36 | 109 | **84** |
+
+- **Item 4 is not a bandwidth problem, it is a workgroup-count problem.** The same `q6r` kernel reaches 374 GB/s
+  with 1536 workgroups and 233 with 256, so what these kernels need is concurrency, not wider loads.
+  `bcq_moe_down_tail` ran one workgroup per token (grid `64 × 1` = 1.6 waves) with a serialised
+  expert-table → weight → dot chain per slot. **KEPT:** `-DSLOT_SPLIT` dispatches one workgroup set per slot
+  (grid `N/32 × M × top_k` = 512 WGs, router weight folded into `dtmp`) and `bcq_moe_reduce_tail` sums the slots
+  and keeps the fused shared-expert add. 86.8 → 45.4 ms per 64 tokens, **84 → 161 GB/s**, frontier logits
+  bit-identical; interleaved 5-rep A/B **90.88 → 93.32 t/s at 2K** (cand min 93.29 > ctl max 91.06).
+  **Rejected in the same session:** the same 4× workgroup trick on `gate_up` (`-DLSIZE=64`, 2 rows/WG,
+  512 → 2048 WGs) measured **93.59 vs 93.73 = flat**, logits bit-identical — so `gate_up` at 198 GB/s is not
+  waiting on workgroup count; its remaining cost is the pair-VQ decode itself (`dot_pv` is 2 shuffles per 2
+  weights), which is the `V5-2C` codec argument, not a dispatch tweak.
 
 ### 8.2 MTP speculative decode levers (`verify n=4` ~19–22 ms + draft ~4–5 ms)
 
