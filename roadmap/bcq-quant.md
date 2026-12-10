@@ -414,6 +414,9 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
 | v4a-cal4a + 1E route (teacher top-32 KL, full-rank ΔW) | 11.97 GiB | | | | | **0.0729** | +0.0055 [+0.0037, +0.0076]: **rejected** |
 | v4a-cal4a + 1E route8 (top-8 KL, rank-16 ΔW, overlap gate) | 11.97 GiB | | | | | **0.0670** | −0.0004 [−0.0013, +0.0005]: **noise, rejected** |
 | v4a-cal4a + 1D GPTAQ (α 0.25, experts) | 11.97 GiB | | | | | **0.0697** | +0.0023 [+0.0008, +0.0038]: **rejected** |
+| v4a-cal4a rebuilt after the 12-10 wipe (fp16) | 11.97 GiB | 0.0306 | 0.0572 | 0.0690 | 0.0833 | **0.0673** / 92.66% | sanity: −0.0001 [−0.0003, +0.0000] vs the kept 0.0674 dump |
+| v4a-cal4a + u8 group scales only (`V5-2A` step A) | 11.97 GiB | | | | | **0.0671** | −0.0002 [−0.0009, +0.0006] vs rebuilt: the grid is free -> **kept** |
+| v4a-cal4a + u8 scales + reinvested alloc (`V5-2A` step B) | 11.97 GiB | 0.0292 | 0.0509 | 0.0634 | 0.0774 | **0.0619** / 92.99% | −0.0053 [−0.0070, −0.0037] vs rebuilt: **kept** |
 
 - **cal4a recipe** (kept, both levers significant): `bcq-quant/bench/make_cal4a.py` builds cal2's exact 64 calib rows
   (labelled repack asserted equal) + SWE rows matching cal3's 13,353 SWE calib tokens, with per-token domain
@@ -459,6 +462,17 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
   71–100 calibration rows. Guards added after a real blow-up: the L35 pv3 `gate_up` group inverted a nearly
   cold `H_qq`, produced inf, NaN'd the stream (resume impossible) — the solve now floors damping at 10 % of
   `mean(diag H)`, `nan_to_num`s, and clips each expert's shift to 0.25·‖W_e‖_F with a finite assert.
+- **V5-2A u8 group scales KEPT (2026-12-10, torch only).** 194.1 MiB (0.0472 bpw over 34.52 G weights: experts
+  180.0, trunk 14.1; 0.125 -> 0.0703 bpw at K=2048 and 0.0938 at K=512) went back into expert tiers at the same
+  2.670 bpw budget: `pv2` 7181 -> 6620, `pv25` 5687 -> 5409, `pv3` 6405 -> 7001, `nf4b` 1207 -> 1450. P4
+  in-sample KLD 0.1596 -> 0.1525, non_chat 0.1233 -> 0.1161, p99 2.238 -> 2.068, top-1 86.9 -> 87.6%. Step B is
+  significant in every domain: tools 0.0306 -> 0.0292, agentic 0.0572 -> 0.0509, math 0.0690 -> 0.0634, chat
+  0.0833 -> 0.0774. Two bugs the gates caught: (i) a row whose fp16 super-scale underflows to 0 divided by it —
+  layer00/01 `linear_attn.in_proj_a` (3 dead rows) + layer10 (1 sub-fp16 row) gave 74 NaN scales and `KL nan /
+  top-1 0.15%` on the first A run (`bcq-quant 935745d`); (ii) P4 layer 13 hit a non-PD expert Hessian (`leading
+  minor 1089`) that adaptive damping did not fix, so `gptq` now escalates damping per offending element
+  (`bcq-quant ed50cf3`). Both are Python-only: `bcq_pack.py` and the `p36` shaders have no u8 layout yet, so the
+  BC-250 `p36-bench` half of the V5-2A gate is unmeasured.
 - **Per-layer expert bpw** (v4a-cal4a): flat L00–14 2.70 / L15–29 2.69 / L30–34 2.66, then L35–39 2.53
   (`down` 2.36, L36–37 2.44). No mid-depth peak like Ora's L15–29 sensitivity; the late `down` drop matches.
 - `p36-bench` speed baseline v4b-cal2 (`tests/long_context_security_prompt.txt`, `-n 128`): 2K 927.3 / 89.2,
@@ -675,6 +689,10 @@ Wave32 GLSL inner loop: one `uint32` load per 512 weights + `bitfieldExtract(pac
 
 **Gate:** simulate in `bcq_codecs.py` first; require negligible scale-quantization loss (< 0.0005 KL before
 reinvestment) and a clear eval6 win after reinvesting the freed ~200 MiB into P3.
+**Verdict: KEPT 2026-12-10 (torch, step A + step B).** Grid cost −0.0002 [−0.0009, +0.0006] (free); reinvestment
+−0.0053 [−0.0070, −0.0037] on v4a-cal4a, beats the predicted −0.003..−0.004. Measured reclaim is 194.1 MiB
+(0.0472 bpw), not the assumed 0.055/200 MiB, because `down` at K=512 only saves 0.031 bpw. The packer/`p36`
+half of the gate (bit-exact pack, 0% tok/s regression) is still open: u8 is not a runtime format yet.
 
 #### V5-2B — Per-layer / per-projection codebooks (60 KiB total, 0 extra VGPRs)
 
@@ -729,6 +747,6 @@ wiring it into `p36`.
 | **V5-1A** sequential router align | **Rejected 2026-12-09** (0.0670 vs 0.0674, noise; overlap +0.00025). Gate unchanged: improves both weighted overlap and eval6 KL outside the 95% CI after `q8r` re-quantization. |
 | **V5-1B** trunk `q6r` | Bit-exact pack; eval6 KL delta `≤ +0.001`; measured BC-250 `MemAvailable` gain & `p36-bench` speed. |
 | **V5-1C** EA-CDB / KronQ / GPTAQ | Each clears eval6 + `ci.py` individually; GPTAQ passes 16K–32K long-context KL; WikiText drift controlled. |
-| **V5-2A–2B** `u8` scales + per-layer CB | Python simulation beats `v4a` on eval6 after byte reinvestment; 0% tok/s regression on `p36-bench`. |
+| **V5-2A–2B** `u8` scales + per-layer CB | V5-2A torch half **passed 2026-12-10**: grid −0.0002 (free), reinvestment −0.0053 [−0.0070, −0.0037]. Still open: packer + `p36` bit-exact and 0% tok/s (no u8 runtime layout yet); V5-2B not started. |
 | **V5-2C** E8P vs. mul1 codec | Python eval6 + pass@1 coding/tool win; standalone BC-250 wave32 microbench stays bandwidth-bound (`≤ 2%` delta). |
 | **BC-250 final sign-off** | `guarded_eval6.sh` within 0.002 KL of torch; passes 64K Q8/Q4 + MTP with > 350 MiB min `MemAvailable`; passes the 30–50 prompt multi-turn tool/coding/Portuguese sanity check. |
