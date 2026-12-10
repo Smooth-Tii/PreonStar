@@ -847,6 +847,13 @@ struct p36_engine {
     void *ink_hparams;
     void *ink_weights;
     void *ink_batch;   /* p36_ink_batch_state, batched decode scratch */
+    bool warm_weights;
+    uint32_t stage_il_start;
+    uint32_t stage_il_end;
+    uint32_t stage_il2_start;
+    uint32_t stage_il2_end;
+    bool stage_keep_head;
+    bool stage_drop_head;
 };
 
 struct p36_session {

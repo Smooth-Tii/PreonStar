@@ -935,6 +935,13 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     e->mtp_model.fd = -1;
     e->vision_model.fd = -1;
     e->backend = opt->backend;
+    e->warm_weights = opt->warm_weights;
+    e->stage_il_start = opt->stage_il_start;
+    e->stage_il_end = opt->stage_il_end;
+    e->stage_il2_start = opt->stage_il2_start;
+    e->stage_il2_end = opt->stage_il2_end;
+    e->stage_keep_head = opt->stage_keep_head;
+    e->stage_drop_head = opt->stage_drop_head;
     e->n_threads = p36_resolve_thread_count(opt->n_threads);
     e->cpu_prefill_cap = opt->prefill_chunk ? opt->prefill_chunk : p36_default_cpu_prefill_cap();
     e->prefill_cap_override = opt->prefill_chunk;
@@ -1298,7 +1305,9 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
             p36_engine_close(e);
             return 1;
         }
-        p36_vulkan_prewarm_weights(e);
+        if (e->warm_weights || e->stage_il_end == 0) {
+            p36_vulkan_prewarm_weights(e);
+        }
         if (!p36_gpu_finish_model_cache()) {
             p36_engine_close(e);
             return 1;
@@ -1415,6 +1424,18 @@ int p36_engine_embd_dim(p36_engine *e) {
 
 int p36_engine_vocab_size(p36_engine *e) {
     return e ? e->vocab.n_vocab : 0;
+}
+
+int p36_engine_inkling_dims(p36_engine *e, uint32_t *n_logical, uint32_t *n_embd,
+                            uint32_t *loop_start, uint32_t *loop_end, uint32_t *loop_count) {
+    if (!e || e->variant != P36_VARIANT_INKLING2_LOOP || !e->ink_hparams) return -1;
+    const p36_inkling2_hparams *hp = (const p36_inkling2_hparams *)e->ink_hparams;
+    if (n_logical) *n_logical = hp->n_logical_layer;
+    if (n_embd) *n_embd = hp->n_embd;
+    if (loop_start) *loop_start = hp->loop_start;
+    if (loop_end) *loop_end = hp->loop_end;
+    if (loop_count) *loop_count = hp->loop_count;
+    return 0;
 }
 
 int p36_engine_power(p36_engine *e) {

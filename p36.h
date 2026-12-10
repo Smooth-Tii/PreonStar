@@ -113,6 +113,12 @@ typedef struct {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
+    uint32_t stage_il_start;
+    uint32_t stage_il_end;
+    uint32_t stage_il2_start;   /* optional second range (ring coordinator: the postlude), 0 and 0 = none */
+    uint32_t stage_il2_end;
+    bool stage_keep_head;       /* keep the final mix and LM head weights although no range reaches the last layer (head-local coordinator) */
+    bool stage_drop_head;       /* drop them although a range reaches the last layer (head-local worker) */
 } p36_engine_options;
 
 typedef struct {
@@ -164,6 +170,8 @@ int p36_chat_append_multimodal_message(p36_engine *e, p36_tokens *tokens,
                                        p36_vision_embedding *images, size_t image_count,
                                        p36_vision_span *spans, char *err, size_t errlen);
 int p36_engine_vocab_size(p36_engine *e);
+int p36_engine_inkling_dims(p36_engine *e, uint32_t *n_logical, uint32_t *n_embd,
+                            uint32_t *loop_start, uint32_t *loop_end, uint32_t *loop_count);
 int p36_engine_power(p36_engine *e);
 int p36_engine_set_power(p36_engine *e, int power_percent);
 const char *p36_engine_model_name(p36_engine *e);
@@ -395,6 +403,51 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
                              float *nll_out, int *argmax_out, float *pmax_out,
                              char *err, size_t errlen);
 int p36_session_eval(p36_session *s, int token, char *err, size_t errlen);
+
+/* Pipeline stage (RPC): one decode step for 1 to 4 Inkling sessions (one token each) over
+ * logical layers [il_start, il_end).  il_start == 0 embeds the tokens; il_start > 0 reads the
+ * boundary message in_boundary (src/core/p36_rpc_boundary.h).  il_end < n_logical_layer writes the
+ * outgoing boundary to out_boundary and its size to *out_bytes; il_end == n_logical_layer writes
+ * n_rows * n_vocab floats to logits_out.  Cuts inside the loop core are refused.  Every session
+ * passed is advanced by its token on success.  Returns 0, or a negative errno with a message in
+ * err.  Needs the Vulkan backend; returns -ENOSYS in a no-GPU build. */
+int p36_inkling2_stage_run(p36_engine *e, p36_session **sessions, uint32_t n_rows,
+                           const int *tokens, uint32_t il_start, uint32_t il_end,
+                           const void *in_boundary, size_t in_bytes,
+                           void *out_boundary, size_t out_cap, size_t *out_bytes,
+                           float *logits_out, char *err, size_t errlen);
+
+/* Prefill chunk of ONE session through layers [il_start, il_end): tokens[0..n_tok) at positions
+ * checkpoint.len and up, boundary flagged as a prefill message carrying n_tok rows per vector.
+ * Same cut rules and return convention as p36_inkling2_stage_run.  The session advances by n_tok
+ * tokens.  On the last stage logits_out may be NULL (no LM head) or receive n_vocab floats for the
+ * chunk's last token. */
+int p36_inkling2_stage_prefill(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                               uint32_t il_start, uint32_t il_end,
+                               const void *in_boundary, size_t in_bytes,
+                               void *out_boundary, size_t out_cap, size_t *out_bytes,
+                               float *logits_out, char *err, size_t errlen);
+/* Head/tail split.  P36_STAGE_NO_HEAD: a stage with il_end == n_logical_layer stops before the final
+ * mix and the LM head and emits the boundary at layer n_logical_layer (cur plus 4 blocks).  P36_STAGE_HEAD_ONLY: il_start ==
+ * il_end == n_logical_layer, reads that boundary and runs final mix, head and softcap; it does not touch KV, positions or the
+ * checkpoint of the session, which only lends its scratch.  Flags 0 is exactly p36_inkling2_stage_run / _prefill. */
+#define P36_STAGE_NO_HEAD   1u
+#define P36_STAGE_HEAD_ONLY 2u
+/* P36_STAGE_TOP2 (decode, last or head-only stage): logits_out is an int32 array of 2 * n_rows, argmax and second best per row,
+ * found on the GPU.  No logits reach the host and session logits are not valid afterwards. */
+#define P36_STAGE_TOP2      4u
+int p36_inkling2_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows,
+                             const int *tokens, uint32_t il_start, uint32_t il_end,
+                             const void *in_boundary, size_t in_bytes,
+                             void *out_boundary, size_t out_cap, size_t *out_bytes,
+                             float *logits_out, char *err, size_t errlen, uint32_t flags);
+int p36_inkling2_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                                 uint32_t il_start, uint32_t il_end,
+                                 const void *in_boundary, size_t in_bytes,
+                                 void *out_boundary, size_t out_cap, size_t *out_bytes,
+                                 float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Frees the prefill slab of a stage session after its prefill is done (no-op if it has none). */
+void p36_inkling2_stage_release_prefill(p36_session *s);
 int p36_sessions_eval_batch(p36_decode_item *items, int count,
                             char *err, size_t errlen);
 int p36_sessions_eval_batch_with_prefill(
