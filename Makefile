@@ -1238,7 +1238,7 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 
 # Vulkan is the default backend. CORE_OBJS holds the GPU engine; CPU_CORE_OBJS
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
-CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o
+CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_ckpt.o
 CPU_CORE_OBJS := p36_cpu.o p36_image.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
@@ -1486,6 +1486,12 @@ p36_remote.o: p36_remote.c p36_remote.h
 # their loopback and crash-injection tests (test-distributed).
 p36_rpc.o: p36_rpc.c p36_rpc.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36_rpc.c
+
+p36_ckpt.o: p36_ckpt.c p36_ckpt.h
+	$(CC) $(GPU_CFLAGS) -c -o $@ p36_ckpt.c
+
+p36_ckpt_rep.o: p36_ckpt_rep.c p36_ckpt_rep.h p36_ckpt.h p36_rpc.h src/core/p36_rpc_boundary.h
+	$(CC) $(GPU_CFLAGS) -c -o $@ p36_ckpt_rep.c
 
 p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c

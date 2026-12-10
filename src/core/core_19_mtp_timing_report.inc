@@ -1470,17 +1470,30 @@ static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
                                     uint64_t bytes, char *err, size_t errlen) {
     unsigned char buf[64 * 1024];
     uint64_t off = 0;
+    static int prof = -1;
+    if (prof < 0) prof = getenv("P36_PAYLOAD_PROF") ? 1 : 0;
+    double t_read = 0.0, t_write = 0.0;
+    struct timespec ta, tb, tc;
     while (off < bytes) {
         uint64_t n = bytes - off;
         if (n > sizeof(buf)) n = sizeof(buf);
-        if (!p36_gpu_tensor_read(tensor, off, buf, n) ||
-            fwrite(buf, 1, (size_t)n, fp) != n)
+        if (prof) clock_gettime(CLOCK_MONOTONIC, &ta);
+        const bool rd = p36_gpu_tensor_read(tensor, off, buf, n);
+        if (prof) clock_gettime(CLOCK_MONOTONIC, &tb);
+        if (!rd || fwrite(buf, 1, (size_t)n, fp) != n)
         {
             p36_payload_set_err(err, errlen, "failed to write GPU session payload");
             return 1;
         }
+        if (prof) {
+            clock_gettime(CLOCK_MONOTONIC, &tc);
+            t_read += (double)(tb.tv_sec - ta.tv_sec) * 1e3 + (double)(tb.tv_nsec - ta.tv_nsec) / 1e6;
+            t_write += (double)(tc.tv_sec - tb.tv_sec) * 1e3 + (double)(tc.tv_nsec - tb.tv_nsec) / 1e6;
+        }
         off += n;
     }
+    if (prof && bytes >= (1u << 20))
+        fprintf(stderr, "payload prof tensor %.2f MiB read %.1f ms write %.1f ms\n", (double)bytes / 1048576.0, t_read, t_write);
     return 0;
 }
 
@@ -2150,6 +2163,302 @@ int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, c
     if (rc == 0) P36_SESSION_ASSERT(s, "load_payload");
     return rc;
 }
+
+
+/* ---- per-stage checkpoint: snapshot and restore of a layer range (docs/distributed-inference.md) ---- */
+#define P36_STAGE_CKPT_MAGIC 0x31504b43u   /* "CKP1" */
+/* parts: P36_CKPT_KV full-attention KV rows [kv_from, rows) (append-only), P36_CKPT_TAIL SWA rings + conv state (replaced at every checkpoint) */
+#ifndef P36_NO_GPU
+static int p36_payload_write_tensor_at(FILE *fp, const p36_gpu_tensor *tensor, uint64_t base, uint64_t bytes,
+                                       char *err, size_t errlen) {
+    unsigned char buf[64 * 1024];
+    uint64_t off = 0;
+    while (off < bytes) {
+        uint64_t n = bytes - off;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (!p36_gpu_tensor_read(tensor, base + off, buf, n) || fwrite(buf, 1, (size_t)n, fp) != n) {
+            p36_payload_set_err(err, errlen, "failed to write GPU session payload");
+            return 1;
+        }
+        off += n;
+    }
+    return 0;
+}
+
+static int p36_payload_read_tensor_at(p36_gpu_tensor *tensor, FILE *fp, uint64_t base, uint64_t bytes,
+                                      uint64_t *remaining, char *err, size_t errlen) {
+    unsigned char buf[64 * 1024];
+    uint64_t off = 0;
+    if (*remaining < bytes) {
+        p36_payload_set_err(err, errlen, "truncated stage checkpoint");
+        return 1;
+    }
+    while (off < bytes) {
+        uint64_t n = bytes - off;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (fread(buf, 1, (size_t)n, fp) != n || !p36_gpu_tensor_write(tensor, base + off, buf, n)) {
+            p36_payload_set_err(err, errlen, "failed to restore stage checkpoint tensor");
+            return 1;
+        }
+        off += n;
+    }
+    *remaining -= bytes;
+    return 0;
+}
+
+static p36_inkling2_runtime *p36_stage_ckpt_ink(p36_session *s, uint32_t il_start, uint32_t il_end, p36_vulkan_runtime **rt_out,
+                                                char *err, size_t errlen) {
+    if (!s || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP || !s->runtime) {
+        p36_payload_set_err(err, errlen, "stage checkpoint needs an Inkling2 Vulkan session");
+        return NULL;
+    }
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
+    if (!ink || il_start >= il_end || il_end > ink->n_logical) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: bad layer range");
+        return NULL;
+    }
+    *rt_out = rt;
+    return ink;
+}
+
+int p36_inkling2_stage_snapshot(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts,
+                                FILE *fp, char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = NULL;
+    p36_inkling2_runtime *ink = p36_stage_ckpt_ink(s, il_start, il_end, &rt, err, errlen);
+    if (!ink || !fp) return 1;
+    if ((parts & ~(P36_CKPT_KV | P36_CKPT_TAIL)) != 0u || parts == 0u) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: bad parts");
+        return 1;
+    }
+    if (!s->checkpoint_valid || s->checkpoint.len <= 0) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: session has no valid checkpoint");
+        return 1;
+    }
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    const uint32_t padded = (rows + 31u) & ~31u;
+    const uint32_t from = kv_from & ~31u;
+    if (from > padded) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: kv_from is beyond the session");
+        return 1;
+    }
+    const uint32_t hdr[9] = { P36_STAGE_CKPT_MAGIC, 2u, il_start, il_end, rows, from,
+                              (uint32_t)s->engine->cache_type_k, (uint32_t)s->engine->cache_type_v, parts };
+    for (int i = 0; i < 9; i++)
+        if (p36_payload_write_u32(fp, hdr[i], err, errlen) != 0) return 1;
+    const uint64_t conv_kv_bytes = 3ull * 1024ull * sizeof(float);
+    const uint64_t conv_post_bytes = 3ull * 2304ull * sizeof(float);
+    const uint64_t rowb = p36_ink_kv_row_bytes();
+    for (uint32_t il = il_start; il < il_end; il++) {
+        const bool swa = ink->is_swa_logical[il];
+        const bool kv_here = (parts & P36_CKPT_KV) != 0u && !swa;       /* full-attention rows from `from` */
+        const bool ring_here = (parts & P36_CKPT_TAIL) != 0u && swa;    /* the whole SWA ring */
+        if (kv_here || ring_here) {
+            const uint32_t start = swa ? 0u : from;
+            const uint32_t count = swa ? (rows < ink->swa_kv_cap ? rows : ink->swa_kv_cap) : padded - from;
+            const uint32_t cap = swa ? ink->swa_kv_cap : ink->full_kv_cap;
+            if (!ink->kv_k[il] || !ink->kv_v[il] || cap < start + count) {
+                p36_payload_set_err(err, errlen, "stage checkpoint: KV cache is shorter than the session");
+                return 1;
+            }
+            if (p36_payload_write_u32(fp, start, err, errlen) != 0 || p36_payload_write_u32(fp, count, err, errlen) != 0 ||
+                p36_payload_write_tensor_at(fp, ink->kv_k[il], (uint64_t)start * rowb, (uint64_t)count * rowb, err, errlen) != 0 ||
+                p36_payload_write_tensor_at(fp, ink->kv_v[il], (uint64_t)start * rowb, (uint64_t)count * rowb, err, errlen) != 0)
+                return 1;
+        }
+        if ((parts & P36_CKPT_TAIL) != 0u &&
+            (p36_payload_write_tensor_at(fp, ink->conv_k[il], 0, conv_kv_bytes, err, errlen) != 0 ||
+             p36_payload_write_tensor_at(fp, ink->conv_v[il], 0, conv_kv_bytes, err, errlen) != 0 ||
+             p36_payload_write_tensor_at(fp, ink->conv_attn_post[il], 0, conv_post_bytes, err, errlen) != 0 ||
+             p36_payload_write_tensor_at(fp, ink->conv_ffn_post[il], 0, conv_post_bytes, err, errlen) != 0))
+            return 1;
+    }
+    return 0;
+}
+
+/* Apply one snapshot.  The session is NOT invalidated here (several ranges are applied into one session); p36_inkling2_ckpt_restore does it once when asked.
+ * The caller supplies the exact byte length of the snapshot.  *rows_out is the position the snapshot was taken at. */
+int p36_inkling2_stage_restore(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes,
+                               uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = NULL;
+    p36_inkling2_runtime *ink = p36_stage_ckpt_ink(s, il_start, il_end, &rt, err, errlen);
+    if (!ink || !fp) return 1;
+    uint64_t remaining = bytes;
+    uint32_t h[9];
+    for (int i = 0; i < 9; i++)
+        if (p36_payload_read_u32(fp, &h[i], &remaining, err, errlen) != 0) return 1;
+    if (h[0] != P36_STAGE_CKPT_MAGIC || h[1] != 2u || h[8] == 0u || (h[8] & ~(P36_CKPT_KV | P36_CKPT_TAIL)) != 0u || h[2] != il_start || h[3] != il_end ||
+        h[6] != (uint32_t)s->engine->cache_type_k || h[7] != (uint32_t)s->engine->cache_type_v) {
+        p36_payload_set_err(err, errlen, "stage checkpoint does not match this stage (range, version or cache type)");
+        return 1;
+    }
+    const uint32_t rows = h[4], from = h[5];
+    if (rows == 0 || rows >= (uint32_t)s->ctx_size || (from & 31u) != 0 || from > ((rows + 31u) & ~31u)) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: bad position");
+        return 1;
+    }
+    const uint32_t padded = (rows + 31u) & ~31u;
+    const uint32_t parts = h[8];
+    if ((parts & P36_CKPT_KV) != 0u && padded > ink->full_kv_cap &&
+        !p36_inkling2_vulkan_runtime_reserve_kv(rt, padded, ink->full_kv_limit, from)) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: failed to grow the KV cache");
+        return 1;
+    }
+    const uint64_t conv_kv_bytes = 3ull * 1024ull * sizeof(float);
+    const uint64_t conv_post_bytes = 3ull * 2304ull * sizeof(float);
+    const uint64_t rowb = p36_ink_kv_row_bytes();
+    for (uint32_t il = il_start; il < il_end; il++) {
+        const bool swa = ink->is_swa_logical[il];
+        const bool kv_here = (parts & P36_CKPT_KV) != 0u && !swa;
+        const bool ring_here = (parts & P36_CKPT_TAIL) != 0u && swa;
+        if (kv_here || ring_here) {
+            const uint32_t exp_start = swa ? 0u : from;
+            const uint32_t exp_count = swa ? (rows < ink->swa_kv_cap ? rows : ink->swa_kv_cap) : padded - from;
+            uint32_t start = 0, count = 0;
+            if (p36_payload_read_u32(fp, &start, &remaining, err, errlen) != 0 ||
+                p36_payload_read_u32(fp, &count, &remaining, err, errlen) != 0)
+                return 1;
+            if (start != exp_start || count != exp_count || !ink->kv_k[il] || !ink->kv_v[il] ||
+                (swa ? ink->swa_kv_cap : ink->full_kv_cap) < start + count) {
+                p36_payload_set_err(err, errlen, "stage checkpoint: layer record does not match");
+                return 1;
+            }
+            if (p36_payload_read_tensor_at(ink->kv_k[il], fp, (uint64_t)start * rowb, (uint64_t)count * rowb, &remaining, err, errlen) != 0 ||
+                p36_payload_read_tensor_at(ink->kv_v[il], fp, (uint64_t)start * rowb, (uint64_t)count * rowb, &remaining, err, errlen) != 0)
+                return 1;
+        }
+        if ((parts & P36_CKPT_TAIL) != 0u &&
+            (p36_payload_read_tensor_at(ink->conv_k[il], fp, 0, conv_kv_bytes, &remaining, err, errlen) != 0 ||
+             p36_payload_read_tensor_at(ink->conv_v[il], fp, 0, conv_kv_bytes, &remaining, err, errlen) != 0 ||
+             p36_payload_read_tensor_at(ink->conv_attn_post[il], fp, 0, conv_post_bytes, &remaining, err, errlen) != 0 ||
+             p36_payload_read_tensor_at(ink->conv_ffn_post[il], fp, 0, conv_post_bytes, &remaining, err, errlen) != 0))
+            return 1;
+    }
+    if (remaining != 0) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: trailing bytes");
+        return 1;
+    }
+    if (rows_out) *rows_out = rows;
+    if (parts_out) *parts_out = parts;
+    return 0;
+}
+
+/* Last step after the base and all deltas were applied: the session now stands at tokens[0..n). */
+int p36_inkling2_stage_restore_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen) {
+    if (!s || !tokens || n == 0 || n >= (uint32_t)s->ctx_size) {
+        p36_payload_set_err(err, errlen, "stage restore finish: bad arguments");
+        return 1;
+    }
+    s->checkpoint.len = 0;
+    for (uint32_t i = 0; i < n; i++) p36_tokens_push(&s->checkpoint, tokens[i]);
+    s->spec_tail_valid = false;
+    s->mtp_draft_valid = false;
+    s->logits_stale = true;
+    s->checkpoint_valid = true;
+    return 0;
+}
+#else
+int p36_inkling2_stage_snapshot(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts, FILE *fp, char *err, size_t errlen) {
+    (void)s; (void)il_start; (void)il_end; (void)kv_from; (void)parts; (void)fp;
+    p36_payload_set_err(err, errlen, "stage checkpoint needs the Vulkan backend");
+    return 1;
+}
+int p36_inkling2_stage_restore(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes, uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen) {
+    (void)s; (void)il_start; (void)il_end; (void)fp; (void)bytes; (void)rows_out; (void)parts_out;
+    p36_payload_set_err(err, errlen, "stage checkpoint needs the Vulkan backend");
+    return 1;
+}
+int p36_inkling2_stage_restore_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen) {
+    (void)s; (void)tokens; (void)n;
+    p36_payload_set_err(err, errlen, "stage checkpoint needs the Vulkan backend");
+    return 1;
+}
+#endif
+
+
+#include "p36_ckpt.h"
+#ifndef P36_NO_GPU
+int p36_inkling2_ckpt_take(p36_session *s, p36_ckpt_store *st, uint32_t il_start, uint32_t il_end, char *err, size_t errlen) {
+    if (!s || !st || !s->checkpoint_valid || s->checkpoint.len <= 0) { p36_payload_set_err(err, errlen, "ckpt take: no valid session"); return -1; }
+    if (p36_ckpt_busy(st)) return 1;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    uint32_t c_rows = 0, kv_end = 0;
+    p36_ckpt_committed(st, &c_rows, &kv_end, NULL);
+    if (c_rows > 0 && (c_rows >= rows || p36_ckpt_committed_hash(st) != p36_ckpt_hash_tokens(s->checkpoint.v, c_rows))) {
+        p36_ckpt_reset(st);   /* another conversation took the slot, or it was rewound: start the chain again */
+        kv_end = 0;
+        c_rows = 0;
+    }
+    /* rows [c_rows, padded(c_rows)) were padding in the last part: start at the last full 32-row block */
+    const uint32_t kv_from = c_rows ? (c_rows & ~31u) : kv_end;
+    const uint32_t to = (rows + 31u) & ~31u;
+    char *kv = NULL, *tail = NULL;
+    size_t kv_len = 0, tail_len = 0;
+    int rc = 0;
+    if (to > kv_from) {
+        FILE *f = open_memstream(&kv, &kv_len);
+        if (!f) { p36_payload_set_err(err, errlen, "ckpt take: no memory stream"); return -1; }
+        rc = p36_inkling2_stage_snapshot(s, il_start, il_end, kv_from, P36_CKPT_KV, f, err, errlen);
+        fclose(f);
+        if (rc != 0) { free(kv); return -1; }
+    }
+    FILE *g = open_memstream(&tail, &tail_len);
+    if (!g) { free(kv); p36_payload_set_err(err, errlen, "ckpt take: no memory stream"); return -1; }
+    rc = p36_inkling2_stage_snapshot(s, il_start, il_end, 0, P36_CKPT_TAIL, g, err, errlen);
+    fclose(g);
+    if (rc != 0) { free(kv); free(tail); return -1; }
+    rc = p36_ckpt_submit(st, kv_from, to, kv, kv_len, tail, tail_len, rows, p36_ckpt_hash_tokens(s->checkpoint.v, rows));
+    if (rc != 0) { free(kv); free(tail); if (rc < 0) p36_payload_set_err(err, errlen, "ckpt take: store refused the checkpoint"); return rc < 0 ? -1 : 1; }
+    return 0;
+}
+
+int p36_inkling2_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end, const int32_t *tokens, uint32_t n_tokens,
+                              uint32_t want_rows, bool reset, uint32_t *rows_out, char *err, size_t errlen) {
+    p36_ckpt_info info;
+    int lr = p36_ckpt_load(root, slot, il_start, il_end, true, &info, err, errlen);
+    if (lr == 1) return 1;
+    if (lr != 0) return -1;
+    int rc = -1;
+    if (info.rows > n_tokens || (want_rows && info.rows != want_rows) || info.tok_hash != p36_ckpt_hash_tokens(tokens, info.rows)) {
+        p36_payload_set_err(err, errlen, "ckpt restore: stored position or token hash does not match the history");
+        rc = 1;
+        goto done;
+    }
+    if (reset) p36_session_invalidate(s);   /* drops vision spans, rope_delta, the MTP draft and the token list along with the checkpoint */
+    for (uint32_t i = 0; i <= info.n_kv; i++) {
+        const char *nm = i < info.n_kv ? info.kv[i].name : info.tail_name;
+        const uint64_t len = i < info.n_kv ? info.kv[i].len : info.tail_len;
+        char path[640];
+        snprintf(path, sizeof(path), "%s/%s", info.dir, nm);
+        FILE *f = fopen(path, "rb");
+        if (!f) { p36_payload_set_err(err, errlen, "ckpt restore: cannot open a checkpoint file"); goto done; }
+        uint32_t rows = 0, parts = 0;
+        int r = p36_inkling2_stage_restore(s, il_start, il_end, f, len, &rows, &parts, err, errlen);
+        fclose(f);
+        if (r != 0) goto done;
+        const bool is_tail = i == info.n_kv;
+        if (is_tail ? (rows != info.rows || parts != P36_CKPT_TAIL) : (((rows + 31u) & ~31u) != info.kv[i].to || parts != P36_CKPT_KV)) {
+            p36_payload_set_err(err, errlen, "ckpt restore: a file does not match the manifest entry");
+            goto done;
+        }
+    }
+    if (p36_inkling2_stage_restore_finish(s, tokens, info.rows, err, errlen) != 0) goto done;
+    if (rows_out) *rows_out = info.rows;
+    rc = 0;
+done:
+    p36_ckpt_info_free(&info);
+    return rc;
+}
+#else
+int p36_inkling2_ckpt_take(p36_session *s, p36_ckpt_store *st, uint32_t il_start, uint32_t il_end, char *err, size_t errlen) {
+    (void)s; (void)st; (void)il_start; (void)il_end; p36_payload_set_err(err, errlen, "needs the Vulkan backend"); return -1;
+}
+int p36_inkling2_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end, const int32_t *tokens, uint32_t n_tokens,
+                              uint32_t want_rows, bool reset, uint32_t *rows_out, char *err, size_t errlen) {
+    (void)reset; (void)s; (void)root; (void)slot; (void)il_start; (void)il_end; (void)tokens; (void)n_tokens; (void)want_rows; (void)rows_out;
+    p36_payload_set_err(err, errlen, "needs the Vulkan backend"); return -1;
+}
+#endif
 
 int p36_session_save_snapshot(p36_session *s, p36_session_snapshot *snap, char *err, size_t errlen) {
     p36_payload_header hdr;

@@ -517,6 +517,20 @@ int p36_session_write_staged_payload(const p36_session_payload_file *payload,
 void p36_session_payload_file_free(p36_session_payload_file *payload);
 int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen);
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+/* Per-stage checkpoint of the layers [il_start, il_end) of an Inkling session (docs/distributed-inference.md).  kv_from > 0 writes a delta: full-attention KV rows from kv_from (rounded
+ * down to 32) on, SWA rings and conv state whole.  Restore applies a base (kv_from 0) then the deltas in order, then restore_finish sets the token list. */
+#define P36_CKPT_KV   1u   /* full-attention KV rows [kv_from, rows): append-only part */
+#define P36_CKPT_TAIL 2u   /* SWA rings + conv state of the range: replaced at every checkpoint */
+int p36_inkling2_stage_snapshot(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts, FILE *fp, char *err, size_t errlen);
+int p36_inkling2_stage_restore(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes, uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen);
+int p36_inkling2_stage_restore_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen);
+/* Store level helpers (p36_ckpt.h).  take: checkpoint of [il_start, il_end) at the session's current position; 0 queued, 1 skipped (writer busy or nothing new), <0 error.
+ * restore: apply the stored checkpoint of the slot to the session (reset: invalidate the session first, true unless more ranges follow into the same session); the stored position must equal want_rows (0 = any) and its token hash must match tokens[0..rows).
+ * 0 restored (*rows_out set), 1 nothing usable stored, <0 error. */
+struct p36_ckpt_store;
+int p36_inkling2_ckpt_take(p36_session *s, struct p36_ckpt_store *st, uint32_t il_start, uint32_t il_end, char *err, size_t errlen);
+int p36_inkling2_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end, const int32_t *tokens, uint32_t n_tokens,
+                              uint32_t want_rows, bool reset, uint32_t *rows_out, char *err, size_t errlen);
 int p36_session_save_snapshot(p36_session *s, p36_session_snapshot *snap, char *err, size_t errlen);
 int p36_session_load_snapshot(p36_session *s, const p36_session_snapshot *snap, char *err, size_t errlen);
 void p36_session_snapshot_free(p36_session_snapshot *snap);
