@@ -359,6 +359,7 @@ static const gguf_type_info gguf_types[] = {
     [0]  = {"f32", 1, 4},
     [1]  = {"f16", 1, 2},
     [6]  = {"q5_0", 32, 22},
+    [7]  = {"q5_1", 32, 24},
     [8]  = {"q8_0", 32, 34},
     [10] = {"q2_k", 256, 84},
     [11] = {"q3_k", 256, 110},
@@ -389,6 +390,7 @@ enum {
     P36_TENSOR_Q4_0 = 2,
     P36_TENSOR_Q4_1 = 3,
     P36_TENSOR_Q5_0 = 6,
+    P36_TENSOR_Q5_1 = 7,
     P36_TENSOR_Q8_0 = 8,
     P36_TENSOR_Q2_K = 10,
     P36_TENSOR_Q3_K = 11,
@@ -490,6 +492,16 @@ typedef struct {
     uint16_t d;
     uint8_t qs[P36_QK4_0 / 2u];
 } p36_block_q4_0;
+
+/* ggml block_q5_1 (ggml/src/ggml-common.h:227-239): d, m (f16), qh = 5th bit of the 32 quants, qs = low nibbles. 24 bytes. */
+#define P36_QK5_1 32u
+typedef struct {
+    uint16_t d;
+    uint16_t m;
+    uint8_t qh[4];
+    uint8_t qs[P36_QK5_1 / 2u];
+} p36_block_q5_1;
+_Static_assert(sizeof(p36_block_q5_1) == 24, "q5_1 block size");
 
 typedef struct {
     uint16_t d;

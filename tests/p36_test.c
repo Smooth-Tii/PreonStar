@@ -320,6 +320,38 @@ static void test_quant_primitives(void) {
         for (int i = 0; i < 16; i++) sum += qk.qs[group * 16 + i];
         TEST_ASSERT(qk.bsums[group] == sum);
     }
+
+    /* Q5_1 (ggml type 7): 2 blocks of 24 bytes {d f16, m f16, qh[4], qs[16]}.
+     * Expected values come from a per-element formulation (element i<16 is the
+     * low nibble of qs[i], i>=16 the high nibble of qs[i-16], 5th bit = bit i
+     * of qh), independent of the paired loop in the dequantizer. */
+    {
+        uint8_t raw[2 * 24];
+        float got[64];
+        memset(raw, 0, sizeof(raw));
+        for (int b = 0; b < 2; b++) {
+            uint8_t *blk = raw + b * 24;
+            const uint16_t d16 = b ? 0x3400u : 0x3800u; /* 0.25, 0.5 */
+            const uint16_t m16 = b ? 0x3c00u : 0xbc00u; /* 1.0, -1.0 */
+            const uint32_t qh = b ? 0x5a5ac3c3u : 0x80000001u;
+            memcpy(blk, &d16, 2);
+            memcpy(blk + 2, &m16, 2);
+            memcpy(blk + 4, &qh, 4);
+            for (int j = 0; j < 16; j++) blk[8 + j] = (uint8_t)((j * 7 + b * 3) & 0x0f) | (uint8_t)(((15 - j + b) & 0x0f) << 4);
+        }
+        TEST_ASSERT(p36_quant_dequantize(7u, raw, got, 64));
+        for (int b = 0; b < 2; b++) {
+            const uint8_t *blk = raw + b * 24;
+            uint32_t qh;
+            memcpy(&qh, blk + 4, 4);
+            const float d = b ? 0.25f : 0.5f, m = b ? 1.0f : -1.0f;
+            for (int i = 0; i < 32; i++) {
+                const int nib = i < 16 ? (blk[8 + i] & 0x0f) : (blk[8 + i - 16] >> 4);
+                const int q = nib | (int)(((qh >> i) & 1u) << 4);
+                TEST_ASSERT(got[b * 32 + i] == (float)q * d + m);
+            }
+        }
+    }
 }
 
 static void test_ssd_cache_shrink(void) {
