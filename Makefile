@@ -1481,6 +1481,12 @@ p36_web.o: p36_web.c p36_web.h
 p36_remote.o: p36_remote.c p36_remote.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36_remote.c
 
+# Distributed inference (docs/distributed-inference.md): stage-to-stage RPC
+# transport and per-stage checkpoint store.  Both are CPU only; `check` runs
+# their loopback and crash-injection tests (test-distributed).
+p36_rpc.o: p36_rpc.c p36_rpc.h src/core/p36_rpc_boundary.h
+	$(CC) $(GPU_CFLAGS) -c -o $@ p36_rpc.c
+
 p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
