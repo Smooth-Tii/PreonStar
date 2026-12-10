@@ -400,10 +400,18 @@ What that changes in the ordered levers above (measured, not modelled):
 - **Item 4 is not a bandwidth problem, it is a workgroup-count problem.** The same `q6r` kernel reaches 374 GB/s
   with 1536 workgroups and 233 with 256, so what these kernels need is concurrency, not wider loads.
   `bcq_moe_down_tail` ran one workgroup per token (grid `64 × 1` = 1.6 waves) with a serialised
-  expert-table → weight → dot chain per slot. **KEPT:** `-DSLOT_SPLIT` dispatches one workgroup set per slot
-  (grid `N/32 × M × top_k` = 512 WGs, router weight folded into `dtmp`) and `bcq_moe_reduce_tail` sums the slots
-  and keeps the fused shared-expert add. 86.8 → 45.4 ms per 64 tokens, **84 → 161 GB/s**, frontier logits
-  bit-identical; interleaved 5-rep A/B **90.88 → 93.32 t/s at 2K** (cand min 93.29 > ctl max 91.06).
+  expert-table → weight → dot chain per slot. `-DSLOT_SPLIT` dispatches one workgroup set per slot
+  (grid `N/32 × M × top_k` = 512 WGs, router weight folded into `dtmp`) plus `bcq_moe_reduce_tail`
+  for the slot sum and the fused shared-expert add: 86.8 → 45.4 ms per 64 tokens, **84 → 161 GB/s**,
+  interleaved 5-rep A/B **90.88 → 93.32 t/s at 2K** (cand min 93.29 > ctl max 91.06).
+  **REVERTED 2026-12-10: the outputs were wrong.** `eval6` (4 chunks, `report.py`) reads **KL 4.617 /
+  top-1 44.8 %** with the split path vs **0.8577 / 80.3 %** with the fused one, and `P36_MOE_DN_LEGACY=1`
+  reproduces the good number on the same binary — so the split path, not the pack, is broken. The frontier-logits
+  "bit-identical" check that signed it off never exercised it: `--dump-frontier-logits-dir` dumps *after
+  prefill*, which takes the `M ≥ 16` grouped branch. **Lesson: a shader A/B needs an eval6 (or decode) KL,
+  never only the prefill frontier dump.** The 2.8 % throughput number is void — it was measured on wrong
+  output. Second lesson from the same session: the `P36_VK_KERNEL` write-mask argument is binding-indexed
+  and easy to get wrong (`bcq_moe_dn_slot` first shipped with `1u << 4` = A4, a read, instead of `1u << 5` = Y).
   **Rejected in the same session:** the same 4× workgroup trick on `gate_up` (`-DLSIZE=64`, 2 rows/WG,
   512 → 2048 WGs) measured **93.59 vs 93.73 = flat**, logits bit-identical — so `gate_up` at 198 GB/s is not
   waiting on workgroup count; its remaining cost is the pair-VQ decode itself (`dot_pv` is 2 shuffles per 2

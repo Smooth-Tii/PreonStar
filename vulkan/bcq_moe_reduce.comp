@@ -7,10 +7,6 @@ layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly  buffer DTMP { float dtmp[]; };
 layout(std430, binding = 1) writeonly buffer Y    { float y[]; };
-#ifdef WITH_TAIL
-layout(std430, binding = 2) readonly  buffer SH   { float sh_out[]; };  /* F32 [M, N] */
-layout(std430, binding = 3) readonly  buffer SC   { float sh_sc[]; };   /* F32 [M] */
-#endif
 
 layout(push_constant) uniform PC {
     uint M, N, top_k, _pad;
@@ -26,13 +22,5 @@ void main() {
     for (uint s = 0u; s < pc.top_k; s++) {
         sum += dtmp[base + s * pc.N];
     }
-#ifdef WITH_TAIL
-    /* Small-M path: keep the fused shared-expert add that bcq_moe_down_tail did, so splitting the
-     * down projection across slots costs one dispatch instead of two. */
-    const float sv = sh_sc[m];
-    const float g = (sv >= 0.0) ? (1.0 / (1.0 + exp(-sv))) : (exp(sv) / (1.0 + exp(sv)));
-    y[m * pc.N + col] = fma(sh_out[m * pc.N + col], g, sum);
-#else
     y[m * pc.N + col] = sum;
-#endif
 }
