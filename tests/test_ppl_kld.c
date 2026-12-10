@@ -5,8 +5,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
+
+/* tmpfile() fails when /tmp is read-only: fall back to $TMPDIR, and let the
+ * callers report a clean failure instead of crashing on a NULL stream. */
+static FILE *open_tmp(void) {
+    FILE *f = tmpfile();
+    if (f) return f;
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) return NULL;
+    char path[512];
+    snprintf(path, sizeof path, "%s/p36_kld_test_XXXXXX", dir);
+    int fd = mkstemp(path);
+    if (fd < 0) return NULL;
+    unlink(path);
+    f = fdopen(fd, "w+b");
+    if (!f) close(fd);
+    return f;
+}
 
 static void check(const char *name, int ok) {
     printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
@@ -117,12 +135,12 @@ static p36_kld_header sample_header(void) {
 }
 
 static void test_header(void) {
-    FILE *f = tmpfile();
+    FILE *f = open_tmp();
     p36_kld_header h = sample_header(), r;
     memset(&r, 0, sizeof r);
     int ok = f && p36_kld_header_write(f, &h) == 0;
     long sz = ok ? ftell(f) : -1;
-    rewind(f);
+    if (f) rewind(f);
     ok = ok && p36_kld_header_read(f, &r) == 0;
     check("header size is 40 bytes", sz == 40);
     check("header write/read round trip", ok && !memcmp(&h, &r, sizeof h));
@@ -138,30 +156,34 @@ static void test_header(void) {
     c = h; c.n_scored++;     all &= p36_kld_header_compare(&h, &c, m, sizeof m) == 6 && m[0] != 0;
     check("each mismatched header field is detected", all);
     /* bad magic and short file */
-    FILE *g = tmpfile();
-    fwrite("NOTMAGIC", 1, 8, g);
-    for (int i = 0; i < 32; i++) fputc(0, g);
-    rewind(g);
-    check("bad magic detected", p36_kld_header_read(g, &r) == 2);
-    FILE *s = tmpfile();
-    fwrite("P36KLD01", 1, 8, s);
-    rewind(s);
-    check("short header detected", p36_kld_header_read(s, &r) == 1);
+    FILE *g = open_tmp();
+    if (g) {
+        fwrite("NOTMAGIC", 1, 8, g);
+        for (int i = 0; i < 32; i++) fputc(0, g);
+        rewind(g);
+    }
+    check("bad magic detected", g && p36_kld_header_read(g, &r) == 2);
+    FILE *s = open_tmp();
+    if (s) {
+        fwrite("P36KLD01", 1, 8, s);
+        rewind(s);
+    }
+    check("short header detected", s && p36_kld_header_read(s, &r) == 1);
     check("file size formula", p36_kld_file_bytes(&h) == 40ull + h.n_scored * (4ull + 2ull * h.n_vocab));
     if (f) fclose(f);
-    fclose(g);
-    fclose(s);
+    if (g) fclose(g);
+    if (s) fclose(s);
 }
 
 static void test_record_and_stats(void) {
     enum { NV = 32 };
-    FILE *f = tmpfile();
+    FILE *f = open_tmp();
     double lp[NV], back[NV];
     uint8_t scratch[2 * NV];
     rand_logprobs(lp, NV);
     lp[3] = -100.0;                       /* must clamp to -40 */
     int ok = f && p36_kld_record_write(f, 17, lp, NV, scratch) == 0;
-    rewind(f);
+    if (f) rewind(f);
     int32_t tgt = 0;
     ok = ok && p36_kld_record_read(f, &tgt, back, NV, scratch) == 0 && tgt == 17;
     int bounded = 1;
@@ -170,7 +192,7 @@ static void test_record_and_stats(void) {
         if (fabs(back[i] - want) > fabs(want) * 4.9e-4 + 1e-6) bounded = 0;
     }
     check("record write/read round trip", ok && bounded && back[3] == -40.0);
-    fclose(f);
+    if (f) fclose(f);
 
     p36_kld_stats st;
     p36_kld_stats_init(&st, 4);
