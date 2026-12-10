@@ -1080,6 +1080,13 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
             p36_gpu_tensor_free(qkvb); p36_gpu_tensor_free(outb);
             p36_gpu_tensor_free(ln2w); p36_gpu_tensor_free(ln2b);
             p36_gpu_tensor_free(upb);  p36_gpu_tensor_free(downb);
+            /* card #274: one submit per ViT block. With the whole encoder in one batch, an A4 page (16112 patch
+             * rows, attention ~27x the 3100-row cost) outlasts the amdgpu ring timeout: R176 on node3 hit
+             * "ring gfx_0.0.0 timeout" and lost the device. P36_VIS_ONE_SUBMIT=1 restores the single batch. */
+            if (batched && gpu_ok && !getenv("P36_VIS_ONE_SUBMIT")) {
+                if (!p36_gpu_end_commands()) gpu_ok = 0;
+                batched = gpu_ok && p36_gpu_begin_commands() != 0;
+            }
         }
         if (gpu_ok) {
             p36_gpu_tensor *postw = p36_vision_resident_view(e, model_find_tensor(m, "v.post_ln.weight"));
