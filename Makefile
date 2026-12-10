@@ -213,6 +213,11 @@ VULKAN_SHADERS := \
 	vulkan/dense_kquant_mmq.spv \
 	vulkan/dense_q6k_mmq.spv \
 	vulkan/dense_kquant_decode.spv \
+	vulkan/dense_kquant_decode_f16act.spv \
+	vulkan/dense_q4k_decode_f16act.spv \
+	vulkan/dense_q4k_decode_r1_f16act.spv \
+	vulkan/dense_q5k_decode_f16act.spv \
+	vulkan/dense_q6k_decode_f16act.spv \
 	vulkan/dense_q4k_decode.spv \
 	vulkan/dense_q4k_decode_r1.spv \
 	vulkan/dense_q5k_decode.spv \
@@ -1025,6 +1030,24 @@ vulkan/dense_kquant_mmq.spv: vulkan/dense_kquant_mmq.comp
 
 vulkan/dense_q6k_mmq.spv: vulkan/dense_q6k_mmq.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+# f16-activation one-token K-quant builds (P36_VK_DECODE_F16ACT=1): the same
+# defines as each default decode build plus -DP36_F16_ACT=1. Binding 1 is a
+# packed f16 copy of the f32 activation instead of its Q8_K quantization.
+vulkan/dense_kquant_decode_f16act.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_F16_ACT=1 -o $@ $<
+
+vulkan/dense_q4k_decode_f16act.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 -DP36_F16_ACT=1 -o $@ $<
+
+vulkan/dense_q4k_decode_r1_f16act.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS=1u -DP36_F16_ACT=1 -o $@ $<
+
+vulkan/dense_q5k_decode_f16act.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0 -DP36_F16_ACT=1 -o $@ $<
+
+vulkan/dense_q6k_decode_f16act.spv: vulkan/dense_kquant_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_Q6K_ONLY=1 -DP36_F16_ACT=1 -o $@ $<
 
 vulkan/dense_kquant_decode.spv: vulkan/dense_kquant_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<

@@ -22,7 +22,11 @@ layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wh[]; };
 #define WH_LOAD(i) uint(wh[i])
 #endif
 #endif
+#ifdef P36_F16_ACT
+layout(set = 0, binding = 1) readonly buffer ActF16 { uint xf16[]; };
+#else
 layout(set = 0, binding = 1) readonly buffer Q8K { uint q8[]; };
+#endif
 layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
 
 layout(push_constant) uniform Push {
@@ -266,6 +270,24 @@ void main(void) {
         float qsum[TOK];
         float yd[TOK];
         uint qbase_t[TOK];
+#ifdef P36_F16_ACT
+        uvec2 xword[TOK][4];
+        for (uint t = 0u; t < TOK; t++) {
+            uint xbase = (tok0 + min(t, ntok - 1u)) * (pc.in_dim >> 1u) + b * 128u + 8u * itid;
+            qbase_t[t] = xbase;
+            yd[t] = 1.0;
+            float qs = 0.0;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                uint u0 = xf16[xbase + 2u * i];
+                uint u1 = xf16[xbase + 2u * i + 1u];
+                if (ROWS > 1u) xword[t][i] = uvec2(u0, u1);
+                vec2 v0 = unpackHalf2x16(u0);
+                vec2 v1 = unpackHalf2x16(u1);
+                qs += v0.x + v0.y + v1.x + v1.y;
+            }
+            qsum[t] = qs;
+        }
+#else
         uint qword[TOK][4];
         for (uint t = 0u; t < TOK; t++) {
             uint qrow = b + (tok0 + min(t, ntok - 1u)) * pc.blocks;
@@ -279,6 +301,7 @@ void main(void) {
                     qword[t][i] = q8[qbase + 2u + 4u * itid + i];
             }
         }
+#endif
         for (uint r = 0u; r < ROWS; r++) {
             uint row = first_row + r;
 #if P36_BOUNDS
@@ -315,11 +338,16 @@ void main(void) {
                 vec4 wv = vec4(float(ql & 15u), float((ql >> 8u) & 15u),
                                float((ql >> 16u) & 15u), float((ql >> 24u) & 15u));
                 for (uint t = 0u; t < TOK; t++) {
+#ifdef P36_F16_ACT
+                    uvec2 xp = ROWS > 1u ? xword[t][i] : uvec2(xf16[qbase_t[t] + 2u * i], xf16[qbase_t[t] + 2u * i + 1u]);
+                    vec4 av = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+#else
                     uint qv = ROWS > 1u ? qword[t][i] : q8[qbase_t[t] + 2u + 4u * itid + i];
                     vec4 av = vec4(float(bitfieldExtract(int(qv), 0, 8)),
                                    float(bitfieldExtract(int(qv), 8, 8)),
                                    float(bitfieldExtract(int(qv), 16, 8)),
                                    float(bitfieldExtract(int(qv), 24, 8)));
+#endif
                     qdot[t] += dot(wv, av);
                 }
             }
@@ -353,6 +381,18 @@ void main(void) {
         float qsum[TOK];
         float yd[TOK];
         for (uint t = 0u; t < TOK; t++) {
+#ifdef P36_F16_ACT
+            uint xbase = (tok0 + min(t, ntok - 1u)) * (pc.in_dim >> 1u) + b * 128u + 8u * itid;
+            yd[t] = 1.0;
+            float qs = 0.0;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                vec2 v0 = unpackHalf2x16(xf16[xbase + 2u * i]);
+                vec2 v1 = unpackHalf2x16(xf16[xbase + 2u * i + 1u]);
+                qvec[t][i] = vec4(v0, v1);
+                qs += v0.x + v0.y + v1.x + v1.y;
+            }
+            qsum[t] = qs;
+#else
             uint qrow = b + (tok0 + min(t, ntok - 1u)) * pc.blocks;
             uint qbase = qrow * Q8K_WORDS;
             yd[t] = uintBitsToFloat(q8[qbase]);
@@ -364,6 +404,7 @@ void main(void) {
                                   float(bitfieldExtract(int(qv), 16, 8)),
                                   float(bitfieldExtract(int(qv), 24, 8)));
             }
+#endif
         }
         for (uint r = 0u; r < ROWS; r++) {
             uint row = first_row + r;
@@ -406,6 +447,18 @@ void main(void) {
         float qsum[TOK];
         float yd[TOK];
         for (uint t = 0u; t < TOK; t++) {
+#ifdef P36_F16_ACT
+            uint xbase = (tok0 + min(t, ntok - 1u)) * (pc.in_dim >> 1u) + b * 128u + 8u * itid;
+            yd[t] = 1.0;
+            float qs = 0.0;
+            for (uint i = 0u; i < 4u; i++) {
+                vec2 v0 = unpackHalf2x16(xf16[xbase + 2u * i]);
+                vec2 v1 = unpackHalf2x16(xf16[xbase + 2u * i + 1u]);
+                qvec[t][i] = vec4(v0, v1);
+                qs += v0.x + v0.y + v1.x + v1.y;
+            }
+            qsum[t] = qs;
+#else
             uint qrow = b + (tok0 + min(t, ntok - 1u)) * pc.blocks;
             uint qbase = qrow * Q8K_WORDS;
             for (uint i = 0u; i < 4u; i++)
@@ -417,6 +470,7 @@ void main(void) {
             }
             qsum[t] = qs;
             yd[t] = uintBitsToFloat(q8[qbase]);
+#endif
         }
         for (uint r = 0u; r < ROWS; r++) {
             uint row = first_row + r;

@@ -354,8 +354,11 @@ int p36_gpu_matmul_k_quant_tensor(
         const p36_gpu_tensor *x,
         uint64_t                n_tok);
 
-/* #210: 1 when the f16-activation K-quant MMQ (P36_VK_KQ_F16ACT) takes this call */
+/* 1 when the f16-activation K-quant prefill MMQ (P36_VK_KQ_F16ACT=1) takes this call. */
 int p36_gpu_kq_f16act_applies(uint32_t weight_type, uint64_t in_dim, uint64_t out_dim, uint64_t n_tok);
+
+/* 1 when one-token K-quant GEMVs read f16 activations (P36_VK_DECODE_F16ACT=1). */
+int p36_gpu_decode_f16act_enabled(void);
 
 int p36_gpu_matmul_k_quant_scaled_tensor(
         p36_gpu_tensor       *out,
@@ -379,6 +382,17 @@ int p36_gpu_matmul_k_quant_q8_scaled_tensor(
         uint64_t                out_dim,
         const p36_gpu_tensor *q8,
         uint64_t                n_tok,
+        float                   scale);
+
+int p36_gpu_matmul_k_quant_f16act_scaled_tensor(
+        p36_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                weight_type,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const p36_gpu_tensor *x,
         float                   scale);
 
 int p36_gpu_matmul_iq_quant_q8_scaled_tensor(

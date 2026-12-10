@@ -271,11 +271,19 @@ static bool p36_gpu_tensor_matmul_q8_or_float_scaled(const p36_model *m,
         return p36_gpu_tensor_matmul_scaled(m, t, x, out, in_dim, out_dim, n_tok, scale);
     }
 #ifndef P36_NO_GPU
-    /* A prefill K-quant GEMM with f16 activations (P36_VK_KQ_F16ACT) reads x, not the shared Q8_K input.
-     * Not for a Hadamard-rotated weight: its callers pass the unrotated x with the rotated xq (had_q8), so
-     * the f16 path would multiply the rotated weight by the unrotated activation. */
-    if (x && !p36_hadamard_rotate_enabled(t) && p36_gpu_kq_f16act_applies(t->type, in_dim, out_dim, n_tok))
-        return p36_gpu_tensor_matmul_scaled(m, t, x, out, in_dim, out_dim, n_tok, scale);
+    /* f16-activation K-quant paths (P36_VK_KQ_F16ACT prefill, P36_VK_DECODE_F16ACT
+     * decode, both default off) read the f32 x, not the shared Q8_K input xq.
+     * Never for a Hadamard-rotated weight: its callers pass the unrotated x with
+     * the rotated xq (had_q8), so the f16 path would multiply the rotated weight
+     * by the unrotated activation. */
+    if (x && !p36_hadamard_rotate_enabled(t)) {
+        const bool kquant = t->type == P36_TENSOR_Q2_K || t->type == P36_TENSOR_Q3_K ||
+                            t->type == P36_TENSOR_Q4_K || t->type == P36_TENSOR_Q5_K ||
+                            t->type == P36_TENSOR_Q6_K;
+        if (p36_gpu_kq_f16act_applies(t->type, in_dim, out_dim, n_tok) ||
+            (kquant && n_tok == 1u && p36_gpu_decode_f16act_enabled()))
+            return p36_gpu_tensor_matmul_scaled(m, t, x, out, in_dim, out_dim, n_tok, scale);
+    }
 #endif
     return p36_gpu_tensor_matmul_q8_scaled(m, t, xq, out, in_dim, out_dim, n_tok, scale);
 }
