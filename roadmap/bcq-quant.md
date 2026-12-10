@@ -413,6 +413,7 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
 | **v4a-cal4a** | 11.97 GiB | 0.0314 | 0.0572 | 0.0690 | 0.0833 | **0.0674** / 92.65% | −0.0057 [−0.0079, −0.0035]: **daily-driver candidate** |
 | v4a-cal4a + 1E route (teacher top-32 KL, full-rank ΔW) | 11.97 GiB | | | | | **0.0729** | +0.0055 [+0.0037, +0.0076]: **rejected** |
 | v4a-cal4a + 1E route8 (top-8 KL, rank-16 ΔW, overlap gate) | 11.97 GiB | | | | | **0.0670** | −0.0004 [−0.0013, +0.0005]: **noise, rejected** |
+| v4a-cal4a + 1D GPTAQ (α 0.25, experts) | 11.97 GiB | | | | | **0.0697** | +0.0023 [+0.0008, +0.0038]: **rejected** |
 
 - **cal4a recipe** (kept, both levers significant): `bcq-quant/bench/make_cal4a.py` builds cal2's exact 64 calib rows
   (labelled repack asserted equal) + SWE rows matching cal3's 13,353 SWE calib tokens, with per-token domain
@@ -446,6 +447,18 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
   fit picks step 0: no rank-16 correction clears the margin. Conclusion: the oracle gap is **not linearly
   recoverable in router space** (the `q8r` router is 0.99 clean on teacher inputs), so the drift `X_q − X_t`
   must be fixed where it is produced — `1D` GPTAQ in P4. Tools kept as the negative result.
+- **1D GPTAQ rejected** (`gptq --gptaq-alpha 0.25 --layer-mse`, v4a-cal4a, experts only): asymmetric target
+  `W_adj = W + α·(W dH)·H⁻¹` with `dH = (X_t − X_q)ᵀX_q` paired on the student's routing and `H` damped as
+  `C.gptq` damps it; per-layer output rel-MSE vs teacher fell 0.4 % (L1) to 2.0 % (L5), shift/W ≤ 3.8 % at
+  depth. eval6 **0.0697** vs 0.0674 = **+0.0023 [+0.0008, +0.0038]**, significant the wrong way. By domain it
+  helped agentic (0.4139 vs 0.4201) and math (0.2309 vs 0.2325) and hurt tools (0.7256/0.7209), code
+  (0.1294/0.1281), chat (0.1518/0.1480), prose (0.2099/0.2070); raw all-6 0.3102 vs 0.3094. Routing was
+  unchanged, not fixed: mean weighted top-8 overlap 0.8559 vs 0.8564 (assistant 0.8839 / 0.8836, local 0.9925
+  both). Lesson: the per-layer teacher MSE *is* GPTAQ's objective, so it was never a proxy for eval6 — third
+  consecutive in-sample per-expert correction (cal4c, 1E, 1D) that failed to transfer on 256 experts with
+  71–100 calibration rows. Guards added after a real blow-up: the L35 pv3 `gate_up` group inverted a nearly
+  cold `H_qq`, produced inf, NaN'd the stream (resume impossible) — the solve now floors damping at 10 % of
+  `mean(diag H)`, `nan_to_num`s, and clips each expert's shift to 0.25·‖W_e‖_F with a finite assert.
 - **Per-layer expert bpw** (v4a-cal4a): flat L00–14 2.70 / L15–29 2.69 / L30–34 2.66, then L35–39 2.53
   (`down` 2.36, L36–37 2.44). No mid-depth peak like Ora's L15–29 sensitivity; the late `down` drop matches.
 - `p36-bench` speed baseline v4b-cal2 (`tests/long_context_security_prompt.txt`, `-n 128`): 2K 927.3 / 89.2,
@@ -510,8 +523,12 @@ p36 log lacks `PLE n-gram table mapped` and WikiText PPL is 62.98 instead of ~7.
    is the bigger version of the same lever.)
 3. **1B — EA-CDB + PT/BF16 trace:** add a Portuguese / multilingual domain tag to the cal4 corpus so
    domain-max protects its specialist experts, plus PT prompts in the sanity check.
-4. **1D — GPTAQ / Qronos in P4:** asymmetric GPTQ that cancels the upstream residual drift `X_q − X_t`
-   layer by layer; the router-drift curve is the evidence (it attacks the cause, router tuning only the symptom).
+4. **1D — GPTAQ / Qronos in P4 — REJECTED (2026-12-09).** Asymmetric GPTQ (`--gptaq-alpha 0.25`) cancelling
+   `X_q − X_t` inside P4 scored **0.0697** vs 0.0674 (+0.0023 [+0.0008, +0.0038]) with routing unchanged
+   (0.8559 vs 0.8564), so drift-compensation in the quantizer does not transfer either. Code stays as
+   `gptq --gptaq-alpha` (default 0.0 = plain GPTQ) with `--selftest-gptaq`; no α sweep (0.05 would sit inside
+   the ±0.002 noise floor). Three failed levers in a row on this MoE — cal4c, 1E, 1D — means the remaining
+   budget goes to real bits and allocation (Phase 2), not per-expert corrections.
 5. **1C — layer sensitivity (KronQ-style):** the allocator has no mid-depth peak (9.1); test a per-layer
    budget tilt toward L15–29 only after 1E/1D, since routing errors may be what makes those layers sensitive.
 6. **Speed without KV tax:** acceptance rate of small drafters against v4a-cal4a (LAMQ's 51.9 MB base-Qwen4
@@ -617,6 +634,9 @@ just over the bar; RTN is an upper bound, P4 would GPTQ the trunk).
   `p36-bench` speedup (estimated ~95–105 t/s base / ~147–156 t/s MTP at short–mid context, ~80–82 t/s at 64K base).
 
 #### V5-1C — Calibration, mid-peak allocation & asymmetric rounding (pure Python, RTX 3080)
+
+**GPTAQ verdict (2026-12-09): rejected**, 0.0697 vs 0.0674 (+0.0023, significant), routing overlap flat
+(0.8559 vs 0.8564). See §9.1 for the guards found the hard way (cold-expert inversion at L35).
 
 EA-CDB + Portuguese/General tag + BF16 self-calibrated trace (§9.3 items 3–5):
 
