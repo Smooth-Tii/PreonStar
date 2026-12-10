@@ -1132,16 +1132,20 @@ static void *slot_worker_main(void *arg) {
 
         generate_job(s, slot, j);
         telemetry_finish_request(s, slot);
-        pthread_mutex_lock(&j->mu);
-        j->done = true;
-        pthread_cond_signal(&j->cv);
-        pthread_mutex_unlock(&j->mu);
-
+        /* Free the slot before the job completes.  Completion lets the HTTP
+         * thread close the connection, and a client that sends its next turn
+         * at once must find this slot free, or it is given another slot and
+         * prefills the whole conversation again. */
         pthread_mutex_lock(&s->mu);
         if (s->active_requests > 0) s->active_requests--;
         slot->busy = false;
         dispatch_jobs_locked(s);
         pthread_mutex_unlock(&s->mu);
+
+        pthread_mutex_lock(&j->mu);
+        j->done = true;
+        pthread_cond_signal(&j->cv);
+        pthread_mutex_unlock(&j->mu);
     }
     return NULL;
 }
