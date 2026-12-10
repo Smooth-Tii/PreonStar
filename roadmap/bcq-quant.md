@@ -435,6 +435,40 @@ What that changes in the ordered levers above (measured, not modelled):
 5. **Multi-row `qsa_score_m8` for `M=2..3`:** `src/vulkan/vk_15_qwen4.inc` currently gates `use_m8` at `bm_tot >= 4u`; enabling it for 2–3 rows amortizes `kpool_q8` reads on short verify blocks at 80K+ context.
 6. **Prompt-lookup (`--lookup`) + MTP:** already wired into `core_19_mtp_timing_report.inc`; on code editing / tool output, free lookup chains push repetitive spans to **200–350+ t/s**.
 
+#### 2026-12-10 MTP decode breakdown + draft-width sweep (2K, u8 pack, `--mtp-margin 1.0`)
+
+Draft-width sweep, 5 interleaved reps each, `p36-bench --gen-tokens 128`, 2K:
+
+| `--mtp-draft` | decode t/s (median, spread) |
+|---:|---|
+| 2 | 92.55 [92.18..92.96] |
+| 3 | 122.63 [122.34..123.58] |
+| 4 | 132.45 [131.71..133.49] |
+| **5** | **144.29 [143.01..144.74]** |
+
+No cliff at `M=4` and no wasted draft passes: every extra draft still pays (the acceptance histogram at
+draft 5 was `4:13` of 19 cycles, i.e. the 4th token is cheap). Keep `--mtp-draft 5`. **Profiling costs ~18 %**
+(the profiled run of the same config read 118.7 t/s), so never quote profiled t/s as throughput; profile only
+for where-time-goes. Decode slice of the profiled run = **453 ms GPU for 444 ms wall**, i.e. the MTP loop is
+GPU-bound (no host gap to recover).
+
+Per verify cycle (23.3 ms wall at 144.3 t/s), GPU time by kernel (19 cycles, decode slice only):
+
+| item | ms/cycle | share |
+|---|---:|---:|
+| **`lm_head`** — M=1 pass (53 × 1.37 ms) + M=4 verify head (16 × 1.90 ms) | **5.41** | **23 %** |
+| MoE experts — `gate_up` 3.32 + `down_slot` 2.09 + reduce 0.15 | 5.56 | 24 % |
+| M=4 dense trunk (non-head) — `q6r_m4` 2.54 + `q8r_f32_m4` 2.14 | 4.68 | 20 % |
+| HC at M=4 — `hc_up_mean` 1.16 + `hc_down_lo` 0.88 + norm/combine 0.34 | 2.38 | 10 % |
+| QSA sparse attention | 1.68 | 7 % |
+| `w64_m4`, `delta_net`, `wht32`, router, misc | ~2.0 | 9 % |
+
+**That re-ranks the next big piece.** The `lm_head` is the largest single item once MTP is the mode, because it
+runs ~2.8× per cycle (fwd pass + verify rows) at 481 MiB a pop. Bucketing the head (§8.1 item 1) removes ~62 % of
+those bytes: **−3.3 ms/cycle ⇒ 144 → ~164 t/s MTP**, *and* the same change is the −0.8…−0.9 ms/token M=1 lever
+(*93 → ~101 t/s*) and frees ~300 MiB for the 64K margin. The small-`M` expert dedup is worth ~1.5–2.0 ms/cycle
+for a much larger kernel. Do the head first.
+
 ### 8.3 Prefill levers — **SW ceiling reached (2026-12-07: `1,222 t/s` @ 2K, `961–1,018 t/s` @ 4K–31K)**
 
 ISA inspection proved all 4 dominant prefill GEMMs already emitted `v_pk_fma_f16` / `v_pk_fmac_f16`; the actual limiters were uncoalesced XCOAL weight loads, serialized VMEM/barrier stalls, un-tiled BM=8 MoE GEMV loops, and default `chunk=512`.
