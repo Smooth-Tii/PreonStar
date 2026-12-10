@@ -105,6 +105,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_private_pool_rr = 0;
     p36_vk_hazard_reset();
     p36_vk_b16_ring_destroy_unlocked();
+    p36_vk_f16act_ring_destroy_unlocked(true);
     p36_vk_tensor_free_unlocked(p36_vk_vision_weight);
     p36_vk_vision_weight = NULL;
     /* The resident embedding table belongs to the device being destroyed; leaving
@@ -655,6 +656,7 @@ void p36_gpu_trim_scratch(void) {
     if (!p36_vk.ready || !p36_gpu_synchronize()) return;
     pthread_mutex_lock(&p36_vk_mu);
     p36_vk_b16_ring_destroy_unlocked();
+    p36_vk_f16act_ring_destroy_unlocked(false);
     p36_vk_retired_sweep_unlocked();
     p36_vk_pools_drain_unlocked();
     pthread_mutex_unlock(&p36_vk_mu);

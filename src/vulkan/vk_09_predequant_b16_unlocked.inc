@@ -339,6 +339,162 @@ int p36_gpu_matmul_k_quant_q8_scaled_tensor(p36_gpu_tensor *out,
     return ok;
 }
 
+/* Optional f16 activations for the dense K-quant prefill MMQ.
+ * The MMQ kernels read the activation only from the f16 panel (binding 3). The
+ * default panel is f16(d * q) of a Q8_K quantization (256-value blocks), whose
+ * error on heavy-tailed activations (block max/rms ~9, e.g. the Qwen3-Next
+ * style ssm_out input) is about 2e-2 rel L2 at the GEMM output.
+ * P36_VK_KQ_F16ACT=1 builds the panel as f16(x) straight from the f32
+ * activation (about 5e-4 per value), as upstream CUDA does for batched
+ * quantized GEMMs (dequantized f16 weights x f16 activations). Same kernels,
+ * same tile order: only the panel contents change. Default off: the Q8_K
+ * panel, unchanged. f16 overflows above 65504, so enable it only for models
+ * whose GEMM inputs are normed activations. A ring of panels plus a one-entry
+ * cache (keyed on the input's write_gen) lets several GEMMs on one input share
+ * one conversion, as p36_vk_b16_last does for the Q8_K panel. */
+static int p36_vk_kq_f16act_mode = -1;
+static bool p36_vk_kq_f16act_on(void) {
+    if (p36_vk_kq_f16act_mode < 0) {
+        const char *v = getenv("P36_VK_KQ_F16ACT");
+        p36_vk_kq_f16act_mode = (v && v[0] && v[0] != '0') ? 1 : 0;   /* default off */
+    }
+    return p36_vk_kq_f16act_mode != 0;
+}
+static p36_vk_kernel p36_vk_f16act_cvt;
+static bool p36_vk_f16act_cvt_set;
+enum { P36_VK_F16ACT_RING = 4 };
+static struct { p36_gpu_tensor *t; uint64_t bytes; } p36_vk_f16act_ring[P36_VK_F16ACT_RING];
+static uint32_t p36_vk_f16act_next;
+static struct {
+    const p36_gpu_tensor *root;
+    uint64_t root_off;
+    uint64_t write_gen;
+    uint64_t floats;
+    p36_gpu_tensor *panel;
+} p36_vk_f16act_last;
+
+static void p36_vk_f16act_ring_destroy_unlocked(bool with_kernel) {
+    for (uint32_t i = 0; i < P36_VK_F16ACT_RING; i++) {
+        if (p36_vk_f16act_ring[i].t) p36_vk_tensor_release_unlocked(p36_vk_f16act_ring[i].t);
+        p36_vk_f16act_ring[i].t = NULL;
+        p36_vk_f16act_ring[i].bytes = 0;
+    }
+    memset(&p36_vk_f16act_last, 0, sizeof(p36_vk_f16act_last));
+    p36_vk_f16act_next = 0;
+    if (with_kernel && p36_vk_f16act_cvt_set) {
+        p36_vk_kernel_destroy(&p36_vk_f16act_cvt);
+        p36_vk_f16act_cvt_set = false;
+    }
+}
+
+static p36_gpu_tensor *p36_vk_f16act_panel_unlocked(const p36_gpu_tensor *x, uint64_t floats) {
+    uint64_t root_off = 0;
+    p36_gpu_tensor *root = p36_gpu_tensor_root((p36_gpu_tensor *)x, &root_off);
+    if (root && p36_vk_f16act_last.panel && p36_vk_f16act_last.root == root &&
+        p36_vk_f16act_last.root_off == root_off && p36_vk_f16act_last.write_gen == root->write_gen &&
+        p36_vk_f16act_last.floats == floats) {
+        return p36_vk_f16act_last.panel;
+    }
+    if ((floats % 4u) != 0u || floats / 4u > UINT32_MAX) return NULL;
+    const uint64_t bytes = floats * 2u;
+    uint32_t i = (p36_vk_f16act_next + 1u) % P36_VK_F16ACT_RING;
+    if (p36_vk_f16act_ring[i].t == p36_vk_f16act_last.panel && p36_vk_f16act_ring[i].t)
+        i = (i + 1u) % P36_VK_F16ACT_RING;
+    if (!p36_vk_f16act_ring[i].t || p36_vk_f16act_ring[i].bytes < bytes) {
+        if (p36_vk_f16act_ring[i].t) p36_vk_tensor_release_unlocked(p36_vk_f16act_ring[i].t);
+        p36_vk_f16act_ring[i].t = p36_vk_tensor_alloc_scratch_unlocked(bytes);
+        p36_vk_f16act_ring[i].bytes = p36_vk_f16act_ring[i].t ? bytes : 0;
+        if (!p36_vk_f16act_ring[i].t) return NULL;
+    }
+    p36_vk_f16act_next = i;
+    if (!p36_vk_f16act_cvt_set) {
+        /* the plain f16vec4(vec4) conversion shader (built for Inkling, model independent) */
+        p36_vk_f16act_cvt = P36_VK_KERNEL("vulkan/inkling2_f32_to_f16.spv", 2, 4, 1u << 1);
+        p36_vk_f16act_cvt_set = true;
+    }
+    const uint32_t n4 = (uint32_t)(floats / 4u);
+    const p36_gpu_tensor *bindings[2] = { x, p36_vk_f16act_ring[i].t };
+    if (!p36_vk_run_unlocked("kq_f16act_cvt", &p36_vk_f16act_cvt, bindings, &n4, sizeof(n4),
+                             (n4 + 255u) / 256u, 1, 1)) {
+        return NULL;
+    }
+    p36_vk_f16act_last.root = root;
+    p36_vk_f16act_last.root_off = root_off;
+    p36_vk_f16act_last.write_gen = root ? root->write_gen : 0;
+    p36_vk_f16act_last.floats = floats;
+    p36_vk_f16act_last.panel = p36_vk_f16act_ring[i].t;
+    return p36_vk_f16act_ring[i].t;
+}
+
+/* True when p36_gpu_matmul_k_quant_scaled_tensor would take the f16-activation MMQ for this call.
+ * Callers that hold a pre-quantized Q8_K input (p36_gpu_tensor_matmul_q8_or_float_scaled) use it
+ * to pass the f32 activation instead (for example a shared-expert gate/up). */
+int p36_gpu_kq_f16act_applies(uint32_t weight_type, uint64_t in_dim, uint64_t out_dim, uint64_t n_tok) {
+    if (!p36_vk_kq_f16act_on() || p36_gpu_quality || n_tok <= 1u || in_dim == 0 || (in_dim % 256u) != 0)
+        return 0;
+    if (weight_type != P36_VK_TENSOR_Q2_K && weight_type != P36_VK_TENSOR_Q3_K && weight_type != P36_VK_TENSOR_Q4_K &&
+        weight_type != P36_VK_TENSOR_Q5_K && weight_type != P36_VK_TENSOR_Q6_K) return 0;
+    const bool kquant_rows = weight_type != P36_VK_TENSOR_Q2_K;
+    if (kquant_rows && n_tok <= p36_vk_rows_max() && out_dim % P36_VK_KQUANT_ROWS == 0u &&
+        p36_vk_env_default_on("P36_VK_DENSE_KQUANT_ROWS")) return 0;
+    return p36_vk.have_f16 && p36_vk.subgroup_size_control && p36_vk_env_default_on("P36_VK_DENSE_KQUANT_MMQ");
+}
+
+/* Returns 1 done, 0 failed, -1 not applicable (the caller takes the Q8_K path). */
+static int p36_vk_matmul_kquant_f16act(p36_gpu_tensor *out, const void *model_map, uint64_t model_size,
+                                       uint64_t weight_offset, uint32_t weight_type, uint64_t in_dim,
+                                       uint64_t out_dim, const p36_gpu_tensor *x, uint64_t n_tok, float scale) {
+    if (!p36_vk_kq_f16act_on() || p36_gpu_quality || n_tok <= 1u) return -1;
+    if (in_dim == 0 || (in_dim % 256u) != 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX || n_tok > UINT32_MAX)
+        return -1;
+    /* only where the Q8_K call would take the MMQ branch (same gates, same order) */
+    const bool kquant_rows = weight_type == P36_VK_TENSOR_Q3_K || weight_type == P36_VK_TENSOR_Q4_K ||
+                             weight_type == P36_VK_TENSOR_Q5_K || weight_type == P36_VK_TENSOR_Q6_K;
+    if (kquant_rows && n_tok <= p36_vk_rows_max() && out_dim % P36_VK_KQUANT_ROWS == 0u &&
+        p36_vk_env_default_on("P36_VK_DENSE_KQUANT_ROWS")) return -1;
+    if (!p36_vk.have_f16 || !p36_vk.subgroup_size_control || !p36_vk_env_default_on("P36_VK_DENSE_KQUANT_MMQ"))
+        return -1;
+    const uint64_t block_bytes = p36_vk_kquant_row_bytes(weight_type);
+    if (block_bytes == 0) return -1;
+    const uint64_t blocks = in_dim / P36_VK_QK_K;
+    const uint64_t row_bytes = blocks * block_bytes;
+    uint64_t weight_bytes = 0, out_bytes = 0;
+    if (row_bytes == 0 || row_bytes > UINT32_MAX || !p36_u64_mul_ok(row_bytes, out_dim, &weight_bytes)) return -1;
+    if (!p36_u64_mul_ok(n_tok, out_dim, &out_bytes) || !p36_u64_mul_ok(out_bytes, sizeof(float), &out_bytes)) return -1;
+    if (!p36_gpu_tensor_range_ok(out, 0, out_bytes) ||
+        !p36_gpu_tensor_range_ok(x, 0, n_tok * in_dim * sizeof(float))) return -1;
+    const unsigned char *source = p36_gpu_weight_bytes(model_map, model_size, weight_offset, weight_bytes);
+    if (!source) return 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    p36_gpu_tensor *weights = p36_vk_weight_get_unlocked(source, weight_bytes);
+    p36_gpu_tensor *panel = weights ? p36_vk_f16act_panel_unlocked(x, n_tok * in_dim) : NULL;
+    int ok = panel != NULL;
+    if (ok) {
+        struct {
+            uint32_t in_dim, out_dim, n_tok, blocks, row_bytes, type;
+            float scale;
+        } push = { (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)blocks,
+                   (uint32_t)row_bytes, weight_type, scale };
+        /* binding 1 (Q8_K) is declared but not read by the MMQ kernels: bind the panel there too */
+        const p36_gpu_tensor *bindings[4] = { weights, panel, out, panel };
+        const char *op =
+            weight_type == P36_VK_TENSOR_Q2_K ? "dense_kquant_mmq_q2k_f16act" :
+            weight_type == P36_VK_TENSOR_Q3_K ? "dense_kquant_mmq_q3k_f16act" :
+            weight_type == P36_VK_TENSOR_Q4_K ? "dense_kquant_mmq_q4k_f16act" :
+            weight_type == P36_VK_TENSOR_Q5_K ? "dense_kquant_mmq_q5k_f16act" :
+            weight_type == P36_VK_TENSOR_Q6_K ? "dense_kquant_mmq_q6k_f16act" : "dense_kquant_mmq_f16act";
+        /* the same kernel choice as the Q8_K MMQ branch above */
+        p36_vk_kernel *k =
+            (weight_type == P36_VK_TENSOR_Q6_K && p36_vk_env_default_on("P36_VK_DENSE_Q6K_MMQ"))
+                ? &p36_vk.dense_q6k_mmq
+                : &p36_vk.dense_kquant_mmq;
+        ok = p36_vk_run_unlocked(op, k, bindings, &push, sizeof(push),
+                                 ((uint32_t)out_dim + 63u) / 64u, ((uint32_t)n_tok + 127u) / 128u, 1);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok ? 1 : 0;
+}
+
 int p36_gpu_matmul_k_quant_scaled_tensor(p36_gpu_tensor *out,
                                          const void *model_map,
                                          uint64_t model_size,
@@ -349,6 +505,11 @@ int p36_gpu_matmul_k_quant_scaled_tensor(p36_gpu_tensor *out,
                                          const p36_gpu_tensor *x,
                                          uint64_t n_tok,
                                          float scale) {
+    {
+        int r = p36_vk_matmul_kquant_f16act(out, model_map, model_size, weight_offset, weight_type,
+                                            in_dim, out_dim, x, n_tok, scale);
+        if (r >= 0) return r;
+    }
     p36_gpu_tensor *q8 = p36_vk_quantize_q8_k_alloc_tensor(x, in_dim, n_tok);
     if (!q8) return 0;
     int ok = p36_gpu_matmul_k_quant_q8_scaled_tensor(out, model_map, model_size, weight_offset,

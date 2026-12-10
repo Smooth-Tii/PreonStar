@@ -270,6 +270,11 @@ static bool p36_gpu_tensor_matmul_q8_or_float_scaled(const p36_model *m,
         p36_tensor_is_bcq(t)) {
         return p36_gpu_tensor_matmul_scaled(m, t, x, out, in_dim, out_dim, n_tok, scale);
     }
+#ifndef P36_NO_GPU
+    /* A prefill K-quant GEMM with f16 activations (P36_VK_KQ_F16ACT) reads x, not the shared Q8_K input. */
+    if (x && p36_gpu_kq_f16act_applies(t->type, in_dim, out_dim, n_tok))
+        return p36_gpu_tensor_matmul_scaled(m, t, x, out, in_dim, out_dim, n_tok, scale);
+#endif
     return p36_gpu_tensor_matmul_q8_scaled(m, t, xq, out, in_dim, out_dim, n_tok, scale);
 }
 
