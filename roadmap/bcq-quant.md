@@ -373,7 +373,17 @@ ISA inspection proved all 4 dominant prefill GEMMs already emitted `v_pk_fma_f16
 
 ### 8.4 Correctness / hygiene levers
 
-- **Deterministic `qsa_topk.comp` (>2K ctx):** replace `atomicAdd` compaction with a deterministic workgroup prefix scan so runs >2K are bit-reproducible (both MTP-off and MTP-on).
+- **Deterministic `qsa_topk.comp` (>2K ctx): DONE 2026-12-10, gate PASS.** `db0ec3e` replaced the `atomicAdd`
+  compaction with the ordered prefix scan (ascending `> threshold`, then exactly `rem` ties newest-first); the
+  attention then sums in a fixed order. Verified on `main` (`e6c1ace`, u8 pack) with the repaired
+  `tests/qsa_determinism.sh`: 8K frontier logits byte-identical run-to-run, **MTP off and MTP on** (MTP-on also
+  compares the draft-acceptance histogram, which is what moved `MTP` tok/s by ±15–25% before).
+  **The gate, not the shader, was the bug until now:** the test borrowed `bcq-eval6/bench/preserved/.../guarded_run.sh`,
+  which `cd`s into `/home/server/q36/.worktrees/bcq` — a branch that predates `db0ec3e` and still had the 5300-byte
+  atomic `qsa_topk.spv`. Every "8K FAIL" measured that stale tree. The test now rebuilds the QSA `.spv`s and runs
+  `./p36-bench` from its own worktree (it prints `git rev-parse --short HEAD` + `$PWD` as provenance).
+  **Rule for every p36 benchmark on this box:** run it from the worktree that contains the fix; the `.spv` files are
+  gitignored, so a stale worktree silently benchmarks old kernels.
 
 ### 8.5 BC-250 (`15.34 GiB` UMA) Context Capacity
 
