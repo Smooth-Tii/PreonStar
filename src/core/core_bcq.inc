@@ -1762,10 +1762,11 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 bcq_st_close(&est, true); free(epath); free(sign_tab); free(mf.tensors);
                 return false;
             }
-            /* Strict expert codec validation */
+            /* Strict expert codec validation. Bit 8 of the codec id is the V5-2A expert-scale flag (u8 group
+             * scales + f16 row super-scale); the low byte stays the codec id. */
             for (uint32_t ex = 0; ex < P36_N_EXPERT; ex++) {
-                uint32_t c_gu = eptr[ex * 8u + 0u];
-                uint32_t c_dn = eptr[ex * 8u + 4u];
+                uint32_t c_gu = eptr[ex * 8u + 0u] & 0xffu;
+                uint32_t c_dn = eptr[ex * 8u + 4u] & 0xffu;
                 /* 2 = pv2, 3 = pv25, 4 = pv3, 6 = nf4b: the codecs bcq_moe_*.comp decode */
                 if (((c_gu < 2u || c_gu > 4u) && c_gu != 6u) ||
                     ((c_dn < 2u || c_dn > 4u) && c_dn != 6u)) {

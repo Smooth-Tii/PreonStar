@@ -35,6 +35,20 @@ float read_scale(uint base_sc, uint row, uint g, uint ng) {
     return float((si & 1u) == 0u ? sp.x : sp.y);
 }
 
+float read_scale_u8(uint base_sc, uint row, uint g, uint ng, uint rows) {
+    /* V5-2A: u8 group scales f16-row-scaled, two aligned arrays after the codes; s_row == 0 decodes to 0. */
+    const uint qb = (base_sc << 2u) + row * ng + g;
+    const uint q = (w1[qb >> 2u] >> ((qb & 3u) << 3u)) & 0xffu;
+    const uint sb = (base_sc << 2u) + rows * ng + row * 2u;
+    const f16vec2 sp = unpackFloat2x16(w1[sb >> 2u]);
+    const float srow = float((row & 1u) == 0u ? sp.x : sp.y);
+    return float(q) * srow;
+}
+
+float read_scale_sel(uint base_sc, uint row, uint g, uint ng, uint rows, bool u8sc) {
+    return u8sc ? read_scale_u8(base_sc, row, g, ng, rows) : read_scale(base_sc, row, g, ng);
+}
+
 /* Pair index = 4-bit code | hi plane bit 4 (pv25, pv3) | second hi plane bit 5 (pv3).
  * pv3's 64 entries do not fit one wave32 register: entries 0..31 live in cbreg, 32..63 in cbreg2,
  * so pv3 shuffles both and keeps the one bit 5 names. is_pv3 is uniform, so the branch is too.
@@ -96,7 +110,10 @@ void main() {
         const uint exp_id = topk_ids[m * pc.top_k + slot];
         const float wt    = topk_wts[m * pc.top_k + slot];
         const uint et_off = exp_id * 8u + 4u; /* down entry */
-        const uint cid    = et[et_off + 0u];
+        const uint cid_raw = et[et_off + 0u];
+    const bool u8sc   = (cid_raw & 0x100u) != 0u;   /* V5-2A expert u8 group scales */
+    const uint cid    = cid_raw & 0xffu;
+    const uint srows  = pc.N;   /* rows in this matrix: where the f16 row-super-scale array starts */
         const uint base_w = et[et_off + 1u];
         const uint hi_w   = et[et_off + 2u];
         const uint sc_w   = et[et_off + 3u];
@@ -115,7 +132,7 @@ void main() {
             const uint hv = has_hi ? w1[base_w + hi_w + row * nl + j] : 0u;
             /* pv3 bit-5 plane follows the bit-4 plane, N * nl words later */
             const uint hv2 = is_pv3 ? w1[base_w + hi_w + pc.N * nl + row * nl + j] : 0u;
-            const float sc = read_scale(base_sc, row, j >> 1u, ng);
+            const float sc = read_scale_sel(base_sc, row, j >> 1u, ng, srows, u8sc);
             uvec4 xv[8];
             [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = a4[ab8 + e * 8u + j];
             acc = sc * dot_pv(w, xv, hv, hv2, cbreg, cb_pv3b, has_hi, is_pv3);
@@ -125,7 +142,7 @@ void main() {
             [[unroll]] for (uint h = 0u; h < 2u; h++) {
                 const uint li = j + (h << 3u); /* 0..15 */
                 const uvec4 w = w4[bw4 + row * nl + li];
-                const float sc = read_scale(base_sc, row, li >> 2u, ng);
+                const float sc = read_scale_sel(base_sc, row, li >> 2u, ng, srows, u8sc);
                 uvec4 xv[4];
                 [[unroll]] for (uint e = 0u; e < 4u; e++) xv[e] = a4[ab8 + e * 16u + li];
                 acc += sc * dot_nf4(w, xv, cb_nf4);

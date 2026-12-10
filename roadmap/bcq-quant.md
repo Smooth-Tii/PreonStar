@@ -417,6 +417,7 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
 | v4a-cal4a rebuilt after the 12-10 wipe (fp16) | 11.97 GiB | 0.0306 | 0.0572 | 0.0690 | 0.0833 | **0.0673** / 92.66% | sanity: −0.0001 [−0.0003, +0.0000] vs the kept 0.0674 dump |
 | v4a-cal4a + u8 group scales only (`V5-2A` step A) | 11.97 GiB | | | | | **0.0671** | −0.0002 [−0.0009, +0.0006] vs rebuilt: the grid is free -> **kept** |
 | v4a-cal4a + u8 scales + reinvested alloc (`V5-2A` step B) | 11.97 GiB | 0.0292 | 0.0509 | 0.0634 | 0.0774 | **0.0619** / 92.99% | −0.0053 [−0.0070, −0.0037] vs rebuilt: **kept** |
+| v4a-cal4a + u8 + fitted per-(layer,projection) codebooks (`V5-2B`) | 11.97 GiB | 0.0313 | 0.0510 | 0.0687 | 0.0780 | **0.0641** / 92.91% | +0.0021 [−0.0001, +0.0046] vs u8: **rejected** |
 
 - **cal4a recipe** (kept, both levers significant): `bcq-quant/bench/make_cal4a.py` builds cal2's exact 64 calib rows
   (labelled repack asserted equal) + SWE rows matching cal3's 13,353 SWE calib tokens, with per-token domain
@@ -473,6 +474,38 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
   minor 1089`) that adaptive damping did not fix, so `gptq` now escalates damping per offending element
   (`bcq-quant ed50cf3`). Both are Python-only: `bcq_pack.py` and the `p36` shaders have no u8 layout yet, so the
   BC-250 `p36-bench` half of the V5-2A gate is unmeasured.
+- **V5-2A runtime (u8 expert scales) landed and gated (2026-12-10).** The packer now emits, per expert matrix,
+  `u8 q_g[rows][ng]` followed by `f16 s_row[rows]` as two aligned arrays (codec-id bit 8 flags them; trunk/head stay
+  fp16), and the four MoE kernels decode `q * s_row` with `s_row == 0` mapping to 0. Measured in the real container:
+  **4.5 MiB/layer → 180.0 MiB** (fp16 twin of the same allocation 12.154 GiB vs u8 11.978 GiB), exactly the P0.3
+  estimate; the separate-array layout is what saves it — interleaved 20 B/8 B rows would have lost the whole `down`
+  saving (K=512, 4 groups + 2 B pads to fp16's 8 B) and left only ~118 MiB. p36 gates: eval6 KL **0.320228** vs the
+  fp16 runtime pack **0.320225** (same harness; the torch assistant-turn 0.0619 is a different metric and not
+  comparable), top-1 86.61 % vs 86.46 %; 64K `q8_0/q4_0` session headroom **min MemAvailable 1305 MiB**; bench MTP-off
+  2K 89.6 → 90.6 t/s and 8K 89.3 → 88.5 (noise). MTP-on is **not gateable at 0 %** with this harness: medians flip
+  sign between sample sets (2K 128.1 → 147.0 faster, 8K 122.9 → 111.0 slower) with ±15–25 % run variance, and QSA's
+  >2K nondeterminism (`tests/qsa_determinism.sh` fails at 8K) feeds draft acceptance directly. Direct evidence that
+  the scale path is free: the fp16 twin of the *same* allocation measured slower than u8 (127.8/129.3 vs 143.5/143.0
+  at 2K MTP-on), and MTP-off parity is within noise.
+- **Packer lesson:** `bcq_pack.py` copies only aux files present in `--src`; a PC `src` without `tokenizer.json` /
+  `chat_template.jinja` yields a pack that p36 refuses to load, so copy them from an installed pack (and use
+  `--ple-manifest` for `ple_ngram`).
+- **V5-2B per-layer codebooks REJECTED (2026-12-10, torch).** One k-means codebook per `(layer, projection, codec)`
+  fitted on a 32-expert rotated sample of that layer scored **0.0641** vs the shared analytic N(0,1) codebook's
+  0.0619 (+0.0021 [−0.0001, +0.0046], point estimate worse on every domain except agentic, which is flat:
+  tools 0.0313/0.0292, math 0.0687/0.0634, chat 0.0780/0.0774, agentic 0.0510/0.0509). P4's own KLD agrees
+  (0.1537 vs 0.1525). A codebook fitted on 3% of a layer's experts is a biased prior for the other 97%, while
+  the Gaussian one matches the post-WHT distribution the rotation guarantees; so `--cb gauss` stays the only
+  codebook path and the `cb_base` shader work (60 KiB + push constant) is dropped. Code stays as
+  `gptq --cb fit|gauss` (default gauss, byte-identical packs).
+- **V5-2C E8P rejected (2026-12-10, Python, held-out GPTQ error).** A new `e8p` codec (8D magnitude k-means
+  codebook, 256 entries, 8-bit index + 8-bit sign mask + f16 group scale = 2.125 bpw, exactly pv2's budget) was
+  swept on layer 0's routed experts with `bench/codec_sweep.py`: gate_up **0.02198 vs pv2 0.01843 (1.19× worse)**,
+  down **0.06478 vs 0.05070 (1.28× worse)**; control tiers unchanged (pv25 0.00925/0.02656, pv3 0.00458/0.01327).
+  The bit budget is the problem, not the table: one magnitude bit/weight over the 8D positive orthant covers worse
+  than two signed bits/weight in 2D. `mul1 + WHT-128` was not attempted — a trellis encoder plus a new wave32
+  dequant path for an expected ≤0.002 KL on the 32% of experts still in pv2. Codec hunting closed; the e8p code was
+  reverted from `bcq_codecs`/`bcq_quant`, `bench/codec_sweep.py` keeps only the `patch_experts` 5-arg callback fix.
 - **Per-layer expert bpw** (v4a-cal4a): flat L00–14 2.70 / L15–29 2.69 / L30–34 2.66, then L35–39 2.53
   (`down` 2.36, L36–37 2.44). No mid-depth peak like Ora's L15–29 sensitivity; the late `down` drop matches.
 - `p36-bench` speed baseline v4b-cal2 (`tests/long_context_security_prompt.txt`, `-n 128`): 2K 927.3 / 89.2,
@@ -689,7 +722,12 @@ Wave32 GLSL inner loop: one `uint32` load per 512 weights + `bitfieldExtract(pac
 
 **Gate:** simulate in `bcq_codecs.py` first; require negligible scale-quantization loss (< 0.0005 KL before
 reinvestment) and a clear eval6 win after reinvesting the freed ~200 MiB into P3.
-**Verdict: KEPT 2026-12-10 (torch, step A + step B).** Grid cost −0.0002 [−0.0009, +0.0006] (free); reinvestment
+**Verdict: REJECTED 2026-12-10.** Fitted per-(layer, projection) codebooks lose to the shared analytic N(0,1)
+prior: 0.0641 vs 0.0619 (+0.0021, worse on tools/math/chat), P4 KLD 0.1537 vs 0.1525. The rotation makes the
+weights Gaussian, and a codebook fitted on 32 of a layer's 256 experts overfits that sample. `--cb fit` stays as
+a flag, default gauss.
+
+**Verdict (V5-2A): KEPT 2026-12-10 (torch, step A + step B).** Grid cost −0.0002 [−0.0009, +0.0006] (free); reinvestment
 −0.0053 [−0.0070, −0.0037] on v4a-cal4a, beats the predicted −0.003..−0.004. Measured reclaim is 194.1 MiB
 (0.0472 bpw), not the assumed 0.055/200 MiB, because `down` at K=512 only saves 0.031 bpw. The packer/`p36`
 half of the gate (bit-exact pack, 0% tok/s regression) is still open: u8 is not a runtime format yet.
