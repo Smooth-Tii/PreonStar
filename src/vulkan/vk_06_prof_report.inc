@@ -537,14 +537,19 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                     p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes) ||
                     p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, dst_root, root_dst_offset, root_dst_offset + bytes);
                 if (need_barrier) {
+                    /* The hazard sets are reset below, so this barrier must also order the compute work
+                     * recorded before it against the compute work after it. With a TRANSFER-only second scope,
+                     * a later dispatch that reads an earlier dispatch's output found no hazard (the reset had
+                     * dropped it) and ran with no barrier at all. */
                     VkMemoryBarrier barrier = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                     };
                     vkCmdPipelineBarrier(cmd,
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                          0, 1, &barrier, 0, NULL, 0, NULL);
                     p36_vk_hazard_reset();
                 }
