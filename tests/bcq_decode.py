@@ -16,7 +16,7 @@ import time
 import numpy as np
 from safetensors import safe_open
 
-ID_TO_CODEC = {2: 'pv2', 3: 'pv25', 6: 'nf4b', 7: 'q6r', 8: 'q8r'}
+ID_TO_CODEC = {2: 'pv2', 3: 'pv25', 4: 'pv3', 6: 'nf4b', 7: 'q6r', 8: 'q8r'}
 
 
 def _hadamard32():
@@ -71,16 +71,15 @@ def decode_matrix_xcoal(blob_u32, N, K, codec, hi_off_w, sc_off_w, cb=None, leve
     li_grp = (np.arange(nl, dtype=np.int64) * WPL) // 128  # [nl]
     out = np.empty((N, K), dtype=np.float32)
 
-    if codec in ('pv2', 'pv25'):
+    if codec in ('pv2', 'pv25', 'pv3'):
         w_lo = blob_u32[:N * nl * 4].reshape(N, nl, 4)
         shifts = (np.arange(8, dtype=np.uint32) * 4)[None, None, None, :]
         idx = (w_lo[:, :, :, None] >> shifts) & 15          # [N, nl, 4, 8]
-        if codec == 'pv25':
-            hw = blob_u32[hi_off_w:hi_off_w + N * nl].reshape(N, nl)
-            q_s = (np.arange(4, dtype=np.uint32) * 8)[None, None, :, None]
-            p_s = np.arange(8, dtype=np.uint32)[None, None, None, :]
-            hi = (hw[:, :, None, None] >> (q_s + p_s)) & 1
-            idx = idx | (hi << 4)
+        q_s = (np.arange(4, dtype=np.uint32) * 8)[None, None, :, None]
+        p_s = np.arange(8, dtype=np.uint32)[None, None, None, :]
+        for b in range({'pv2': 0, 'pv25': 1, 'pv3': 2}[codec]):  # hi planes: bit 4, then bit 5 (pv3)
+            hw = blob_u32[hi_off_w + b * N * nl:hi_off_w + (b + 1) * N * nl].reshape(N, nl)
+            idx = idx | (((hw[:, :, None, None] >> (q_s + p_s)) & 1) << (4 + b))
         vals = cb[idx]                                       # [N, nl, 4, 8, 2]
         sc = scales[:, li_grp][:, :, None, None]             # [N, nl, 1, 1]
         out[:, k0] = vals[..., 0] * sc
@@ -168,7 +167,7 @@ class BCQContainer:
         N, K = pm['shape']
         signs = self.get_signs(pm.get('signs_key'), K) if pm.get('rotate') else None
         cb = None
-        if codec in ('pv2', 'pv25'):
+        if codec in ('pv2', 'pv25', 'pv3'):
             ck = f'cb_{proj}_{codec}'
             ov = lm.get('codebook_overrides', {}).get(ck)
             cb = np.array(ov, dtype=np.float16).astype(np.float32) if ov is not None else self.cbs[ck]

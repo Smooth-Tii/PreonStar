@@ -13,6 +13,10 @@
   - **Long-Context QSA:** **41K needle PASS** (`630.9 t/s` pref, `85.4 t/s` dec); **123K needle PASS** (`560.6 t/s` pref, `71.5 t/s` dec, `13.55 GiB` UMA, 0 OOM); **192K allocation PASS** (`-c 196608`, `14.13 GiB` UMA, `88.8 t/s`, 0 OOM). Next: **P9 (Qwen4 BCQ MTP)**.
 - **P9 PASS (opt-in, short & long context):** BCQ MTP (`mtp.safetensors`) + BCQ-native FlashHead draft head + split-K QSA verify + kv-only MTP fill + device-side `tensor_zero`. `--mtp-draft 5 --mtp-margin 1.0` decodes **142.7 / 134.8 t/s** short-ctx (code / prose, +45% / +34% vs 98.1 / 100.4 base) and **117.2 t/s** at 24K needle (**+28.2%** vs 91.5 base, **+47.2%** vs pre-split-K 79.6; 7/7 PASS). 4K MTP prefill GPU overhead is +2.2% (+125 ms; wall -4.6% at 4K, -7.8% at 24K). Non-MTP logits bit-identical; GGUF Sage-A1.5, Axion-35B & Ekbasis-27B bit-identical. Open: pre-existing QSA top-k nondeterminism above 2K (`qsa_topk.comp` atomic compaction). Details `tests/bcq_bench/RESULTS.md` P9.
 
+- **2026-12-09 cal4:** v4b-cal4a 0.0557 / v4a-cal4a 0.0674 eval6 assistant KL (from 0.0621 / 0.0731); v4a
+  is the daily-driver size (64K interactive ctx); ledger, rejected cal4c and the measured next steps in **§9**;
+  the v5-native plan (target UMA budget, phases, acceptance gates) in **§10**.
+
 BCQ is a new container + codec set, in the spirit of LAMQ (LookAtMyQuant) but
 designed around the BC-250 (RADV GFX1013, 40 CUs) instead of Apple/CUDA. It is
 not a GGUF and not a GGUF type mix.
@@ -386,3 +390,401 @@ Per-token resident cost (10 full-attn layers, or 11 with MTP; includes `33 B/tok
 | **`short-v3`, MTP off, Q4/Q4** | `11.97 + 0.32 GiB` | `6.01 KiB` | **~180K** | **~270K–290K** |
 | **`short-v3`, MTP on, Q4/Q4** | `12.23 + 0.33 GiB` | `6.60 KiB` | **~120K–140K** | **~215K–230K** |
 | **`500k-v3` (if packed), MTP off, Q8/Q4** | `10.20 + 0.32 GiB` | `8.51 KiB` | **~320K** | **~400K–420K** *(~500K+ w/ Q4/Q4)* |
+
+> **2026-12-09 measured, interactive use:** the ceilings above assume nothing else is resident. With a Claude
+> Code session + services live (idle `MemAvailable` ~13.5 GB), a guarded `p36-bench` (`oom_score_adj=1000`,
+> kill < 250 MiB `MemAvailable`) gives: `v4b` (12.57 GiB) **~8K** (8K min 245–344 MiB); `v4a` (11.97 GiB)
+> **~64K** with Q8/Q4 (32K min 516 MiB, 64K min 277 MiB); Q4/Q4 at 64K min 395 MiB but decode −9%
+> (74.9 → 68.3 t/s). Probe: `~/bcq-eval6/bench/probe.sh OUT CTX KTYPE VTYPE` (`M=` model dir).
+
+## 9. Quality roadmap after cal4 (2026-12-09)
+
+### 9.1 Ledger (torch eval6, assistant-turn KL / top-1; CI = paired chunk bootstrap, `tests/eval6/ci.py`)
+
+Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 chunks have assistant turns).
+
+| Build | Size | Tools | Agentic | Math | Chat | **All** | Verdict |
+|---|---:|---|---|---|---|---|---|
+| v4b-cal2 | 12.57 GiB | 0.0296 | 0.0590 | 0.0642 | 0.0722 | **0.0621** / 93.25% | previous best |
+| v4b-cal4a_pooled (cal2 rows + 7 cal3 SWE rows) | 12.57 GiB | 0.0302 | 0.0478 | 0.0606 | 0.0751 | **0.0597** / 93.31% | −0.0024 [−0.0042, −0.0007] vs cal2 |
+| **v4b-cal4a** (+ domain-max P3, λ 0.60, α 0.70) | 12.57 GiB | 0.0246 | 0.0482 | 0.0611 | 0.0651 | **0.0557** / 93.41% | −0.0040 [−0.0057, −0.0021] vs pooled: **kept** |
+| v4b-cal4c (P5b Hessian pair-flip on `down`) | 12.57 GiB | | | | | **0.0555** | −0.0002 [−0.0012, +0.0008]: **rejected** |
+| v4a-cal2 | 11.97 GiB | 0.0345 | 0.0682 | 0.0738 | 0.0875 | **0.0731** / 92.46% | |
+| **v4a-cal4a** | 11.97 GiB | 0.0314 | 0.0572 | 0.0690 | 0.0833 | **0.0674** / 92.65% | −0.0057 [−0.0079, −0.0035]: **daily-driver candidate** |
+| v4a-cal4a + 1E route (teacher top-32 KL, full-rank ΔW) | 11.97 GiB | | | | | **0.0729** | +0.0055 [+0.0037, +0.0076]: **rejected** |
+| v4a-cal4a + 1E route8 (top-8 KL, rank-16 ΔW, overlap gate) | 11.97 GiB | | | | | **0.0670** | −0.0004 [−0.0013, +0.0005]: **noise, rejected** |
+| v4a-cal4a + 1D GPTAQ (α 0.25, experts) | 11.97 GiB | | | | | **0.0697** | +0.0023 [+0.0008, +0.0038]: **rejected** |
+| v4a-cal4a rebuilt after the 12-10 wipe (fp16) | 11.97 GiB | 0.0306 | 0.0572 | 0.0690 | 0.0833 | **0.0673** / 92.66% | sanity: −0.0001 [−0.0003, +0.0000] vs the kept 0.0674 dump |
+| v4a-cal4a + u8 group scales only (`V5-2A` step A) | 11.97 GiB | | | | | **0.0671** | −0.0002 [−0.0009, +0.0006] vs rebuilt: the grid is free -> **kept** |
+| v4a-cal4a + u8 scales + reinvested alloc (`V5-2A` step B) | 11.97 GiB | 0.0292 | 0.0509 | 0.0634 | 0.0774 | **0.0619** / 92.99% | −0.0053 [−0.0070, −0.0037] vs rebuilt: **kept** |
+| v4a-cal4a + u8 + fitted per-(layer,projection) codebooks (`V5-2B`) | 11.97 GiB | 0.0313 | 0.0510 | 0.0687 | 0.0780 | **0.0641** / 92.91% | +0.0021 [−0.0001, +0.0046] vs u8: **rejected** |
+
+- **cal4a recipe** (kept, both levers significant): `bcq-quant/bench/make_cal4a.py` builds cal2's exact 64 calib rows
+  (labelled repack asserted equal) + SWE rows matching cal3's 13,353 SWE calib tokens, with per-token domain
+  labels (chat / agentic / math / tools / code / general). P1 records per-domain routing mass; P3
+  `alloc --lam 0.60 --alpha 0.70` weights experts by `(λ·mean_d p + (1−λ)·max_d p)^α`.
+- **cal4c rejected:** in-sample `down` objective −10..13% on every layer, but held-out layer-output error rose
+  0.1–0.5% on 35/40 layers (rollback gate kept 5). Degrees-of-freedom overfit: ~1M free codes per expert vs a
+  few hundred to a few thousand tokens. Raw all-6 KL moved −0.0033 [−0.0065, −0.0002], assistant KL did not.
+  Code kept as `bcq-quant flip` (`bcq_codecs.flip_refine`); retry only with a per-expert token floor + 1 pass.
+- **Router drift** (`bcq-quant/bench/router_drift.py`, v4b-cal4a vs BF16, own streams, 30 chunks): top-8
+  Jaccard 0.97 (L0) → 0.88 (L7–9) → 0.79 (L16–19) → floor 0.66–0.68 (L30–37); tools worst (~0.50 deep),
+  chat best (~0.77). Smooth cumulative decay, not isolated layers; routers are `q8r`.
+- **Router checks** (`router_drift2.json`, v4b-cal4a): routing-weight overlap (sum of min normalized top-8
+  weights) 0.99 → 0.77–0.82 deep, 0.81–0.88 on assistant positions (12–19% of routing mass moves). The `q8r`
+  router fed the **teacher's** input agrees 0.98 Jaccard / 0.99 overlap at every layer: the router weights are
+  clean, the drift is accumulated hidden-state drift.
+- **Teacher-router oracle** (`bcq_eval6.py --oracle-router`, v4b-cal4a, BF16 top-8 ids + weights forced per
+  layer): assistant KL **0.0354** / 94.59% vs 0.0557, **−0.0203 [−0.0224, −0.0182]**; tools 0.0135, agentic
+  0.0280, math 0.0353, chat 0.0467; raw all-6 0.1133 vs 0.2809. Routing mismatch is ~36% of assistant KL and
+  ~60% of raw KL. Ceiling for 1E (oracle also forces the teacher's mixing weights).
+- **Trunk q6r ablation** (v4a-cal4a, attn q/k/o + shared_expert + lm_head as `q6r` RTN, `attn_v` kept `q8r`,
+  ~220 MiB): +0.0011 [+0.0002, +0.0019], just over the +0.001 bar. RTN is an upper bound (P4 would GPTQ the
+  trunk); re-test only as a P4 rerun, and `lm_head` alone stays step 1A.
+- **1E router alignment rejected, twice** (`bcq-quant route`, v4a-cal4a, `bench/make_routerset.py` rows):
+  run 1 (`--topk 32` loss *and* gate, full-rank `ΔW`, 100 rows / 87 train): 40/40 routers kept, held-out KLtop
+  −23.5%, but weighted top-8 overlap 0.8415 → 0.8298 (worse in 25/40 layers) and eval6 **0.0729** (+0.0055).
+  The loss scored ranks 9–32, which the runtime never selects, and `‖ΔW‖/‖W0‖` reached 16–21% at depth.
+  Run 2 (`--topk 8`, rank-16 `ΔW` with a hard 6% norm cap, early stop *and* keep gate on held-out top-8
+  weighted overlap, +0.0005 margin): 7/40 kept (L0–5, L9), mean overlap 0.8449 → 0.8452 (**+0.00025, 0.3% of
+  the 0.08–0.13 gap**), `‖ΔW‖/‖W0‖` 0.48% mean / 2.2% max, eval6 **0.0670** (−0.0004, noise). From L15 on the
+  fit picks step 0: no rank-16 correction clears the margin. Conclusion: the oracle gap is **not linearly
+  recoverable in router space** (the `q8r` router is 0.99 clean on teacher inputs), so the drift `X_q − X_t`
+  must be fixed where it is produced — `1D` GPTAQ in P4. Tools kept as the negative result.
+- **1D GPTAQ rejected** (`gptq --gptaq-alpha 0.25 --layer-mse`, v4a-cal4a, experts only): asymmetric target
+  `W_adj = W + α·(W dH)·H⁻¹` with `dH = (X_t − X_q)ᵀX_q` paired on the student's routing and `H` damped as
+  `C.gptq` damps it; per-layer output rel-MSE vs teacher fell 0.4 % (L1) to 2.0 % (L5), shift/W ≤ 3.8 % at
+  depth. eval6 **0.0697** vs 0.0674 = **+0.0023 [+0.0008, +0.0038]**, significant the wrong way. By domain it
+  helped agentic (0.4139 vs 0.4201) and math (0.2309 vs 0.2325) and hurt tools (0.7256/0.7209), code
+  (0.1294/0.1281), chat (0.1518/0.1480), prose (0.2099/0.2070); raw all-6 0.3102 vs 0.3094. Routing was
+  unchanged, not fixed: mean weighted top-8 overlap 0.8559 vs 0.8564 (assistant 0.8839 / 0.8836, local 0.9925
+  both). Lesson: the per-layer teacher MSE *is* GPTAQ's objective, so it was never a proxy for eval6 — third
+  consecutive in-sample per-expert correction (cal4c, 1E, 1D) that failed to transfer on 256 experts with
+  71–100 calibration rows. Guards added after a real blow-up: the L35 pv3 `gate_up` group inverted a nearly
+  cold `H_qq`, produced inf, NaN'd the stream (resume impossible) — the solve now floors damping at 10 % of
+  `mean(diag H)`, `nan_to_num`s, and clips each expert's shift to 0.25·‖W_e‖_F with a finite assert.
+- **V5-2A u8 group scales KEPT (2026-12-10, torch only).** 194.1 MiB (0.0472 bpw over 34.52 G weights: experts
+  180.0, trunk 14.1; 0.125 -> 0.0703 bpw at K=2048 and 0.0938 at K=512) went back into expert tiers at the same
+  2.670 bpw budget: `pv2` 7181 -> 6620, `pv25` 5687 -> 5409, `pv3` 6405 -> 7001, `nf4b` 1207 -> 1450. P4
+  in-sample KLD 0.1596 -> 0.1525, non_chat 0.1233 -> 0.1161, p99 2.238 -> 2.068, top-1 86.9 -> 87.6%. Step B is
+  significant in every domain: tools 0.0306 -> 0.0292, agentic 0.0572 -> 0.0509, math 0.0690 -> 0.0634, chat
+  0.0833 -> 0.0774. Two bugs the gates caught: (i) a row whose fp16 super-scale underflows to 0 divided by it —
+  layer00/01 `linear_attn.in_proj_a` (3 dead rows) + layer10 (1 sub-fp16 row) gave 74 NaN scales and `KL nan /
+  top-1 0.15%` on the first A run (`bcq-quant 935745d`); (ii) P4 layer 13 hit a non-PD expert Hessian (`leading
+  minor 1089`) that adaptive damping did not fix, so `gptq` now escalates damping per offending element
+  (`bcq-quant ed50cf3`). Both are Python-only: `bcq_pack.py` and the `p36` shaders have no u8 layout yet, so the
+  BC-250 `p36-bench` half of the V5-2A gate is unmeasured.
+- **V5-2A runtime (u8 expert scales) landed and gated (2026-12-10).** The packer now emits, per expert matrix,
+  `u8 q_g[rows][ng]` followed by `f16 s_row[rows]` as two aligned arrays (codec-id bit 8 flags them; trunk/head stay
+  fp16), and the four MoE kernels decode `q * s_row` with `s_row == 0` mapping to 0. Measured in the real container:
+  **4.5 MiB/layer → 180.0 MiB** (fp16 twin of the same allocation 12.154 GiB vs u8 11.978 GiB), exactly the P0.3
+  estimate; the separate-array layout is what saves it — interleaved 20 B/8 B rows would have lost the whole `down`
+  saving (K=512, 4 groups + 2 B pads to fp16's 8 B) and left only ~118 MiB. p36 gates: eval6 KL **0.320228** vs the
+  fp16 runtime pack **0.320225** (same harness; the torch assistant-turn 0.0619 is a different metric and not
+  comparable), top-1 86.61 % vs 86.46 %; 64K `q8_0/q4_0` session headroom **min MemAvailable 1305 MiB**; bench MTP-off
+  2K 89.6 → 90.6 t/s and 8K 89.3 → 88.5 (noise). MTP-on is **not gateable at 0 %** with this harness: medians flip
+  sign between sample sets (2K 128.1 → 147.0 faster, 8K 122.9 → 111.0 slower) with ±15–25 % run variance, and QSA's
+  >2K nondeterminism (`tests/qsa_determinism.sh` fails at 8K) feeds draft acceptance directly. Direct evidence that
+  the scale path is free: the fp16 twin of the *same* allocation measured slower than u8 (127.8/129.3 vs 143.5/143.0
+  at 2K MTP-on), and MTP-off parity is within noise.
+- **Packer lesson:** `bcq_pack.py` copies only aux files present in `--src`; a PC `src` without `tokenizer.json` /
+  `chat_template.jinja` yields a pack that p36 refuses to load, so copy them from an installed pack (and use
+  `--ple-manifest` for `ple_ngram`).
+- **V5-2B per-layer codebooks REJECTED (2026-12-10, torch).** One k-means codebook per `(layer, projection, codec)`
+  fitted on a 32-expert rotated sample of that layer scored **0.0641** vs the shared analytic N(0,1) codebook's
+  0.0619 (+0.0021 [−0.0001, +0.0046], point estimate worse on every domain except agentic, which is flat:
+  tools 0.0313/0.0292, math 0.0687/0.0634, chat 0.0780/0.0774, agentic 0.0510/0.0509). P4's own KLD agrees
+  (0.1537 vs 0.1525). A codebook fitted on 3% of a layer's experts is a biased prior for the other 97%, while
+  the Gaussian one matches the post-WHT distribution the rotation guarantees; so `--cb gauss` stays the only
+  codebook path and the `cb_base` shader work (60 KiB + push constant) is dropped. Code stays as
+  `gptq --cb fit|gauss` (default gauss, byte-identical packs).
+- **V5-2C E8P rejected (2026-12-10, Python, held-out GPTQ error).** A new `e8p` codec (8D magnitude k-means
+  codebook, 256 entries, 8-bit index + 8-bit sign mask + f16 group scale = 2.125 bpw, exactly pv2's budget) was
+  swept on layer 0's routed experts with `bench/codec_sweep.py`: gate_up **0.02198 vs pv2 0.01843 (1.19× worse)**,
+  down **0.06478 vs 0.05070 (1.28× worse)**; control tiers unchanged (pv25 0.00925/0.02656, pv3 0.00458/0.01327).
+  The bit budget is the problem, not the table: one magnitude bit/weight over the 8D positive orthant covers worse
+  than two signed bits/weight in 2D. `mul1 + WHT-128` was not attempted — a trellis encoder plus a new wave32
+  dequant path for an expected ≤0.002 KL on the 32% of experts still in pv2. Codec hunting closed; the e8p code was
+  reverted from `bcq_codecs`/`bcq_quant`, `bench/codec_sweep.py` keeps only the `patch_experts` 5-arg callback fix.
+- **Per-layer expert bpw** (v4a-cal4a): flat L00–14 2.70 / L15–29 2.69 / L30–34 2.66, then L35–39 2.53
+  (`down` 2.36, L36–37 2.44). No mid-depth peak like Ora's L15–29 sensitivity; the late `down` drop matches.
+- `p36-bench` speed baseline v4b-cal2 (`tests/long_context_security_prompt.txt`, `-n 128`): 2K 927.3 / 89.2,
+  8K 913.1 / 86.5 t/s (prefill / decode).
+- **BC-250 validation of v4a-cal4a** (`~/bcq-eval6/v4a_cal4a/SUMMARY.md`, guarded, one job at a time):
+  - `p36` eval6 (decode, ctx 2048, 79 chunks / 122,880 tok): assistant KL **0.0685** / 92.75% vs v4a-cal2
+    **0.0740**, **−0.0055 [−0.0078, −0.0032]**, same as the torch result (−0.0057). Runtime gap vs torch
+    (`ci.py` on the same tokens): **+0.0011 [+0.0001, +0.0021]** — the p36 path is a real ~1.6% relative
+    penalty, small but not noise; tools 0.0322, agentic 0.0589, math 0.0695, chat 0.0846.
+  - WikiText-2 (`-c 512 --chunks 20`, decode): **7.7931 ± 0.297** vs v4a-cal2 **7.7114 ± 0.292** (+1.1%).
+    Both score the same 5,100 tokens, so the ± overstates the noise: a small real shift, the general-text
+    cost of moving bits to agentic/tools/chat. 1B's general-domain tag is the lever.
+  - `p36-bench` (with the PLE table): 2K 926 / 89.1, 8K 901 / 86.5 t/s vs v4a-cal2 848 / 89.0, 890 / 85.3.
+  - 64K probe Q8/Q4: guard-killed at 232 MiB (v4a-cal2 277 MiB), identical peak GTT 13,064 MiB. Not a
+    cal4a regression — the width is other host processes; Q4/Q4 KV clears it at −9% decode.
+  - Batched `-c 512` scoring does not fit next to a live session (~0.5 GB logits buffer); decode mode is the
+    BC-250 WikiText setting.
+
+### 9.2 Size decision
+
+`v4a` (11.97 GiB) is the daily driver: it holds 64K interactive context; `v4b` (12.57 GiB) only for headless
+`p36` runs or short-context benchmarks. BC-250 validation of v4a-cal4a is done (§9.1), so the baseline (bcq-quant
+code + this ledger) is committed before the next step.
+**Install step (BC-250):** PC packs carry `"ple_ngram": null` (`bcq_pack.py --pack-ple skip`); copy the entry from
+`qwen4-35b-bcq-short-v3/bcq.json` into the new pack's `bcq.json` (the symlink alone is ignored). Without it the
+p36 log lacks `PLE n-gram table mapped` and WikiText PPL is 62.98 instead of ~7.7 (v4a-cal4a, 2026-12-09).
+`p36-bench` v4a-cal4a (with PLE): 2K 926 / 89.1, 8K 901 / 86.5 t/s; v4a-cal2 848 / 89.0, 890 / 85.3.
+
+### 9.3 Next steps, in order (each A/B'd on eval6 with `ci.py`)
+
+> **Ordering and scope are owned by §10 (PreonStar-native v5).** This list stays as the measured detail
+> behind §10's steps: item 1 = `V5-1A`, item 2 = `V5-1B`, items 3–5 = `V5-1C`, item 6 = §10.5 drafter
+> benchmark, item 7 = `V5-2C`; the two trailing "candidates" are `V5-2A` and `V5-2B`.
+
+1. **1E — router alignment (oracle passed, ~4× the bar; 0 bytes, 0 shader changes, 0 t/s).** A post-P4 pass
+   `bcq-quant route --qdir <P4 ckpt>` that refits only the 40 routers (256 × 2048 each, ~21M params), experts
+   frozen. Guardrails (cal4c's overfit is the warning):
+   - **Sequential L0 → L39:** layer L fits on the student's MoE inputs produced by layers 0..L−1 *with their
+     refitted routers*; teacher stream BF16, student stream = P4 weights (same driver as `flip`).
+   - **Anchored, not free:** `W = W0 + ΔW`, ΔW init 0, loss `KLtop + λ‖ΔW‖²/‖W0‖²` toward the **BF16** router W0;
+     Adam fp32, early stopping on held-out rows (whole rows held out). Low-rank ΔW (rank 16–32) only if the
+     anchored full-rank fit overfits.
+   - **More data than P4:** ~400 × 2048 rows, forward-only, disjoint from eval6: hermes `func_calling` rows
+     200+, SWE-agent-trajectories rows 100+, UltraChat `train_sft`, OpenR1-Math, Wikipedia pt + en (full
+     conversations incl. assistant turns, no generation). Builder `bcq-quant/bench/make_routerset.py`; runs on
+     the PC (torch + `~/bcq/hfdata` cache), never on the BC-250.
+   - **Loss on the mass that moves:** KL over the teacher's top-32 experts + one tail bucket (not 256-way MSE).
+   - **Decide after `q8r`:** re-quantize the fitted router to `q8r` (same entry format as the P4 gate), keep a
+     layer only if its held-out KLtop drops (rollback gate); log Jaccard / weight overlap before/after.
+   - **Output:** overlay `q_<ckpt>_route/routers.pt` + `route.json`; `bcq_eval6.py --router` applies it, packing
+     unchanged until it wins. Order: v4a-cal4a first (daily driver), then v4b-cal4a.
+   - **Bar:** eval6 assistant KL vs the same build with `ci.py`; capturing half the oracle (~−0.010) would put
+     v4a-cal4a near v4b-cal4a at 0.6 GiB less. Cost ~2 h on the 3080 (three passes over ~400 rows).
+   - **Status: REJECTED (2026-12-09), twice.** Implemented and run on v4a-cal4a (40 layers, 100 disjoint rows):
+     0.0729 as specified (+0.0055), then 0.0670 with top-8 loss + rank-16 ΔW + overlap gate (−0.0004, noise,
+     7/40 kept). The bar was "improves both overlap and eval6 KL outside the CI"; run 2 improved overlap by
+     0.00025 (0.3% of the gap) and moved eval6 within noise. `route`, `--router` and `bench/make_routerset.py`
+     stay in the tree as the recorded negative result; `1D` (GPTAQ) moves into this slot.
+2. **1A — `lm_head` `q8r → q6r`:** FlashHead `q6r` layout; frees ~121 MiB (~15K more interactive context)
+   and ~3.5% decode. If rare-token KL rises, add an importance-weighted clip-range search per group (0 bytes,
+   0 shader changes). Keep the bytes as headroom, do not reinvest in experts. (8.1's frequency-bucketed head
+   is the bigger version of the same lever.)
+3. **1B — EA-CDB + PT/BF16 trace:** add a Portuguese / multilingual domain tag to the cal4 corpus so
+   domain-max protects its specialist experts, plus PT prompts in the sanity check.
+4. **1D — GPTAQ / Qronos in P4 — REJECTED (2026-12-09).** Asymmetric GPTQ (`--gptaq-alpha 0.25`) cancelling
+   `X_q − X_t` inside P4 scored **0.0697** vs 0.0674 (+0.0023 [+0.0008, +0.0038]) with routing unchanged
+   (0.8559 vs 0.8564), so drift-compensation in the quantizer does not transfer either. Code stays as
+   `gptq --gptaq-alpha` (default 0.0 = plain GPTQ) with `--selftest-gptaq`; no α sweep (0.05 would sit inside
+   the ±0.002 noise floor). Three failed levers in a row on this MoE — cal4c, 1E, 1D — means the remaining
+   budget goes to real bits and allocation (Phase 2), not per-expert corrections.
+5. **1C — layer sensitivity (KronQ-style):** the allocator has no mid-depth peak (9.1); test a per-layer
+   budget tilt toward L15–29 only after 1E/1D, since routing errors may be what makes those layers sensitive.
+6. **Speed without KV tax:** acceptance rate of small drafters against v4a-cal4a (LAMQ's 51.9 MB base-Qwen4
+   Eagle-3, Nefon's 116 MB DFly2). MTP (~260 MiB) does not fit the 64K interactive margin.
+7. **Past the 2D pair-VQ wall (shader work):** BitsMoE-style shared spectral basis across the 256 experts, or
+   EXL3-style mul1 + WHT-128.
+
+Candidates, not yet measured: `u8` group scales (fewer scale bytes → reinvest in experts) and per-layer
+pair-VQ codebooks instead of shared ones; both need a pack-format + shader change, so they queue behind 1E/1D.
+
+Deferred / not doing: spherical GPTQ norm retraction (for spherical lattice codecs, not WHT-32 + pair-VQ);
+`-ffp-contract=off` + SHA-256 pinning (record git commit + exact CLI args per result instead); trellis/E8
+shaders (only if the ladder above stalls); P5 polish tuning (~2% KLD, done).
+
+## 10. PreonStar-native v5 plan (BC-250, 2026-12-09)
+
+BCQ's real advantage is full-stack ownership of all three layers for one target board: the quantizer
+(`~/bcq-quant`), the container (`gguf-tools/bcq_pack.py`), and the RDNA 2 wave32 Vulkan runtime (`p36`).
+On the BC-250 (gfx1013, 16 GiB UMA / 14.84 GiB usable per §3, 40 unlocked CUs = 80 SIMD32 units, no matrix
+cores) every one of those 40 CUs is strictly GDDR6-bandwidth-bound at `M=1` decode, so extra VGPR/VALU work
+during dequantization is practically free, while resident UMA bytes and trunk reads govern both interactive
+context length and tok/s. This plan drops the cloud-distillation detours and centers on two goals inside
+**~11.75–11.85 GiB**:
+
+- **Quality:** push `v4a` (2.67+ bpw experts) past every sub-12 GiB GGUF by fixing upstream routing drift
+  (`0.0557 → 0.0354` oracle ceiling, §9.1), reclaiming wasted metadata/trunk bytes, and replacing 2D pair-VQ
+  with a denser wave32 register-bound codec.
+- **Speed + context:** keep 89–105+ t/s base and 140–155+ t/s speculative (MTP / tiny drafter) alongside 64K+
+  Q8/Q4 KV, without grazing the 250 MiB guard and without falling back to Q4/Q4 KV (−9% decode, §8.5).
+
+Step ids here are prefixed `V5-` (the `1A/1B/1C/1D/1E` labels in §9.3 keep their meaning; the mapping is
+`V5-1A` = §9.3 item 1 (`1E`), `V5-1B` = item 2 (`1A`), `V5-1C` = items 3–5 (`1B`/`1D`/`1C`) plus the
+calibration work).
+
+### 10.1 Baseline and target UMA budget
+
+Baseline `v4a-cal4a`, 11.97 GiB (§9.1):
+
+- **Quality:** `0.0674` torch eval6 assistant KL (92.65% top-1); WikiText-2 `7.7931` (p36 `eval6` validating now).
+- **Speed:** `89.1 t/s` (2K), `86.5 t/s` (8K), `~74.9 t/s` (64K Q8/Q4) with MTP off; `134.8–142.7 t/s` with MTP
+  (`--mtp-draft 5 --mtp-margin 1.0`).
+- **Memory cliff:** 64K Q8/Q4 sits right on the 250 MiB guard (232–277 MiB min `MemAvailable`, 13,064 MiB peak GTT).
+
+Target `v5`-native resident footprint (~11.75–11.85 GiB):
+
+| Component | `v4a-cal4a` now | `v5`-native target | Delta | Notes |
+|---|---:|---:|---:|---|
+| Routed experts (40 × 256) | 10.013 GiB (2.67 bpw) | 10.013–10.11 GiB (~2.73–2.76 eff. payload) | 0 to +100 MiB | `u8` scales free ~200 MiB of metadata → pure weight bits (§10.4 `V5-2A`) |
+| `hc` (40L) | 328 MiB (`q8r`) | 328 MiB (`q8r`) | 0 MiB | keep `q8r` (Ora 2.6bpw also keeps all 40L at `Q8_0`) |
+| `lm_head` | 493 MiB (`q8r`) | 372 MiB (`q6r`) | −121 MiB | 11-point importance-weighted clip search; Ora 2.6bpw uses `Q5_K` |
+| `attn` (10L, excl. `attn_v`) | 277 MiB (`q8r`) | ~208 MiB (`q6r`, `v` kept `q8r`) | −69 MiB | Ora 2.6bpw uses `IQ3_S`/`IQ4_XS` (`v` at `Q6_K`) |
+| `shared_expert` (40L) | 122 MiB (`q8r`) | ~92 MiB (`q6r`) | −30 MiB | Ora 2.6bpw uses `IQ3_S`/`IQ4_XS` |
+| `gdn` / SSM (30L) | 735 MiB (`q6r`) | 735 MiB (`q6r`) (later: ~540 MiB 4-bit) | 0 (later −195 MiB) | Ora 2.6bpw uses `IQ4_XS`/`Q5_K`; 4-bit pass is §10.5 |
+| **Total resident GPU** | **11.978 GiB** | **~11.75–11.85 GiB** | **−120 to −220 MiB** | safely clears 64K Q8/Q4 + MTP above the 250 MiB guard |
+
+External tensor-map reference for the Ora 2.6bpw column: `ora_tensor_map.txt`.
+
+### 10.2 Phase 0 — lock the clean baseline (in flight)
+
+1. Finish `v4a-cal4a` p36 `eval6` and record the runtime gap vs torch in `SUMMARY.md`.
+2. Land the PC `trunkq6r` ablation **with its CI** (`tests/eval6/ci.py`), verdict in §9.1.
+3. Patch the `ple_ngram` manifest install step so PC packs can never ship with `"ple_ngram": null` again
+   (§9.2 install step; a `null` entry costs WikiText 62.98 instead of ~7.7).
+4. Commit `q36/.worktrees/bcq` (ledger + `tests/eval6/ci.py`, **excluding** `tests/qwen4_parity`) and
+   `~/bcq-quant` before starting Phase 1.
+
+### 10.3 Phase 1 — zero-new-expert-shader wins (quality + trunk speed)
+
+Execute strictly one lever at a time; revert anything that fails its `ci.py` gate.
+
+#### V5-1A — Sequential router alignment (§9.3 item 1, `1E`; triggered by `0.0557 → 0.0354` oracle)
+
+The teacher-router oracle proved **36.4%** of `v4b-cal4a`'s total error comes from upstream hidden-state drift
+flipping expert routes, even though the `q8r` router itself is 0.99 clean on teacher inputs. Fixing this costs
+**0 bytes, 0 shader changes, 0 tok/s**.
+
+- **Sequential fit (L0 → L39):** each layer's router trains on the updated student hidden states produced after
+  earlier layers' routers are already aligned.
+- **Overfit guard** (~21M router params across 40 layers): stream 500–1,000+ domain-balanced rows (forward
+  activations only — fits easily on the 10 GB 3080), keep a whole-row held-out early-stopping split, and anchor
+  to the BF16 router with L2 weight decay `λ‖W − W0‖²F` (or test a low-rank update `ΔW = AB`, rank 16–32, first).
+- **Loss:** EAQuant KL-Top (teacher top-8 + top runner-ups, weighted by routing mass), not unweighted 256-way MSE.
+- **Re-quantize** the tuned routers back to `q8r` before scoring.
+- **Gate:** must improve **both** layer-wise weighted routing overlap and held-out eval6 assistant KL outside the
+  `ci.py` 95% CI on `v4a-cal4a` (and `v4b-cal4a`).
+- **Verdict: REJECTED, gate missed twice.** v4a-cal4a: `0.0729` (+0.0055, top-32 KL loss/gate, full-rank ΔW,
+  ‖ΔW‖/‖W0‖ 16–21%) and `0.0670` (−0.0004 noise; `--topk 8`, rank-16 ΔW capped at 6%, held-out overlap gate
+  7/40 kept, overlap +0.00025). A rank-16 map of the student's MoE inputs recovers ≤0.3% of the routing gap and
+  nothing from L15 on, so the accumulated drift belongs to the hidden states: this slot is now `1D` (GPTAQ),
+  which applies the asymmetric `X_q`/`X_t` correction inside P4 instead of patching the router downstream.
+
+#### V5-1B — Trunk `q6r` arbitrage (−220 MiB UMA, +6–9% decode, §9.3 item 2, `1A`)
+
+Pending the Phase 0 verdict on `eval6/v4a_cal4a_trunkq6r.kl` (§9.1 has RTN at `+0.0011 [+0.0002, +0.0019]`,
+just over the bar; RTN is an upper bound, P4 would GPTQ the trunk).
+
+- Add the `q6r` FlashHead layout to `gguf-tools/bcq_pack.py` / `p36` for `lm_head` (−121 MiB) using an 11-point
+  activation-weighted clip search (`γ ∈ [0.80, 1.00]`). Move `attn` (`q`, `k`, `o` — keeping `attn_v` at `q8r`)
+  and `shared_expert` to `q6r` (−99 MiB).
+- **UMA split:** bank ~120–150 MiB directly for safe 64K Q8/Q4 + MTP headroom; optionally reinvest ~70–100 MiB
+  into routed experts if `v4a` benefits.
+- **Gate:** bit-exact pack, eval6 KL delta `≤ +0.001`, measured BC-250 `MemAvailable` gain and measured
+  `p36-bench` speedup (estimated ~95–105 t/s base / ~147–156 t/s MTP at short–mid context, ~80–82 t/s at 64K base).
+
+#### V5-1C — Calibration, mid-peak allocation & asymmetric rounding (pure Python, RTX 3080)
+
+**GPTAQ verdict (2026-12-09): rejected**, 0.0697 vs 0.0674 (+0.0023, significant), routing overlap flat
+(0.8559 vs 0.8564). See §9.1 for the guards found the hard way (cold-expert inversion at L35).
+
+EA-CDB + Portuguese/General tag + BF16 self-calibrated trace (§9.3 items 3–5):
+
+- Stream extra batches in P1 **strictly for under-sampled experts** (check the exact default threshold `r` in
+  `darren-fzq1/EAQuant`), add a Portuguese + general-prose domain tag (to undo cal4a's +1.1% WikiText drift and
+  protect non-English experts), and replace cal3's 2-bit-generated traces with BF16 self-sampled traces. Save
+  per-domain Hessians `H_d` separately for zero-cost mixture sweeps.
+- **KronQ sensitivity in P3** (arXiv:2607.07964v2): record `tr(H_G)` on a small assistant-KL backward slice and
+  fold `tr(H_G)·tr(H_X)` + per-expert residual MSE into P3. Target: fix BCQ's flat L0–L34 allocation (§9.1) where
+  Ora's 2.6bpw/3.5bpw maps show a sharp L15–L29 sensitivity peak.
+- **GPTAQ / Qronos in P4** (arXiv:2504.02692 / 2505.11695): implement behind a flag directly from
+  `Intelligent-Computing-Lab-Panda/GPTAQ` (propagate `X_q` alongside `X_t`, symmetric cold-expert damping
+  `λ_e·I` on both `H_qq` and `H_tq`, applied to both `gate_up` and `down`) to cancel upstream hidden-state drift
+  before it reaches the routers.
+- **Gate:** each sub-step must clear eval6 + `ci.py` on its own; GPTAQ/Qronos also requires a clean 16K–32K
+  long-context KL check (GDN/QSA stability).
+
+### 10.4 Phase 2 — BC-250-native format engineering (PreonStar v5)
+
+This is where BCQ stops fighting on GGUF's terms and uses RDNA 2 wave32's idle VALU cycles to pack more
+precision into the exact same GDDR6 traffic.
+
+#### V5-2A — Compress the 0.125 bpw FP16 scale tax (~200 MiB freed, 0 tok/s cost)
+
+Every BCQ expert codec currently burns `0.125 bpw` (~465 MiB total) on raw FP16 group scales. Per row, with
+`G = K / 128` groups:
+
+- one FP16 row super-scale `S_row`, pre-divided by 255.0 at pack time;
+- `G` unsigned `u8` group scales, packed 4 per `uint32` (`q_g = clamp(round(scale_g / S_row), 1, 255)`).
+
+Cuts overhead from `0.125 → 0.070–0.078 bpw`, reclaiming ~190–210 MiB **inside the exact same container size**,
+reinvested 100% into expert bits (2.67 → ~2.73 bpw real weight payload).
+
+Wave32 GLSL inner loop: one `uint32` load per 512 weights + `bitfieldExtract(packed, (g & 3) << 3, 8)`
+(`V_BFE_U32`) + `float(q8) * s_row`. Zero LDS, zero branches, zero tok/s loss.
+
+**Gate:** simulate in `bcq_codecs.py` first; require negligible scale-quantization loss (< 0.0005 KL before
+reinvestment) and a clear eval6 win after reinvesting the freed ~200 MiB into P3.
+**Verdict: REJECTED 2026-12-10.** Fitted per-(layer, projection) codebooks lose to the shared analytic N(0,1)
+prior: 0.0641 vs 0.0619 (+0.0021, worse on tools/math/chat), P4 KLD 0.1537 vs 0.1525. The rotation makes the
+weights Gaussian, and a codebook fitted on 32 of a layer's 256 experts overfits that sample. `--cb fit` stays as
+a flag, default gauss.
+
+**Verdict (V5-2A): KEPT 2026-12-10 (torch, step A + step B).** Grid cost −0.0002 [−0.0009, +0.0006] (free); reinvestment
+−0.0053 [−0.0070, −0.0037] on v4a-cal4a, beats the predicted −0.003..−0.004. Measured reclaim is 194.1 MiB
+(0.0472 bpw), not the assumed 0.055/200 MiB, because `down` at K=512 only saves 0.031 bpw. The packer/`p36`
+half of the gate (bit-exact pack, 0% tok/s regression) is still open: u8 is not a runtime format yet.
+
+#### V5-2B — Per-layer / per-projection codebooks (60 KiB total, 0 extra VGPRs)
+
+Replace the single global 192 × `u32` codebook (`P36_BCQ_CB_WORDS`) with 80 × 192 × `u32` (60 KiB) — one fitted
+weighted Lloyd-Max codebook per (layer, {`gate_up`, `down`}).
+
+Wave32 shader change: pass `cb_base = (layer * 2 + proj) * 192` via push constant; each lane loads the exact same
+6 `u32` words into the exact same VGPRs at kernel entry.
+
+**Gate:** simulate in Python on `v4a`; keep if eval6 improves outside noise (practically free to carry).
+
+#### V5-2C — Denser wave32 register-bound expert codec (replacing 2D pair-VQ, §9.3 item 7)
+
+2D pair-VQ (`pv2`/`pv25`) hits its shaping floor on heavy-tailed weights. Run a Python-only bake-off on `v4a`
+(eval6 + coding/tool pass@1 sanity) before writing any Vulkan MoE shader:
+
+- **Candidate 1 — 8D E8P lattice + even-parity sign (2.0 / 2.5 / 3.0 bpw):** 8 half-integer magnitudes packed
+  into one `uint32` (256 × `u32` = 1 KiB table — 8 VGPRs/lane or bank-free LDS broadcast) + 7-bit even-parity
+  sign mask. Unpacks 8 weights at once with `V_BFE_U32` + sign XOR + `V_DOT2_F32_F16`. Zero integer div/mod.
+  Direct drop-in for the ~7,181 `pv2` floor.
+- **Candidate 2 — stateless mul1 trellis + WHT-128 (2.0–4.0 bpw unified ladder):** reference ExLlamaV3 /
+  `catonooka/nefon` C++20 mul1 + WHT-128. Bitfield shift + `V_MUL_LO_U32` + tiny register LUT; WHT-128 also
+  allows widening scale groups from 128 → 256 (`u8` scale tax drops to ~0.039 bpw, freeing ~320 MiB instead
+  of 200 MiB).
+- **Explicitly skip on gfx1013:** lattices requiring integer div/mod unpacking (e.g. 24D Leech LLVQ), which
+  compile to slow float-reciprocal sequences on RDNA 2.
+
+**Gate:** the winner must beat `pv2`/`pv25`/`pv3` cleanly on eval6 + coding/tool sanity in Python, and pass a
+50-line standalone wave32 microbenchmark on the BC-250 proving `≤ 2%` decode overhead (100% GDDR6-bound) before
+wiring it into `p36`.
+
+### 10.5 Phase 3 — speed multipliers & external yardstick
+
+- **External sub-12 GiB yardstick (Ora 2.6bpw):** score `oracomputing/Qwen4-35B-A3B-Ora-GGUF:2.6bpw`
+  (11.05 GiB, Apache-2.0) on the llama-eval6 harness (122,880 tokens) to measure the exact KL gap between BCQ and
+  a 97.9%-retention public release.
+- **Tiny drafter vs native MTP (§9.3 item 6):** benchmark LAMQ's 51.9 MB Eagle-3 drafter and Nefon's 116 MB
+  DFly2 acceptance rate in Python against native MTP (135–143 t/s). If acceptance matches, keep 140+ t/s while
+  saving **~145–208 MiB** of UMA (`mtp.safetensors` is 259.6 MiB resident, not the 490 MiB the earlier estimate
+  used) — which is what makes MTP fit inside the 64K interactive margin.
+- **Optional 4-bit trunk pass (`gdn` + `attn` `q`/`k`), same lever as §8.1 item 4:** following Ora 2.6bpw
+  (`IQ4_XS` on `attn_qkv_gate`, early `ssm_out`, `attn` `q`/`k`), a 4-bit trunk kernel reclaims another ~250 MiB
+  and lifts total decode +12–16% (~100–115 t/s base / ~155–165+ t/s MTP).
+- **Optional local / small-pilot scale tuning (only if needed):** if Phases 1–2 still trail the target, BCQ's clean
+  `u8`/FP16 scales + 60 KiB codebooks are far easier to differentiate through than GGUF K-quants; run a small
+  2–5M-token scale-only pilot before considering anything larger.
+
+### 10.6 Master acceptance gates
+
+| Stage | Required pass criteria |
+|---|---|
+| **V5-1A** sequential router align | **Rejected 2026-12-09** (0.0670 vs 0.0674, noise; overlap +0.00025). Gate unchanged: improves both weighted overlap and eval6 KL outside the 95% CI after `q8r` re-quantization. |
+| **V5-1B** trunk `q6r` | Bit-exact pack; eval6 KL delta `≤ +0.001`; measured BC-250 `MemAvailable` gain & `p36-bench` speed. |
+| **V5-1C** EA-CDB / KronQ / GPTAQ | Each clears eval6 + `ci.py` individually; GPTAQ passes 16K–32K long-context KL; WikiText drift controlled. |
+| **V5-2A–2B** `u8` scales + per-layer CB | V5-2A torch half **passed 2026-12-10**: grid −0.0002 (free), reinvestment −0.0053 [−0.0070, −0.0037]. Still open: packer + `p36` bit-exact and 0% tok/s (no u8 runtime layout yet); V5-2B not started. |
+| **V5-2C** E8P vs. mul1 codec | Python eval6 + pass@1 coding/tool win; standalone BC-250 wave32 microbench stays bandwidth-bound (`≤ 2%` delta). |
+| **BC-250 final sign-off** | `guarded_eval6.sh` within 0.002 KL of torch; passes 64K Q8/Q4 + MTP with > 350 MiB min `MemAvailable`; passes the 30–50 prompt multi-turn tool/coding/Portuguese sanity check. |

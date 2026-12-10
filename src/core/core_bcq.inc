@@ -684,6 +684,8 @@ typedef struct {
     double cb_gu_pv25[32][2];
     double cb_dn_pv2[16][2];
     double cb_dn_pv25[32][2];
+    double cb_gu_pv3[64][2];  /* v4 (codec 4); stays zero for v3 containers, which use no pv3 experts */
+    double cb_dn_pv3[64][2];
     bool has_cb;
 
     bool has_ple;
@@ -767,6 +769,8 @@ static bool bcq_parse_manifest(bcq_manifest *mf, const char *dir) {
                         else if (strcmp(fbuf, "cb_gate_up_pv25") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_gu_pv25, 32);
                         else if (strcmp(fbuf, "cb_down_pv2") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_dn_pv2, 16);
                         else if (strcmp(fbuf, "cb_down_pv25") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_dn_pv25, 32);
+                        else if (strcmp(fbuf, "cb_gate_up_pv3") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_gu_pv3, 64);
+                        else if (strcmp(fbuf, "cb_down_pv3") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_dn_pv3, 64);
                         else ok = bcq_j_skip(&c);
                         if (!ok) break;
                         if (bcq_j_eat(&c, ',')) continue;
@@ -1518,8 +1522,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         /* Plan BCQ Vulkan arena blocks (exact sizing, <= 2 GiB per BO) */
         uint64_t *plan = xmalloc((mf.n_tensors + P36_N_LAYER * 2u + 64u) * sizeof(uint64_t));
         uint32_t n_plan = 0;
-        plan[n_plan++] = 512u; /* cb_gu */
-        plan[n_plan++] = 512u; /* cb_dn */
+        plan[n_plan++] = P36_BCQ_CB_WORDS * 4u; /* cb_gu */
+        plan[n_plan++] = P36_BCQ_CB_WORDS * 4u; /* cb_dn */
         plan[n_plan++] = total_sign_words ? (uint64_t)total_sign_words * 4u : 4u;
         for (uint32_t i = 0; i < mf.n_tensors; i++) {
             const bcq_tmeta *tm = &mf.tensors[i];
@@ -1564,7 +1568,7 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         free(plan);
 
         /* Upload codebooks */
-        uint32_t cb_gu[128] = {0}, cb_dn[128] = {0};
+        uint32_t cb_gu[P36_BCQ_CB_WORDS] = {0}, cb_dn[P36_BCQ_CB_WORDS] = {0};
         for (int i = 0; i < 16; i++) {
             uint16_t h = p36_f32_to_f16((float)mf.nf4[i]);
             cb_gu[i] = (uint32_t)h;
@@ -1579,6 +1583,14 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                             ((uint32_t)p36_f32_to_f16((float)mf.cb_gu_pv25[i][1]) << 16);
             cb_dn[64 + i] = (uint32_t)p36_f32_to_f16((float)mf.cb_dn_pv25[i][0]) |
                             ((uint32_t)p36_f32_to_f16((float)mf.cb_dn_pv25[i][1]) << 16);
+        }
+        /* pv3: 64 entries at [128..191]. A wave32 lane holds entry 128+lane in one register and
+         * entry 160+lane in a second; the shaders shuffle both and pick by index bit 5. */
+        for (int i = 0; i < 64; i++) {
+            cb_gu[128 + i] = (uint32_t)p36_f32_to_f16((float)mf.cb_gu_pv3[i][0]) |
+                             ((uint32_t)p36_f32_to_f16((float)mf.cb_gu_pv3[i][1]) << 16);
+            cb_dn[128 + i] = (uint32_t)p36_f32_to_f16((float)mf.cb_dn_pv3[i][0]) |
+                             ((uint32_t)p36_f32_to_f16((float)mf.cb_dn_pv3[i][1]) << 16);
         }
         if (!p36_gpu_bcq_set_codebooks(cb_gu, cb_dn) ||
             !p36_gpu_bcq_set_signs(sign_words, total_sign_words)) {
@@ -1750,12 +1762,14 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 bcq_st_close(&est, true); free(epath); free(sign_tab); free(mf.tensors);
                 return false;
             }
-            /* Strict expert codec validation */
+            /* Strict expert codec validation. Bit 8 of the codec id is the V5-2A expert-scale flag (u8 group
+             * scales + f16 row super-scale); the low byte stays the codec id. */
             for (uint32_t ex = 0; ex < P36_N_EXPERT; ex++) {
-                uint32_t c_gu = eptr[ex * 8u + 0u];
-                uint32_t c_dn = eptr[ex * 8u + 4u];
-                if ((c_gu != 2u && c_gu != 3u && c_gu != 6u) ||
-                    (c_dn != 2u && c_dn != 3u && c_dn != 6u)) {
+                uint32_t c_gu = eptr[ex * 8u + 0u] & 0xffu;
+                uint32_t c_dn = eptr[ex * 8u + 4u] & 0xffu;
+                /* 2 = pv2, 3 = pv25, 4 = pv3, 6 = nf4b: the codecs bcq_moe_*.comp decode */
+                if (((c_gu < 2u || c_gu > 4u) && c_gu != 6u) ||
+                    ((c_dn < 2u || c_dn > 4u) && c_dn != 6u)) {
                     fprintf(stderr, "p36: BCQ: unknown expert codec in layer %u expert %u (gu=%u dn=%u)\n",
                             il, ex, c_gu, c_dn);
                     bcq_st_close(&est, true); free(epath); free(sign_tab); free(mf.tensors);

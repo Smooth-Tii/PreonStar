@@ -45,6 +45,35 @@ f16vec2 read_scale_f16(uint base_sc, uint row, uint g, uint ng) {
     return f16vec2((si & 1u) == 0u ? sp.x : sp.y);
 }
 
+f16vec2 read_scale_u8(uint base_sc, uint row, uint g, uint ng, uint rows) {
+    /* V5-2A: u8 group scales f16-row-scaled, stored as two aligned arrays after the codes in this matrix:
+     * q_g[rows][ng] then s_row f16[rows]. scale = q * s_row; s_row == 0 (dead/sub-fp16 row) decodes to 0. */
+    const uint qb = (base_sc << 2u) + row * ng + g;
+    const uint q0 = (w1[qb >> 2u] >> ((qb & 3u) << 3u)) & 0xffu;
+    const uint qb1 = qb + 1u;
+    const uint q1 = (w1[qb1 >> 2u] >> ((qb1 & 3u) << 3u)) & 0xffu;
+    const uint sb = (base_sc << 2u) + rows * ng + row * 2u;
+    const f16vec2 sp = unpackFloat2x16(w1[sb >> 2u]);
+    const float srow = float((row & 1u) == 0u ? sp.x : sp.y);
+    return f16vec2(float(q0) * srow, float(q1) * srow);
+}
+
+f16vec2 read_scale_sel(uint base_sc, uint row, uint g, uint ng, uint rows, bool u8sc) {
+    return u8sc ? read_scale_u8(base_sc, row, g, ng, rows) : read_scale_f16(base_sc, row, g, ng);
+}
+
+/* Pair index = 4-bit code | bit 4 plane (pv25, pv3) | bit 5 plane (pv3). pv3's 64 entries span two
+ * wave32 registers (cbreg: 0..31, cbreg2: 32..63): shuffle both, keep the one bit 5 names. */
+uint pv_entry(uint cbreg, uint cbreg2, uint idx, uint hv, uint hv2, uint bit, bool has_hi, bool is_pv3) {
+    if (has_hi) idx |= ((hv >> bit) & 1u) << 4u;
+    uint e = subgroupShuffle(cbreg, idx);
+    if (is_pv3) {
+        const uint e2 = subgroupShuffle(cbreg2, idx);
+        e = ((hv2 >> bit) & 1u) != 0u ? e2 : e;
+    }
+    return e;
+}
+
 void main(void) {
     const uint tile_id = gl_WorkGroupID.y;
     if (tile_id >= tile_hdr[0]) return;
@@ -71,7 +100,10 @@ void main(void) {
     const bool live3 = (cnt > 48u);
 
     const uint et_off = exp_id * 8u;
-    const uint cid    = et[et_off + 4u];
+    const uint cid_raw = et[et_off + 4u];
+    const bool u8sc   = (cid_raw & 0x100u) != 0u;   /* V5-2A expert u8 group scales */
+    const uint cid    = cid_raw & 0xffu;
+    const uint srows  = pc.N;   /* rows in this matrix: where the f16 row-super-scale array starts */
     const uint base_w = et[et_off + 5u];
     const uint hi_w   = et[et_off + 6u];
     const uint sc_w   = et[et_off + 7u];
@@ -119,24 +151,29 @@ void main(void) {
 
     const uint sglane = gl_SubgroupInvocationID;
 
-    if (cid == 2u || cid == 3u) {
-        const bool is_pv25 = (cid == 3u);
-        const uint cbreg = cb[is_pv25 ? (64u + sglane) : (32u + (sglane & 15u))];
+    if (cid >= 2u && cid <= 4u) {
+        const bool has_hi = (cid >= 3u);
+        const bool is_pv3 = (cid == 4u);
+        const uint cbreg  = cb[is_pv3 ? (128u + sglane) : (has_hi ? (64u + sglane) : (32u + (sglane & 15u)))];
+        const uint cbreg2 = is_pv3 ? cb[160u + sglane] : 0u;
         const uint nl = pc.K >> 6u; /* 8 for K=512 */
         const uint n_tg = nl >> 2u; /* 2 groups of 4 lanes */
         uint w4_a = (base_w >> 2u) + row_a_s * nl + lane_li;
         uint w4_b = (base_w >> 2u) + row_b_s * nl + lane_li;
         uint hv_a = base_w + hi_w + row_a_s * nl + lane_li;
         uint hv_b = base_w + hi_w + row_b_s * nl + lane_li;
+        const uint hi2 = pc.N * nl; /* pv3 bit-5 plane follows the bit-4 plane */
 
         for (uint tg = 0u; tg < n_tg; tg++) {
             const uint li = (tg << 2u) + lane_li;
             const uvec4 wa = w4[w4_a];
             const uvec4 wb = w4[w4_b];
-            const uint hva = is_pv25 ? w1[hv_a] : 0u;
-            const uint hvb = is_pv25 ? w1[hv_b] : 0u;
-            const f16vec2 d16a = ok_ra ? read_scale_f16(base_sc, row_a_s, li >> 1u, ng) : f16vec2(0.0hf);
-            const f16vec2 d16b = ok_rb ? read_scale_f16(base_sc, row_b_s, li >> 1u, ng) : f16vec2(0.0hf);
+            const uint hva = has_hi ? w1[hv_a] : 0u;
+            const uint hvb = has_hi ? w1[hv_b] : 0u;
+            const uint hva2 = is_pv3 ? w1[hv_a + hi2] : 0u;
+            const uint hvb2 = is_pv3 ? w1[hv_b + hi2] : 0u;
+            const f16vec2 d16a = ok_ra ? read_scale_sel(base_sc, row_a_s, li >> 1u, ng, srows, u8sc) : f16vec2(0.0hf);
+            const f16vec2 d16b = ok_rb ? read_scale_sel(base_sc, row_b_s, li >> 1u, ng, srows, u8sc) : f16vec2(0.0hf);
             w4_a += 4u; w4_b += 4u;
             hv_a += 4u; hv_b += 4u;
 
@@ -155,14 +192,10 @@ void main(void) {
 
                 f16vec2 va[4], vb[4];
                 [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                    uint ia = (w0s >> (4u * s)) & 15u;
-                    uint ib = (w1s >> (4u * s)) & 15u;
-                    if (is_pv25) {
-                        ia |= ((hva >> (hb + s)) & 1u) << 4u;
-                        ib |= ((hvb >> (hb + s)) & 1u) << 4u;
-                    }
-                    va[s] = unpackFloat2x16(subgroupShuffle(cbreg, ia)) * d16a;
-                    vb[s] = unpackFloat2x16(subgroupShuffle(cbreg, ib)) * d16b;
+                    const uint ia = (w0s >> (4u * s)) & 15u;
+                    const uint ib = (w1s >> (4u * s)) & 15u;
+                    va[s] = unpackFloat2x16(pv_entry(cbreg, cbreg2, ia, hva, hva2, hb + s, has_hi, is_pv3)) * d16a;
+                    vb[s] = unpackFloat2x16(pv_entry(cbreg, cbreg2, ib, hvb, hvb2, hb + s, has_hi, is_pv3)) * d16b;
                 }
                 buf_a[a_dst_a0] = f16vec4(va[0], va[1]);
                 buf_a[a_dst_a1] = f16vec4(va[2], va[3]);
@@ -240,8 +273,8 @@ void main(void) {
         for (uint tg = 0u; tg < n_tg; tg++) {
             const uvec4 wa = w4[w4_a];
             const uvec4 wb = w4[w4_b];
-            const f16vec2 d16a = ok_ra ? read_scale_f16(base_sc, row_a_s, tg, ng) : f16vec2(0.0hf);
-            const f16vec2 d16b = ok_rb ? read_scale_f16(base_sc, row_b_s, tg, ng) : f16vec2(0.0hf);
+            const f16vec2 d16a = ok_ra ? read_scale_sel(base_sc, row_a_s, tg, ng, srows, u8sc) : f16vec2(0.0hf);
+            const f16vec2 d16b = ok_rb ? read_scale_sel(base_sc, row_b_s, tg, ng, srows, u8sc) : f16vec2(0.0hf);
             w4_a += 4u; w4_b += 4u;
 
             uint ab_a = arow_a + (tg << 3u); /* tg * 4 uvec4 = tg * 8 uvec2 */

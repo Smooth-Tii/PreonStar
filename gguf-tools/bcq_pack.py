@@ -10,7 +10,8 @@ Container layout (<out>/):
   config.json, tokenizer*.json, chat_template.jinja
 
 Bit-packing matches tests/bcq_bench/bcq_gemv.comp LAYOUT=1 (XCOAL) with packed f16 scales:
-  codec_id: pv2=2 (2.125 bpw), pv25=3 (2.625), nf4b=6 (4.125), q6r=7 (6.125), q8r=8 (8.125).
+  codec_id: pv2=2 (2.125 bpw), pv25=3 (2.625), pv3=4 (3.125), nf4b=6 (4.125), q6r=7 (6.125), q8r=8 (8.125).
+  pv25/pv3 hi planes: bit 4 of each pair index at hi_off (N*nl words), pv3 bit 5 right after (another N*nl).
   Norms: Qwen4MoeTextRMSNorm stored as (1.0 + w); Qwen4MoeTextRMSNormGated (linear_attn.norm) stays plain w.
   Experts: permuted hot -> cold per layer by P1 routing mass; mlp.gate.weight rows permuted to match.
 """
@@ -26,9 +27,11 @@ import torch
 from safetensors import safe_open
 from safetensors.numpy import save_file as save_st_numpy
 
-CODEC_ID = {'pv2': 2, 'pv25': 3, 'nf4b': 6, 'q6r': 7, 'q8r': 8}
+CODEC_ID = {'pv2': 2, 'pv25': 3, 'pv3': 4, 'nf4b': 6, 'q6r': 7, 'q8r': 8}
 NF4 = np.array([-1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
                 0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0], dtype=np.float16)
+PV = ('pv2', 'pv25', 'pv3')
+PV_HI_BITS = {'pv25': 1, 'pv3': 2}
 PFX = 'model.language_model.'
 
 # Qwen4MoeTextRMSNorm (applies x * (1 + w)) vs Qwen4MoeTextRMSNormGated (linear_attn.norm: plain w)
@@ -84,7 +87,7 @@ def pack_matrix_xcoal(codes_u8, scales_f16, codec):
     Returns (blob_u32 (64B aligned), hi_off_words, sc_off_words, lpr)."""
     N = codes_u8.shape[0]
     ng = scales_f16.shape[1]
-    K = codes_u8.shape[1] * (2 if codec in ('pv2', 'pv25') else 1)
+    K = codes_u8.shape[1] * (2 if codec in PV else 1)
     assert scales_f16.shape == (N, max(1, (K + 127) // 128)), (codes_u8.shape, scales_f16.shape)
 
     # Scales: packed float16 -> uint16 -> uint32 words (padded to u32 boundary)
@@ -108,8 +111,8 @@ def pack_matrix_xcoal(codes_u8, scales_f16, codec):
     k0, k1, lpr = xcoal_k_map(K, codec)
     nl = k0.shape[0]
 
-    if codec in ('pv2', 'pv25'):
-        # Pair indices in [0..15] or [0..31]; k0 is always even and k1 == k0 + 1
+    if codec in PV:
+        # Pair indices in [0..15], [0..31] or [0..63]; k0 is always even and k1 == k0 + 1
         pair_idx = k0 // 2                                    # [nl, 4, 8]
         c_ord = codes_u8[:, pair_idx].astype(np.uint32)       # [N, nl, 4, 8]
         lo4 = c_ord & 15
@@ -117,12 +120,14 @@ def pack_matrix_xcoal(codes_u8, scales_f16, codec):
         w_lo = np.bitwise_or.reduce(lo4 << shifts, axis=-1)   # [N, nl, 4]
         code_u32 = np.ascontiguousarray(w_lo, dtype=np.uint32).reshape(-1)
         hi_off = len(code_u32)
-        if codec == 'pv25':
-            hi1 = (c_ord >> 4) & 1                            # [N, nl, 4, 8]
+        if codec != 'pv2':
             q_s = (np.arange(4, dtype=np.uint32) * 8)[None, None, :, None]
             p_s = np.arange(8, dtype=np.uint32)[None, None, None, :]
-            hi_bits = (hi1 << (q_s + p_s)).reshape(N, nl, 32)
-            hi_u32 = np.bitwise_or.reduce(hi_bits, axis=-1).astype(np.uint32).reshape(-1)
+            planes = []
+            for bit in range(4, 4 + PV_HI_BITS[codec]):       # pv25: bit 4; pv3: bits 4, 5
+                hb = ((c_ord >> bit) & 1) << (q_s + p_s)      # [N, nl, 4, 8]
+                planes.append(np.bitwise_or.reduce(hb.reshape(N, nl, 32), axis=-1).astype(np.uint32).reshape(-1))
+            hi_u32 = np.concatenate(planes)
             sc_off = hi_off + len(hi_u32)
             blob = align_u32(np.concatenate([code_u32, hi_u32, sc_u32]), 16)
         else:

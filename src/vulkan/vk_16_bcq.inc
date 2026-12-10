@@ -427,7 +427,7 @@ int p36_gpu_bcq_arena_plan(const uint64_t *sizes, uint32_t count) {
     return 1;
 }
 
-int p36_gpu_bcq_set_codebooks(const uint32_t cb_gu[128], const uint32_t cb_dn[128]) {
+int p36_gpu_bcq_set_codebooks(const uint32_t cb_gu[P36_BCQ_CB_WORDS], const uint32_t cb_dn[P36_BCQ_CB_WORDS]) {
     if (!cb_gu || !cb_dn) return 0;
     pthread_mutex_lock(&p36_vk_mu);
     if (!p36_vk.ready) {
@@ -437,12 +437,12 @@ int p36_gpu_bcq_set_codebooks(const uint32_t cb_gu[128], const uint32_t cb_dn[12
     p36_vk_bcq_init_kernels_unlocked();
     p36_vk_tensor_free_unlocked(p36_vk_bcq.cb_gu);
     p36_vk_tensor_free_unlocked(p36_vk_bcq.cb_dn);
-    p36_vk_bcq.cb_gu = p36_vk_bcq_arena_alloc_unlocked(128u * sizeof(uint32_t));
-    p36_vk_bcq.cb_dn = p36_vk_bcq_arena_alloc_unlocked(128u * sizeof(uint32_t));
+    p36_vk_bcq.cb_gu = p36_vk_bcq_arena_alloc_unlocked(P36_BCQ_CB_WORDS * sizeof(uint32_t));
+    p36_vk_bcq.cb_dn = p36_vk_bcq_arena_alloc_unlocked(P36_BCQ_CB_WORDS * sizeof(uint32_t));
     int ok = p36_vk_bcq.cb_gu != NULL && p36_vk_bcq.cb_dn != NULL;
     if (ok) {
-        p36_vk_bcq_copy_into_tensor_unlocked(p36_vk_bcq.cb_gu, 0, cb_gu, 128u * sizeof(uint32_t));
-        p36_vk_bcq_copy_into_tensor_unlocked(p36_vk_bcq.cb_dn, 0, cb_dn, 128u * sizeof(uint32_t));
+        p36_vk_bcq_copy_into_tensor_unlocked(p36_vk_bcq.cb_gu, 0, cb_gu, P36_BCQ_CB_WORDS * sizeof(uint32_t));
+        p36_vk_bcq_copy_into_tensor_unlocked(p36_vk_bcq.cb_dn, 0, cb_dn, P36_BCQ_CB_WORDS * sizeof(uint32_t));
     }
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;
