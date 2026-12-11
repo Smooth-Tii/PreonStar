@@ -170,6 +170,13 @@ typedef struct {
 
 static uint8_t *g_buf[2];
 static size_t g_cap;
+/* --dump-chain PREFIX (stage wire gate): the boundary bytes stage 0 emits (PREFIX.bnd) and every logits row of the chain
+ * (PREFIX.f32), in the order p36-stage --qwen4 --role coordinator --dump writes them, so cmp decides parity. */
+static FILE *g_dbnd, *g_dlg;
+static bool chk_rows(const char *what, const float *ref, const float *got, size_t n) {
+    if (g_dlg) fwrite(got, sizeof(float), n, g_dlg);
+    return same_rows(what, ref, got, n);
+}
 
 /* One pass through every stage.  run: decode of 1 token (stage_run_f), else stage_prefill_f with flags. */
 static int chain_pass(chain *c, const int *toks, uint32_t n_tok, bool run, uint32_t flags, float *logits_out) {
@@ -188,6 +195,7 @@ static int chain_pass(chain *c, const int *toks, uint32_t n_tok, bool run, uint3
                                         last ? NULL : g_buf[k & 1], g_cap, last ? NULL : &ob,
                                         last ? logits_out : NULL, err, sizeof(err), flags);
         if (rc != 0) { fprintf(stderr, "%s: stage %d [%u,%u) rc=%d: %s\n", c->name, k, c->b[k], c->b[k + 1], rc, err); return rc; }
+        if (k == 0 && !last && g_dbnd) fwrite(g_buf[0], 1, ob, g_dbnd);
         bytes = ob;
     }
     return 0;
@@ -224,27 +232,27 @@ static int run_chain(chain *c, const script *sc, uint32_t chunk) {
         rc = chain_pass(c, sc->prompt.v + pos, nt, false, 0u, fin ? got : NULL);
     }
     if (rc != 0) { fails++; goto out; }
-    if (!same_rows("prefill last-token logits", sc->pre, got, (size_t)nv)) fails++;
+    if (!chk_rows("prefill last-token logits", sc->pre, got, (size_t)nv)) fails++;
     int dec_bad = 0;
     for (int i = 0; i < N_DECODE; i++) {
         if (chain_pass(c, &sc->dec_tok[i], 1, true, 0u, got) != 0) { fails++; goto out; }
         char what[64];
         snprintf(what, sizeof(what), "decode step %d", i);
-        if (!same_rows(what, sc->dec + (size_t)i * nv, got, (size_t)nv)) dec_bad++;
+        if (!chk_rows(what, sc->dec + (size_t)i * nv, got, (size_t)nv)) dec_bad++;
     }
     fails += dec_bad;
     printf("    prefill %s, %d of %d decode steps bitwise equal\n", fails ? "checked" : "bitwise equal", N_DECODE - dec_bad, N_DECODE);
     if (sc->spec) {
         if (chain_pass(c, sc->va, 4, false, P36_STAGE_VERIFY, got) != 0) { fails++; goto out; }
-        if (!same_rows("verify A rows", sc->va_rows, got, (size_t)4 * nv)) fails++;
+        if (!chk_rows("verify A rows", sc->va_rows, got, (size_t)4 * nv)) fails++;
         if (chain_commit(c, sc->va, 4, 2) != 0) { fails++; goto out; }
         if (chain_pass(c, &sc->t1, 1, true, 0u, got) != 0) { fails++; goto out; }
-        if (!same_rows("decode after partial accept", sc->d1, got, (size_t)nv)) fails++;
+        if (!chk_rows("decode after partial accept", sc->d1, got, (size_t)nv)) fails++;
         if (chain_pass(c, sc->vb, 3, false, P36_STAGE_VERIFY, got) != 0) { fails++; goto out; }
-        if (!same_rows("verify B rows", sc->vb_rows, got, (size_t)3 * nv)) fails++;
+        if (!chk_rows("verify B rows", sc->vb_rows, got, (size_t)3 * nv)) fails++;
         if (chain_commit(c, sc->vb, 3, 3) != 0) { fails++; goto out; }
         if (chain_pass(c, &sc->t2, 1, true, 0u, got) != 0) { fails++; goto out; }
-        if (!same_rows("decode after full accept", sc->d2, got, (size_t)nv)) fails++;
+        if (!chk_rows("decode after full accept", sc->d2, got, (size_t)nv)) fails++;
         static float lh[8192];
         p36_session *ls = c->s[c->n - 1];
         if (p36_test_qwen4_last_h(ls, lh) != 0 || !same_rows("q4_last_h", sc->last_h, lh, 8192)) fails++;
@@ -322,12 +330,13 @@ static void arena_report(const char *label, uint64_t *used_out) {
 int main(int argc, char **argv) {
     const char *model = getenv("P36_TEST_MODEL");
     const char *corpus = getenv("P36_TEST_CORPUS");
-    const char *mode = "split", *dump_path = NULL;
+    const char *mode = "split", *dump_path = NULL, *dump_chain = NULL;
     int only_config = -1;   /* split: run one partition only (0, 1 or 2); each holds its own sessions */
     setvbuf(stdout, NULL, _IOLBF, 0);   /* keep every line if the memory guard kills the run */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump_path = argv[++i];
+        else if (!strcmp(argv[i], "--dump-chain") && i + 1 < argc) dump_chain = argv[++i];
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) only_config = atoi(argv[++i]);
     }
     if (!corpus) corpus = "tests/long_context_story_prompt.txt";
@@ -367,6 +376,15 @@ int main(int argc, char **argv) {
     g_cap = (size_t)chunk * P36_QWEN4_BOUNDARY_DIM * sizeof(float) + 65536u;
     g_buf[0] = malloc(g_cap);
     g_buf[1] = malloc(g_cap);
+    if (dump_chain) {   /* one partition only: the files hold one chain */
+        if (only_config < 0 && !ranged) { fprintf(stderr, "--dump-chain needs --config K or --mode ranged\n"); return 2; }
+        char p[1024];
+        snprintf(p, sizeof(p), "%s.bnd", dump_chain);
+        g_dbnd = fopen(p, "wb");
+        snprintf(p, sizeof(p), "%s.f32", dump_chain);
+        g_dlg = fopen(p, "wb");
+        if (!g_dbnd || !g_dlg) { fprintf(stderr, "cannot write %s.bnd/.f32\n", dump_chain); return 1; }
+    }
     if (!ranged) {
         chain parts[3] = {
             { "1 stage [0,40)", 1, { 0, 40 }, { e }, { 0 } },
@@ -445,7 +463,10 @@ int main(int argc, char **argv) {
         free(full.v); free(lo.v); free(hi.v);
     }
     free(g_buf[0]); free(g_buf[1]);
+    if (g_dbnd) fclose(g_dbnd);
+    if (g_dlg) fclose(g_dlg);
 #else
+    (void)dump_chain;
     fprintf(stderr, "this tree has no Qwen4 stage API: only --mode ref works\n");
     return 2;
 #endif
