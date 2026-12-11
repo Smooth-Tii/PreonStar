@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -151,19 +158,19 @@ void main(void) {
         barrier();
 
         if (col < pc.n_embd) {
-            f16vec2 pf[16];
-            f16vec2 pg[16];
+            P36_ACC2 pf[16];
+            P36_ACC2 pg[16];
             [[unroll]] for (uint t = 0u; t < 16u; t++) {
-                pf[t] = f16vec2(0.0hf);
-                pg[t] = f16vec2(0.0hf);
+                pf[t] = P36_ACC2(0.0hf);
+                pg[t] = P36_ACC2(0.0hf);
             }
             [[unroll]] for (uint k = 0u; k < 4u; k++) {
                 f16vec4 fw = sh_wf[tid][k];
                 f16vec4 gw = sh_wg[tid][k];
                 [[unroll]] for (uint t = 0u; t < 16u; t++) {
                     f16vec4 vh = sh_h[t][k];
-                    pf[t] = fma(fw.zw, vh.zw, fma(fw.xy, vh.xy, pf[t]));
-                    pg[t] = fma(gw.zw, vh.zw, fma(gw.xy, vh.xy, pg[t]));
+                    pf[t] = P36_ACC_FMA(fw.zw, vh.zw, P36_ACC_FMA(fw.xy, vh.xy, pf[t]));
+                    pg[t] = P36_ACC_FMA(gw.zw, vh.zw, P36_ACC_FMA(gw.xy, vh.xy, pg[t]));
                 }
             }
             [[unroll]] for (uint t = 0u; t < 16u; t++) {

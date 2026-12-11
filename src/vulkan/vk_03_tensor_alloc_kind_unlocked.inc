@@ -76,6 +76,7 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool de
 
 static void p36_vk_tensor_free_unlocked(p36_gpu_tensor *tensor);
 static void p36_vk_b16_ring_destroy_unlocked(void);
+static void p36_vk_f16act_ring_destroy_unlocked(bool with_kernel);
 
 /* Pooled scratch keeps its VRAM; free it all when an allocation fails so a
  * long-context prefill retries instead of dying on a full heap. */

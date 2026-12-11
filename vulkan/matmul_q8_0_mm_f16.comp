@@ -18,7 +18,27 @@
  *    at the epilogue). Both buf_a (XOR-swizzled) and buf_b (32 token-pairs =
  *    128 B stride) are bank-conflict free under wave32 and wave64.
  *  - Per-output k order is fixed regardless of n_tok (warm == cold).
- *  - --quality routes to the exact f32 kernel matmul_q8_0_mm.comp. */
+ *  - --quality routes to the exact f32 kernel matmul_q8_0_mm.comp.
+ *
+ * Accumulation, selected at build time by P36_Q8MM_ACC. At run time
+ * P36_VK_ACC_Q8MM=f16|f32|block selects the matching .spv:
+ *  0 f16:   f16vec2 partial sums over all K (v_pk_fma_f16), the default
+ *           (matmul_q8_0_mm_f16.spv). The error grows with K, about 8.5e-3
+ *           L2rel at K=4096.
+ *  1 f32:   f16 operands, f32 partial sums (-DP36_ACC_F32,
+ *           matmul_q8_0_mm_f16_f32acc.spv). The product of two f16 values
+ *           is exact in f32, so each fma rounds once in f32 (v_fma_mix_f32).
+ *  2 block: f16 partial sums over one 32-element Q8_0 block, added into an
+ *           f32 sum at the end of each block (matmul_q8_0_mm_f16_block.spv).
+ * The k order is the same in all three. */
+
+#ifndef P36_Q8MM_ACC
+#ifdef P36_ACC_F32
+#define P36_Q8MM_ACC 1
+#else
+#define P36_Q8MM_ACC 0
+#endif
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -67,8 +87,13 @@ void main(void) {
     uint tp0 = lane_tok * 4u;
     uint a_row_base = (qid * 32u + lane_row * 4u) * KK;
 
+#if P36_Q8MM_ACC == 0
     f16vec2 sum[16];
     [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = f16vec2(0.0hf);
+#else
+    vec2 sum[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = vec2(0.0);
+#endif
 
     /* Stage A: 128 rows x 2 halves = 256 threads, 4 f16vec4 (16 weights)/thread */
     uint r = lid >> 1u;
@@ -131,6 +156,10 @@ void main(void) {
         }
         barrier();
 
+#if P36_Q8MM_ACC == 2
+        f16vec2 part[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) part[i] = f16vec2(0.0hf);
+#endif
         [[unroll]] for (uint kp = 0u; kp < 8u; kp++) {
             f16vec4 av4[4];
             uint ak = kp ^ lane_row;
@@ -148,12 +177,26 @@ void main(void) {
                 }
                 [[unroll]] for (uint i = 0u; i < 4u; i++) {
                     f16vec2 a = subk == 0u ? av4[i].xy : av4[i].zw;
+#if P36_Q8MM_ACC == 0
                     [[unroll]] for (uint tp = 0u; tp < 4u; tp++)
                         sum[i * 4u + tp] = fma(f16vec2(a.x), be[tp],
                             fma(f16vec2(a.y), bo[tp], sum[i * 4u + tp]));
+#elif P36_Q8MM_ACC == 1
+                    vec2 af = vec2(a);
+                    [[unroll]] for (uint tp = 0u; tp < 4u; tp++)
+                        sum[i * 4u + tp] = fma(vec2(af.x), vec2(be[tp]),
+                            fma(vec2(af.y), vec2(bo[tp]), sum[i * 4u + tp]));
+#else
+                    [[unroll]] for (uint tp = 0u; tp < 4u; tp++)
+                        part[i * 4u + tp] = fma(f16vec2(a.x), be[tp],
+                            fma(f16vec2(a.y), bo[tp], part[i * 4u + tp]));
+#endif
                 }
             }
         }
+#if P36_Q8MM_ACC == 2
+        [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] += vec2(part[i]);
+#endif
         barrier();
     }
 

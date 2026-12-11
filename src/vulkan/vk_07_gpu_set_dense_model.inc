@@ -492,7 +492,7 @@ int p36_gpu_vision_matmul_q8_0_tensor(p36_gpu_tensor *out,
     } push = {(uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)blocks, (uint32_t)row_bytes, 1.0f};
     const p36_gpu_tensor *bindings[3] = {weights, x, out};
     int use_f16 = p36_vk.have_f16 && n_tok >= 32u && out_dim >= 64u;
-    p36_vk_kernel *kernel = use_f16 ? &p36_vk.matmul_q8_0_mm_f16 : &p36_vk.matmul_q8_0_mm;
+    p36_vk_kernel *kernel = use_f16 ? p36_vk_q8mm_f16_kernel() : &p36_vk.matmul_q8_0_mm;
     uint32_t gx = use_f16 ? (uint32_t)((out_dim + 127u) / 128u) : (uint32_t)((out_dim + 63u) / 64u);
     uint32_t gy = (uint32_t)((n_tok + 63u) / 64u);
     pthread_mutex_lock(&p36_vk_mu);
@@ -532,7 +532,7 @@ int p36_gpu_vision_matmul_q8_0_mem(p36_gpu_tensor *out,
     } push = {(uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)blocks, (uint32_t)row_bytes, 1.0f};
     const p36_gpu_tensor *bindings[3] = {p36_vk_vision_weight, x, out};
     int use_f16 = p36_vk.have_f16 && n_tok >= 32u && out_dim >= 64u;
-    p36_vk_kernel *kernel = use_f16 ? &p36_vk.matmul_q8_0_mm_f16 : &p36_vk.matmul_q8_0_mm;
+    p36_vk_kernel *kernel = use_f16 ? p36_vk_q8mm_f16_kernel() : &p36_vk.matmul_q8_0_mm;
     uint32_t gx = use_f16 ? (uint32_t)((out_dim + 127u) / 128u) : (uint32_t)((out_dim + 63u) / 64u);
     uint32_t gy = (uint32_t)((n_tok + 63u) / 64u);
     pthread_mutex_lock(&p36_vk_mu);

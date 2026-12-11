@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 
 #ifdef P36_Q2_0_ONLY
 /* Q2_0 and PQ2_0 share the 2-bit codec; only the group size differs (64
@@ -66,8 +73,8 @@ void main(void) {
     uint lane_row = lane & 3u;
     uint lane_tok = lane >> 2u;
 
-    f16vec2 sum[32];
-    [[unroll]] for (uint i = 0u; i < 32u; i++) sum[i] = f16vec2(0.0);
+    P36_ACC2 sum[32];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) sum[i] = P36_ACC2(0.0);
 
     for (uint qb = 0u; qb < pc.blocks; qb++) {
         for (uint slice = 0u; slice < 8u; slice++) {
@@ -149,8 +156,8 @@ void main(void) {
                 [[unroll]] for (uint r = 0u; r < 16u; r++) {
                     f16vec2 a_lo = f16vec2(av[r].x);
                     f16vec2 a_hi = f16vec2(av[r].y);
-                    sum[r] = fma(a_lo, b0_lo, fma(a_hi, b0_hi, sum[r]));
-                    sum[16u + r] = fma(a_lo, b1_lo, fma(a_hi, b1_hi, sum[16u + r]));
+                    sum[r] = P36_ACC_FMA(a_lo, b0_lo, P36_ACC_FMA(a_hi, b0_hi, sum[r]));
+                    sum[16u + r] = P36_ACC_FMA(a_lo, b1_lo, P36_ACC_FMA(a_hi, b1_hi, sum[16u + r]));
                 }
             }
 
@@ -337,8 +344,8 @@ void main(void) {
     uint lane = gl_SubgroupInvocationID;
     uint lane_row = lane & 3u;
     uint lane_tok = lane >> 2u;
-    f16vec2 sum[16];
-    [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = f16vec2(0.0);
+    P36_ACC2 sum[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = P36_ACC2(0.0);
 
     for (uint qb = 0u; qb < pc.blocks; qb++) {
         if (lid < BM) {
@@ -414,9 +421,9 @@ void main(void) {
                             lane_tok * 2u + t) * STRIDE + k];
                 [[unroll]] for (uint tp = 0u; tp < 2u; tp++)
                     [[unroll]] for (uint r = 0u; r < 8u; r++)
-                        sum[tp * 8u + r] = fma(f16vec2(av[r].x),
+                        sum[tp * 8u + r] = P36_ACC_FMA(f16vec2(av[r].x),
                             f16vec2(bv[2u * tp].x, bv[2u * tp + 1u].x),
-                            fma(f16vec2(av[r].y),
+                            P36_ACC_FMA(f16vec2(av[r].y),
                                 f16vec2(bv[2u * tp].y, bv[2u * tp + 1u].y),
                                 sum[tp * 8u + r]));
             }
@@ -448,8 +455,8 @@ void main(void) {
     uint lane = gl_SubgroupInvocationID;
     uint lane_row = lane & 3u;
     uint lane_tok = lane >> 2u;
-    f16vec2 sum[16];
-    [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = f16vec2(0.0);
+    P36_ACC2 sum[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) sum[i] = P36_ACC2(0.0);
 
     for (uint qb = 0u; qb < pc.blocks; qb++) {
         if (lid < BM) {
@@ -619,9 +626,9 @@ void main(void) {
                             lane_tok * 2u + t) * STRIDE + k];
                 [[unroll]] for (uint tp = 0u; tp < 2u; tp++)
                     [[unroll]] for (uint r = 0u; r < 8u; r++)
-                        sum[tp * 8u + r] = fma(f16vec2(av[r].x),
+                        sum[tp * 8u + r] = P36_ACC_FMA(f16vec2(av[r].x),
                             f16vec2(bv[2u * tp].x, bv[2u * tp + 1u].x),
-                            fma(f16vec2(av[r].y),
+                            P36_ACC_FMA(f16vec2(av[r].y),
                                 f16vec2(bv[2u * tp].y, bv[2u * tp + 1u].y),
                                 sum[tp * 8u + r]));
             }

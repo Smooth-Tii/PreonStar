@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -88,13 +95,13 @@ void main(void) {
         }
         barrier();
 
-        f16vec2 pk[8];
-        for (uint i = 0u; i < 8u; i++) pk[i] = f16vec2(0.0hf);
+        P36_ACC2 pk[8];
+        for (uint i = 0u; i < 8u; i++) pk[i] = P36_ACC2(0.0hf);
         for (uint kk = 0u; kk < KK; kk++) {
             f16vec4 a = As[row][kk ^ swz_row];
             for (uint i = 0u; i < 8u; i++) {
                 f16vec4 b = Bs[col_lane + i * 8u][kk ^ swz_col[i]];
-                pk[i] = fma(a.zw, b.zw, fma(a.xy, b.xy, pk[i]));
+                pk[i] = P36_ACC_FMA(a.zw, b.zw, P36_ACC_FMA(a.xy, b.xy, pk[i]));
             }
         }
         float d = Ds[row];

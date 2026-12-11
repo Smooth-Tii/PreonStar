@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -81,9 +88,9 @@ void main(void) {
     uint warp_tok = wave;
     uint thread_row = lane & 3u;
     uint thread_tok = lane >> 2u;
-    f16vec2 sum[2u * ROWS_PER_LANE];
+    P36_ACC2 sum[2u * ROWS_PER_LANE];
     [[unroll]] for (uint i = 0u; i < 2u * ROWS_PER_LANE; i++)
-        sum[i] = f16vec2(0.0);
+        sum[i] = P36_ACC2(0.0);
     for (uint i = lid; i < 512u; i += 128u)
         grid_lut[i] = p36_iq3s_grid[i];
     barrier();
@@ -176,9 +183,9 @@ void main(void) {
                             thread_tok * 2u + t) * STRIDE + k];
                 [[unroll]] for (uint tp = 0u; tp < 2u; tp++)
                     [[unroll]] for (uint rr = 0u; rr < ROWS_PER_LANE; rr++)
-                        sum[tp * ROWS_PER_LANE + rr] = fma(f16vec2(av[rr].x),
+                        sum[tp * ROWS_PER_LANE + rr] = P36_ACC_FMA(f16vec2(av[rr].x),
                             f16vec2(bv[2u * tp].x, bv[2u * tp + 1u].x),
-                            fma(f16vec2(av[rr].y),
+                            P36_ACC_FMA(f16vec2(av[rr].y),
                                 f16vec2(bv[2u * tp].y, bv[2u * tp + 1u].y),
                                 sum[tp * ROWS_PER_LANE + rr]));
             }
