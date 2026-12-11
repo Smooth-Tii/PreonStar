@@ -105,6 +105,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_private_pool_rr = 0;
     p36_vk_hazard_reset();
     p36_vk_b16_ring_destroy_unlocked();
+    p36_vk_f16act_ring_destroy_unlocked(true);
     p36_vk_tensor_free_unlocked(p36_vk_vision_weight);
     p36_vk_vision_weight = NULL;
     /* The resident embedding table belongs to the device being destroyed; leaving
@@ -195,6 +196,11 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_r1);
     p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode);
+    p36_vk_kernel_destroy(&p36_vk.dense_kquant_decode_f16act);
+    p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_f16act);
+    p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_r1_f16act);
+    p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode_f16act);
+    p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode_f16act);
     p36_vk_kernel_destroy(&p36_vk.dense_q3k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q2k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q3k_rows);
@@ -331,6 +337,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.shared_gate_up_decode);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_mm);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_mm_f16);
+    p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_mm_f16_block);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_mm_f16_out32);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_f32b_nx);
     p36_vk_kernel_destroy(&p36_vk.matmul_q8_0_p36);
@@ -546,14 +553,19 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                     p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes) ||
                     p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, dst_root, root_dst_offset, root_dst_offset + bytes);
                 if (need_barrier) {
+                    /* The hazard sets are reset below, so this barrier must also order the compute work
+                     * recorded before it against the compute work after it. With a TRANSFER-only second scope,
+                     * a later dispatch that reads an earlier dispatch's output found no hazard (the reset had
+                     * dropped it) and ran with no barrier at all. */
                     VkMemoryBarrier barrier = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                     };
                     vkCmdPipelineBarrier(cmd,
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                          0, 1, &barrier, 0, NULL, 0, NULL);
                     p36_vk_hazard_reset();
                 }
@@ -667,6 +679,7 @@ void p36_gpu_trim_scratch(void) {
     if (!p36_vk.ready || !p36_gpu_synchronize()) return;
     pthread_mutex_lock(&p36_vk_mu);
     p36_vk_b16_ring_destroy_unlocked();
+    p36_vk_f16act_ring_destroy_unlocked(false);
     p36_vk_retired_sweep_unlocked();
     p36_vk_pools_drain_unlocked();
     pthread_mutex_unlock(&p36_vk_mu);

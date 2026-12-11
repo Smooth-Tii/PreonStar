@@ -167,6 +167,31 @@ static bool p36_vk_use_q8_0_gpu(void) {
     return p36_vk_env_default_on("P36_VK_Q8_0_GPU");
 }
 
+/* Accumulation switches P36_VK_ACC_* (names, aliases, precedence: see
+ * p36_vk_acc.h). Resolved once, at the first call (p36_gpu_init). */
+#include "p36_vk_acc.h"
+
+static int p36_vk_acc_mode[P36_VK_ACC_N];
+static int p36_vk_acc_mode_ready;
+
+static const int *p36_vk_acc_modes(void) {
+    if (!p36_vk_acc_mode_ready) {
+        p36_vk_acc_resolve_env(p36_vk_acc_mode);
+        p36_vk_acc_mode_ready = 1;
+    }
+    return p36_vk_acc_mode;
+}
+
+/* Accumulation of the packed-f16 Q8_0 prefill GEMM (matmul_q8_0_mm_f16.comp):
+ * f16 (default: f16 sums over all K), f32 (f32 sums: p36_vk_kernel_init loads
+ * matmul_q8_0_mm_f16_f32acc.spv), block (f16 sums per 32-element block, f32
+ * across blocks: its own kernel slot). */
+static p36_vk_kernel *p36_vk_q8mm_f16_kernel(void) {
+    if (p36_vk_acc_modes()[P36_ACC_Q8MM] == P36_ACC_BLOCK)
+        return &p36_vk.matmul_q8_0_mm_f16_block;
+    return &p36_vk.matmul_q8_0_mm_f16;
+}
+
 static bool p36_vk_use_q8_0_f32b(void) {
     return p36_vk.have_storage16 && p36_vk_have_subgroups(false) &&
            p36_vk_env_default_on("P36_VK_Q8_0_F32B");
@@ -494,6 +519,10 @@ static void *p36_read_file_at(const char *path, size_t *len_out) {
 
 static int p36_vk_kernel_init(p36_vk_kernel *k) {
     if (k->ready) return 1;
+    /* P36_VK_ACC_<KEY>=f32: load <stem>_f32acc.spv in place of the default
+     * build. The path stays swapped for the kernel's life. */
+    char *acc_path = p36_vk_acc_path_for(p36_vk_acc_modes(), k->path);
+    if (acc_path) k->path = acc_path;
     if (k->bindings > 16 ||
         k->bindings > p36_vk.props.limits.maxPerStageDescriptorStorageBuffers ||
         k->bindings > p36_vk.props.limits.maxDescriptorSetStorageBuffers) return 0;
@@ -590,6 +619,8 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
         "rope_qwen_mrope.spv",
         "quantize_q8_0.spv",
         "matmul_q8_0_mm_f16.spv",
+        "matmul_q8_0_mm_f16_f32acc.spv",
+        "matmul_q8_0_mm_f16_block.spv",
         "inkling2_attn_decode",
         "bcq_",
         "qsa_score",

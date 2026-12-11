@@ -133,7 +133,7 @@ static int p36_vk_matmul_q8_0_mm(p36_gpu_tensor *out,
         int out32 = n_tok >= 32u && out_dim <= 32u && p36_vk_use_q8_mm_f16() && p36_vk_use_q8_mm_f16_out32();
         int f16 = n_tok >= 32u && out_dim >= 64u && p36_vk_use_q8_mm_f16();
         p36_vk_kernel *kernel = out32 ? &p36_vk.matmul_q8_0_mm_f16_out32 :
-                                f16 ? &p36_vk.matmul_q8_0_mm_f16 :
+                                f16 ? p36_vk_q8mm_f16_kernel() :
                                       &p36_vk.matmul_q8_0_mm;
         uint32_t gx = out32 ? 1u :
                       f16 ? (uint32_t)((out_dim + 127u) / 128u) :

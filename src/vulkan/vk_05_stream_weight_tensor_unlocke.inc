@@ -127,7 +127,55 @@ static int p36_vk_run_unlocked(
             else if (written_before) has_raw = true;
             else if (writes_here && read_before) has_war = true;
         }
-        bool need_barrier = has_raw || has_waw || has_war;
+        {   /* P36_VK_HAZARD_ROOT_LOG=N (diagnostic): log up to N dispatches where a binding's ROOT overlaps an
+             * earlier write (or a write here overlaps an earlier read) since the last barrier while the byte ranges are
+             * disjoint, so the range check records no hazard. P36_VK_HAZARD_ROOT=1 also turns such a case into a barrier. */
+            static long root_log = -2, root_mode = -1;
+            if (root_log == -2) { const char *v = getenv("P36_VK_HAZARD_ROOT_LOG"); root_log = v && v[0] ? atol(v) : 0; }
+            if (root_mode < 0) root_mode = p36_vk_env_on("P36_VK_HAZARD_ROOT") ? 1 : 0;
+            if (root_log > 0) {
+                for (uint32_t i = 0; i < kernel->bindings; i++) {
+                    if (roots[i]->weight_only && (((kernel->write_mask >> i) & 1u) || roots[i]->gpu_written)) {
+                        root_log--;
+                        fprintf(stderr, "p36 hazard-root: op %s binding %u %s a weight_only root (gpu_written %d): the tracker skips it\n",
+                                op ? op : "?", i, ((kernel->write_mask >> i) & 1u) ? "WRITES" : "reads", (int)roots[i]->gpu_written);
+                    }
+                }
+            }
+            if ((root_log > 0 || root_mode) && !(has_raw || has_waw || has_war)) {
+                for (uint32_t i = 0; i < kernel->bindings; i++) {
+                    if (roots[i]->weight_only) continue;
+                    bool wr = p36_vk_hazard_in(p36_vk_hazard_written, p36_vk_hazard_written_n, roots[i], 0, UINT64_MAX);
+                    bool rd = p36_vk_hazard_in(p36_vk_hazard_read, p36_vk_hazard_read_n, roots[i], 0, UINT64_MAX);
+                    bool wh = ((kernel->write_mask >> i) & 1u) != 0;
+                    if (wr || (wh && rd)) {
+                        if (root_log > 0) {
+                            root_log--;
+                            fprintf(stderr, "p36 hazard-root: op %s binding %u %s root %p range [%llu,%llu) (root bytes %llu): %s\n",
+                                    op ? op : "?", i, wh ? "W" : "R", (void *)roots[i], (unsigned long long)r_offs[i],
+                                    (unsigned long long)r_ends[i], (unsigned long long)roots[i]->bytes,
+                                    wr ? "root written since last barrier" : "root read since last barrier");
+                        }
+                        if (root_mode) has_raw = true;
+                    }
+                }
+            }
+        }
+        static int barrier_always = -1;   /* P36_VK_BARRIER_ALWAYS=1 (diagnostic): a barrier before every dispatch */
+        if (barrier_always < 0) barrier_always = p36_vk_env_on("P36_VK_BARRIER_ALWAYS");
+        bool need_barrier = has_raw || has_waw || has_war || barrier_always == 1;
+        {   /* P36_VK_BARRIER_OPS=a,b (diagnostic): a barrier before every dispatch whose op name starts with a or b */
+            static const char *bops = (const char *)1;
+            if (bops == (const char *)1) bops = getenv("P36_VK_BARRIER_OPS");
+            if (!need_barrier && bops && bops[0] && op) {
+                for (const char *p = bops; *p; ) {
+                    const char *e = strchr(p, ',');
+                    size_t n = e ? (size_t)(e - p) : strlen(p);
+                    if (n && strncmp(op, p, n) == 0) { need_barrier = true; break; }
+                    p += n + (e ? 1u : 0u);
+                }
+            }
+        }
         if (need_barrier) {
             if (has_raw) p36_vk_hazard_raw_count++;
             if (has_waw) p36_vk_hazard_waw_count++;
@@ -324,6 +372,7 @@ int p36_gpu_init(void) {
     p36_vk.shared_down_tail_decode = P36_VK_KERNEL("vulkan/shared_down_tail_decode.spv", 4, 12, 1u << 3);
     p36_vk.matmul_q8_0_mm = P36_VK_KERNEL("vulkan/matmul_q8_0_mm.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_mm_f16 = P36_VK_KERNEL("vulkan/matmul_q8_0_mm_f16.spv", 3, 20, 1u << 2);
+    p36_vk.matmul_q8_0_mm_f16_block = P36_VK_KERNEL("vulkan/matmul_q8_0_mm_f16_block.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_mm_f16_out32 = P36_VK_KERNEL("vulkan/matmul_q8_0_mm_f16_out32.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_f32b_nx = P36_VK_KERNEL("vulkan/matmul_q8_0_f32b_nx.spv", 3, 20, 1u << 2);
     p36_vk.matmul_q8_0_decode = P36_VK_KERNEL("vulkan/matmul_q8_0_decode.spv", 3, 20, 1u << 2);
@@ -471,6 +520,11 @@ int p36_gpu_init(void) {
     p36_vk.dense_q4k_decode_r1 = P36_VK_KERNEL("vulkan/dense_q4k_decode_r1.spv", 3, 28, 1u << 2);
     p36_vk.dense_q5k_decode = P36_VK_KERNEL("vulkan/dense_q5k_decode.spv", 3, 28, 1u << 2);
     p36_vk.dense_q6k_decode = P36_VK_KERNEL("vulkan/dense_q6k_decode.spv", 3, 28, 1u << 2);
+    p36_vk.dense_kquant_decode_f16act = P36_VK_KERNEL("vulkan/dense_kquant_decode_f16act.spv", 3, 28, 1u << 2);
+    p36_vk.dense_q4k_decode_f16act = P36_VK_KERNEL("vulkan/dense_q4k_decode_f16act.spv", 3, 28, 1u << 2);
+    p36_vk.dense_q4k_decode_r1_f16act = P36_VK_KERNEL("vulkan/dense_q4k_decode_r1_f16act.spv", 3, 28, 1u << 2);
+    p36_vk.dense_q5k_decode_f16act = P36_VK_KERNEL("vulkan/dense_q5k_decode_f16act.spv", 3, 28, 1u << 2);
+    p36_vk.dense_q6k_decode_f16act = P36_VK_KERNEL("vulkan/dense_q6k_decode_f16act.spv", 3, 28, 1u << 2);
     p36_vk.dense_q3k_decode = P36_VK_KERNEL("vulkan/dense_q3k_decode.spv", 3, 28, 1u << 2);
     p36_vk.dense_q2k_decode = P36_VK_KERNEL("vulkan/dense_q2k_decode.spv", 3, 28, 1u << 2);
     p36_vk.dense_q3k_rows = P36_VK_KERNEL("vulkan/dense_q3k_rows.spv", 3, 28, 1u << 2);
@@ -619,6 +673,11 @@ int p36_gpu_init(void) {
     }
     fprintf(stderr, "p36: Vulkan generic backend%s, subgroup %u\n",
             p36_vk.bc250 ? ", BC-250 fast path" : "", p36_vk.subgroup_size);
+    {
+        char acc_line[512];
+        p36_vk_acc_format(p36_vk_acc_modes(), acc_line, sizeof(acc_line));
+        fprintf(stderr, "%s\n", acc_line);
+    }
     if (p36_vk.bc250) {
         fprintf(stderr, "p36: Vulkan queue family %u: %s (%u queue%s exposed)\n",
                 p36_vk.queue_family,

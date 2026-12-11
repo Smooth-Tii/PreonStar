@@ -2973,6 +2973,29 @@ static void test_vulkan_kquant_one(uint32_t type, uint64_t row_bytes) {
     }
     TEST_ASSERT(max_abs < 2.0e-3f);
 
+    memset(out_host, 0, (size_t)out_dim * sizeof(float));
+    TEST_ASSERT(p36_gpu_matmul_k_quant_f16act_scaled_tensor(out, weights_raw, weight_alloc, 0,
+                                                            type, in_dim, out_dim, x, 1.0f) != 0);
+    TEST_ASSERT(p36_gpu_tensor_read(out, 0, out_host, (uint64_t)out_dim * sizeof(float)) != 0);
+    {
+        float *w_f32 = (float *)malloc((size_t)in_dim * sizeof(float));
+        TEST_ASSERT(w_f32 != NULL);
+        max_abs = 0.0f;
+        for (uint32_t o = 0; o < out_dim; o++) {
+            const uint8_t *row = (const uint8_t *)weights_raw + (uint64_t)o * row_bytes;
+            TEST_ASSERT(p36_quant_dequantize(type, row, w_f32, in_dim));
+            double ref = 0.0;
+            for (uint32_t i = 0; i < in_dim; i++) ref += (double)w_f32[i] * (double)x_host[i];
+            float err = fabsf(out_host[o] - (float)ref);
+            if (err > max_abs) max_abs = err;
+        }
+        free(w_f32);
+        if (!(max_abs < 5.0e-3f))
+            fprintf(stderr, "p36-test: kquant_matvec FAIL type=%u (Q%u_K) input=f16act max_abs=%g\n",
+                    (unsigned)type, (unsigned)type - 8u, (double)max_abs);
+        TEST_ASSERT(max_abs < 5.0e-3f);
+    }
+
     free(xq);
     free(x_host);
     free(out_host);

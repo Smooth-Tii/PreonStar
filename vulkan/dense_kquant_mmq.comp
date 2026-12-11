@@ -1,4 +1,11 @@
 #version 460
+#ifdef P36_ACC_F32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_acc.glsl"
+#else
+#define P36_ACC2 f16vec2
+#define P36_ACC_FMA(a, b, c) fma(a, b, c)
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -193,8 +200,8 @@ void main(void) {
     uint out_row0 = row0 + lane_row * RPL;
     uint out_tok0 = tok0 + wave * 32u + lane_tok * 8u;
     uint tp0 = wave * 16u + lane_tok * 4u;
-    f16vec2 sum[RPL * 4u];
-    [[unroll]] for (uint i = 0u; i < RPL * 4u; i++) sum[i] = f16vec2(0.0);
+    P36_ACC2 sum[RPL * 4u];
+    [[unroll]] for (uint i = 0u; i < RPL * 4u; i++) sum[i] = P36_ACC2(0.0);
     bool wave_live = tok0 + wave * 32u < pc.n_tok;
 
     uint st_tp = lid >> 1u;
@@ -345,8 +352,8 @@ void main(void) {
                     [[unroll]] for (uint r = 0u; r < RPL; r++) {
                         f16vec2 a = subk == 0u ? av4[r].xy : av4[r].zw;
                         [[unroll]] for (uint tp = 0u; tp < 4u; tp++)
-                            sum[r * 4u + tp] = fma(f16vec2(a.x), be[tp],
-                                fma(f16vec2(a.y), bo[tp], sum[r * 4u + tp]));
+                            sum[r * 4u + tp] = P36_ACC_FMA(f16vec2(a.x), be[tp],
+                                P36_ACC_FMA(f16vec2(a.y), bo[tp], sum[r * 4u + tp]));
                     }
                 }
             }
