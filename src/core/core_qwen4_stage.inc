@@ -566,9 +566,18 @@ int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud) {
     return n;
 }
 
+int p36_test_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32_t *blocks) {
+    return p36_gpu_bcq_arena_stats(alloc_bytes, used_bytes, blocks);
+}
+
 #undef Q4S_FAIL
 
 #else  /* P36_NO_GPU */
+
+int p36_test_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32_t *blocks) {
+    (void)alloc_bytes; (void)used_bytes; (void)blocks;
+    return 0;
+}
 
 int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud) {
     (void)e; (void)fn; (void)ud;

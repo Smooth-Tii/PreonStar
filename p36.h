@@ -509,6 +509,8 @@ int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margi
 /* Content hash of every tensor a BCQ engine loaded (stage gate).  Returns the count or a negative errno. */
 typedef void (*p36_tensor_hash_fn)(void *ud, const char *name, uint64_t bytes, uint64_t hash);
 int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud);
+/* BCQ weight arena of this process: block bytes, used bytes (256-byte rounded), block count. */
+int p36_test_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32_t *blocks);
 
 /* Frees the prefill slab of a stage session after its prefill is done (no-op if it has none). */
 void p36_inkling2_stage_release_prefill(p36_session *s);
