@@ -151,6 +151,11 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
+            if (r->json_mode == P36_JSON_MODE_STRICT_SCHEMA) {
+                free(key);
+                snprintf(err, errlen, "%s", P36_JSON_STRICT_SCHEMA_ERR);
+                goto image_error;   /* same cleanup as bad, keeps this message */
+            }
         } else if (!strcmp(key, "stream_options")) {
             if (!parse_stream_options(&p, &r->stream_include_usage)) {
                 free(key);

@@ -2731,10 +2731,11 @@ static void test_response_format_parse(void) {
         "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"strict\":true,"
         "\"schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":[\"string\",\"null\"]}}}}}",
         "{\"json_schema\":{\"name\":\"a\"},\"type\":\"json_schema\"}",
+        "{\"type\":\"json_schema\",\"json_schema\":{\"strict\":false,\"name\":\"a\"}}",
         "null",
         "{}",
     };
-    const int want[] = {0, 1, 2, 2, 0, 0};
+    const int want[] = {0, 1, P36_JSON_MODE_STRICT_SCHEMA, 2, 2, 0, 0};
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         const char *p = shapes[i];
         int mode = -1;
@@ -2752,6 +2753,15 @@ static void test_response_format_parse(void) {
         "{\"messages\":[],\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
     TEST_ASSERT(!parse_completion_request(NULL, NULL,
         "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
+    /* strict json_schema is refused with its own message, not downgraded or reported as bad JSON */
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"strict\":true}}}",
+        128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "strict") != NULL);
+    TEST_ASSERT(!parse_completion_request(NULL, NULL,
+        "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"strict\":true}}}",
+        128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "strict") != NULL);
 }
 
 static void test_api_parsers_reject_nonfinite_numbers(void) {

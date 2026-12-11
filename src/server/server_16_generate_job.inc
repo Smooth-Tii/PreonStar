@@ -411,6 +411,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 snprintf(err, sizeof(err), "json mode: no logits");
                 break;
             }
+            if (how == 3 && !p36_json_complete(&json_st)) {
+                /* No token continues the object: ending here would hand the client a truncated object
+                 * with finish "stop", so report it as an error instead. */
+                finish = "error";
+                snprintf(err, sizeof(err), "json mode: no token continues the JSON object");
+                break;
+            }
             if (how != 0)
                 trace_event(s, trace_id, "json mode: sampler token rejected, picked %d (%s)", jt,
                             how == 1 ? "top64" : how == 2 ? "full scan" : "end of answer");
