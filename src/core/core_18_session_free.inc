@@ -723,6 +723,14 @@ bool p36_session_in_think(p36_session *s) {
     return false;
 }
 
+/* Pool, head on the last stage: the server holds one chosen token that is not in the transcript yet. */
+bool p36_session_in_think_with(p36_session *s, int next_token) {
+    if (!s) return false;
+    if (next_token >= 0 && next_token == s->engine->vocab.think_end_id) return false;
+    if (next_token >= 0 && next_token == s->engine->vocab.think_start_id) return true;
+    return p36_session_in_think(s);
+}
+
 /* An EOS while the transcript's <think> block is still unclosed would end the
  * reply with no visible text at all: quantized models near-tie </think> and
  * EOS right after the forced-open <think>.  Callers map that EOS to </think>

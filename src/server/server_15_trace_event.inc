@@ -211,6 +211,52 @@ static void log_tool_calls_summary(const char *ctx, const tool_calls *calls) {
     buf_free(&names);
 }
 
+/* ---- --qpool scheduler (ported from an earlier pool server) ----
+ * Everything below is reached only when `s->qpool` is set. The globals stay false on every other path, so a server
+ * without --qpool takes the old branch at each use. */
+
+/* P36_SERVER_CONTINUOUS (qpool only, default ON there, =0 is refused at startup, see server_qpool_check): decode tokens
+ * are always pending, so a prefill no longer waits for decode_pending == 0; the decode worker stops submitting and
+ * drains for it instead. */
+static bool g_server_continuous = false;
+/* P36_SERVER_CONT_INTERLEAVE (with continuous decode, default ON, =0 off): prefill in slices that end on multiples of
+ * P36_SERVER_CONT_PREFILL_CHUNK tokens (default 1024, server_il_next_target) while streams decode; after each slice the
+ * decode worker owes a TURN (g_cont_turn): it finishes the replies that have arrived, lets those streams post their next
+ * token, and submits them BEFORE the next slice. The steps travel ahead of the next slice in the stage FIFOs, so S1
+ * computes the slice while the other stages run the steps. */
+static bool g_cont_interleave = false;
+static int g_cont_turn = 0;   /* model_mu: 1 = the decode worker owes a turn before the next prefill slice */
+static int g_cont_chunk = 1024;   /* P36_SERVER_CONT_PREFILL_CHUNK; slices sit on multiples of it (server_il_next_target) */
+
+/* A 0/1 switch with a path-dependent default: unset or empty -> dflt, "1..." -> on, anything else ("0") -> off. */
+static bool server_switch_on(const char *v, bool dflt) {
+    return v && v[0] ? v[0] == '1' : dflt;
+}
+
+/* P36_SERVER_CONT_FINAL: tokens of the final slice, the one that needs logits and so drains the pool pipeline. Unset or
+ * empty = 64, N > 0 = N, "0" = no split (the final slice is the whole remainder, G-B reference gate). Anything else = 64. */
+static int server_cont_final_tokens(void) {
+    const char *v = getenv("P36_SERVER_CONT_FINAL");
+    if (!v || !v[0]) return 64;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 0 || n > 1000000) return 64;
+    return (int)n;
+}
+
+static bool server_il_active(const server *s) { return s && s->qpool && g_cont_interleave; }
+
+/* --qpool: continuous decode is the only path (the batched eval call never reaches a pool session), and
+ * interleaved prefill is on unless P36_SERVER_CONT_INTERLEAVE=0. server_qpool_check refused P36_SERVER_CONTINUOUS=0.
+ * Called once from main before any thread starts, never on a server without --qpool. */
+static void server_qpool_init_globals(void) {
+    g_server_continuous = true;
+    g_cont_interleave = server_switch_on(getenv("P36_SERVER_CONT_INTERLEAVE"), true);
+    g_cont_chunk = 1024;
+    const char *ck = getenv("P36_SERVER_CONT_PREFILL_CHUNK");
+    if (ck && atoi(ck) > 0) g_cont_chunk = atoi(ck);
+}
+
 static int server_next_prefill_slot_locked(const server *s) {
     if (!s || s->slot_count <= 0) return -1;
     for (int n = 1; n <= s->slot_count; n++) {
@@ -230,7 +276,8 @@ static bool server_prefill_enter(server *s, server_slot *slot) {
     slot->prefill_waiting = true;
     pthread_cond_broadcast(&s->model_cv);
     while (!g_stop_requested &&
-           (s->model_busy || s->decode_pending > 0 ||
+           (s->model_busy || (s->decode_pending > 0 && !(s->qpool && g_server_continuous)) ||
+            (server_il_active(s) && g_cont_turn) ||
             server_next_prefill_slot_locked(s) != slot->id)) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }
@@ -252,6 +299,7 @@ static void server_prefill_leave(server *s) {
     if (!s->batched_mode) return;
     pthread_mutex_lock(&s->model_mu);
     s->model_busy = false;
+    if (server_il_active(s)) g_cont_turn = 1;   /* the decode worker steps every stream before the next slice */
     pthread_cond_broadcast(&s->model_cv);
     pthread_mutex_unlock(&s->model_mu);
 }
@@ -269,7 +317,28 @@ static int server_prefill_quantum_default(bool generation_active) {
     return quantum;
 }
 
+/* Interleaved prefill slicing rule, a function of the prompt only, so the text is
+ * the same run to run: slices end on multiples of `chunk` counted from position 0 (1024 = the prefill GEMM chunk, so
+ * the rows match the unsliced path); the slice that needs logits is the last `fin` tokens (64), split off so the model is
+ * held only briefly; a remainder of at most `fold` rows (16) before it is not sent alone but folded into the final slice
+ * (a 2-row slice cost a full pass through every stage). fin = 0 splits nothing off.
+ * Returns the end of the next slice. */
+static int server_il_next_target(int done, int len, int chunk, int fin, int fold) {
+    if (chunk <= 0) chunk = 1024;
+    if (done >= len) return len;
+    long next = ((long)done / chunk + 1) * chunk;
+    if (next < len) return (int)next;
+    const int rem = len - done;
+    if (fin > 0 && rem > fin && rem - fin > fold) return len - fin;
+    return len;
+}
+
 static int server_prefill_quantum_for(const server *s, bool generation_active) {
+    /* Interleaved prefill slices EVERY prompt at the interleave chunk, idle or not. Slicing that followed
+     * generation_active depended on request timing (is another stream decoding when this slice is chosen?), and slices
+     * that are not multiples of 1024 change the prefill numerics: the same prompt gave different text from
+     * run to run. Now the slicing, and so the text, depends only on the prompt. */
+    if (server_il_active(s)) return g_cont_chunk;
     if (generation_active && s && s->mixed_prefill_quantum > 0)
         return s->mixed_prefill_quantum;
     return server_prefill_quantum_default(generation_active);
@@ -303,6 +372,28 @@ static int server_session_sync(server *s, server_slot *slot,
     while (!g_stop_requested && (!called || done < prompt->len)) {
         int target = done + server_prefill_quantum(s);
         if (target > prompt->len || target < done) target = prompt->len;
+        if (server_il_active(s)) {
+            target = server_il_next_target(done, prompt->len, g_cont_chunk, server_cont_final_tokens(), 16);
+            /* Interleaved prefill (continuous decode): the slice that needs logits drains the whole pool pipeline while
+             * it holds the model, so it must be short and start on a settled pipeline. Split it off
+             * (P36_SERVER_CONT_FINAL tokens, default 64, 0 = no split), and before it wait, WITHOUT the model, until no
+             * prefill chunk is in flight. */
+            if (target == prompt->len) {
+                /* The settle only protects decoding streams from a long model hold; with none it only breaks the
+                 * overlap of the last chunks (measured on a lone 4k prefill: -15.2% -> -6.5%). It never
+                 * changes the slicing, so the text does not depend on it. */
+                pthread_mutex_lock(&s->model_mu);
+                const bool decoding = s->active_generations > 0;
+                pthread_mutex_unlock(&s->model_mu);
+                if (decoding) {
+                    for (int k = 0; k < 30000 && !g_stop_requested; k++) {   /* at most ~60 s, then go ahead anyway */
+                        int left = p36_pool_prefill_settle(s->engine);
+                        if (left <= 0) break;
+                        usleep(2000);
+                    }
+                }
+            }
+        }
         p36_tokens prefix = *prompt;
         prefix.len = target;
         if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
@@ -427,6 +518,109 @@ static int server_eval_token(server *s, server_slot *slot, int token,
     return rc;
 }
 
+/* Head on the last stage (--qpool): evaluate the pending token and select the next one in ONE pool step, the last
+ * stage samples. pend < 0: sample-only (the first token after the prefill). force_close: the server closes thinking
+ * without looking at the logits (the sampler does not run, rng unchanged), so the pending token is evaluated plainly.
+ * Returns the token, or -1 with err set. *rq carries the sampler settings, rng in and out. */
+static int server_remote_select(server *s, server_slot *slot, int pend, bool force_close, int close_id,
+                                p36_remote_sample *rq, int *close_rank, char *err, size_t errlen) {
+    p36_remote_sample_result res;
+    *close_rank = 0;
+    if (force_close) {
+        if (pend >= 0 && server_eval_token(s, slot, pend, err, errlen) != 0) return -1;
+        return close_id;
+    }
+    if (pend >= 0) {
+        if (p36_pool_sample_arm(slot->session, rq, err, errlen) != 0) return -1;
+        if (server_eval_token(s, slot, pend, err, errlen) != 0) { (void)p36_pool_sample_take(slot->session, &res); return -1; }
+        if (p36_pool_sample_take(slot->session, &res) != 0) { snprintf(err, errlen, "the last stage returned no sample"); return -1; }
+    } else {
+        if (!s->batched_mode) pthread_mutex_lock(&s->inference_mu);
+        int rc = p36_pool_sample_now(slot->session, rq, &res, err, errlen);
+        if (!s->batched_mode) pthread_mutex_unlock(&s->inference_mu);
+        if (rc != 0) return -1;
+    }
+    rq->rng = res.rng_after;
+    *close_rank = res.close_rank;
+    return res.token;
+}
+
+/* Pooled MTP, start of a stream of cycles (design section 2.2 step 1): sample the first token and draft from it on the
+ * last stage, synchronously. 0 = ok, -2 = soft refusal (the caller decodes plain), -1 = failed with err set. */
+static int server_spec_start(server *s, server_slot *slot, const p36_remote_sample *rq, uint32_t cap,
+                             p36_pool_spec_result *out, char *err, size_t errlen) {
+    if (!s->batched_mode) pthread_mutex_lock(&s->inference_mu);
+    int rc = p36_pool_spec_start(slot->session, rq, cap, out, err, errlen);
+    if (!s->batched_mode) pthread_mutex_unlock(&s->inference_mu);
+    return rc;
+}
+
+/* Pooled MTP, one cycle: verify rows [t0, d1..dk] go down the pipeline as ONE step.
+ * Batched mode posts the step to the continuous decode worker like server_eval_token does (decode_ntok > 0 marks it a
+ * spec cycle); a single slot runs it inline. *res is the finished cycle. 0 = ok, -2 = soft refusal, 1 = failed. */
+static int server_spec_step(server *s, server_slot *slot, const int *verify, int n, const p36_remote_sample *rq,
+                            uint32_t cap, p36_pool_spec_result *res, char *err, size_t errlen) {
+    if (n < 1 || n > P36_POOL_SPEC_MAX_VERIFY) {
+        if (err && errlen) snprintf(err, errlen, "spec cycle with %d rows", n);
+        return 1;
+    }
+    if (!s->batched_mode) {
+        pthread_mutex_lock(&s->inference_mu);
+        int rc = p36_pool_spec_submit(slot->session, verify, n, rq, cap, err, errlen);
+        if (rc == 0) {
+            p36_session *rd = NULL;
+            int w;
+            do { w = p36_pool_decode_wait_next(s->engine, 10, &rd); } while (w == 0 && !g_stop_requested);
+            if (w != 1 || rd != slot->session) {
+                if (err && errlen) snprintf(err, errlen, "the pool returned no reply for the spec cycle");
+                p36_session_invalidate(slot->session);
+                rc = 1;
+            } else if (p36_pool_decode_finish(slot->session, err, errlen) != 0) {
+                p36_session_invalidate(slot->session);
+                rc = 1;
+            } else if (p36_pool_spec_take(slot->session, res) != 0) {
+                if (err && errlen) snprintf(err, errlen, "the last stage returned no spec result");
+                p36_session_invalidate(slot->session);
+                rc = 1;
+            }
+        }
+        telemetry_note_decode(s, 1);
+        pthread_mutex_unlock(&s->inference_mu);
+        return rc == 0 ? 0 : rc == -2 ? -2 : 1;
+    }
+    pthread_mutex_lock(&s->model_mu);
+    if (slot->decode_pending || slot->decode_in_flight) {
+        pthread_mutex_unlock(&s->model_mu);
+        if (err && errlen) snprintf(err, errlen, "session already has a decode in flight");
+        return 1;
+    }
+    slot->decode_ntok = n;
+    memcpy(slot->decode_tokens, verify, (size_t)n * sizeof(int));
+    slot->mtp_rq = *rq;
+    slot->mtp_cap = cap;
+    slot->decode_rc = 1;
+    slot->decode_err[0] = '\0';
+    slot->decode_done = false;
+    slot->decode_pending = true;
+    s->decode_pending++;
+    pthread_cond_broadcast(&s->model_cv);
+    while ((!slot->decode_done && !g_stop_requested) || slot->decode_in_flight) {
+        pthread_cond_wait(&s->model_cv, &s->model_mu);
+    }
+    if (!slot->decode_done && slot->decode_pending) {
+        /* Woken by shutdown before the decode thread took the request: withdraw it. */
+        slot->decode_pending = false;
+        if (s->decode_pending > 0) s->decode_pending--;
+    }
+    int rc = slot->decode_done ? slot->decode_rc : 1;
+    if (rc == 0) *res = slot->spec_res;
+    else if (err && errlen) snprintf(err, errlen, "%s", slot->decode_err[0] ? slot->decode_err : "decode interrupted");
+    slot->decode_ntok = 0;
+    slot->decode_done = false;
+    pthread_mutex_unlock(&s->model_mu);
+    return rc == 0 ? 0 : rc == -2 ? -2 : 1;
+}
+
 static long server_decode_coalesce_us(void) {
     long us = 2000;
     const char *env = getenv("P36_SERVER_DECODE_COALESCE_US");
@@ -460,12 +654,244 @@ static void timespec_add_us(struct timespec *ts, long us) {
     ts->tv_nsec %= 1000000000L;
 }
 
+/* Continuous decode (--qpool): no batch boundary. Each pending slot's token is submitted to the pool as soon as it is
+ * posted; each reply is finished (local commit, head state) as soon as it arrives and only that slot is woken, so its
+ * generator samples and posts the next token while the other streams are still on the workers. model_busy is held while
+ * any step is in flight. A waiting prefill stops new submits; once the in-flight steps are finished, model_busy is
+ * released for it. Entered with model_mu held, returns with it held.
+ * A posted decode with decode_ntok > 0 is a pooled MTP cycle (server_spec_step): same path, other calls. */
+static server_slot *server_slot_of_session(server *s, p36_session *ss) {
+    for (int i = 0; i < s->slot_count; i++) if (s->slots[i].session == ss) return &s->slots[i];
+    return NULL;
+}
+
+static void server_decode_done_locked(server_slot *slot, int rc, const char *err) {
+    slot->decode_in_flight = false;
+    slot->decode_rc = rc;
+    if (rc != 0) snprintf(slot->decode_err, sizeof(slot->decode_err), "%.150s", err && err[0] ? err : "continuous decode failed");
+    slot->decode_done = true;
+}
+
+/* Submit one posted step (plain token or spec cycle). Called with inference_mu held. A soft refusal (-2) leaves the
+ * session valid: the generator decodes plain. Any other failure invalidates it, as the batch path does (the next request
+ * restarts at position 0). */
+static int server_cont_submit_slot(server_slot *slot, char *err, size_t errlen) {
+    int rc = slot->decode_ntok > 0
+        ? p36_pool_spec_submit(slot->session, slot->decode_tokens, slot->decode_ntok, &slot->mtp_rq, slot->mtp_cap, err, errlen)
+        : p36_pool_decode_submit(slot->session, slot->decode_token, err, errlen);
+    if (rc != 0 && rc != -2) p36_session_invalidate(slot->session);
+    return rc;
+}
+
+/* Finish one arrived reply. Called with inference_mu held. */
+static int server_cont_finish_session(server *s, p36_session *rd, char *err, size_t errlen) {
+    server_slot *slot = server_slot_of_session(s, rd);
+    int rc = p36_pool_decode_finish(rd, err, errlen);
+    if (rc == 0 && slot && slot->decode_ntok > 0 && p36_pool_spec_take(rd, &slot->spec_res) != 0) {
+        snprintf(err, errlen, "the last stage returned no spec result");
+        rc = 1;
+    }
+    if (rc != 0) p36_session_invalidate(rd);
+    telemetry_note_decode(s, 1);
+    return rc;
+}
+
+static void decode_worker_continuous(server *s) {
+    int n_if = 0;   /* steps in flight on the workers */
+    const bool blog = getenv("P36_SERVER_BATCH_LOG") != NULL;
+    for (;;) {
+        const bool prefill_wants = server_next_prefill_slot_locked(s) >= 0;
+        if (!prefill_wants && (n_if > 0 || !s->model_busy) && s->decode_pending > 0) {
+            server_slot *sub[64]; int ns = 0;
+            for (int i = 0; i < s->slot_count && ns < 64; i++) {
+                server_slot *slot = &s->slots[i];
+                if (!slot->decode_pending) continue;
+                slot->decode_pending = false;
+                slot->decode_in_flight = true;
+                s->decode_pending--;
+                sub[ns++] = slot;
+            }
+            s->model_busy = true;
+            pthread_mutex_unlock(&s->model_mu);
+            int okn = 0, rcs[64]; char errs[64][96];
+            pthread_mutex_lock(&s->inference_mu);
+            for (int i = 0; i < ns; i++) {
+                errs[i][0] = 0;
+                rcs[i] = server_cont_submit_slot(sub[i], errs[i], sizeof(errs[i]));
+                if (rcs[i] == 0) okn++;
+            }
+            pthread_mutex_unlock(&s->inference_mu);
+            pthread_mutex_lock(&s->model_mu);
+            n_if += okn;
+            for (int i = 0; i < ns; i++) if (rcs[i] != 0) server_decode_done_locked(sub[i], rcs[i] == -2 ? -2 : 1, errs[i]);
+            if (okn < ns) pthread_cond_broadcast(&s->model_cv);
+        }
+        if (n_if > 0) {
+            pthread_mutex_unlock(&s->model_mu);
+            p36_session *ready = NULL;
+            int w = p36_pool_decode_wait_next(s->engine, 1, &ready);
+            char err[160] = {0};
+            int rc = 1;
+            double t0 = now_sec();
+            if (w == 1) {
+                pthread_mutex_lock(&s->inference_mu);
+                rc = server_cont_finish_session(s, ready, err, sizeof(err));
+                pthread_mutex_unlock(&s->inference_mu);
+                /* t_ms = finish time (monotonic ms): with in_flight_before = N for N streams, 1000 / median gap between
+                 * consecutive finishes is the steady-state aggregate rate (the analogue of the batch-log median) */
+                if (blog) server_log(P36_LOG_DEFAULT, "p36-server: continuous step head elapsed=%.3f ms status=%s in_flight_before=%d t_ms=%.3f",
+                                     (now_sec() - t0) * 1000.0, rc == 0 ? "ok" : "error", n_if, now_sec() * 1000.0);
+            } else if (w < 0) {   /* only this thread clears decode_in_flight, so reading it here without model_mu is safe */
+                pthread_mutex_lock(&s->inference_mu);
+                for (int i = 0; i < s->slot_count; i++) if (s->slots[i].decode_in_flight) p36_session_invalidate(s->slots[i].session);
+                pthread_mutex_unlock(&s->inference_mu);
+            }
+            pthread_mutex_lock(&s->model_mu);
+            if (w == 1) {
+                server_slot *slot = server_slot_of_session(s, ready);
+                if (slot) server_decode_done_locked(slot, rc, err);
+                n_if--;
+            } else if (w < 0) {   /* the pool broke: every step in flight is lost */
+                for (int i = 0; i < s->slot_count; i++)
+                    if (s->slots[i].decode_in_flight) server_decode_done_locked(&s->slots[i], 1, "qpool broken");
+                n_if = 0;
+            }
+            if (n_if == 0) s->model_busy = false;
+            if (w != 0) pthread_cond_broadcast(&s->model_cv);
+            continue;
+        }
+        if (s->model_stopping && s->decode_pending == 0) break;
+        pthread_cond_wait(&s->model_cv, &s->model_mu);
+    }
+}
+
+/* Interleaved variant (P36_SERVER_CONT_INTERLEAVE, default on). model_busy is held only while this thread does GPU work
+ * (submit, head) or a prefill slice runs, NOT while steps wait on the workers, so a prefill slice can run with steps in
+ * flight (the pool parks their replies). Entered with model_mu held, returns with it held. */
+static void server_cont_finish_locked_out(server *s, p36_session *rd, int *n_if, bool blog) {
+    /* called with model_mu NOT held; finishes one ready step and wakes its slot */
+    char err[160] = {0};
+    double t0 = now_sec();
+    pthread_mutex_lock(&s->inference_mu);
+    int rc = server_cont_finish_session(s, rd, err, sizeof(err));
+    pthread_mutex_unlock(&s->inference_mu);
+    pthread_mutex_lock(&s->model_mu);
+    if (blog) server_log(P36_LOG_DEFAULT, "p36-server: continuous step head elapsed=%.3f ms status=%s in_flight_before=%d t_ms=%.3f",
+                         (now_sec() - t0) * 1000.0, rc == 0 ? "ok" : "error", *n_if, now_sec() * 1000.0);
+    server_slot *slot = server_slot_of_session(s, rd);
+    if (slot) server_decode_done_locked(slot, rc, err);
+    (*n_if)--;
+    pthread_cond_broadcast(&s->model_cv);
+}
+
+static void server_cont_broken_locked_out(server *s, int *n_if) {
+    pthread_mutex_lock(&s->inference_mu);
+    for (int i = 0; i < s->slot_count; i++) if (s->slots[i].decode_in_flight) p36_session_invalidate(s->slots[i].session);
+    pthread_mutex_unlock(&s->inference_mu);
+    pthread_mutex_lock(&s->model_mu);
+    for (int i = 0; i < s->slot_count; i++)
+        if (s->slots[i].decode_in_flight) server_decode_done_locked(&s->slots[i], 1, "qpool broken");
+    *n_if = 0;
+    pthread_cond_broadcast(&s->model_cv);
+}
+
+static void decode_worker_continuous_il(server *s) {
+    int n_if = 0;
+    const bool blog = getenv("P36_SERVER_BATCH_LOG") != NULL;
+    for (;;) {
+        /* A. finish every reply that has arrived, unless a prefill slice runs */
+        if (n_if > 0 && !s->model_busy) {
+            s->model_busy = true;
+            pthread_mutex_unlock(&s->model_mu);
+            int nd = 0; bool brk = false;
+            for (;;) {
+                p36_session *rd = NULL;
+                int w = p36_pool_decode_wait_next(s->engine, 0, &rd);
+                if (w == 1) { server_cont_finish_locked_out(s, rd, &n_if, blog); pthread_mutex_unlock(&s->model_mu); nd++; continue; }
+                if (w < 0) brk = true;
+                break;
+            }
+            if (brk) server_cont_broken_locked_out(s, &n_if);   /* returns with model_mu held */
+            else pthread_mutex_lock(&s->model_mu);
+            s->model_busy = false;
+            pthread_cond_broadcast(&s->model_cv);
+            (void)nd;
+        }
+        const bool pf = server_next_prefill_slot_locked(s) >= 0;
+        /* B. the decode turn after a prefill slice: give the streams that just got their token up to 2 ms to post the
+         * next one, so every running stream takes one step per slice */
+        if (g_cont_turn == 1 && !s->model_busy) {
+            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); timespec_add_us(&dl, 2000);
+            /* active_generations does not count the prefilling slot yet (server_generation_enter runs after the
+             * session sync), so it is the number of decoding streams */
+            while (s->decode_pending + n_if < s->active_generations &&
+                   pthread_cond_timedwait(&s->model_cv, &s->model_mu, &dl) != ETIMEDOUT) {}
+        }
+        /* C. submit the pending tokens: when no prefill slice runs, and no prefill waits or it is the decode turn */
+        if (!s->model_busy && s->decode_pending > 0 && (!pf || g_cont_turn)) {
+            server_slot *sub[64]; int ns = 0;
+            for (int i = 0; i < s->slot_count && ns < 64; i++) {
+                server_slot *slot = &s->slots[i];
+                if (!slot->decode_pending) continue;
+                slot->decode_pending = false;
+                slot->decode_in_flight = true;
+                s->decode_pending--;
+                sub[ns++] = slot;
+            }
+            s->model_busy = true;
+            pthread_mutex_unlock(&s->model_mu);
+            int okn = 0, rcs[64]; char errs[64][96];
+            const double ts0 = now_sec();
+            pthread_mutex_lock(&s->inference_mu);
+            for (int i = 0; i < ns; i++) {
+                errs[i][0] = 0;
+                rcs[i] = server_cont_submit_slot(sub[i], errs[i], sizeof(errs[i]));
+                if (rcs[i] == 0) okn++;
+            }
+            pthread_mutex_unlock(&s->inference_mu);
+            if (blog) server_log(P36_LOG_DEFAULT, "p36-server: continuous submit n=%d elapsed=%.3f ms (S1 local layers + send)", ns, (now_sec() - ts0) * 1000.0);
+            pthread_mutex_lock(&s->model_mu);
+            n_if += okn;
+            s->model_busy = false;
+            for (int i = 0; i < ns; i++) if (rcs[i] != 0) server_decode_done_locked(sub[i], rcs[i] == -2 ? -2 : 1, errs[i]);
+            pthread_cond_broadcast(&s->model_cv);
+        }
+        /* D. close the turn: the next prefill slice may run (its chunks queue behind the steps just sent) */
+        if (g_cont_turn && !s->model_busy) { g_cont_turn = 0; pthread_cond_broadcast(&s->model_cv); }
+        if (s->model_stopping && s->decode_pending == 0 && n_if == 0) break;
+        /* E. wait: for a reply (1 ms poll, no lock held; a reply found is finished at once) or for the cv */
+        if (n_if > 0) {
+            pthread_mutex_unlock(&s->model_mu);
+            p36_session *rd = NULL;
+            int w = p36_pool_decode_wait_next(s->engine, 1, &rd);
+            if (w == 1) server_cont_finish_locked_out(s, rd, &n_if, blog);
+            else if (w < 0) server_cont_broken_locked_out(s, &n_if);
+            else pthread_mutex_lock(&s->model_mu);
+            continue;
+        }
+        if (s->decode_pending > 0 && !s->model_busy && !pf) continue;
+        pthread_cond_wait(&s->model_cv, &s->model_mu);
+    }
+}
+
 static void *decode_worker_main(void *arg) {
     server *s = arg;
     p36_decode_item *items = xmalloc((size_t)s->slot_count * sizeof(*items));
     server_slot **members = xmalloc((size_t)s->slot_count * sizeof(*members));
     const long coalesce_us = server_decode_coalesce_us();
     pthread_mutex_lock(&s->model_mu);
+    if (s->qpool) {
+        /* --qpool: continuous decode is the only path (the batched eval call never reaches a pool session).
+         * The switches were set by server_qpool_init_globals before any thread started. */
+        server_log(P36_LOG_DEFAULT, "p36-server: continuous decode on (qpool, no batch boundary)%s",
+                   g_cont_interleave ? ", prefill interleaved in slices" : "");
+        if (g_cont_interleave) server_log(P36_LOG_DEFAULT, "p36-server: interleaved prefill slice %d tokens, final slice %d tokens",
+                                          g_cont_chunk, server_cont_final_tokens());
+        if (g_cont_interleave) decode_worker_continuous_il(s); else decode_worker_continuous(s);
+        pthread_mutex_unlock(&s->model_mu);
+        free(members); free(items);
+        return NULL;
+    }
     for (;;) {
         while (s->decode_pending == 0 && !s->model_stopping)
             pthread_cond_wait(&s->model_cv, &s->model_mu);

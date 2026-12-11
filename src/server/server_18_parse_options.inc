@@ -1,3 +1,116 @@
+/* ---- --qpool option checks -------------------------------------------------------------------------------------------
+ * server_qpool_check holds every refusal, so the unit tests can run it without the exit(2) of parse_options. */
+
+#define SERVER_QPOOL_MAX_SESSIONS 8   /* QS_MAX_SLOTS of the stage protocol */
+
+/* "HOST:PORT[,HOST:PORT]" -> number of workers (1 or 2), or 0 when the text is not that. */
+static int server_qpool_count_workers(const char *list) {
+    if (!list || !list[0]) return 0;
+    int n = 0;
+    const char *p = list;
+    for (;;) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        const char *colon = NULL;
+        for (size_t i = 0; i < len; i++) if (p[i] == ':') colon = p + i;
+        if (!colon || colon == p || colon + 1 >= p + len) return 0;
+        long port = 0;
+        for (const char *d = colon + 1; d < p + len; d++) {
+            if (*d < '0' || *d > '9') return 0;
+            port = port * 10 + (*d - '0');
+            if (port > 65535) return 0;
+        }
+        if (port < 1) return 0;
+        if (++n > 2) return 0;
+        if (!end) break;
+        p = end + 1;
+    }
+    return n;
+}
+
+/* "C1[,C2]" -> number of cuts (1 or 2) with cuts[] filled, or 0 when the text is not that or the cuts do not increase. */
+static int server_qpool_parse_cuts(const char *list, uint32_t cuts[2]) {
+    if (!list || !list[0]) return 0;
+    int n = 0;
+    const char *p = list;
+    for (;;) {
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(p, &end, 10);
+        if (end == p || errno || v < 1 || v > 1000) return 0;
+        if (*end != ',' && *end != '\0') return 0;
+        if (n == 2) return 0;
+        if (n == 1 && (uint32_t)v <= cuts[0]) return 0;
+        cuts[n++] = (uint32_t)v;
+        if (*end == '\0') break;
+        p = end + 1;
+    }
+    return n;
+}
+
+/* true = ok. Otherwise err holds the refusal and the caller exits 2. The two env values (P36_SERVER_CONTINUOUS,
+ * P36_QPOOL_HOP_F16) are passed in so the test does not touch the environment. */
+static bool server_qpool_check(const server_config *c, const char *continuous_env, const char *hop_f16_env,
+                               char *err, size_t errlen) {
+    const p36_engine_options *e = &c->engine;
+    if (!e->qpool_addr) {
+        const char *needs = e->qpool_cuts ? "--qpool-cuts" : e->qpool_mtp ? "--qpool-mtp" :
+                            e->qpool_mtp_fill ? "--qpool-mtp-fill" : e->qpool_parity ? "--parity" : NULL;
+        if (needs) { snprintf(err, errlen, "%s needs --qpool", needs); return false; }
+        return true;
+    }
+    const int workers = server_qpool_count_workers(e->qpool_addr);
+    if (workers == 0) {
+        snprintf(err, errlen, "--qpool takes HOST:PORT or HOST:PORT,HOST:PORT (one or two stage workers), got '%s'", e->qpool_addr);
+        return false;
+    }
+    if (e->qpool_cuts) {
+        uint32_t cuts[2] = {0, 0};
+        const int n = server_qpool_parse_cuts(e->qpool_cuts, cuts);
+        if (n == 0) {
+            snprintf(err, errlen, "--qpool-cuts takes C1 or C1,C2 (layer numbers, strictly increasing), got '%s'", e->qpool_cuts);
+            return false;
+        }
+        if (n != workers) {
+            snprintf(err, errlen, "--qpool-cuts needs one cut per worker: %d worker(s), %d cut(s)", workers, n);
+            return false;
+        }
+    }
+    if (c->kv_disk_dir) {
+        snprintf(err, errlen, "--qpool cannot be combined with --kv-disk-dir (not supported until per-stage snapshots are available)");
+        return false;
+    }
+    if (c->n_models_dirs) {
+        snprintf(err, errlen, "--qpool cannot be combined with --models-dir (a model swap would leave the workers on the old model)");
+        return false;
+    }
+    if (e->vision_path || c->n_vision_dirs) {
+        snprintf(err, errlen, "--qpool cannot be combined with --vision or --vision-dir (the stage protocol takes token ids only)");
+        return false;
+    }
+    if (e->backend == P36_BACKEND_CPU) {
+        snprintf(err, errlen, "--qpool needs the Vulkan backend (the stage forward has no CPU path)");
+        return false;
+    }
+    if (e->pool_connect) {
+        snprintf(err, errlen, "--qpool cannot be combined with --pool-connect (that is the Inkling pool)");
+        return false;
+    }
+    if (c->batched_sessions > SERVER_QPOOL_MAX_SESSIONS) {
+        snprintf(err, errlen, "--qpool supports at most %d sessions (--batched-session)", SERVER_QPOOL_MAX_SESSIONS);
+        return false;
+    }
+    if (c->batched_sessions > 0 && continuous_env && continuous_env[0] == '0') {
+        snprintf(err, errlen, "--qpool with --batched-session needs continuous decode: P36_SERVER_CONTINUOUS=0 is refused");
+        return false;
+    }
+    if (e->qpool_parity && hop_f16_env && hop_f16_env[0] == '1') {
+        snprintf(err, errlen, "--parity refuses P36_QPOOL_HOP_F16=1 (the fp16 hop is not bitwise)");
+        return false;
+    }
+    return true;
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -49,6 +162,28 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.pool_cut_end = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--pool-cut")) {
             c.engine.pool_cut = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--qpool")) {
+            c.engine.qpool_addr = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--qpool-cuts")) {
+            c.engine.qpool_cuts = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--qpool-mtp")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "on")) c.engine.qpool_mtp = 2;
+            else if (!strcmp(v, "off")) c.engine.qpool_mtp = 1;
+            else {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid %s value: %s (on or off)", arg, v);
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--qpool-mtp-fill")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "request")) c.engine.qpool_mtp_fill = 1;
+            else if (!strcmp(v, "always")) c.engine.qpool_mtp_fill = 2;
+            else {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid %s value: %s (request or always)", arg, v);
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--parity")) {
+            c.engine.qpool_parity = true;
         } else if (!strcmp(arg, "--chat-template")) {
             c.engine.chat_template = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--vision")) {
@@ -264,6 +399,13 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    if (!show_help) {
+        char qerr[256];
+        if (!server_qpool_check(&c, getenv("P36_SERVER_CONTINUOUS"), getenv("P36_QPOOL_HOP_F16"), qerr, sizeof(qerr))) {
+            server_log(P36_LOG_DEFAULT, "p36-server: %s", qerr);
+            exit(2);
+        }
+    }
     if (c.engine.pool_spare && !c.engine.pool_connect && !show_help) {
         server_log(P36_LOG_DEFAULT, "p36-server: --pool-spare needs --pool-connect");
         exit(2);
@@ -334,7 +476,16 @@ int main(int argc, char **argv) {
         cfg.engine.vision_path = s.models[s.model_initial].vision;
     }
     bool mtp_requested = cfg.engine.mtp_path != NULL || cfg.engine.mtp_draft_tokens > 1;
-    if (cfg.batched_sessions > 0) {
+    if (cfg.engine.qpool_addr) {
+        /* The engine open below would ignore a pool it cannot build and serve on S1 alone: refuse first. */
+        if (!p36_qpool_available()) {
+            server_log(P36_LOG_DEFAULT, "p36-server: --qpool: the pool coordinator is not built into this binary");
+            return 2;
+        }
+        server_qpool_init_globals();
+        if (mtp_requested)
+            server_log(P36_LOG_DEFAULT, "p36-server: --qpool: --mtp, --mtp-draft and --lookup-k belong on the last stage worker, MTP on this stage is ignored");
+    } else if (cfg.batched_sessions > 0) {
         cfg.engine.mtp_path = NULL;
         cfg.engine.mtp_draft_tokens = 1;
     }
@@ -343,6 +494,11 @@ int main(int argc, char **argv) {
     cfg.engine.context_size = cfg.ctx_size;
     cfg.engine.session_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     if (p36_engine_open(&engine, &cfg.engine) != 0) return 1;
+    if (cfg.engine.qpool_addr && !(p36_pool_decode_supported(engine) && p36_pool_head_remote(engine))) {
+        server_log(P36_LOG_DEFAULT, "p36-server: --qpool: the engine did not come up as a pool coordinator (continuous decode and a remote head are required)");
+        p36_engine_close(engine);
+        return 1;
+    }
 
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     log_context_memory(cfg.engine.backend, cfg.ctx_size,
@@ -355,6 +511,10 @@ int main(int argc, char **argv) {
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
+    s.qpool = cfg.engine.qpool_addr != NULL;
+    s.qpool_mtp_default = cfg.engine.qpool_mtp == 2;
+    s.qpool_mtp_fill_always = cfg.engine.qpool_mtp_fill == 2;
+    s.qpool_parity = cfg.engine.qpool_parity;
     s.telemetry_enabled = cfg.enable_metrics;
     s.slots_enabled = cfg.enable_slots;
     p36_spec_stats_set_enabled(cfg.enable_metrics);
@@ -443,10 +603,16 @@ int main(int argc, char **argv) {
                    "p36-server: batched mode resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
                    slot_count, server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true), server_decode_coalesce_us());
-        if (mtp_requested) {
+        if (mtp_requested && !s.qpool) {
             server_log(P36_LOG_DEFAULT,
                        "p36-server: MTP is disabled while multi-session batching is active");
         }
+    }
+    if (s.qpool) {
+        server_log(P36_LOG_DEFAULT, "p36-server: qpool workers=%s cuts=%s sessions=%d mtp default=%s fill=%s parity=%s",
+                   cfg.engine.qpool_addr, cfg.engine.qpool_cuts ? cfg.engine.qpool_cuts : "default", slot_count,
+                   s.qpool_mtp_default ? "on" : "off", s.qpool_mtp_fill_always ? "always" : "request",
+                   s.qpool_parity ? "on" : "off");
     }
     if (cfg.trace_path) {
         s.trace = fopen(cfg.trace_path, "w");
@@ -4783,6 +4949,190 @@ static void test_batched_prefill_round_robin(void) {
     TEST_ASSERT(server_next_prefill_slot_locked(&s) == -1);
 }
 
+/* --qpool, --qpool-cuts, --qpool-mtp, --qpool-mtp-fill, --parity and their refusals. */
+static void test_qpool_options(void) {
+    /* a server without the flags is unchanged */
+    char *plain_argv[] = {"p36-server", "--vulkan"};
+    server_config c = parse_options(2, plain_argv);
+    TEST_ASSERT(!c.engine.qpool_addr && !c.engine.qpool_cuts);
+    TEST_ASSERT(c.engine.qpool_mtp == 0 && c.engine.qpool_mtp_fill == 0 && !c.engine.qpool_parity);
+
+    /* all flags, two workers */
+    char *full_argv[] = {"p36-server", "--vulkan", "--qpool", "192.0.2.2:9000,192.0.2.3:9001", "--qpool-cuts", "14,28",
+                         "--qpool-mtp", "on", "--qpool-mtp-fill", "always", "--parity", "--batched-session", "4"};
+    c = parse_options((int)(sizeof(full_argv) / sizeof(full_argv[0])), full_argv);
+    TEST_ASSERT(c.engine.qpool_addr && !strcmp(c.engine.qpool_addr, "192.0.2.2:9000,192.0.2.3:9001"));
+    TEST_ASSERT(c.engine.qpool_cuts && !strcmp(c.engine.qpool_cuts, "14,28"));
+    TEST_ASSERT(c.engine.qpool_mtp == 2 && c.engine.qpool_mtp_fill == 2 && c.engine.qpool_parity);
+    TEST_ASSERT(c.batched_sessions == 4);
+
+    /* one worker, the other spellings of the values */
+    char *one_argv[] = {"p36-server", "--vulkan", "--qpool", "192.0.2.2:9000", "--qpool-cuts", "21", "--qpool-mtp", "off",
+                        "--qpool-mtp-fill", "request"};
+    c = parse_options((int)(sizeof(one_argv) / sizeof(one_argv[0])), one_argv);
+    TEST_ASSERT(c.engine.qpool_addr && !strcmp(c.engine.qpool_addr, "192.0.2.2:9000"));
+    TEST_ASSERT(c.engine.qpool_mtp == 1 && c.engine.qpool_mtp_fill == 1);
+
+    /* syntax helpers */
+    uint32_t cuts[2] = {0, 0};
+    TEST_ASSERT(server_qpool_count_workers("h:1") == 1);
+    TEST_ASSERT(server_qpool_count_workers("h:1,g:65535") == 2);
+    TEST_ASSERT(server_qpool_count_workers("h:1,g:2,k:3") == 0);
+    TEST_ASSERT(server_qpool_count_workers("h") == 0);
+    TEST_ASSERT(server_qpool_count_workers("h:") == 0);
+    TEST_ASSERT(server_qpool_count_workers(":9") == 0);
+    TEST_ASSERT(server_qpool_count_workers("h:0") == 0);
+    TEST_ASSERT(server_qpool_count_workers("h:65536") == 0);
+    TEST_ASSERT(server_qpool_count_workers("h:1,") == 0);
+    TEST_ASSERT(server_qpool_count_workers(NULL) == 0 && server_qpool_count_workers("") == 0);
+    TEST_ASSERT(server_qpool_parse_cuts("21", cuts) == 1 && cuts[0] == 21);
+    TEST_ASSERT(server_qpool_parse_cuts("14,28", cuts) == 2 && cuts[0] == 14 && cuts[1] == 28);
+    TEST_ASSERT(server_qpool_parse_cuts("28,14", cuts) == 0);
+    TEST_ASSERT(server_qpool_parse_cuts("14,14", cuts) == 0);
+    TEST_ASSERT(server_qpool_parse_cuts("0", cuts) == 0);
+    TEST_ASSERT(server_qpool_parse_cuts("1,2,3", cuts) == 0);
+    TEST_ASSERT(server_qpool_parse_cuts("a", cuts) == 0 && server_qpool_parse_cuts("1,", cuts) == 0);
+
+    /* refusals */
+    char err[256];
+    server_config ok = {0};
+    ok.engine.backend = P36_BACKEND_VULKAN;
+    ok.engine.qpool_addr = "h:1";
+    TEST_ASSERT(server_qpool_check(&ok, NULL, NULL, err, sizeof(err)));
+    server_config r = ok;
+    r.engine.qpool_addr = "h";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool takes"));
+    r = ok; r.kv_disk_dir = "/tmp/x";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--kv-disk-dir"));
+    r = ok; r.n_models_dirs = 1;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--models-dir"));
+    r = ok; r.engine.vision_path = "/tmp/v.gguf";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--vision"));
+    r = ok; r.n_vision_dirs = 1;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--vision"));
+    r = ok; r.engine.backend = P36_BACKEND_CPU;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "Vulkan"));
+    r = ok; r.engine.pool_connect = "h:2";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--pool-connect"));
+    r = ok; r.batched_sessions = 9;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "at most 8"));
+    r = ok; r.batched_sessions = 8;
+    TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));
+    TEST_ASSERT(!server_qpool_check(&r, "0", NULL, err, sizeof(err)) && strstr(err, "P36_SERVER_CONTINUOUS"));
+    r = ok;   /* one slot does not use the batched worker: the switch is harmless there */
+    TEST_ASSERT(server_qpool_check(&r, "0", NULL, err, sizeof(err)));
+    r = ok; r.engine.qpool_cuts = "14,28";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "one cut per worker"));
+    r = ok; r.engine.qpool_cuts = "x";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-cuts takes"));
+    r = ok; r.engine.qpool_cuts = "21";
+    TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));
+    r = ok; r.engine.qpool_parity = true;
+    TEST_ASSERT(server_qpool_check(&r, NULL, "0", err, sizeof(err)));
+    TEST_ASSERT(!server_qpool_check(&r, NULL, "1", err, sizeof(err)) && strstr(err, "P36_QPOOL_HOP_F16"));
+    r = ok; r.engine.qpool_addr = NULL;   /* the dependent flags without --qpool */
+    r.engine.qpool_cuts = "21";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-cuts needs --qpool"));
+    r.engine.qpool_cuts = NULL; r.engine.qpool_mtp = 2;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-mtp needs --qpool"));
+    r.engine.qpool_mtp = 0; r.engine.qpool_mtp_fill = 1;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-mtp-fill needs --qpool"));
+    r.engine.qpool_mtp_fill = 0; r.engine.qpool_parity = true;
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--parity needs --qpool"));
+    r.engine.qpool_parity = false;
+    TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));   /* no flags at all: nothing to refuse */
+    r.kv_disk_dir = "/tmp/x"; r.n_models_dirs = 1; r.engine.backend = P36_BACKEND_CPU;
+    TEST_ASSERT(server_qpool_check(&r, "0", "1", err, sizeof(err)));     /* every refusal is gated on --qpool */
+}
+
+/* The interleave slicing rule, the final-slice switch (0 = no split) and the globals of a server with and
+ * without --qpool. */
+static void test_qpool_slicing_and_globals(void) {
+    /* chunk 1024, final 64, fold 16 (the O rule) */
+    TEST_ASSERT(server_il_next_target(0, 5000, 1024, 64, 16) == 1024);
+    TEST_ASSERT(server_il_next_target(1024, 5000, 1024, 64, 16) == 2048);
+    TEST_ASSERT(server_il_next_target(4096, 5000, 1024, 64, 16) == 4936);   /* 904 left: the last 64 split off */
+    TEST_ASSERT(server_il_next_target(4936, 5000, 1024, 64, 16) == 5000);
+    TEST_ASSERT(server_il_next_target(4096, 4150, 1024, 64, 16) == 4150);   /* 54 left: nothing to split */
+    TEST_ASSERT(server_il_next_target(4096, 4170, 1024, 64, 16) == 4170);   /* 74 left, 10 before the final: folded */
+    TEST_ASSERT(server_il_next_target(4096, 4200, 1024, 64, 16) == 4136);   /* 104 left, 40 before the final: split */
+    /* fin = 0: the final slice is the whole remainder */
+    TEST_ASSERT(server_il_next_target(4096, 5000, 1024, 0, 16) == 5000);
+    TEST_ASSERT(server_il_next_target(4096, 4200, 1024, 0, 16) == 4200);
+    TEST_ASSERT(server_il_next_target(0, 5000, 1024, 0, 16) == 1024);       /* full chunks still stand */
+    TEST_ASSERT(server_il_next_target(7, 7, 1024, 64, 16) == 7);
+
+    const char *old_env = getenv("P36_SERVER_CONT_FINAL");
+    char *saved = old_env ? xstrdup(old_env) : NULL;
+    unsetenv("P36_SERVER_CONT_FINAL");
+    TEST_ASSERT(server_cont_final_tokens() == 64);
+    setenv("P36_SERVER_CONT_FINAL", "", 1);
+    TEST_ASSERT(server_cont_final_tokens() == 64);
+    setenv("P36_SERVER_CONT_FINAL", "0", 1);
+    TEST_ASSERT(server_cont_final_tokens() == 0);
+    setenv("P36_SERVER_CONT_FINAL", "128", 1);
+    TEST_ASSERT(server_cont_final_tokens() == 128);
+    setenv("P36_SERVER_CONT_FINAL", "-3", 1);
+    TEST_ASSERT(server_cont_final_tokens() == 64);
+    setenv("P36_SERVER_CONT_FINAL", "x", 1);
+    TEST_ASSERT(server_cont_final_tokens() == 64);
+    if (saved) setenv("P36_SERVER_CONT_FINAL", saved, 1); else unsetenv("P36_SERVER_CONT_FINAL");
+    free(saved);
+
+    /* Without --qpool the interleave switches never act, even if a global were set: the server keeps its own quantum. */
+    server plain = {0};
+    plain.mixed_prefill_quantum = 128;
+    g_cont_interleave = true;
+    g_cont_chunk = 1024;
+    TEST_ASSERT(!server_il_active(&plain));
+    TEST_ASSERT(server_prefill_quantum_for(&plain, true) == 128);
+    server pool = {0};
+    pool.qpool = true;
+    pool.mixed_prefill_quantum = 128;
+    TEST_ASSERT(server_il_active(&pool));
+    TEST_ASSERT(server_prefill_quantum_for(&pool, true) == 1024);
+    TEST_ASSERT(server_prefill_quantum_for(&pool, false) == 1024);
+    g_cont_interleave = false;
+    TEST_ASSERT(server_prefill_quantum_for(&pool, true) == 128);
+    TEST_ASSERT(!server_il_active(NULL));
+
+    /* init_globals: default on, the env switches turn parts off */
+    const char *old_il = getenv("P36_SERVER_CONT_INTERLEAVE");
+    char *saved_il = old_il ? xstrdup(old_il) : NULL;
+    unsetenv("P36_SERVER_CONT_INTERLEAVE");
+    server_qpool_init_globals();
+    TEST_ASSERT(g_server_continuous && g_cont_interleave && g_cont_chunk == 1024);
+    setenv("P36_SERVER_CONT_INTERLEAVE", "0", 1);
+    server_qpool_init_globals();
+    TEST_ASSERT(g_server_continuous && !g_cont_interleave);
+    if (saved_il) setenv("P36_SERVER_CONT_INTERLEAVE", saved_il, 1); else unsetenv("P36_SERVER_CONT_INTERLEAVE");
+    free(saved_il);
+    g_server_continuous = false;
+    g_cont_interleave = false;
+    g_cont_turn = 0;
+    g_cont_chunk = 1024;
+}
+
+/* /slots shows the MTP state of a --qpool server and nothing on any other server. */
+static void test_qpool_slots_mtp_json(void) {
+    telemetry_slot slots[3] = {0};
+    for (int i = 0; i < 3; i++) { slots[i].id = i; slots[i].n_ctx = 4096; }
+    slots[0].mtp_state = MTP_STATE_ON;
+    slots[1].mtp_state = MTP_STATE_OFF_HOLE;
+    slots[2].mtp_state = MTP_STATE_OFF;
+    telemetry_snapshot snap = {.slot_count = 3, .slots = slots, .qpool = true};
+    buf b = {0};
+    telemetry_append_slots(&b, &snap);
+    TEST_ASSERT(strstr(b.ptr ? b.ptr : "", "\"mtp\":\"on\"") != NULL);
+    TEST_ASSERT(strstr(b.ptr ? b.ptr : "", "\"mtp\":\"off (prefix filled without MTP)\"") != NULL);
+    TEST_ASSERT(strstr(b.ptr ? b.ptr : "", "\"mtp\":\"off\"") != NULL);
+    buf_free(&b);
+    snap.qpool = false;
+    telemetry_append_slots(&b, &snap);
+    TEST_ASSERT(strstr(b.ptr ? b.ptr : "", "\"mtp\"") == NULL);
+    buf_free(&b);
+}
+
 static void test_batched_slot_scoring(void) {
     TEST_ASSERT(job_slot_score_values(false, false, 80, 80) >
                 job_slot_score_values(false, false, 79, 80));
@@ -5514,6 +5864,9 @@ static void p36_server_unit_tests_run(void) {
     test_server_image_embedding_cache();
     test_tool_only_continuation_binding();
     test_batched_prefill_round_robin();
+    test_qpool_options();
+    test_qpool_slicing_and_globals();
+    test_qpool_slots_mtp_json();
     test_batched_slot_scoring();
     test_batched_decode_cancellation();
     test_batched_eval_stop_withdraws_pending_decode();

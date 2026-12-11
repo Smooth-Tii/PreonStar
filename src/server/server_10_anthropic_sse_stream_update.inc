@@ -401,6 +401,11 @@ struct server {
     int slot_count;
     bool batched_mode;
     int mixed_prefill_quantum;
+    /* Qwen4 BCQ pool coordinator (--qpool). Everything pool-specific in the server is guarded by `qpool`. */
+    bool qpool;
+    bool qpool_mtp_default;        /* --qpool-mtp on: a request without "mtp" runs MTP */
+    bool qpool_mtp_fill_always;    /* --qpool-mtp-fill always */
+    bool qpool_parity;             /* --parity */
     bool telemetry_enabled;
     bool slots_enabled;
     struct server_telemetry *telemetry;
@@ -538,7 +543,17 @@ struct server_slot {
     int decode_token;
     int decode_rc;
     char decode_err[160];
+    /* --qpool only. decode_ntok > 0 makes the posted decode a pooled spec cycle: verify rows decode_tokens[0..n),
+     * sampler mtp_rq, draft cap mtp_cap; the finished reply lands in spec_res. 0 = a plain step (decode_token). */
+    int decode_ntok;
+    int decode_tokens[P36_POOL_SPEC_MAX_VERIFY];
+    uint32_t mtp_cap;
+    p36_remote_sample mtp_rq;
+    p36_pool_spec_result spec_res;
+    int mtp_state;                 /* MTP_STATE_*: what the running request does, shown by /slots */
 };
+
+enum { MTP_STATE_NA = 0, MTP_STATE_ON, MTP_STATE_OFF, MTP_STATE_OFF_HOLE };
 
 static void slot_pending_clear(server_slot *slot) {
     for (size_t i = 0; i < slot->pending_count; i++) free(slot->pending_ids[i]);

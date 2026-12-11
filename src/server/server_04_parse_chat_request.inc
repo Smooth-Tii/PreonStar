@@ -134,6 +134,12 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "mtp")) {   /* per-request MTP on a --qpool server, accepted and ignored elsewhere */
+            if (!json_bool(&p, &r->mtp)) {
+                free(key);
+                goto bad;
+            }
+            r->mtp_set = true;
         } else if (!strcmp(key, "cache_prompt")) {
             bool on = true;
             if (!json_bool(&p, &on)) {
@@ -535,6 +541,12 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "mtp")) {   /* per-request MTP on a --qpool server, accepted and ignored elsewhere */
+            if (!json_bool(&p, &r->mtp)) {
+                free(key);
+                goto bad;
+            }
+            r->mtp_set = true;
         } else if (!strcmp(key, "cache_prompt")) {
             bool on = true;
             if (!json_bool(&p, &on)) {

@@ -130,6 +130,12 @@ typedef struct {
     const char *pool_ckpt_dir;    /* per-stage NVMe checkpoints of the local slice, NULL = off; the worker needs --ckpt-dir too */
     int pool_ckpt_interval;       /* tokens between checkpoints of a session, 0 = 4096 */
     double pool_ckpt_max_gb;      /* disk budget of the local checkpoint directory, 0 = no cap (soft: one checkpoint may overshoot) */
+    /* Qwen4 BCQ pool coordinator (--qpool). This is NOT the Inkling pool above. NULL = off. */
+    const char *qpool_addr;       /* HOST:PORT[,HOST:PORT]: the stage workers, one or two (--qpool) */
+    const char *qpool_cuts;       /* "c1" (one worker) or "c1,c2" (two workers): first layer of each worker, NULL = default (--qpool-cuts) */
+    int qpool_mtp;                /* --qpool-mtp on|off: 0 = not given (acts as off), 1 = off, 2 = on: a request without "mtp" runs MTP */
+    int qpool_mtp_fill;           /* --qpool-mtp-fill request|always: 0 = not given (acts as request), 1 = request: fill the MTP KV only for MTP-on requests, 2 = always: fill every row */
+    bool qpool_parity;            /* --parity: FP32 hop only, logits rows readable from the last stage */
 } p36_engine_options;
 
 typedef struct {
@@ -405,6 +411,8 @@ uint32_t p36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
 void p36_test_prewarm_drop_host_pages(const void *map, bool file_backed, uint64_t offset, uint64_t bytes);
 #endif
 bool p36_session_in_think(p36_session *s);
+/* Same, as if next_token (chosen, not yet evaluated) were already in the transcript. */
+bool p36_session_in_think_with(p36_session *s, int next_token);
 int p36_session_eos_to_think_close(p36_session *s, int token);
 int p36_session_think_reopen_to_text(p36_session *s, int token);
 int p36_session_token_rank(p36_session *s, int token, int max_rank);
@@ -525,6 +533,79 @@ int p36_test_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32
 void p36_inkling2_stage_release_prefill(p36_session *s);
 int p36_sessions_eval_batch(p36_decode_item *items, int count,
                             char *err, size_t errlen);
+
+/* ---- Qwen4 BCQ pool coordinator, the p36_pool_* interface -----------------------------------------------------------
+ * The server (server_15, server_16) calls these only behind `s->qpool`. This tree ships them as stubs in
+ * src/core/core_qwen4_pool_stub.inc (every one reports "not available"). The coordinator part replaces that file.
+ * Names and semantics follow an earlier pool interface, so the server code ports with few edits. Deviations: no JSON
+ * fields in p36_remote_sample (this tree has no response_format), err/errlen on the spec calls, and the three additions
+ * marked NEW (p36_qpool_available, p36_pool_spec_supported, p36_pool_session_set_mtp). */
+
+/* NEW. True when the coordinator is built in. A server started with --qpool refuses to run when this is false (the
+ * engine open would otherwise ignore the option and serve on S1 alone). */
+bool p36_qpool_available(void);
+
+/* Continuous decode: submit one session's next token (local layers + send), wait for the oldest in-flight reply
+ * (1 = *out ready, 0 = timeout, -1 = pool broken, every in-flight step lost), then finish that session (the step's
+ * local commit and, with the head local, the logits). A step submitted by p36_pool_spec_submit is also finished here. */
+bool p36_pool_decode_supported(p36_engine *e);
+int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen);
+int p36_pool_decode_wait_next(p36_engine *e, int timeout_ms, p36_session **out);
+int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen);
+/* Interleaved prefill: drop arrived prefill acks, return prefill chunks still in flight (0 = settled, -1 = broken). */
+int p36_pool_prefill_settle(p36_engine *e);
+
+/* Head and sampling on the last stage (always, for a Qwen4 pool). The engine holds no LM head: the
+ * p36_session_sample / argmax / rank / logprob calls fail on its sessions, the caller samples through the calls below.
+ * The request is the per-token part of the server's selection that needs the logits: think-close rank (close_limit > 0),
+ * the penalized sampler, the ignore_eos EOS replacement. n_gen: the last n_gen tokens of the session are the penalty
+ * history (the generated tokens). */
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty;
+    int top_k;
+    int close_id, close_limit;
+    int n_gen;
+    bool ignore_eos;
+    p36_logit_bias bias;
+    uint64_t rng;
+} p36_remote_sample;
+typedef struct { int token, close_rank; uint64_t rng_after; } p36_remote_sample_result;
+bool p36_pool_head_remote(p36_engine *e);
+/* Arm: the session's next evaluated token (p36_session_eval, a continuous step) also samples on the last stage;
+ * p36_pool_sample_take returns that result afterwards (-1: none arrived). 0 = ok, -1 = refused. */
+int p36_pool_sample_arm(p36_session *s, const p36_remote_sample *rq, char *err, size_t errlen);
+int p36_pool_sample_take(p36_session *s, p36_remote_sample_result *out);
+/* Sample the logits the last stage holds for the session's current position (the first token after a prefill). */
+int p36_pool_sample_now(p36_session *s, const p36_remote_sample *rq, p36_remote_sample_result *out, char *err, size_t errlen);
+
+/* Pooled MTP. NEW p36_pool_session_set_mtp: tells the coordinator whether the session's request runs
+ * MTP; every STEP of an MTP-on session carries QS_F_MTP_FILL. Called by the server before the request's prefill. */
+void p36_pool_session_set_mtp(p36_session *s, bool on);
+/* NEW. True when the pool can run spec cycles (workers started with --mtp, protocol v3+). Engine-wide. */
+bool p36_pool_spec_supported(p36_engine *e);
+#define P36_POOL_SPEC_MAX_DRAFT 16
+#define P36_POOL_SPEC_MAX_VERIFY (1 + P36_POOL_SPEC_MAX_DRAFT)
+/* Result of a sample-and-draft start or of a finished spec cycle. For a start, commit_n and accepted are unused and
+ * next_t0 is the sampled token. For a cycle: accepted[0..commit_n) were committed (accepted[0] is verify[0]); next_t0 is
+ * the token S_last sampled after them, with n_draft drafts for it. */
+typedef struct {
+    int verify_n, commit_n;
+    int accepted[P36_POOL_SPEC_MAX_VERIFY];
+    int next_t0, close_rank;
+    int n_draft;
+    int drafts[P36_POOL_SPEC_MAX_DRAFT];
+    uint64_t rng_after;
+    uint32_t flags;
+} p36_pool_spec_result;
+/* Sample the logits S_last holds (first token after a prefill) and draft from them, synchronously. 0 = ok, -1 = failed,
+ * -2 = soft refusal (MTP-KV hole: the caller decodes plain). */
+int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, p36_pool_spec_result *out,
+                        char *err, size_t errlen);
+/* Submit verify rows [t0, d1..dk] as ONE step (n = 1 + k <= P36_POOL_SPEC_MAX_VERIFY); the reply is awaited like a decode
+ * step (wait_next, finish) and read with p36_pool_spec_take. 0 = ok, -1 = failed, -2 = soft refusal. */
+int p36_pool_spec_submit(p36_session *s, const int *verify, int n, const p36_remote_sample *rq, uint32_t draft_cap,
+                         char *err, size_t errlen);
+int p36_pool_spec_take(p36_session *s, p36_pool_spec_result *out);
 int p36_sessions_eval_batch_with_prefill(
         p36_decode_item *items, int count,
         p36_session *prefill_session, const p36_tokens *prefill_prompt,
