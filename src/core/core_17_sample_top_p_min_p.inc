@@ -935,6 +935,38 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     e->mtp_model.fd = -1;
     e->vision_model.fd = -1;
     e->backend = opt->backend;
+    e->warm_weights = opt->warm_weights;
+    e->stage_il_start = opt->stage_il_start;
+    e->stage_il_end = opt->stage_il_end;
+    if (opt->pool_connect) {   /* pool client: only the first layers and the head are needed here, uploaded up front */
+        e->stage_il_start = 0u;
+        e->stage_il_end = opt->pool_cut ? opt->pool_cut : 6u;
+        e->warm_weights = true;
+    }
+    e->stage_il2_start = opt->stage_il2_start;
+    e->stage_il2_end = opt->stage_il2_end;
+    /* A pool client always keeps the final mix and LM head resident (uploaded up front, not on first use). */
+    e->stage_keep_head = opt->stage_keep_head || opt->pool_connect != NULL;
+    e->stage_drop_head = opt->stage_drop_head;
+    if (opt->pool_connect && opt->pool_cut_end > 0u && opt->pool_cut_end < 48u) {   /* ring: the master runs [0,cut) and [cut_end,48) and the head */
+        e->stage_il2_start = opt->pool_cut_end;
+        e->stage_il2_end = 48u;
+        e->stage_keep_head = true;
+    }
+    if (opt->qpool_addr) {   /* Qwen4 pool coordinator (--qpool): this engine is S1 = layers [0,c1), no head */
+        uint32_t cuts[2] = {0u, 0u};
+        int nw = 0;
+        char perr[160];
+        if (opt->pool_connect || !q4pool_parse_cuts(opt, cuts, &nw, perr, sizeof(perr))) {
+            fprintf(stderr, "p36 qpool: %s\n", opt->pool_connect ? "--qpool cannot be combined with --pool-connect" : perr);
+            p36_engine_close(e);
+            return 1;
+        }
+        e->stage_il_start = 0u;
+        e->stage_il_end = cuts[0];
+        e->stage_il2_start = e->stage_il2_end = 0u;
+        e->stage_keep_head = false;
+    }
     e->n_threads = p36_resolve_thread_count(opt->n_threads);
     e->cpu_prefill_cap = opt->prefill_chunk ? opt->prefill_chunk : p36_default_cpu_prefill_cap();
     e->prefill_cap_override = opt->prefill_chunk;
@@ -1006,6 +1038,10 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         }
         if (!p36_bcq_engine_load(e, opt) ||
             (opt->vision_path && opt->vision_path[0] && !p36_engine_open_vision(e, opt))) {
+            p36_engine_close(e);
+            return 1;
+        }
+        if (opt->qpool_addr && !q4pool_open(e, opt)) {   /* the BCQ path returns here: the Qwen4 pool opens here too */
             p36_engine_close(e);
             return 1;
         }
@@ -1298,7 +1334,9 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
             p36_engine_close(e);
             return 1;
         }
-        p36_vulkan_prewarm_weights(e);
+        if (e->warm_weights || e->stage_il_end == 0) {
+            p36_vulkan_prewarm_weights(e);
+        }
         if (!p36_gpu_finish_model_cache()) {
             p36_engine_close(e);
             return 1;
@@ -1309,12 +1347,22 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         }
     }
 #endif
+    if (opt->pool_connect && !p36_ink_pool_open(e, opt)) {
+        p36_engine_close(e);
+        return 1;
+    }
+    if (opt->qpool_addr && !q4pool_open(e, opt)) {
+        p36_engine_close(e);
+        return 1;
+    }
     *out = e;
     return 0;
 }
 
 void p36_engine_close(p36_engine *e) {
     if (!e) return;
+    p36_ink_pool_close(e);
+    q4pool_close(e);
 #ifndef P36_NO_GPU
     p36_gpu_tensor_free(e->vision_gpu_buf);
     free(e->vision_gpu_offsets);
@@ -1328,7 +1376,13 @@ void p36_engine_close(p36_engine *e) {
     model_close(&e->vision_model);
     model_close(&e->mtp_model);
     model_close(&e->model);
-    model_close(&g_p36_qwen4.ple_model);
+    {
+        /* A Qwen4 stage without the PLE layer never mapped the n-gram table: another stage
+         * engine in this process may own it. */
+        uint32_t lo = 0, hi = 0;
+        p36_qwen4_engine_range(e, &lo, &hi);
+        if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER)) model_close(&g_p36_qwen4.ple_model);
+    }
     free(e->directional_steering_file);
     free(e->chat_template);
     free(e->ink_hparams);
@@ -1415,6 +1469,18 @@ int p36_engine_embd_dim(p36_engine *e) {
 
 int p36_engine_vocab_size(p36_engine *e) {
     return e ? e->vocab.n_vocab : 0;
+}
+
+int p36_engine_inkling_dims(p36_engine *e, uint32_t *n_logical, uint32_t *n_embd,
+                            uint32_t *loop_start, uint32_t *loop_end, uint32_t *loop_count) {
+    if (!e || e->variant != P36_VARIANT_INKLING2_LOOP || !e->ink_hparams) return -1;
+    const p36_inkling2_hparams *hp = (const p36_inkling2_hparams *)e->ink_hparams;
+    if (n_logical) *n_logical = hp->n_logical_layer;
+    if (n_embd) *n_embd = hp->n_embd;
+    if (loop_start) *loop_start = hp->loop_start;
+    if (loop_end) *loop_end = hp->loop_end;
+    if (loop_count) *loop_count = hp->loop_count;
+    return 0;
 }
 
 int p36_engine_power(p36_engine *e) {
@@ -1716,6 +1782,8 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
 #ifdef P36_NO_GPU
         s->runtime = NULL;
 #else
+        uint32_t layer_lo = 0, layer_hi = 0;
+        p36_qwen4_engine_range(e, &layer_lo, &layer_hi);
         s->runtime = p36_vulkan_runtime_create(ctx_size,
                                                p36_engine_gpu_prefill_cap(e),
                                                e->mtp_ready,
@@ -1723,7 +1791,8 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
                                                e->quality,
                                                e->ssd_streaming,
                                                e->cache_type_k,
-                                               e->cache_type_v);
+                                               e->cache_type_v,
+                                               layer_lo, layer_hi);
         if (s->runtime) {
             ((p36_vulkan_runtime *)s->runtime)->clover_block_size =
                 e->clover_block_size ? e->clover_block_size : 32u;
@@ -1752,6 +1821,17 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     p36_session_reset_runtime(s);
     e->session_bytes += reserved;
     e->live_sessions++;
+    s->q4p_slot = -1;
+    if (e->pool && !p36_ink_pool_register(e, s)) {
+        fprintf(stderr, "p36: the pool supports at most 8 sessions\n");
+        p36_session_free(s);
+        return 1;
+    }
+    if (e->qpool && !q4pool_register(e, s)) {
+        fprintf(stderr, "p36 qpool: no worker slot for this session (at most 8, every worker must create it with the same config hash)\n");
+        p36_session_free(s);
+        return 1;
+    }
     *out = s;
     return 0;
 }

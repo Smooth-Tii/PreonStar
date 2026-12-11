@@ -1674,31 +1674,42 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
     return true;
 }
 
-/* Embedding -> 40 layers -> output head mixer, leaving the final hidden rows
- * in rt->norm for the shared logits projection. */
-static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
-                                    const float *embeddings,
-                                    const uint32_t *positions, uint32_t n_tok, uint32_t pos0,
-                                    bool is_spec_verify) {
+/* Layers [lo, hi) of the Qwen4 forward.  lo == 0 embeds the tokens (or takes the
+ * vision rows); lo > 0 expects the 4-stream residual rt->q4_x of layer lo already
+ * in place (the pipeline-stage boundary, [n_tok][4][2048] f32).  hi == P36_N_LAYER
+ * runs the MTP KV fill and the output head mixer, leaving the final hidden rows in
+ * rt->norm for the shared logits projection; hi < P36_N_LAYER stops after layer
+ * hi - 1 and leaves the boundary in rt->q4_x.  [0, P36_N_LAYER) is the full forward. */
+static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
+                                 const float *embeddings,
+                                 const uint32_t *positions, uint32_t n_tok, uint32_t pos0,
+                                 bool is_spec_verify, uint32_t lo, uint32_t hi) {
     p36_engine *e = s->engine;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const p36_qwen4_weights *q = &g_p36_qwen4;
+    if (lo >= hi || hi > P36_N_LAYER || lo < rt->layer_lo || hi > rt->layer_hi) {
+        fprintf(stderr, "p36: qwen4 layers [%u,%u) are outside this runtime [%u,%u)\n",
+                lo, hi, rt->layer_lo, rt->layer_hi);
+        return false;
+    }
     p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
     rt->embed_flip ^= 1u;
     /* the residual starts as 4 copies of the token embedding; vision rows hand
      * us the merger output instead, while the PLE below still reads the real
      * prompt ids (image rows carry image_pad), exactly as in training */
-    bool emb_ok = embeddings
-        ? p36_gpu_tensor_write(stage, 0, embeddings,
-                               (uint64_t)n_tok * P36_N_EMBD * sizeof(*embeddings))
-        : p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage);
-    if (!emb_ok ||
-        !p36_gpu_copy_f32_tensor(rt->hidden, stage, n_tok * P36_N_EMBD) ||
-        !p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, NULL, n_tok)) {
-        fprintf(stderr, "p36: qwen4 embed failed at pos=%u\n", pos0);
-        return false;
+    if (lo == 0) {
+        bool emb_ok = embeddings
+            ? p36_gpu_tensor_write(stage, 0, embeddings,
+                                   (uint64_t)n_tok * P36_N_EMBD * sizeof(*embeddings))
+            : p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage);
+        if (!emb_ok ||
+            !p36_gpu_copy_f32_tensor(rt->hidden, stage, n_tok * P36_N_EMBD) ||
+            !p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, NULL, n_tok)) {
+            fprintf(stderr, "p36: qwen4 embed failed at pos=%u\n", pos0);
+            return false;
+        }
     }
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = lo; il < hi; il++) {
         const p36_layer_weights *l = &e->weights.layer[il];
         const p36_qwen4_layer *ql = &q->layer[il];
         bool ok = (il != P36_Q4_PLE_LAYER || p36_qwen4_ple_vulkan(s, rt, tokens, n_tok, pos0)) &&
@@ -1718,8 +1729,15 @@ static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
             return false;
         }
     }
+    if (hi < P36_N_LAYER) return true;   /* not the last stage: the boundary stays in rt->q4_x */
     /* Prefill Qwen4 BCQ MTP KV + QSA cache on prompt chunks (0 overhead when MTP off) */
     if (!is_spec_verify && !embeddings && rt->mtp_enabled && q->mtp_bcq_ready) {
+        /* A last stage that did not embed fetches the same rows through the same
+         * host staging buffer and device copy as the full forward. */
+        if (lo > 0 && !p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, stage)) {
+            fprintf(stderr, "p36: qwen4 MTP embed failed at pos=%u\n", pos0);
+            return false;
+        }
         if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, stage, pos0, n_tok)) {
             fprintf(stderr, "p36: qwen4 MTP KV prefill failed at pos=%u\n", pos0);
             return false;
@@ -1730,14 +1748,28 @@ static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
                                 q->output_hc_up, n_tok);
 }
 
-static bool p36_forward_tokens_vulkan_into(p36_session *s,
-                                           const int *tokens,
-                                           const float *embeddings,
-                                           const uint32_t *positions,
-                                           uint32_t n_tok,
-                                           uint32_t pos0,
-                                           p36_gpu_tensor *logits_out,
-                                           bool logits_all_rows) {
+/* Embedding -> 40 layers -> output head mixer (the full forward).  A runtime that
+ * holds only a layer range runs through p36_qwen4_stage_* instead. */
+static bool p36_qwen4_layers_vulkan(p36_session *s, const int *tokens,
+                                    const float *embeddings,
+                                    const uint32_t *positions, uint32_t n_tok, uint32_t pos0,
+                                    bool is_spec_verify) {
+    return p36_qwen4_stage_rows(s, tokens, embeddings, positions, n_tok, pos0, is_spec_verify,
+                                0u, P36_N_LAYER);
+}
+
+/* q4_lo/q4_hi: Qwen4 layer range ([0, P36_N_LAYER) = whole model).  A range that
+ * stops before the last layer leaves the boundary in rt->q4_x and projects no
+ * logits.  Other variants ignore it. */
+static bool p36_forward_tokens_vulkan_into_range(p36_session *s,
+                                                 const int *tokens,
+                                                 const float *embeddings,
+                                                 const uint32_t *positions,
+                                                 uint32_t n_tok,
+                                                 uint32_t pos0,
+                                                 p36_gpu_tensor *logits_out,
+                                                 bool logits_all_rows,
+                                                 uint32_t q4_lo, uint32_t q4_hi) {
     p36_engine *e;
     p36_vulkan_runtime *rt;
     if (!s || !s->runtime || !tokens || n_tok == 0) return false;
@@ -1749,10 +1781,22 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
         return p36_forward_tokens_inkling2_vulkan(s, tokens, embeddings, n_tok, pos0,
                                                   logits_out, logits_all_rows);
     }
+    if (e->qpool && q4_lo == 0u && q4_hi == P36_N_LAYER) {
+        /* --qpool: this engine holds layers [0,c1) only. Prefill and decode reach the pool through
+         * p36_forward_tokens_vulkan; every other full-model caller (spec, clover, embeddings) is refused. */
+        fprintf(stderr, "p36 qpool: a full-model forward on a pool session is refused\n");
+        return false;
+    }
     if (n_tok > rt->prefill_cap) return false;
     p36_gpu_stream_expert_cache_note_tokens(n_tok);
     if (e->variant == P36_VARIANT_QWEN4EXP) {
-        if (!p36_qwen4_layers_vulkan(s, tokens, embeddings, positions, n_tok, pos0, logits_all_rows)) return false;
+        if (q4_lo == 0u && q4_hi == P36_N_LAYER) {
+            if (!p36_qwen4_layers_vulkan(s, tokens, embeddings, positions, n_tok, pos0, logits_all_rows)) return false;
+        } else {
+            if (!p36_qwen4_stage_rows(s, tokens, embeddings, positions, n_tok, pos0, logits_all_rows,
+                                      q4_lo, q4_hi)) return false;
+            if (q4_hi < P36_N_LAYER) return true;
+        }
         goto logits;   /* shares the output projection below */
     }
     /* Embed into the host-only stage, then a queued device copy into the
@@ -2070,6 +2114,18 @@ logits:
         }
     }
     return true;
+}
+
+static bool p36_forward_tokens_vulkan_into(p36_session *s,
+                                           const int *tokens,
+                                           const float *embeddings,
+                                           const uint32_t *positions,
+                                           uint32_t n_tok,
+                                           uint32_t pos0,
+                                           p36_gpu_tensor *logits_out,
+                                           bool logits_all_rows) {
+    return p36_forward_tokens_vulkan_into_range(s, tokens, embeddings, positions, n_tok, pos0,
+                                                logits_out, logits_all_rows, 0u, P36_N_LAYER);
 }
 
 static bool p36_vulkan_update_last_h(p36_vulkan_runtime *rt, uint32_t row) {
@@ -2834,6 +2890,32 @@ static uint64_t p36_hprof_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* P36_LOGITS_DUMP=FILE (debug, logits parity gates): every forward that computes logits appends its
+ * P36_N_VOCAB f32 row. The pool coordinator writes the rows it gets from the last stage (--parity) to the same file,
+ * so cmp of a single-node run and a pool run decides bitwise logits parity. Off unless the variable is set. */
+static FILE *p36_logits_dump_file(void) {
+    static bool init;
+    static FILE *f;
+    if (!init) {
+        init = true;
+        const char *p = getenv("P36_LOGITS_DUMP");
+        if (p && p[0]) {
+            f = fopen(p, "wb");
+            if (!f) fprintf(stderr, "p36: P36_LOGITS_DUMP: cannot open %s\n", p);
+        }
+    }
+    return f;
+}
+
+static void p36_logits_dump_row(const float *row) {
+    FILE *f = p36_logits_dump_file();
+    if (!f || !row) return;
+    if (fwrite(row, sizeof(float), P36_N_VOCAB, f) != P36_N_VOCAB) fprintf(stderr, "p36: P36_LOGITS_DUMP: write failed\n");
+    fflush(f);
+}
+
+static bool q4pool_forward(p36_session *s, const int *tokens, uint32_t n_tok, uint32_t pos0, bool compute_logits);
+
 static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_t n_tok,
                                       uint32_t pos0, bool compute_logits) {
     static bool hprof_on, hprof_init;
@@ -2846,6 +2928,8 @@ static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_
     }
     if (hprof_on) h0 = p36_hprof_ns();
     if (!s) return false;
+    /* --qpool: layers [0,c1) here, the rest and the head on the workers. This engine holds no logits. */
+    if (s->engine->qpool) return q4pool_forward(s, tokens, n_tok, pos0, compute_logits);
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!p36_forward_tokens_vulkan_into(s,
                                         tokens,
@@ -2885,6 +2969,12 @@ static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_
                 return false;
             }
             s->logits_host_valid = true;
+        }
+        if (p36_logits_dump_file()) {   /* debug only: a separate buffer, the session's logits state is unchanged */
+            float *row = (float *)malloc((size_t)P36_N_VOCAB * sizeof(float));
+            if (row && p36_gpu_tensor_read(rt->logits, 0, row, (uint64_t)P36_N_VOCAB * sizeof(float)))
+                p36_logits_dump_row(row);
+            free(row);
         }
     }
     if (hprof_on) {
@@ -2937,9 +3027,12 @@ static bool p36_vulkan_spec_frontier_copy(p36_vulkan_recurrent_cache *dst,
     return true;
 }
 
-static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
+/* Snapshot and restore of the per-layer frontier of layers [lo, hi): GDN conv + state,
+ * QSA raw-key tails, and the PLE state when the range owns the PLE layer.  Each
+ * pipeline stage keeps its own snapshot; [0, P36_N_LAYER) is the whole model. */
+static bool p36_vulkan_spec_frontier_snapshot_range(p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi) {
     if (!rt) return false;
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = lo; il < hi; il++) {
         if (p36_layer_is_full_attention(il)) {
             if (rt->qsa_kraw_tail[il] && rt->qsa_spec_kraw_tail[il] &&
                 !p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[il], 0, rt->qsa_kraw_tail[il], 0,
@@ -2948,15 +3041,15 @@ static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
         }
         if (!p36_vulkan_spec_frontier_copy(&rt->spec_recurrent[il], &rt->recurrent[il])) return false;
     }
-    if (rt->q4_ple_state && rt->q4_ple_spec_state &&
+    if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER) && rt->q4_ple_state && rt->q4_ple_spec_state &&
         !p36_gpu_tensor_copy(rt->q4_ple_spec_state, 0, rt->q4_ple_state, 0,
                              9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
 }
 
-static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
+static bool p36_vulkan_spec_frontier_restore_range(p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi) {
     if (!rt) return false;
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = lo; il < hi; il++) {
         if (p36_layer_is_full_attention(il)) {
             if (rt->qsa_kraw_tail[il] && rt->qsa_spec_kraw_tail[il] &&
                 !p36_gpu_tensor_copy(rt->qsa_kraw_tail[il], 0, rt->qsa_spec_kraw_tail[il], 0,
@@ -2965,10 +3058,18 @@ static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
         }
         if (!p36_vulkan_spec_frontier_copy(&rt->recurrent[il], &rt->spec_recurrent[il])) return false;
     }
-    if (rt->q4_ple_state && rt->q4_ple_spec_state &&
+    if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER) && rt->q4_ple_state && rt->q4_ple_spec_state &&
         !p36_gpu_tensor_copy(rt->q4_ple_state, 0, rt->q4_ple_spec_state, 0,
                              9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
+}
+
+static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
+    return p36_vulkan_spec_frontier_snapshot_range(rt, 0u, P36_N_LAYER);
+}
+
+static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
+    return p36_vulkan_spec_frontier_restore_range(rt, 0u, P36_N_LAYER);
 }
 
 static bool p36_vulkan_verify_suffix_forward(p36_session *s,
@@ -3050,27 +3151,33 @@ static bool p36_vulkan_verify_suffix_tops(p36_session *s,
     return ok;
 }
 
-static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
+/* Partial accept of the last verify for layers [lo, hi): restore the snapshot, then replay
+ * the commit_n accepted rows from the data each layer saved during the verify (no layer
+ * forward, no boundary).  Only the range that ends at P36_N_LAYER owns the head part
+ * (last_h, logits row, top-2).  [0, P36_N_LAYER) is the whole model. */
+static bool p36_vulkan_spec_commit_partial_range(p36_session *s, uint32_t commit_n,
+                                                 uint32_t lo, uint32_t hi) {
     p36_engine *e;
     p36_vulkan_runtime *rt;
     int32_t ids[2] = {-1, -1};
-    if (!s || commit_n == 0 || commit_n > P36_MTP_MAX_DRAFT) return false;
+    if (!s || commit_n == 0 || commit_n > P36_MTP_MAX_DRAFT || lo >= hi || hi > P36_N_LAYER) return false;
+    const bool head = hi == P36_N_LAYER;
     e = s->engine;
     rt = (p36_vulkan_runtime *)s->runtime;
-    if (!e || !rt || !rt->recur_conv_fused || !rt->spec_logits || !rt->spec_tops) return false;
-    if (s->spec_tail_tops_raw) {
+    if (!e || !rt || !rt->recur_conv_fused || (head && (!rt->spec_logits || !rt->spec_tops))) return false;
+    if (head && s->spec_tail_tops_raw) {
         if (!p36_gpu_tensor_read(rt->spec_tops,
                                  (uint64_t)(commit_n - 1u) * 2u * sizeof(int32_t),
                                  ids, sizeof(ids))) return false;
     }
-    if (!p36_vulkan_spec_frontier_restore(rt)) return false;
+    if (!p36_vulkan_spec_frontier_restore_range(rt, lo, hi)) return false;
     /* Restore Qwen4 PLE state directly to after commit_n tokens (1 copy, 0 recompute) */
-    if (rt->q4_ple_state && rt->q4_ple_spec_seq) {
+    if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER) && rt->q4_ple_state && rt->q4_ple_spec_seq) {
         const uint64_t row_b = (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float);
         if (!p36_gpu_tensor_copy(rt->q4_ple_state, 0, rt->q4_ple_spec_seq,
                                  (uint64_t)commit_n * row_b, 9u * row_b)) return false;
     }
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = lo; il < hi; il++) {
         if (p36_layer_is_full_attention(il)) {
             /* Replay QSA pooled keys / kraw_tail for the commit_n accepted rows */
             if (rt->qsa_max_blocks > 0u && rt->qsa_kpool_q8[il] && rt->qsa_spec_qk_rows[il] &&
@@ -3105,6 +3212,12 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
                 rt->spec_recur_gb[il], rt->recur_proj,
                 P36_N_SSM_DT_RANK, P36_N_SSM_STATE, commit_n)) return false;
     }
+    if (!head) {
+        s->gpu_top2_valid = false;
+        s->logits_host_valid = false;
+        s->spec_bonus_valid = false;
+        return true;
+    }
     if (!p36_vulkan_update_last_h(rt, commit_n - 1u)) return false;
     if (!p36_gpu_tensor_copy(rt->logits, 0, rt->spec_logits,
                              (uint64_t)(commit_n - 1u) * P36_N_VOCAB * sizeof(float),
@@ -3115,6 +3228,10 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
     s->logits_host_valid = false;
     s->spec_bonus_valid = false;
     return true;
+}
+
+static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
+    return p36_vulkan_spec_commit_partial_range(s, commit_n, 0u, P36_N_LAYER);
 }
 
 /* Roll the session back to the first keep_n (>= 1) tokens of the last speculative step by

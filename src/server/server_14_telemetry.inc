@@ -36,6 +36,7 @@ typedef struct {
     bool task_pending;
     bool progress_started;
     bool window_rebase;
+    int mtp_state;   /* MTP_STATE_*, --qpool only: what the request on this slot does */
     /* Scrape bookkeeping. */
     int counted_processed;
     int counted_generated;
@@ -80,6 +81,7 @@ typedef struct {
     uint64_t spec_draft_tokens_total;
     uint64_t spec_draft_accepted_total;
     uint64_t spec_draft_verif_steps_total;
+    bool qpool;   /* --qpool: /slots shows the per-request MTP state */
 } telemetry_snapshot;
 
 static int64_t g_process_start_unix;
@@ -141,6 +143,16 @@ static void telemetry_note_decode(server *s, int busy_slots) {
     if (busy_slots <= 0) busy_slots = 1;
     telemetry_atomic_add(&s->telemetry->n_decode_total, 1);
     telemetry_atomic_add(&s->telemetry->n_busy_slots_total, (uint64_t)busy_slots);
+}
+
+/* --qpool: record what MTP does for the request on this slot (/slots, "mtp"). */
+static void telemetry_set_mtp(server *s, server_slot *slot, int mtp_state) {
+    if (!s || !s->telemetry || !slot) return;
+    server_telemetry *t = s->telemetry;
+    if (slot->id < 0 || slot->id >= t->slot_count) return;
+    pthread_mutex_lock(&t->mu);
+    t->slots[slot->id].mtp_state = mtp_state;
+    pthread_mutex_unlock(&t->mu);
 }
 
 static void telemetry_begin_request(server *s, server_slot *slot,
@@ -281,6 +293,7 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
 
     const int n = t->slot_count;
     out->slot_count = n;
+    out->qpool = s->qpool;
     out->slots = xmalloc((size_t)n * sizeof(out->slots[0]));
     memset(out->slots, 0, (size_t)n * sizeof(out->slots[0]));
 
@@ -552,6 +565,10 @@ static void telemetry_append_slots(buf *b, const telemetry_snapshot *s) {
                    "{\"id\":%d,\"n_ctx\":%d,\"speculative\":false,\"is_processing\":%s",
                    slot->id, slot->n_ctx,
                    slot->is_processing ? "true" : "false");
+        if (s->qpool && slot->mtp_state != MTP_STATE_NA)
+            buf_printf(b, ",\"mtp\":\"%s\"",
+                       slot->mtp_state == MTP_STATE_ON ? "on" :
+                       slot->mtp_state == MTP_STATE_OFF_HOLE ? "off (prefix filled without MTP)" : "off");
         if (slot->has_snapshot) {
             buf_printf(b,
                        ",\"id_task\":%d,"

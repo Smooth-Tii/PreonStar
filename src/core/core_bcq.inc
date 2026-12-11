@@ -1178,6 +1178,64 @@ static p36_tensor *bcq_mtp_upload_merged_hc(bcq_raw_builder *rb, const bcq_st_fi
 }
 #endif
 
+/* BCQ engines alive in this process.  More than one only in in-process stage tests: a second
+ * range load then keeps the BCQ GPU registry of the first (no p36_gpu_bcq_reset). */
+static uint32_t g_p36_bcq_live;
+
+#ifndef P36_NO_GPU
+/* Does the stage [lo, hi) own manifest tensor `name`?  layers.<il>.* by layer (the PLE tensors are
+ * layers.1.ple.*), the output mixer and the LM head by the last stage, anything else by every stage. */
+static bool bcq_name_in_stage(const char *name, uint32_t lo, uint32_t hi) {
+    if (strncmp(name, "layers.", 7) == 0) {
+        char *end = NULL;
+        unsigned long il = strtoul(name + 7, &end, 10);
+        if (end == name + 7 || *end != '.') return true;
+        return il >= lo && il < hi;
+    }
+    if (strncmp(name, "hyper_connection_mixer.", 23) == 0 || strncmp(name, "lm_head", 7) == 0)
+        return hi == P36_N_LAYER;
+    return true;
+}
+#endif
+
+/* Range load into a process that already holds another stage: put back the parts of g_p36_qwen4
+ * this stage does not own. */
+static void bcq_qwen4_merge_other(p36_qwen4_weights *q, const p36_qwen4_weights *keep,
+                                  uint32_t lo, uint32_t hi) {
+    for (uint32_t il = 0; il < P36_N_LAYER; il++)
+        if (il < lo || il >= hi) q->layer[il] = keep->layer[il];
+    if (!p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER)) {
+        q->ple_model = keep->ple_model;
+        q->ple_table = keep->ple_table;
+        q->ple_key = keep->ple_key;
+        q->ple_value = keep->ple_value;
+        q->ple_conv1d = keep->ple_conv1d;
+        q->ple_norm_key = keep->ple_norm_key;
+        q->ple_norm_query = keep->ple_norm_query;
+        q->ple_norm_conv = keep->ple_norm_conv;
+        memcpy(q->ple_mult, keep->ple_mult, sizeof(q->ple_mult));
+        memcpy(q->ple_offset, keep->ple_offset, sizeof(q->ple_offset));
+        memcpy(q->ple_vocab, keep->ple_vocab, sizeof(q->ple_vocab));
+        q->ple_eos_id = keep->ple_eos_id;       /* the PLE n-gram context cuts at this id */
+        q->ple_image_id = keep->ple_image_id;
+    }
+    if (hi != P36_N_LAYER) {
+        q->output_hc_norm = keep->output_hc_norm;
+        q->output_hc_down = keep->output_hc_down;
+        q->output_hc_up = keep->output_hc_up;
+        q->layer[P36_N_LAYER] = keep->layer[P36_N_LAYER];
+        q->mtp_bcq_ready = keep->mtp_bcq_ready;
+        q->mtp_pre_fc_norm_emb = keep->mtp_pre_fc_norm_emb;
+        q->mtp_pre_fc_norm_h = keep->mtp_pre_fc_norm_h;
+        q->mtp_fc_emb = keep->mtp_fc_emb;
+        q->mtp_fc_h = keep->mtp_fc_h;
+        q->mtp_head_hc_norm = keep->mtp_head_hc_norm;
+        q->mtp_head_hc_down = keep->mtp_head_hc_down;
+        q->mtp_head_hc_up = keep->mtp_head_hc_up;
+        q->mtp_layer = keep->mtp_layer;
+    }
+}
+
 static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     const char *dir = opt->model_path;
     double t0 = p36_now_sec();
@@ -1221,6 +1279,25 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
 
     g_p36_shape = P36_SHAPE_QWEN4EXP;
     e->variant = g_p36_shape.variant;
+    /* Pipeline stage (opt->stage_il_start/end): load only layers [st_lo, st_hi).  The first stage
+     * owns the embedding and (if it holds layer 1) the PLE; the last stage owns the output mixer,
+     * the LM head, FlashHead and MTP.  The manifest still describes the whole model. */
+    uint32_t st_lo = 0, st_hi = 0;
+    p36_qwen4_engine_range(e, &st_lo, &st_hi);
+    const bool st_ranged = st_lo != 0u || st_hi != P36_N_LAYER;
+    const bool st_first = st_lo == 0u, st_last = st_hi == P36_N_LAYER;
+    const bool st_ple = p36_qwen4_range_has(st_lo, st_hi, P36_Q4_PLE_LAYER);
+    if (e->stage_il_end > e->stage_il_start && !st_ranged && (e->stage_il_start != 0u || e->stage_il_end != P36_N_LAYER)) {
+        fprintf(stderr, "p36: BCQ: stage range [%u,%u) is not inside [0,%u)\n",
+                e->stage_il_start, e->stage_il_end, P36_N_LAYER);
+        free(mf.tensors);
+        return false;
+    }
+    if (st_ranged)
+        fprintf(stderr, "p36: BCQ stage: layers [%u,%u)%s%s%s\n", st_lo, st_hi, st_first ? ", embedding" : "",
+                st_ple ? ", PLE" : "", st_last ? ", output head + FlashHead + MTP" : "");
+    g_p36_qwen4_stage_lo = st_ranged ? st_lo : 0u;
+    g_p36_qwen4_stage_hi = st_ranged ? st_hi : 0u;
     e->model.is_bcq = true;
     e->model.fd = -1;
     e->model.bcq_head_fd = -1;
@@ -1345,12 +1422,16 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     snprintf(trunk_path, dlen + 32, "%s/trunk.safetensors", dir);
     snprintf(head_path, dlen + 32, "%s/head.safetensors", dir);
     bcq_st_file trunk_st, head_st;
+    /* A middle stage reads nothing from head.safetensors (embedding, LM head, FlashHead). */
+    const bool st_head = st_first || st_last;
+    memset(&head_st, 0, sizeof(head_st));
+    head_st.fd = -1;
     if (!bcq_st_open(&trunk_st, trunk_path)) {
         fprintf(stderr, "p36: BCQ: cannot open %s\n", trunk_path);
         free(trunk_path); free(head_path); free(mf.tensors);
         return false;
     }
-    if (!bcq_st_open(&head_st, head_path)) {
+    if (st_head && !bcq_st_open(&head_st, head_path)) {
         fprintf(stderr, "p36: BCQ: cannot open %s\n", head_path);
         bcq_st_close(&trunk_st, false);
         free(trunk_path); free(head_path); free(mf.tensors);
@@ -1374,12 +1455,18 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
 
     p36_weights *w = &e->weights;
     p36_qwen4_weights *q = &g_p36_qwen4;
+    /* Another live stage engine in this process (in-process stage tests) owns the parts of
+     * g_p36_qwen4 outside this range: keep them and merge them back at the end. */
+    const bool st_merge = st_ranged && g_p36_bcq_live > 0u;
+    p36_qwen4_weights *q_keep = st_merge ? xmalloc(sizeof(*q_keep)) : NULL;
+    if (q_keep) memcpy(q_keep, q, sizeof(*q_keep));
     memset(w, 0, sizeof(*w));
     memset(q, 0, sizeof(*q));
     q->ple_model.fd = -1;
 
-    /* Embed tokens (BF16 in head.safetensors, host-only mmap) */
-    {
+    /* Embed tokens (BF16 in head.safetensors, host-only mmap).  First stage (main embed) and
+     * last stage (MTP embedding rows). */
+    if (st_head) {
         const bcq_tmeta *tm = bcq_mf_find(&mf, "embed_tokens.weight");
         const bcq_st_entry *se = tm ? bcq_st_find(&head_st, tm->key) : NULL;
         if (!tm || !se) p36_die("BCQ: missing embed_tokens.weight in head.safetensors");
@@ -1393,6 +1480,7 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     }
 
     /* Copy raw trunk tensors into host arena */
+    if (st_last) {
     q->output_hc_norm = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "hyper_connection_mixer.hc_norm.weight",
                                             P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
 #ifdef P36_NO_GPU
@@ -1401,7 +1489,9 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     q->output_hc_up   = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "hyper_connection_mixer.input_mix_weight_up.weight",
                                             P36_TENSOR_F16, 2, P36_Q4_HC_LOW_RANK, P36_Q4_HC * P36_N_EMBD, 0);
 #endif
+    }
 
+    if (st_ple) {
     q->ple_norm_key   = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "layers.1.ple.norm_key.weight",
                                             P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
     q->ple_norm_query = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, "layers.1.ple.norm_query.weight",
@@ -1426,12 +1516,14 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         q->ple_eos_id = cfg_eos_id;
         q->ple_image_id = cfg_img_id;
     }
+    }
 
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         p36_layer_weights *l = &w->layer[il];
         p36_qwen4_layer *ql = &q->layer[il];
         char nm[128];
         l->kind = p36_layer_is_full_attention(il) ? P36_LAYER_FULL_ATTN : P36_LAYER_RECURRENT;
+        if (!p36_qwen4_range_has(st_lo, st_hi, il)) continue;   /* another stage's layer */
         snprintf(nm, sizeof(nm), "layers.%u.attn_hyper_connection.hc_norm.weight", il);
         ql->hc_attn_norm = bcq_copy_raw_tensor(&rb, &trunk_st, &mf, nm, P36_TENSOR_F32, 1, P36_Q4_HC * P36_N_EMBD, 0, 0);
         snprintf(nm, sizeof(nm), "layers.%u.mlp_hyper_connection.hc_norm.weight", il);
@@ -1463,7 +1555,7 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     bool has_mtp_file = false;
     char *mtp_path_buf = NULL;
 #ifndef P36_NO_GPU
-    if (p36_backend_uses_graph(opt->backend)) {
+    if (p36_backend_uses_graph(opt->backend) && st_last) {   /* MTP lives on the last stage */
         if (opt->mtp_path && opt->mtp_path[0]) {
             mtp_path_buf = p36_strdup(opt->mtp_path);
         } else if (opt->mtp_draft_tokens > 1) {
@@ -1513,7 +1605,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
 #ifndef P36_NO_GPU
     uint64_t total_gpu_bytes = 0;
     if (p36_backend_uses_graph(opt->backend)) {
-        p36_gpu_bcq_reset();
+        /* An in-process second stage keeps the first stage's BCQ registry and arena. */
+        if (g_p36_bcq_live == 0u) p36_gpu_bcq_reset();
 
         /* Collect sign masks from trunk.safetensors */
         bcq_sign_entry *sign_tab = NULL;
@@ -1557,19 +1650,20 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                     continue;
             }
             if (strstr(tm->name, ".block_inject_weight.weight")) continue; /* merged into down */
+            if (!bcq_name_in_stage(tm->name, st_lo, st_hi)) continue;   /* another stage's tensor */
             uint64_t sz = tm->nbytes;
             if (strstr(tm->name, ".input_mix_weight_down.weight") && strncmp(tm->name, "layers.", 7) == 0)
                 sz += 33280u; /* +4 rows q8r inject */
             plan[n_plan++] = sz;
             total_gpu_bytes += sz;
         }
-        if (mf.has_fh) {
+        if (mf.has_fh && st_last) {
             plan[n_plan++] = (uint64_t)mf.fh_n_clusters * P36_N_EMBD * sizeof(uint16_t);
             plan[n_plan++] = (uint64_t)P36_N_VOCAB * sizeof(uint32_t);
             total_gpu_bytes += (uint64_t)mf.fh_n_clusters * P36_N_EMBD * sizeof(uint16_t) +
                                (uint64_t)P36_N_VOCAB * sizeof(uint32_t);
         }
-        for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        for (uint32_t il = st_lo; il < st_hi; il++) {
             plan[n_plan++] = mf.layers[il].blob_bytes;
             plan[n_plan++] = 256u * 8u * 4u;
             total_gpu_bytes += mf.layers[il].blob_bytes + 8192u;
@@ -1624,8 +1718,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         }
         free(sign_words);
 
-        /* Upload output_hc_{down,up} (raw F16) into BCQ wave32 F16 dense path */
-        {
+        /* Upload output_hc_{down,up} (raw F16) into BCQ wave32 F16 dense path (last stage) */
+        if (st_last) {
             const bcq_tmeta *td = bcq_mf_find(&mf, "hyper_connection_mixer.input_mix_weight_down.weight");
             const bcq_tmeta *tu = bcq_mf_find(&mf, "hyper_connection_mixer.input_mix_weight_up.weight");
             const bcq_st_entry *sd = td ? bcq_st_find(&trunk_st, td->key) : NULL;
@@ -1644,11 +1738,13 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         }
 
         /* Upload dense BCQ tensors from trunk.safetensors */
-        q->ple_key   = bcq_upload_dense_tensor(&rb, &trunk_st, &mf, "layers.1.ple.key_proj.weight",
-                                               sign_tab, n_signs, P36_N_EMBD, P36_Q4_HC * P36_N_EMBD);
-        q->ple_value = bcq_upload_dense_tensor(&rb, &trunk_st, &mf, "layers.1.ple.value_proj.weight",
-                                               sign_tab, n_signs, P36_N_EMBD, P36_N_EMBD);
-        for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        if (st_ple) {
+            q->ple_key   = bcq_upload_dense_tensor(&rb, &trunk_st, &mf, "layers.1.ple.key_proj.weight",
+                                                   sign_tab, n_signs, P36_N_EMBD, P36_Q4_HC * P36_N_EMBD);
+            q->ple_value = bcq_upload_dense_tensor(&rb, &trunk_st, &mf, "layers.1.ple.value_proj.weight",
+                                                   sign_tab, n_signs, P36_N_EMBD, P36_N_EMBD);
+        }
+        for (uint32_t il = st_lo; il < st_hi; il++) {
             p36_layer_weights *l = &w->layer[il];
             p36_qwen4_layer *ql = &q->layer[il];
             char nm1[128], nm2[128];
@@ -1714,7 +1810,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                                                         P36_N_FF_SHARED, P36_N_EMBD);
         }
 
-        /* Upload lm_head from head.safetensors, then drop its pages from OS page cache */
+        /* Upload lm_head from head.safetensors, then drop its pages from OS page cache (last stage) */
+        if (st_last) {
         w->output = bcq_upload_dense_tensor(&rb, &head_st, &mf, "lm_head.weight", sign_tab, n_signs,
                                             P36_N_EMBD, mf.has_hb ? mf.hb_n_hot : P36_N_VOCAB);
         if (mf.has_hb) {
@@ -1773,13 +1870,14 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 }
             }
         }
+        }
 
         /* Release trunk.safetensors before streaming experts into VRAM */
         bcq_st_close(&trunk_st, true);
 
-        /* Stream 40 x experts_LL.safetensors -> VRAM -> munmap+fadvise */
+        /* Stream this stage's experts_LL.safetensors -> VRAM -> munmap+fadvise (one file per layer) */
         char *epath = xmalloc(dlen + 64);
-        for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        for (uint32_t il = st_lo; il < st_hi; il++) {
             const bcq_lmeta *lm = &mf.layers[il];
             snprintf(epath, dlen + 64, "%s/%s", dir, lm->experts_file);
             bcq_st_file est;
@@ -1965,8 +2063,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     e->expert_weights_scale = 1.0f;
     e->mtp_expert_weights_scale = 1.0f;
 
-    /* Map optional ple_ngram.bin (host-only random mmap) */
-    if (mf.has_ple) {
+    /* Map optional ple_ngram.bin (host-only random mmap), stage with the PLE layer only */
+    if (mf.has_ple && st_ple) {
         char *ppath = xmalloc(dlen + 64);
         snprintf(ppath, dlen + 64, "%s/%s", dir, mf.ple_file);
         int pfd = open(ppath, O_RDONLY);
@@ -2032,6 +2130,11 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 p36_now_sec() - t0);
     }
 #endif
+    if (q_keep) {
+        bcq_qwen4_merge_other(q, q_keep, st_lo, st_hi);
+        free(q_keep);
+    }
+    g_p36_bcq_live++;
     free(mf.tensors);
     return true;
 }
@@ -2039,7 +2142,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
 static void p36_bcq_model_close(p36_model *m) {
     if (!m || !m->is_bcq) return;
     if (!m->owned) return;
-    g_p36_qwen4.mtp_bcq_ready = false;
+    if (g_p36_bcq_live > 0u) g_p36_bcq_live--;
+    if (g_p36_bcq_live == 0u) g_p36_qwen4.mtp_bcq_ready = false;
     if (m->bcq_head_map) {
         munmap((void *)m->bcq_head_map, (size_t)m->bcq_head_size);
         m->bcq_head_map = NULL;

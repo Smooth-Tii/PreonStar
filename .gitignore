@@ -130,3 +130,14 @@ __pycache__/
 /tests/test_q8k_stage
 /tests/test_vis_attn_tiled
 /tests/test_qwen4_batched_decode
+/p36-stage
+/tests/test_rpc_boundary_codec
+/tests/test_rpc_transport
+/tests/test_ckpt_store
+/tests/test_ckpt_rep
+/tests/test_inkling2_stage_split
+/tests/test_ckpt_stage
+/tests/test_qwen4_stage_split
+/tests/test_qs_pick
+/tests/test_qs_sample
+/tests/test_q4snap_fmt

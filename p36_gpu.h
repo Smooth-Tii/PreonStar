@@ -1676,6 +1676,10 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
 
 /* ---- BCQ (BC-250-native XCOAL weight format) ---- */
 void p36_gpu_bcq_reset(void);
+/* Inspection for the pipeline-stage gate: arena totals and content hashes of registered tensors. */
+int p36_gpu_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32_t *blocks);
+int p36_gpu_bcq_dense_hash(int32_t id, uint64_t *hash, uint64_t *bytes);
+int p36_gpu_bcq_moe_hash(uint32_t layer, uint64_t *hash, uint64_t *bytes);
 int p36_gpu_bcq_arena_plan(const uint64_t *sizes, uint32_t count);
 /* BCQ global codebooks, u32 each: [0..15] nf4 (lo16), [32..47] pv2, [64..95] pv25, [128..191] pv3 (f16vec2). */
 #define P36_BCQ_CB_WORDS 192u

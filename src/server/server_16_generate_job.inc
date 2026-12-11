@@ -103,6 +103,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
     telemetry_begin_request(s, slot, &j->req, prompt_tokens, cached);
+    /* --qpool: per-request MTP. The request field wins over --qpool-mtp. The coordinator needs the
+     * answer BEFORE the prefill, because every row of an MTP-on request fills the MTP KV on the last stage. */
+    bool req_mtp = false;
+    if (s->qpool) {
+        req_mtp = j->req.mtp_set ? j->req.mtp : s->qpool_mtp_default;
+        if (req_mtp && (multimodal || !p36_pool_spec_supported(s->engine))) req_mtp = false;
+        p36_pool_session_set_mtp(slot->session, req_mtp);
+        telemetry_set_mtp(s, slot, req_mtp ? MTP_STATE_ON : MTP_STATE_OFF);
+    }
     const double t0 = now_sec();
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
@@ -338,6 +347,22 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker qwen_tool_tracker;
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
+    /* Head on the last stage (--qpool): this engine has no logits. A token is selected and then evaluated together
+     * with the selection of the NEXT one (server_remote_select), so it stays pending across the text handling below and
+     * the loop decides the next sampler settings before the pending token is in the session. Same selection, same
+     * order; the pending token after the loop is evaluated at the end, so the session ends where it would have.
+     * head_remote is false on every path without --qpool: pend stays -1 and every line below reads as before. */
+    const bool head_remote = s->qpool && p36_pool_head_remote(s->engine);
+    int pend = -1;
+    bool session_dropped = false;
+    /* Pooled MTP: a cycle verifies [t0, d1..dk] in one pool step and returns the committed tokens, the
+     * next t0 and its drafts. pool_spec is false unless this request runs MTP on a pool that can. In this mode `pend`
+     * stays -1 (everything before t0 is evaluated) and spec_have says t0 and the drafts below are already chosen. */
+    bool pool_spec = head_remote && req_mtp && !multimodal && p36_pool_spec_supported(s->engine);
+    bool spec_have = false;
+    int spec_t0 = -1, spec_close_rank = 0, spec_n_draft = 0;   /* the cycle's next t0, its think-close rank, its draft count */
+    int spec_drafts[P36_POOL_SPEC_MAX_DRAFT];
+    uint64_t spec_rng_acc = 0, spec_rng_smp = 0;   /* rng before / after S_last sampled spec_t0 */
     /* response_format. json_mode 0 leaves every line below on its old path. */
     p36_json_state json_st;
     p36_json_init(&json_st);
@@ -347,11 +372,18 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                    j->req.json_mode == 2 ? ": schema NOT enforced, constraining to a valid JSON object only" : "");
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
-           p36_session_pos(slot->session) < p36_session_ctx(slot->session)) {
+           p36_session_pos(slot->session) + (pend >= 0 ? 1 : 0) < p36_session_ctx(slot->session)) {
         if (server_client_gone(j->fd)) {
             finish = "error";
             snprintf(err, sizeof(err), "client disconnected");
             trace_event(s, trace_id, "client disconnected after %d generated tokens", completion);
+            break;
+        }
+        if (head_remote && j->req.json_mode) {
+            /* response_format picks each token against the logits on this engine. With --qpool the logits stay on
+             * the last stage, so the request is refused instead of answered unconstrained. */
+            finish = "error";
+            snprintf(err, sizeof(err), "response_format is not supported with --qpool (the sampler runs on the last stage)");
             break;
         }
         qwen_tool_decode_state qwen_tool_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
@@ -383,11 +415,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         const p36_logit_bias bias = {j->req.bias_ids, j->req.bias_vals,
             in_tool_call && !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_state) ?
             0 : j->req.n_bias};
-        int close_rank = 0;
-        const bool hard_think_close = think_close_id >= 0 && p36_session_in_think(slot->session) &&
+        int close_rank = 0, remote_close_limit = 0;
+        const bool in_think_now = pend >= 0 ? p36_session_in_think_with(slot->session, pend) :
+                                              p36_session_in_think(slot->session);
+        const bool hard_think_close = think_close_id >= 0 && in_think_now &&
             (think_loop_close ||
              (effective_thinking_budget_hard && thinking_tokens >= effective_thinking_budget));
-        if (!hard_think_close && think_close_id >= 0 && p36_session_in_think(slot->session)) {
+        if (!hard_think_close && think_close_id >= 0 && in_think_now) {
             /* A hard budget (top-level thinking_budget or server auto-reserve) follows
              * the local agent's schedule: soft close bias from 75%, forced at 100%. */
             const int hb = effective_thinking_budget;
@@ -398,15 +432,71 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             if (limit > 0 && basis == soft_start)
                 trace_event(s, trace_id, "thinking closure ranking starts at token=%d",
                             basis);
-            if (limit > 0)
+            if (limit > 0 && head_remote) remote_close_limit = limit;   /* ranked on the last stage */
+            else if (limit > 0)
                 close_rank = p36_session_token_rank(slot->session, think_close_id, limit);
         }
-        int token = close_rank > 0 || hard_think_close ? think_close_id :
-            p36_session_sample_penalized(
-                slot->session, temperature, top_k, top_p, min_p,
-                generated_tokens.v, generated_tokens.len,
-                presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
-        const bool json_active = j->req.json_mode && !p36_session_in_think(slot->session) && !hard_think_close &&
+        int token;
+        int blk_n_draft = 0;   /* drafts that go with `token` into this iteration's spec cycle, in spec_drafts */
+        int draft_for = -1;    /* the token S_last drafted for this iteration (-1: none) */
+        uint64_t rng_acc = 0, rng_smp = 0;
+        if (head_remote) {
+            p36_remote_sample rq = {
+                temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
+                remote_close_limit > 0 ? think_close_id : -1, remote_close_limit, (int)generated_tokens.len,
+                j->req.ignore_eos, bias, rng };
+            if (pool_spec && spec_have) {
+                /* t0 was sampled by the last cycle, with the settings of that cycle. A forced think close replaces it
+                 * (and drops its drafts: they follow the old t0), as it does on the plain path. */
+                token = hard_think_close ? think_close_id : spec_close_rank > 0 ? think_close_id : spec_t0;
+                close_rank = hard_think_close ? 0 : spec_close_rank;
+                blk_n_draft = hard_think_close || spec_close_rank > 0 ? 0 : spec_n_draft;
+                draft_for = spec_t0; rng_acc = spec_rng_acc; rng_smp = spec_rng_smp;
+                spec_have = false;
+            } else if (pool_spec && !hard_think_close) {
+                /* first token after the prefill, or after a plain step: sample and draft on the last stage */
+                p36_pool_spec_result sr;
+                /* the budget (max_tokens - completion, the single-node max_tokens argument) sets the draft depth */
+                int src = server_spec_start(s, slot, &rq, (uint32_t)(max_tokens - completion), &sr, err, sizeof(err));
+                if (src == -2) {
+                    /* soft refusal: the MTP KV has a hole, decode this request plain from here (design 2.4) */
+                    telemetry_set_mtp(s, slot, MTP_STATE_OFF_HOLE);
+                    trace_event(s, trace_id, "mtp off: prefix filled without MTP");
+                    req_mtp = false;
+                    pool_spec = false;
+                    err[0] = '\0';
+                    token = server_remote_select(s, slot, pend, false, think_close_id, &rq, &close_rank,
+                                                 err, sizeof(err));
+                } else if (src != 0) {
+                    token = -1;
+                } else {
+                    token = sr.next_t0;
+                    close_rank = sr.close_rank;
+                    rq.rng = sr.rng_after;
+                    blk_n_draft = sr.n_draft;   /* drafted for next_t0, which is the think close when it was ranked */
+                    draft_for = sr.next_t0; rng_acc = sr.rng_accepted; rng_smp = sr.rng_sampled;
+                    if (blk_n_draft > 0) memcpy(spec_drafts, sr.drafts, (size_t)blk_n_draft * sizeof(int));
+                }
+                if (token >= 0 && close_rank > 0) token = think_close_id;
+            } else {
+                token = server_remote_select(s, slot, pend, hard_think_close, think_close_id, &rq, &close_rank,
+                                             err, sizeof(err));
+                pend = -1;
+            }
+            if (token < 0) {
+                finish = "error";
+                if (!err[0]) snprintf(err, sizeof(err), "failed to select a token");
+                break;
+            }
+            rng = rq.rng;
+        } else {
+            token = close_rank > 0 || hard_think_close ? think_close_id :
+                p36_session_sample_penalized(
+                    slot->session, temperature, top_k, top_p, min_p,
+                    generated_tokens.v, generated_tokens.len,
+                    presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
+        }
+        const bool json_active = !head_remote && j->req.json_mode && !p36_session_in_think(slot->session) && !hard_think_close &&
                                  close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
         if (json_active) {
             int how = 0;
@@ -429,6 +519,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             token = jt;
             if (p36_json_complete(&json_st)) json_done = true;
         }
+        const int sel_token = token;   /* the drafts follow this token; a replacement below drops them */
         if (hard_think_close && think_loop_close)
             trace_event(s, trace_id, "thinking loop close at thinking_tokens=%d",
                         thinking_tokens);
@@ -438,7 +529,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         else if (close_rank > 0)
             trace_event(s, trace_id, "closing thinking at token=%d rank=%d",
                         completion, close_rank);
-        if (j->req.ignore_eos && token == p36_token_eos(s->engine))
+        if (j->req.ignore_eos && token == p36_token_eos(s->engine) && !head_remote)
             token = p36_session_argmax_penalized_excluding(slot->session, p36_token_eos(s->engine),
                 generated_tokens.v, generated_tokens.len, presence_penalty, frequency_penalty,
                 repeat_penalty, &bias);
@@ -454,6 +545,31 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             finish = "error";
             snprintf(err, sizeof(err), "failed to select a token");
             break;
+        }
+        if (token != sel_token) blk_n_draft = 0;
+        if (pool_spec && draft_for >= 0 && token >= 0 && token != draft_for && token != p36_token_eos(s->engine)) {
+            /* The server replaced the token S_last drafted for (hard think close, EOS -> think close). A single
+             * node drafts for the token it evaluates, from the rng it holds then: unsampled for a hard close, else after
+             * the sample. Ask S_last for that draft instead. */
+            rng = hard_think_close ? rng_acc : rng_smp;
+            p36_remote_sample rq2 = {
+                temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
+                -1, 0, (int)generated_tokens.len, j->req.ignore_eos, bias, rng };
+            p36_pool_spec_result rr;
+            const int rrc = server_spec_redraft(s, slot, token, &rq2, (uint32_t)(max_tokens - completion), &rr, err,
+                                                sizeof(err));
+            if (rrc == 0) {
+                blk_n_draft = rr.n_draft;
+                if (blk_n_draft > 0) memcpy(spec_drafts, rr.drafts, (size_t)blk_n_draft * sizeof(int));
+                rng = rr.rng_after;
+            } else if (rrc == -2) {
+                err[0] = '\0';
+                blk_n_draft = 0;
+            } else {
+                finish = "error";
+                if (!err[0]) snprintf(err, sizeof(err), "spec redraft failed");
+                break;
+            }
         }
         if (token == p36_token_eos(s->engine)) {
             finish = "stop";
@@ -471,7 +587,57 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         const bool plain_greedy = temperature <= 0.0f &&
             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
             repeat_penalty == 1.0f && bias.n == 0;
-        if (!multimodal && !s->batched_mode && !j->req.json_mode &&
+        bool spec_cycle_ran = false;
+        if (head_remote && pool_spec) {
+            /* Pooled MTP cycle: [t0, d1..dk] is one pool step; the reply carries the committed tokens, the
+             * next t0 and its drafts. The caps keep the block inside max_tokens and the context. */
+            int nd = blk_n_draft;
+            const int room_tokens = max_tokens - completion - 1;
+            const int room_ctx = p36_session_ctx(slot->session) - block_start - 1;
+            if (nd > room_tokens) nd = room_tokens;
+            if (nd > room_ctx) nd = room_ctx;
+            if (nd < 0) nd = 0;
+            int verify[P36_POOL_SPEC_MAX_VERIFY];
+            verify[0] = token;
+            for (int di = 0; di < nd; di++) verify[1 + di] = spec_drafts[di];
+            p36_remote_sample rq = {
+                temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
+                -1, 0, (int)generated_tokens.len, j->req.ignore_eos, bias, rng };
+            p36_pool_spec_result sr;
+            const int src = server_spec_step(s, slot, verify, 1 + nd, &rq, (uint32_t)(max_tokens - completion), &sr, err,
+                                             sizeof(err));
+            if (src == -2) {
+                /* soft refusal: decode this request plain from here, t0 stays pending (design 2.4) */
+                telemetry_set_mtp(s, slot, MTP_STATE_OFF_HOLE);
+                trace_event(s, trace_id, "mtp off: prefix filled without MTP");
+                req_mtp = false;
+                pool_spec = false;
+                err[0] = '\0';
+            } else if (src != 0 || sr.commit_n < 1 || sr.commit_n > 1 + nd) {
+                finish = "error";
+                if (!err[0]) snprintf(err, sizeof(err), "spec cycle failed");
+                break;
+            } else {
+                ntok = sr.commit_n;
+                for (int ci = 0; ci < ntok; ci++) toks[ci] = sr.accepted[ci];
+                rng = sr.rng_after;
+                spec_have = true;
+                spec_t0 = sr.next_t0;
+                spec_rng_acc = sr.rng_accepted;
+                spec_rng_smp = sr.rng_sampled;
+                spec_close_rank = sr.close_rank;
+                spec_n_draft = sr.n_draft > P36_POOL_SPEC_MAX_DRAFT ? P36_POOL_SPEC_MAX_DRAFT : sr.n_draft;
+                if (spec_n_draft > 0) memcpy(spec_drafts, sr.drafts, (size_t)spec_n_draft * sizeof(int));
+                spec_cycle_ran = true;
+            }
+        }
+        if (spec_cycle_ran) {
+            /* tokens committed above */
+        } else if (head_remote) {   /* evaluated with the next selection (server_remote_select) */
+            pend = token;
+            toks[0] = token;
+            ntok = 1;
+        } else if (!multimodal && !s->batched_mode && !j->req.json_mode &&
             (plain_greedy || p36_engine_has_mtp(s->engine)) &&
             p36_engine_spec_enabled(s->engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL)
@@ -690,6 +856,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 pthread_mutex_lock(&s->inference_mu);
                 p36_session_invalidate(slot->session);
                 pthread_mutex_unlock(&s->inference_mu);
+                session_dropped = true;
                 text_stop = true;
                 stop_decode = true;
                 break;
@@ -780,11 +947,16 @@ static void generate_job(server *s, server_slot *slot, job *j) {
              * entire context (the recurrent state cannot be truncated): ~4 s at 3k
              * tokens, 0.3 s/token of tool-call decode in practice. */
         }
+        if (head_remote && kept == 0 && !spec_cycle_ran) pend = -1;   /* the token was not kept: nothing to evaluate */
         if (json_done && kept > 0 && strcmp(finish, "error")) {   /* the top-level object closed: end the answer */
             finish = "stop";
             stop_decode = true;
         }
-        if (kept < ntok && !text_stop && strcmp(finish, "error")) {
+        /* A plain remote step has nothing to rewind (its token is still pending). A spec cycle has committed ntok
+         * tokens on every stage, so a cut inside the block rewinds like the local spec path does; the cycle's next t0 and
+         * drafts followed the dropped tokens and are void. */
+        if (kept < ntok && !text_stop && strcmp(finish, "error") && (!head_remote || spec_cycle_ran)) {
+            spec_have = false;
             pthread_mutex_lock(&s->inference_mu);
             p36_session_rewind(slot->session, block_start + kept);
             bool ok = p36_session_pos(slot->session) == block_start + kept;
@@ -796,6 +968,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             }
         }
         if (stop_decode) break;
+    }
+    /* head on the last stage: the last kept token is still pending; evaluate it, as the local head path did before its
+     * text was handled, so the session (and a later request continuing it) holds the same tokens */
+    if (head_remote && pend >= 0 && !session_dropped && strcmp(finish, "error") && !g_stop_requested) {
+        char ferr[160] = {0};
+        if (server_eval_token(s, slot, pend, ferr, sizeof(ferr)) != 0)
+            trace_event(s, trace_id, "head on the last stage: evaluating the last token failed: %s", ferr);
+        pend = -1;
     }
 
     server_generation_leave(s);

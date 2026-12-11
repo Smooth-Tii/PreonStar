@@ -1,5 +1,8 @@
 void p36_session_free(p36_session *s) {
     if (!s) return;
+    p36_ink_pool_unregister(s->engine, s);
+    q4pool_unregister(s->engine, s);
+    free(s->q4p_extra);
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     p36_tokens_free(&s->checkpoint);
@@ -84,6 +87,41 @@ void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn
     if (!s) return;
     s->display_progress = fn;
     s->display_progress_ud = ud;
+}
+
+/* Server hint for the pool client: more of the prompt follows after the slice that is about to be synced, so its logits are not needed and the pool may keep its pipeline full across slices. */
+void p36_session_set_prefill_more(p36_session *s, bool more) {
+#ifndef P36_NO_GPU
+    if (s && s->engine && s->engine->qpool) { s->q4p_more = more; return; }   /* Qwen4 pool: lazy prefill acks */
+    if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
+    if (ink) ink->pool_more = more;
+#else
+    (void)s; (void)more;
+#endif
+}
+
+/* Server hint for the pool client: the end of the whole prompt that the next sliced syncs belong to (0 = unknown). The
+ * pool takes its rollback snapshot once per prompt, at the last prefill-grid point before this end. */
+void p36_session_set_prefill_end(p36_session *s, int end) {
+#ifndef P36_NO_GPU
+    if (s && s->engine && s->engine->qpool) s->q4p_end = end > 0 ? end : 0;
+#else
+    (void)s; (void)end;
+#endif
+}
+
+static bool p36_session_logits_deferred(const p36_session *s) {
+#ifndef P36_NO_GPU
+    if (s && s->engine && s->engine->qpool) return s->q4p_logits_deferred;
+    if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return false;
+    const p36_vulkan_runtime *rt = (const p36_vulkan_runtime *)s->runtime;
+    const p36_inkling2_runtime *ink = (const p36_inkling2_runtime *)rt->ink;
+    return ink && ink->logits_deferred;
+#else
+    (void)s; return false;
+#endif
 }
 
 void p36_session_set_cancel(p36_session *s, p36_session_cancel_fn fn, void *ud) {
@@ -216,9 +254,18 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     if (!s->vision_state && s->checkpoint_valid &&
         prompt->len >= s->checkpoint.len &&
         !(s->logits_stale && prompt->len == s->checkpoint.len) &&
+        !(p36_session_logits_deferred(s) && prompt->len == s->checkpoint.len) &&
         p36_tokens_starts_with(prompt, &s->checkpoint))
     {
         return p36_session_prefill_range(s, prompt, s->checkpoint.len, err, errlen);
+    }
+    if (s->engine && s->engine->qpool && !s->vision_state && s->checkpoint_valid) {
+        /* --qpool: roll every stage back to a snapshot inside the common prefix instead of a restart at 0. At least
+         * one token is evaluated again (the pool rolls no logits back). */
+        const int common = p36_session_common_prefix(s, prompt);
+        const int keep = common < prompt->len ? common : prompt->len - 1;
+        const int at = keep > 0 ? p36_pool_rewind(s, keep) : -1;
+        if (at > 0) return p36_session_prefill_range(s, prompt, at, err, errlen);
     }
     p36_session_reset_runtime(s);
     s->vision_state = false;
@@ -419,8 +466,14 @@ int p36_session_common_prefix(p36_session *s, const p36_tokens *prompt) {
     return i;
 }
 
+/* --qpool: the head and the sampler run on the last stage worker. This engine has no logits, so every local
+ * reader of them refuses; the server samples through p36_pool_sample_arm / _take / _now. */
+static bool p36_session_head_remote(const p36_session *s) {
+    return s && s->engine && s->engine->qpool;
+}
+
 static bool p36_session_ensure_logits_host(p36_session *s) {
-    if (!s || !s->logits) return false;
+    if (!s || !s->logits || p36_session_head_remote(s)) return false;
     if (s->logits_host_valid) return true;
 #ifndef P36_NO_GPU
     if (p36_engine_uses_vulkan_runtime(s->engine)) {
@@ -598,7 +651,7 @@ static int p36_session_try_consume_spec_bonus(p36_session *s,
 }
 
 int p36_session_sample(p36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
-    if (!s || !s->logits) return -1;
+    if (!s || !s->logits || p36_session_head_remote(s)) return -1;
     {
         const int bonus = p36_session_try_consume_spec_bonus(
             s, temperature, top_k, top_p, min_p, NULL, 0, 0.0f, 0.0f, 1.0f, NULL);
@@ -647,7 +700,7 @@ int p36_session_sample_penalized(p36_session *s,
                                  float repeat_penalty,
                                  const p36_logit_bias *bias,
                                  uint64_t *rng) {
-    if (!s || !s->logits || !rng) return -1;
+    if (!s || !s->logits || !rng || p36_session_head_remote(s)) return -1;
     {
         const int bonus = p36_session_try_consume_spec_bonus(
             s, temperature, top_k, top_p, min_p, tokens, n_tokens,
@@ -719,6 +772,14 @@ bool p36_session_in_think(p36_session *s) {
         if (t == vocab->think_start_id) return true;
     }
     return false;
+}
+
+/* Pool, head on the last stage: the server holds one chosen token that is not in the transcript yet. */
+bool p36_session_in_think_with(p36_session *s, int next_token) {
+    if (!s) return false;
+    if (next_token >= 0 && next_token == s->engine->vocab.think_end_id) return false;
+    if (next_token >= 0 && next_token == s->engine->vocab.think_start_id) return true;
+    return p36_session_in_think(s);
 }
 
 /* An EOS while the transcript's <think> block is still unclosed would end the
@@ -890,6 +951,8 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
             rt->prefill_cap < (uint32_t)count) {
             return false;
         }
+        /* A Qwen4 pipeline stage holds only its own layers: the batched driver walks all of them. */
+        if (rt->layer_lo != 0u || rt->layer_hi != P36_N_LAYER) return false;
         for (uint32_t il = 0; il < P36_N_LAYER; il++) {
             if (!p36_layer_is_full_attention(il)) continue;
             p36_vulkan_full_attn_cache *cache = &rt->full[il];

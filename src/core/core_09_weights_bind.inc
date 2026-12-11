@@ -1079,6 +1079,8 @@ static bool p36_tensor_is_disabled_embedded_mtp(const p36_engine *e,
 }
 
 
+static bool p36_inkling2_tensor_in_stage(const p36_engine *e, const p36_tensor *t);
+
 static bool p36_vulkan_prewarm_skip_tensor(const p36_engine *e, const p36_tensor *t) {
     /* The main graph executes only the trunk; an unbound appended NextN block
      * must not consume the resident model arena. BCQ dense tensors live in
@@ -1086,6 +1088,9 @@ static bool p36_vulkan_prewarm_skip_tensor(const p36_engine *e, const p36_tensor
     if (t == e->weights.token_embd || t->bytes == 0 ||
         p36_tensor_is_bcq(t) || t->in_head_map ||
         p36_tensor_is_disabled_embedded_mtp(e, t)) return true;
+    if (e->stage_il_end > e->stage_il_start &&
+        e->variant == P36_VARIANT_INKLING2_LOOP &&
+        !p36_inkling2_tensor_in_stage(e, t)) return true;
     int il = p36_weights_tensor_routed_layer(&e->weights, t);
     return e->ssd_streaming && il >= 0 && (uint32_t)il >= e->ssd_streaming_full_layers;
 }

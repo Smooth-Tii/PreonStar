@@ -114,6 +114,29 @@ typedef struct {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
+    uint32_t stage_il_start;
+    uint32_t stage_il_end;
+    uint32_t stage_il2_start;   /* optional second range (ring coordinator: the postlude), 0 and 0 = none */
+    uint32_t stage_il2_end;
+    bool stage_keep_head;       /* keep the final mix and LM head weights although no range reaches the last layer (head-local coordinator) */
+    bool stage_drop_head;       /* drop them although a range reaches the last layer (head-local worker) */
+    /* Pool client (Inkling only, docs/distributed-inference.md): run layers [0,pool_cut) plus the head here, the rest on a remote worker. */
+    const char *pool_connect;     /* HOST:PORT of the worker, NULL = off */
+    const char *pool_spare;       /* HOST:PORT of the spare, optional */
+    const char *pool_secret_file; /* shared secret file, optional */
+    int pool_budget_s;            /* recovery budget in seconds, 0 = default 120 */
+    int pool_grace_s;             /* seconds before the spare is tried, -1 = default 10 */
+    uint32_t pool_cut;            /* 0 = 6 */
+    uint32_t pool_cut_end;        /* 0 or n_logical = single cut (the worker holds [cut,n)); a legal cut below n = ring: the master also holds [cut_end,n) and the head */
+    const char *pool_ckpt_dir;    /* per-stage NVMe checkpoints of the local slice, NULL = off; the worker needs --ckpt-dir too */
+    int pool_ckpt_interval;       /* tokens between checkpoints of a session, 0 = 4096 */
+    double pool_ckpt_max_gb;      /* disk budget of the local checkpoint directory, 0 = no cap (soft: one checkpoint may overshoot) */
+    /* Qwen4 BCQ pool coordinator (--qpool). This is NOT the Inkling pool above. NULL = off. */
+    const char *qpool_addr;       /* HOST:PORT[,HOST:PORT]: the stage workers, one or two (--qpool) */
+    const char *qpool_cuts;       /* "c1" (one worker) or "c1,c2" (two workers): first layer of each worker, NULL = default (--qpool-cuts) */
+    int qpool_mtp;                /* --qpool-mtp on|off: 0 = not given (acts as off), 1 = off, 2 = on: a request without "mtp" runs MTP */
+    int qpool_mtp_fill;           /* --qpool-mtp-fill request|always: 0 = not given (acts as request), 1 = request: fill the MTP KV only for MTP-on requests, 2 = always: fill every row */
+    bool qpool_parity;            /* --parity: FP32 hop only, logits rows readable from the last stage */
 } p36_engine_options;
 
 typedef struct {
@@ -165,6 +188,8 @@ int p36_chat_append_multimodal_message(p36_engine *e, p36_tokens *tokens,
                                        p36_vision_embedding *images, size_t image_count,
                                        p36_vision_span *spans, char *err, size_t errlen);
 int p36_engine_vocab_size(p36_engine *e);
+int p36_engine_inkling_dims(p36_engine *e, uint32_t *n_logical, uint32_t *n_embd,
+                            uint32_t *loop_start, uint32_t *loop_end, uint32_t *loop_count);
 int p36_engine_power(p36_engine *e);
 int p36_engine_set_power(p36_engine *e, int power_percent);
 const char *p36_engine_model_name(p36_engine *e);
@@ -321,6 +346,11 @@ int p36_session_set_directional_steering_ffn(p36_session *s, float scale);
 void p36_session_set_progress(p36_session *s, p36_session_progress_fn fn, void *ud);
 void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn, void *ud);
 void p36_session_set_cancel(p36_session *s, p36_session_cancel_fn fn, void *ud);
+/* Pool client only (no effect elsewhere): the slice about to be synced is not the last of its prompt, its logits are not needed. Set before each slice, false for the last. */
+void p36_session_set_prefill_more(p36_session *s, bool more);
+/* Pool client only: end of the whole prompt the sliced syncs belong to (0 = unknown, then the last sync call is the end).
+ * The pool takes its rollback snapshot once per prompt, at the last prefill-grid point before it. */
+void p36_session_set_prefill_end(p36_session *s, int end);
 
 typedef enum {
     P36_SESSION_REWRITE_ERROR = -1,
@@ -385,6 +415,8 @@ uint32_t p36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
 void p36_test_prewarm_drop_host_pages(const void *map, bool file_backed, uint64_t offset, uint64_t bytes);
 #endif
 bool p36_session_in_think(p36_session *s);
+/* Same, as if next_token (chosen, not yet evaluated) were already in the transcript. */
+bool p36_session_in_think_with(p36_session *s, int next_token);
 int p36_session_eos_to_think_close(p36_session *s, int token);
 int p36_session_think_reopen_to_text(p36_session *s, int token);
 int p36_session_token_rank(p36_session *s, int token, int max_rank);
@@ -400,8 +432,233 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
                              float *nll_out, int *argmax_out, float *pmax_out,
                              char *err, size_t errlen);
 int p36_session_eval(p36_session *s, int token, char *err, size_t errlen);
+
+/* Pipeline stage (RPC): one decode step for 1 to 4 Inkling sessions (one token each) over
+ * logical layers [il_start, il_end).  il_start == 0 embeds the tokens; il_start > 0 reads the
+ * boundary message in_boundary (src/core/p36_rpc_boundary.h).  il_end < n_logical_layer writes the
+ * outgoing boundary to out_boundary and its size to *out_bytes; il_end == n_logical_layer writes
+ * n_rows * n_vocab floats to logits_out.  Cuts inside the loop core are refused.  Every session
+ * passed is advanced by its token on success.  Returns 0, or a negative errno with a message in
+ * err.  Needs the Vulkan backend; returns -ENOSYS in a no-GPU build. */
+int p36_inkling2_stage_run(p36_engine *e, p36_session **sessions, uint32_t n_rows,
+                           const int *tokens, uint32_t il_start, uint32_t il_end,
+                           const void *in_boundary, size_t in_bytes,
+                           void *out_boundary, size_t out_cap, size_t *out_bytes,
+                           float *logits_out, char *err, size_t errlen);
+
+/* Prefill chunk of ONE session through layers [il_start, il_end): tokens[0..n_tok) at positions
+ * checkpoint.len and up, boundary flagged as a prefill message carrying n_tok rows per vector.
+ * Same cut rules and return convention as p36_inkling2_stage_run.  The session advances by n_tok
+ * tokens.  On the last stage logits_out may be NULL (no LM head) or receive n_vocab floats for the
+ * chunk's last token. */
+int p36_inkling2_stage_prefill(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                               uint32_t il_start, uint32_t il_end,
+                               const void *in_boundary, size_t in_bytes,
+                               void *out_boundary, size_t out_cap, size_t *out_bytes,
+                               float *logits_out, char *err, size_t errlen);
+/* Head/tail split.  P36_STAGE_NO_HEAD: a stage with il_end == n_logical_layer stops before the final
+ * mix and the LM head and emits the boundary at layer n_logical_layer (cur plus 4 blocks).  P36_STAGE_HEAD_ONLY: il_start ==
+ * il_end == n_logical_layer, reads that boundary and runs final mix, head and softcap; it does not touch KV, positions or the
+ * checkpoint of the session, which only lends its scratch.  Flags 0 is exactly p36_inkling2_stage_run / _prefill. */
+#define P36_STAGE_NO_HEAD   1u
+#define P36_STAGE_HEAD_ONLY 2u
+/* P36_STAGE_TOP2 (decode, last or head-only stage): logits_out is an int32 array of 2 * n_rows, argmax and second best per row,
+ * found on the GPU.  No logits reach the host and session logits are not valid afterwards. */
+#define P36_STAGE_TOP2      4u
+int p36_inkling2_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows,
+                             const int *tokens, uint32_t il_start, uint32_t il_end,
+                             const void *in_boundary, size_t in_bytes,
+                             void *out_boundary, size_t out_cap, size_t *out_bytes,
+                             float *logits_out, char *err, size_t errlen, uint32_t flags);
+int p36_inkling2_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                                 uint32_t il_start, uint32_t il_end,
+                                 const void *in_boundary, size_t in_bytes,
+                                 void *out_boundary, size_t out_cap, size_t *out_bytes,
+                                 float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* ---- Qwen4 BCQ pipeline stages (src/core/core_qwen4_stage.inc) ----
+ * Layers [il_start, il_end) of the Qwen4 forward (40 layers).  The boundary is the 4-stream residual,
+ * P36_QWEN4_BOUNDARY_DIM floats per token, in a p36_rpc_boundary v2 FP32 message with no blocks.
+ * il_start == 0 embeds the tokens; il_end == 40 runs the MTP KV fill, the output mixer and the LM head.
+ * Each stage owns its own session and every stage session advances by the same tokens (the PLE layer and
+ * rewinds read the token history).  Run the same row chunks as the full forward (rows <= prefill cap), or
+ * the logits are not bit-identical.  Token input only: vision rows are refused.  Same return convention as
+ * the Inkling stage calls: 0, or a negative errno with a message in err.
+ * P36_STAGE_VERIFY (stage_prefill_f): the n_tok rows (<= 16) are a speculative verify.  Each stage takes a
+ *   snapshot of its layers and runs the verify kernels; the last stage writes n_tok * n_vocab logits (or
+ *   2 * n_tok int32 with P36_STAGE_TOP2).  The session does not advance: p36_qwen4_stage_commit does.
+ * P36_STAGE_CLOVER (stage_prefill_f): clover preview block (bidirectional), all-row logits, no advance.
+ * Both modes travel on the boundary flags and a stage refuses a message whose mode differs from its call. */
+#define P36_QWEN4_BOUNDARY_DIM 8192u
+#define P36_STAGE_VERIFY    8u
+#define P36_STAGE_CLOVER    16u
+/* P36_STAGE_LOGITS_DEV (last stage, plain forward or verify, logits_out must be NULL, not with TOP2): project the logits
+ * into rt->logits (verify: rt->spec_logits) and read nothing to the host.  The session sampler, the packed min-p path and
+ * the verify acceptance then read the GPU tensor (the host row is fetched lazily only for penalties or bias).  Without it
+ * a NULL logits_out computes no logits and a buffer forces a 993 KB readback per step. */
+#define P36_STAGE_LOGITS_DEV 32u
+int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                              uint32_t il_start, uint32_t il_end,
+                              const void *in_boundary, size_t in_bytes,
+                              void *out_boundary, size_t out_cap, size_t *out_bytes,
+                              float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Decode step of 1 to 4 sessions, one token each.  Each row runs as its own single-session forward.
+ * flags: 0 or P36_STAGE_TOP2. */
+int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows, const int *tokens,
+                          uint32_t il_start, uint32_t il_end,
+                          const void *in_boundary, size_t in_bytes,
+                          void *out_boundary, size_t out_cap, size_t *out_bytes,
+                          float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Accept the first commit_n rows of the pending verify on this stage's layers (no boundary traffic).
+ * A failed partial replay restores the snapshot and returns -EIO: the caller replays the accepted rows
+ * through every stage or invalidates the session. */
+int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           const int *verify, uint32_t verify_n, uint32_t commit_n, char *err, size_t errlen);
+/* Cheap rewind into the last committed verify: keep keep_n of its rows (0 = back to the snapshot). */
+int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           uint32_t keep_n, char *err, size_t errlen);
+/* Hash of the settings that change kernels or numerics (KV types, GDN state precision, conv path, QSA,
+ * context, quality).  All stages of one pipeline must agree.  0 for a non-Qwen4 session. */
+uint64_t p36_qwen4_stage_config_hash(const p36_session *s);
+/* Per-call MTP fill switch of the last stage: on = the forward and the commit fill the MTP KV (rt->mtp_enabled),
+ * off = they skip it.  Returns the previous state (0 or 1), or -ENOTSUP when the engine was opened without an MTP head
+ * (turning it on is refused then; turning it off is a no-op returning 0), or -EINVAL.  The caller restores the state. */
+int p36_qwen4_stage_mtp_fill(p36_session *s, int on);
+/* Per-stage snapshot / rollback / save / load of layers [il_start, il_end)
+ * (core_qwen4_stage_snap.inc).  Same return convention as the stage calls: 0, or a negative errno + err.
+ * SNAPSHOT copies the stage state at the session position (pos must equal it) into GPU slot snap_id (0 or 1):
+ *   GDN conv + state, QSA raw-key tails, PLE history (layer-1 owner), and on the last stage q4_last_h, last_h,
+ *   the MTP tail and the logits.  KV rows are not copied: rows >= pos are rewritten by the next forward.
+ * ROLLBACK restores slot snap_id: pos must equal the slot position, the session must still hold the same first pos
+ *   tokens, and the runtime must not have been reset since.  The slot stays valid.  The coordinator sends the same
+ *   SNAPSHOT/ROLLBACK to every stage. */
+int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen);
+int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen);
+uint64_t p36_qwen4_stage_snapshot_bytes(p36_session *s, uint32_t il_start, uint32_t il_end);
+/* SAVE writes one record (src/core/p36_q4snap_fmt.h): parts = P36_CKPT_KV (KV rows [kv_from, rows) and their QSA pool
+ * blocks) and/or P36_CKPT_TAIL (GDN, QSA tails, PLE, last_h, logits).  kv_from is a multiple of 32, <= rows.
+ * LOAD applies one record of exactly `bytes` bytes; apply KV parts in order, then a tail, then LOAD_FINISH(tokens).
+ * A record loads only into a stage with the same range, KV types, context, prefill cap and config hash. */
+int p36_qwen4_stage_save(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts,
+                         FILE *fp, char *err, size_t errlen);
+uint64_t p36_qwen4_stage_save_bytes(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts);
+int p36_qwen4_stage_load(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes,
+                         uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen);
+int p36_qwen4_stage_load_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen);
+/* p36_ckpt store wrappers with the contract of p36_inkling2_ckpt_take / _restore (below). */
+struct p36_ckpt_store;
+int p36_qwen4_ckpt_take(p36_session *s, struct p36_ckpt_store *st, uint32_t il_start, uint32_t il_end,
+                        char *err, size_t errlen);
+int p36_qwen4_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end,
+                           const int32_t *tokens, uint32_t n_tokens, uint32_t want_rows, bool reset,
+                           uint32_t *rows_out, char *err, size_t errlen);
+/* Test hooks for the stage gate: the production single-engine verify and commit. */
+int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
+                          char *err, size_t errlen);
+int p36_test_qwen4_commit(p36_session *s, const int *verify, int verify_n, int commit_n,
+                          char *err, size_t errlen);
+int p36_test_qwen4_last_h(p36_session *s, float *out);
+int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margin);
+/* Content hash of every tensor a BCQ engine loaded (stage gate).  Returns the count or a negative errno. */
+typedef void (*p36_tensor_hash_fn)(void *ud, const char *name, uint64_t bytes, uint64_t hash);
+int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud);
+/* BCQ weight arena of this process: block bytes, used bytes (256-byte rounded), block count. */
+int p36_test_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32_t *blocks);
+
+/* Frees the prefill slab of a stage session after its prefill is done (no-op if it has none). */
+void p36_inkling2_stage_release_prefill(p36_session *s);
 int p36_sessions_eval_batch(p36_decode_item *items, int count,
                             char *err, size_t errlen);
+
+/* ---- Qwen4 BCQ pool coordinator, the p36_pool_* interface -----------------------------------------------------------
+ * The server (server_15, server_16) calls these only behind `s->qpool`. Implemented in src/core/core_qwen4_pool.inc
+ * A CPU-only build reports "not available".
+ * Names and semantics follow an earlier pool interface, so the server code ports with few edits. Deviations: no JSON
+ * fields in p36_remote_sample (a --qpool server refuses response_format), err/errlen on the spec calls, and the three additions
+ * marked NEW (p36_qpool_available, p36_pool_spec_supported, p36_pool_session_set_mtp). */
+
+/* NEW. True when the coordinator is built in. A server started with --qpool refuses to run when this is false (the
+ * engine open would otherwise ignore the option and serve on S1 alone). */
+bool p36_qpool_available(void);
+
+/* Continuous decode: submit one session's next token (local layers + send), wait for the oldest in-flight reply
+ * (1 = *out ready, 0 = timeout, -1 = pool broken, every in-flight step lost), then finish that session (the step's
+ * local commit and, with the head local, the logits). A step submitted by p36_pool_spec_submit is also finished here. */
+bool p36_pool_decode_supported(p36_engine *e);
+int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen);
+int p36_pool_decode_wait_next(p36_engine *e, int timeout_ms, p36_session **out);
+int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen);
+/* Interleaved prefill: drop arrived prefill acks, return prefill chunks still in flight (0 = settled, -1 = broken). */
+int p36_pool_prefill_settle(p36_engine *e);
+/* core_qwen4_pool.inc. Roll every stage of a pool session back to its newest snapshot at or before `keep`
+ * (keep < the session position). Snapshots are taken at the end of each prompt on the prefill grid. Returns the new
+ * position (> 0, the caller prefills from there), 0 when the session was invalidated (restart at 0), -1 when no
+ * snapshot was usable (nothing changed). p36_session_sync and p36_session_rewind call it on a pool session. */
+int p36_pool_rewind(p36_session *s, int keep);
+
+/* Head and sampling on the last stage (always, for a Qwen4 pool). The engine holds no LM head: the
+ * p36_session_sample / argmax / rank / logprob calls fail on its sessions, the caller samples through the calls below.
+ * The request is the per-token part of the server's selection that needs the logits: think-close rank (close_limit > 0),
+ * the penalized sampler, the ignore_eos EOS replacement. n_gen: the last n_gen tokens of the session are the penalty
+ * history (the generated tokens). */
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty;
+    int top_k;
+    int close_id, close_limit;
+    int n_gen;
+    bool ignore_eos;
+    p36_logit_bias bias;
+    uint64_t rng;
+} p36_remote_sample;
+typedef struct { int token, close_rank; uint64_t rng_after; } p36_remote_sample_result;
+bool p36_pool_head_remote(p36_engine *e);
+/* Arm: the session's next evaluated token (p36_session_eval, a continuous step) also samples on the last stage;
+ * p36_pool_sample_take returns that result afterwards (-1: none arrived). 0 = ok, -1 = refused. */
+int p36_pool_sample_arm(p36_session *s, const p36_remote_sample *rq, char *err, size_t errlen);
+int p36_pool_sample_take(p36_session *s, p36_remote_sample_result *out);
+/* Sample the logits the last stage holds for the session's current position (the first token after a prefill). */
+int p36_pool_sample_now(p36_session *s, const p36_remote_sample *rq, p36_remote_sample_result *out, char *err, size_t errlen);
+
+/* Pooled MTP. NEW p36_pool_session_set_mtp: tells the coordinator whether the session's request runs
+ * MTP; every STEP of an MTP-on session carries QS_F_MTP_FILL. Called by the server before the request's prefill. */
+void p36_pool_session_set_mtp(p36_session *s, bool on);
+/* NEW. True when the pool can run spec cycles (workers started with --mtp, protocol v3+). Engine-wide. */
+bool p36_pool_spec_supported(p36_engine *e);
+#define P36_POOL_SPEC_MAX_DRAFT 16
+#define P36_POOL_SPEC_MAX_VERIFY (1 + P36_POOL_SPEC_MAX_DRAFT)
+/* Result of a sample-and-draft start or of a finished spec cycle. For a start, commit_n and accepted are unused and
+ * next_t0 is the sampled token. For a cycle: accepted[0..commit_n) were committed (accepted[0] is verify[0]); next_t0 is
+ * the token S_last sampled after them, with n_draft drafts for it. */
+typedef struct {
+    int verify_n, commit_n;
+    int accepted[P36_POOL_SPEC_MAX_VERIFY];
+    int next_t0, close_rank;
+    int n_draft;
+    int drafts[P36_POOL_SPEC_MAX_DRAFT];
+    uint64_t rng_after;
+    uint32_t flags;
+    /* The rng after the acceptance (before next_t0 was sampled) and after the sample (before the draft). A server
+     * that replaces next_t0 continues from the state a single node would have (no sample: rng_accepted; a sampled
+     * token replaced afterwards: rng_sampled) and asks for a redraft. */
+    uint64_t rng_accepted, rng_sampled;
+} p36_pool_spec_result;
+/* draft_cap (both calls): the request's token budget, the rows of this step included (max_tokens - completion).
+ * S_last drafts the next t0 with budget - committed rows as the single-node max_tokens, so the draft depth matches.
+ * Sample the logits S_last holds (first token after a prefill) and draft from them, synchronously. 0 = ok, -1 = failed,
+ * -2 = soft refusal (MTP-KV hole: the caller decodes plain). */
+int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, p36_pool_spec_result *out,
+                        char *err, size_t errlen);
+/* Submit verify rows [t0, d1..dk] as ONE step (n = 1 + k <= P36_POOL_SPEC_MAX_VERIFY); the reply is awaited like a decode
+ * step (wait_next, finish) and read with p36_pool_spec_take. 0 = ok, -1 = failed, -2 = soft refusal. */
+int p36_pool_spec_submit(p36_session *s, const int *verify, int n, const p36_remote_sample *rq, uint32_t draft_cap,
+                         char *err, size_t errlen);
+int p36_pool_spec_take(p36_session *s, p36_pool_spec_result *out);
+/* NEW: the server replaced the token S_last drafted for (hard think close, EOS -> think close). Draft for `token`
+ * at the session position instead, nothing sampled; rq->rng is the rng to draft with. out as p36_pool_spec_start
+ * (next_t0 = token). 0, -1, -2 (MTP-KV hole). */
+int p36_pool_spec_redraft(p36_session *s, int token, const p36_remote_sample *rq, uint32_t draft_cap,
+                          p36_pool_spec_result *out, char *err, size_t errlen);
 int p36_sessions_eval_batch_with_prefill(
         p36_decode_item *items, int count,
         p36_session *prefill_session, const p36_tokens *prefill_prompt,
@@ -425,6 +682,30 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
                                  const p36_spec_params *params,
                                  int *accepted, int accepted_cap,
                                  char *err, size_t errlen);
+
+/* ---- Pooled MTP: Qwen4 stage additions, NEW functions only (src/core/core_qwen4_stage.inc) ----
+ * p36_qwen4_stage_abort_verify: a verify of [il_start, il_end) ran (stage_prefill_f VERIFY) and will not be committed:
+ *   restore the range snapshot.  0, -ESTALE (no pending verify), -EIO (restore failed, session invalidated).
+ * Last stage spec driver (the single-node core_19 cycle, split at the network):
+ *   p36_qwen4_stage_spec_draft: draft rows for t0 at the session position (no forward).  Returns k >= 1 draft rows in
+ *     rows[] (the verify is [t0, rows[0..k)], held in st), 0 = no verify (decode t0 plainly), < 0 = -errno.
+ *     max_tokens: the request's token budget from t0 on (the single-node max_tokens argument).  *n_mtp = rows drafted
+ *     by the MTP head, -1 with return 0 when the margin gate took every draft (the single-node "no-draft" cycle).
+ *   p36_qwen4_stage_spec_verify: forward the verify rows (a prefix of the held cycle, >= 2) on [il_start, 40), accept
+ *     (greedy, penalties or rejection sampling, as a single node), p36_qwen4_stage_commit.  0 = committed *commit_n
+ *     rows (a bonus token is left for p36_session_sample_penalized), -EIO = the partial replay failed: the stage is back
+ *     at its snapshot and *commit_n accepted rows must be replayed; other -errno.  The held cycle is released. */
+int p36_qwen4_stage_abort_verify(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                                 char *err, size_t errlen);
+typedef struct p36_stage_spec p36_stage_spec;
+p36_stage_spec *p36_qwen4_stage_spec_new(void);
+void p36_qwen4_stage_spec_drop(p36_session *s, p36_stage_spec *st);
+void p36_qwen4_stage_spec_free(p36_session *s, p36_stage_spec *st);
+int p36_qwen4_stage_spec_draft(p36_session *s, p36_stage_spec *st, int t0, int max_tokens, int accepted_cap,
+                               const p36_spec_params *sp, int *rows, int *n_mtp, char *err, size_t errlen);
+int p36_qwen4_stage_spec_verify(p36_engine *e, p36_session *s, p36_stage_spec *st, const int *verify, uint32_t n,
+                                uint32_t il_start, uint32_t il_end, const void *in_boundary, size_t in_bytes,
+                                const p36_spec_params *sp, uint32_t *commit_out, char *err, size_t errlen);
 int p36_session_eval_speculative_argmax(p36_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,
@@ -469,6 +750,20 @@ int p36_session_write_staged_payload(const p36_session_payload_file *payload,
 void p36_session_payload_file_free(p36_session_payload_file *payload);
 int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen);
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+/* Per-stage checkpoint of the layers [il_start, il_end) of an Inkling session (docs/distributed-inference.md).  kv_from > 0 writes a delta: full-attention KV rows from kv_from (rounded
+ * down to 32) on, SWA rings and conv state whole.  Restore applies a base (kv_from 0) then the deltas in order, then restore_finish sets the token list. */
+#define P36_CKPT_KV   1u   /* full-attention KV rows [kv_from, rows): append-only part */
+#define P36_CKPT_TAIL 2u   /* SWA rings + conv state of the range: replaced at every checkpoint */
+int p36_inkling2_stage_snapshot(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts, FILE *fp, char *err, size_t errlen);
+int p36_inkling2_stage_restore(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes, uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen);
+int p36_inkling2_stage_restore_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen);
+/* Store level helpers (p36_ckpt.h).  take: checkpoint of [il_start, il_end) at the session's current position; 0 queued, 1 skipped (writer busy or nothing new), <0 error.
+ * restore: apply the stored checkpoint of the slot to the session (reset: invalidate the session first, true unless more ranges follow into the same session); the stored position must equal want_rows (0 = any) and its token hash must match tokens[0..rows).
+ * 0 restored (*rows_out set), 1 nothing usable stored, <0 error. */
+struct p36_ckpt_store;
+int p36_inkling2_ckpt_take(p36_session *s, struct p36_ckpt_store *st, uint32_t il_start, uint32_t il_end, char *err, size_t errlen);
+int p36_inkling2_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end, const int32_t *tokens, uint32_t n_tokens,
+                              uint32_t want_rows, bool reset, uint32_t *rows_out, char *err, size_t errlen);
 int p36_session_save_snapshot(p36_session *s, p36_session_snapshot *snap, char *err, size_t errlen);
 int p36_session_load_snapshot(p36_session *s, const p36_session_snapshot *snap, char *err, size_t errlen);
 void p36_session_snapshot_free(p36_session_snapshot *snap);

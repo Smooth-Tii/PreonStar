@@ -39,6 +39,24 @@ static void p36_cpu_runtime_free(p36_cpu_runtime *rt) {
     free(rt);
 }
 
+/* Layer range of a Qwen4 BCQ pipeline stage: [stage_il_start, stage_il_end) when the engine was opened with a
+ * range, else [0, P36_N_LAYER).  The first stage owns the embedding and the PLE layer only if it starts at 0;
+ * the last stage (hi == P36_N_LAYER) owns the output mixer, the LM head, FlashHead and MTP. */
+static void p36_qwen4_engine_range(const p36_engine *e, uint32_t *lo, uint32_t *hi) {
+    uint32_t a = 0, b = P36_N_LAYER;
+    if (e && e->variant == P36_VARIANT_QWEN4EXP && e->stage_il_end > e->stage_il_start &&
+        e->stage_il_end <= P36_N_LAYER) {
+        a = e->stage_il_start;
+        b = e->stage_il_end;
+    }
+    if (lo) *lo = a;
+    if (hi) *hi = b;
+}
+
+static bool p36_qwen4_range_has(uint32_t lo, uint32_t hi, uint32_t il) {
+    return il >= lo && il < hi;
+}
+
 #ifndef P36_NO_GPU
 static bool p36_gpu_tensor_zero(p36_gpu_tensor *tensor) {
     if (!tensor) return false;
@@ -316,6 +334,7 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
     if (!rt) return false;
     if (rt->ink) return p36_inkling2_vulkan_runtime_reset(rt);
     rt->inp_q8_valid = false;
+    rt->q4_snap_gen++;   /* a reset invalidates every stage snapshot slot */
     state_bytes = state_dim * (rt->recur_state_f16 ? sizeof(uint16_t) : sizeof(float));
     if (!p36_gpu_tensor_zero(rt->hidden) || !p36_gpu_tensor_zero(rt->next_hidden)) return false;
     if (rt->last_h && !p36_gpu_tensor_zero(rt->last_h)) return false;
@@ -411,6 +430,7 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
                             rt->q4_mtp_cur, rt->q4_mtp_x, rt->q4_mtp_h_in, rt->q4_mtp_e_proj,
                             rt->q4_mtp_h_norm, rt->q4_mtp_tok_embd, rt->q4_mtp_e_norm};
     for (size_t i = 0; i < sizeof(q4) / sizeof(q4[0]); i++) p36_gpu_tensor_free(q4[i]);
+    for (uint32_t i = 0; i < P36_Q4_SNAP_SLOTS; i++) p36_gpu_tensor_free(rt->q4_snap[i].buf);   /* stage snapshot slots */
     for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
         p36_gpu_tensor_free(rt->qsa_kpool_q8[il]);
         p36_gpu_tensor_free(rt->qsa_kpool_sc[il]);
@@ -446,7 +466,9 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
                                                      bool quality,
                                                      bool ssd_streaming,
                                                      p36_kv_cache_type cache_type_k,
-                                                     p36_kv_cache_type cache_type_v) {
+                                                     p36_kv_cache_type cache_type_v,
+                                                     uint32_t layer_lo,
+                                                     uint32_t layer_hi) {
     p36_vulkan_runtime *rt;
     uint64_t state_dim;
     uint64_t hist_rows;
@@ -455,6 +477,17 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     if (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) {
         return p36_inkling2_vulkan_runtime_create(ctx_size, prefill_cap);
     }
+    if (layer_hi > P36_N_LAYER || layer_lo >= layer_hi) {
+        layer_lo = 0;
+        layer_hi = P36_N_LAYER;
+    }
+    /* A stage that stops before the last layer has no head and no MTP layer. */
+    const bool last_stage = layer_hi == P36_N_LAYER;
+    const bool owns_ple = p36_qwen4_range_has(layer_lo, layer_hi, P36_Q4_PLE_LAYER);
+    if (!last_stage) enable_mtp = false;
+    /* Every stage of a pipeline needs the verify snapshot and replay buffers: the partial accept of
+     * a verify (p36_qwen4_stage_commit) runs on each stage, MTP head or not. */
+    if (layer_lo != 0u || !last_stage) enable_spec = true;
     uint32_t k_row_bytes = p36_kv_cache_row_bytes(cache_type_k, P36_N_HEAD_KV * P36_N_HEAD_DIM);
     uint32_t v_row_bytes = p36_kv_cache_row_bytes(cache_type_v, P36_N_HEAD_KV * P36_N_VALUE_DIM);
     if (!k_row_bytes || !v_row_bytes) return NULL;
@@ -463,6 +496,8 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     if (prefill_cap < 1) prefill_cap = 1;
     rt->prefill_cap = prefill_cap;
     rt->mtp_enabled = enable_mtp;
+    rt->layer_lo = layer_lo;
+    rt->layer_hi = layer_hi;
     /* Verify scratch is shared: prompt lookup speculates without an MTP head. */
     const bool spec_scratch = enable_mtp || enable_spec;
     {
@@ -627,13 +662,16 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_F32(q4_v, P36_N_EMBD);
         P36_GPU_ALLOC_F32(q4_e_stage[0], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
         P36_GPU_ALLOC_F32(q4_e_stage[1], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
-        /* conv history (9 rows, (kernel-1) * dilation 3) + this chunk */
-        rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
-        rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
+        /* conv history (9 rows, (kernel-1) * dilation 3) + this chunk.  PLE state only on the
+         * stage that owns the PLE layer. */
+        if (owns_ple) {
+            rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
+            rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
+            if (!rt->q4_seq || !rt->q4_ple_state || !p36_gpu_tensor_zero(rt->q4_ple_state)) goto fail;
+        }
         rt->q4_last_h = p36_gpu_tensor_alloc((uint64_t)hc_dim * sizeof(float));
-        if (!rt->q4_seq || !rt->q4_ple_state || !rt->q4_last_h ||
-            !p36_gpu_tensor_zero(rt->q4_ple_state) || !p36_gpu_tensor_zero(rt->q4_last_h)) goto fail;
-        if (spec_scratch) {
+        if (!rt->q4_last_h || !p36_gpu_tensor_zero(rt->q4_last_h)) goto fail;
+        if (spec_scratch && owns_ple) {
             rt->q4_ple_spec_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
             rt->q4_ple_spec_seq   = p36_gpu_tensor_alloc((uint64_t)(9u + P36_MTP_MAX_DRAFT) * hc_dim * sizeof(float));
             if (!rt->q4_ple_spec_state || !rt->q4_ple_spec_seq) goto fail;
@@ -664,6 +702,7 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             if (!rt->qsa_qk || !rt->qsa_k || !rt->qsa_q || !rt->qsa_scores || !rt->qsa_sel_blk) goto fail;
             for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
                 if (il < P36_N_LAYER && !p36_layer_is_full_attention(il)) continue;
+                if (il < P36_N_LAYER && !p36_qwen4_range_has(layer_lo, layer_hi, il)) continue;
                 if (il == P36_N_LAYER && !enable_mtp) continue;
                 rt->qsa_kpool_q8[il]  = p36_gpu_tensor_alloc((uint64_t)max_blk * 128u);
                 rt->qsa_kpool_sc[il]  = p36_gpu_tensor_alloc((uint64_t)max_blk * sizeof(float));
@@ -709,13 +748,13 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_MTP_F32(mtp_head, P36_N_EMBD);
         P36_GPU_ALLOC_MTP_F32(mtp_logits, P36_N_VOCAB);
     }
-    if (spec_scratch) {
+    if (spec_scratch && last_stage) {
         rt->spec_logits = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * P36_N_VOCAB * sizeof(float));
         rt->spec_tops = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * 2u * sizeof(int32_t));
         rt->spec_pack = p36_gpu_tensor_alloc(P36_GPU_SPEC_PACK_BYTES(P36_MTP_MAX_DRAFT));
         if (!rt->spec_logits || !rt->spec_tops || !rt->spec_pack) goto fail;
     }
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = layer_lo; il < layer_hi; il++) {
         if (p36_layer_is_full_attention(il)) {
             rt->full[il].cap = kv_cap;
             rt->full[il].type_k = cache_type_k;
@@ -786,7 +825,7 @@ static bool p36_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
                                           uint32_t need, uint32_t limit,
                                           uint32_t rows) {
     if (!rt || need > limit || rows > need) return false;
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = rt->layer_lo; il < rt->layer_hi; il++) {
         p36_vulkan_full_attn_cache *c;
         uint32_t cap;
         if (!p36_layer_is_full_attention(il)) continue;

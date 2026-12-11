@@ -859,6 +859,15 @@ struct p36_engine {
     void *ink_hparams;
     void *ink_weights;
     void *ink_batch;   /* p36_ink_batch_state, batched decode scratch */
+    bool warm_weights;
+    uint32_t stage_il_start;
+    uint32_t stage_il_end;
+    uint32_t stage_il2_start;
+    uint32_t stage_il2_end;
+    bool stage_keep_head;
+    bool stage_drop_head;
+    void *pool;                 /* p36_ink_pool, NULL when the engine runs every layer itself */
+    void *qpool;                /* q4p_pool (core_qwen4_pool.inc, --qpool): Qwen4 BCQ pool coordinator, NULL = off */
 };
 
 struct p36_session {
@@ -916,7 +925,32 @@ struct p36_session {
     uint32_t clover_draft_len;
     int32_t clover_last_tok;
     bool clover_has_last_tok;
+    /* Qwen4 BCQ pool coordinator (core_qwen4_pool.inc). Unused unless engine->qpool is set. */
+    int q4p_slot;               /* worker slot of this session, -1 = none */
+    bool q4p_more;              /* p36_session_set_prefill_more: the slice's logits are not needed */
+    int q4p_end;                /* p36_session_set_prefill_end: end of the whole prompt the slices belong to, 0 = unknown */
+    bool q4p_logits_deferred;   /* the last prefill call skipped its logits (q4p_more) */
+    bool q4p_pref_valid;        /* continuous step: the remote part for q4p_pref_pos is done, finish only commits */
+    uint32_t q4p_pref_pos;
+    bool q4p_armed;             /* p36_pool_sample_arm: the next head step also samples */
+    bool q4p_res_valid;         /* a remote sample result is waiting for p36_pool_sample_take */
+    bool q4p_mtp;               /* p36_pool_session_set_mtp: this request runs MTP (pooled) */
+    int q4p_res_token, q4p_res_rank;
+    uint64_t q4p_res_rng;
+    uint8_t *q4p_extra;         /* qs_sample_req + bias pairs for the last stage */
+    uint32_t q4p_extra_len;
+    uint64_t q4p_bias_hash;
 };
+
+/* Qwen4 BCQ pool coordinator entry points used by the engine, the session and the forward (core_qwen4_pool.inc). */
+static bool q4pool_open(p36_engine *e, const p36_engine_options *opt);
+static void q4pool_close(p36_engine *e);
+static bool q4pool_register(p36_engine *e, p36_session *s);
+static void q4pool_unregister(p36_engine *e, p36_session *s);
+static uint64_t q4pool_payload_bytes(p36_session *s);                                          /* pool payload */
+static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen);
+static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
+static bool q4pool_parse_cuts(const p36_engine_options *opt, uint32_t cuts[2], int *n_workers, char *err, size_t errlen);
 
 typedef struct {
     uint32_t magic;
@@ -1026,6 +1060,17 @@ typedef struct {
     p36_gpu_tensor *state;
 } p36_vulkan_recurrent_cache;
 
+/* One Qwen4 stage snapshot slot (core_qwen4_stage_snap.inc).  buf is allocated at the first snapshot. */
+enum { P36_Q4_SNAP_SLOTS = 2 };
+typedef struct {
+    p36_gpu_tensor *buf;
+    uint64_t bytes;
+    uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
+    uint32_t pos, lo, hi, gen;
+    bool valid;
+    bool logits_valid;
+} p36_q4_snap_slot;
+
 typedef struct {
     uint32_t prefill_cap;
     bool recur_conv_fused;
@@ -1104,6 +1149,10 @@ typedef struct {
     p36_gpu_tensor *mtp_head;
     p36_gpu_tensor *mtp_logits;
     bool mtp_enabled;
+    /* Layers [layer_lo, layer_hi) hold per-layer state (KV, GDN, QSA, spec copies).  0 and
+     * P36_N_LAYER unless the engine is a Qwen4 BCQ pipeline stage (p36_qwen4_engine_range). */
+    uint32_t layer_lo;
+    uint32_t layer_hi;
     void *ink;
     /* qwen4exp only (NULL otherwise).  q4_x is the 4-stream residual
      * [cap][4][n_embd]; xn/gate are the mixer's normalised streams and
@@ -1143,6 +1192,9 @@ typedef struct {
     float q4_mtp_fh_margin;
     int32_t q4_mtp_fh_topk_ids[P36_GPU_FH_TOPK];
     float q4_mtp_fh_topk_vals[P36_GPU_FH_TOPK];
+    /* Stage snapshot slots; a runtime reset bumps q4_snap_gen and so invalidates them */
+    p36_q4_snap_slot q4_snap[P36_Q4_SNAP_SLOTS];
+    uint32_t q4_snap_gen;
 } p36_vulkan_runtime;
 #endif
 

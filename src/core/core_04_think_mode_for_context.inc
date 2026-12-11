@@ -60,6 +60,10 @@ static inline uint64_t p36_ink_kv_row_bytes(void) {
     return 8ull * 80ull;
 }
 
+/* Layer range of the Qwen4 BCQ stage this process loaded (p36_bcq_engine_load), 0 and 0 = all layers.
+ * Process-wide like g_p36_shape: one model per process.  The context estimate counts only these layers. */
+static uint32_t g_p36_qwen4_stage_lo, g_p36_qwen4_stage_hi;
+
 p36_context_memory p36_context_memory_estimate_configured(
         p36_backend backend,
         int ctx_size,
@@ -104,6 +108,14 @@ p36_context_memory p36_context_memory_estimate_configured(
         } else {
             uint64_t full_layers = P36_N_LAYER / P36_FULL_ATTENTION_INTERVAL;
             uint64_t recurrent_layers = P36_N_LAYER - full_layers;
+            if (g_p36_shape.variant == P36_VARIANT_QWEN4EXP && g_p36_qwen4_stage_hi > g_p36_qwen4_stage_lo &&
+                g_p36_qwen4_stage_hi <= P36_N_LAYER) {
+                /* a pipeline stage holds KV and GDN state for its own layers only */
+                full_layers = 0;
+                for (uint32_t il = g_p36_qwen4_stage_lo; il < g_p36_qwen4_stage_hi; il++)
+                    if ((il + 1u) % P36_FULL_ATTENTION_INTERVAL == 0u) full_layers++;
+                recurrent_layers = (uint64_t)(g_p36_qwen4_stage_hi - g_p36_qwen4_stage_lo) - full_layers;
+            }
             uint64_t k_row = p36_kv_cache_row_bytes(cache_type_k,
                                                     P36_N_HEAD_KV * P36_N_HEAD_DIM);
             uint64_t v_row = p36_kv_cache_row_bytes(cache_type_v,

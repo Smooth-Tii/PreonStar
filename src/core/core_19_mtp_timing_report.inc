@@ -160,13 +160,10 @@ static int p36_spec_commit_pending_n(p36_session *s, const int *verify, int veri
     return commit_n;
 }
 
-/* Commit for the one-forward cycle (greedy): verify[0] is the pending token,
- * and row_tops[i] is the target's argmax after verify[i]. */
-static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify_n,
-                                   uint32_t start_pos, const int *row_tops,
-                                   int eos_token, int *accepted,
-                                   int head_covered, int n_lookup,
-                                   char *err, size_t errlen) {
+/* Greedy acceptance: the longest prefix the target's argmax agrees with, cut after an EOS.
+ * Shared by the one-forward cycle and the last pipeline stage (pooled MTP). */
+static int p36_spec_greedy_commit_n(const int *verify, int verify_n, const int *row_tops,
+                                    int eos_token) {
     int commit_n = 1;
     for (int i = 1; i < verify_n; i++) {
         if (row_tops[i - 1] != verify[i]) break;
@@ -178,6 +175,17 @@ static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify
             break;
         }
     }
+    return commit_n;
+}
+
+/* Commit for the one-forward cycle (greedy): verify[0] is the pending token,
+ * and row_tops[i] is the target's argmax after verify[i]. */
+static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify_n,
+                                   uint32_t start_pos, const int *row_tops,
+                                   int eos_token, int *accepted,
+                                   int head_covered, int n_lookup,
+                                   char *err, size_t errlen) {
+    const int commit_n = p36_spec_greedy_commit_n(verify, verify_n, row_tops, eos_token);
     return p36_spec_commit_pending_n(s, verify, verify_n, commit_n, start_pos,
                                      accepted, head_covered, n_lookup, err, errlen);
 }
@@ -588,6 +596,14 @@ static bool p36_spec_target_row_cpu_fallback(p36_session *s,
     return ok;
 }
 
+static bool q4pool_rewind_tail(p36_session *s, int pos);   /* core_qwen4_pool.inc (pooled MTP) */
+static bool p36_vulkan_verify_suffix_spec_post(p36_session *s, const int *verify, int verify_n,
+                                               int eos_token, const p36_spec_params *sp,
+                                               const p36_spec_pen_table *pt,
+                                               const p36_spec_dist *draft_dists, bool stochastic,
+                                               bool pen_uploaded, int *out_commit_n,
+                                               int *out_bonus, bool *out_have_bonus);
+
 /* Target verification supporting GPU-side penalties/logit_bias and exact
  * stochastic rejection + residual sampling.  Always leaves rt->spec_logits
  * and rt->logits containing exact RAW (unpenalized, unbiased) logits. */
@@ -607,7 +623,6 @@ static bool p36_vulkan_verify_suffix_spec(p36_session *s,
     if (!rt || !rt->spec_logits || !rt->spec_tops || verify_n <= 0 ||
         verify_n > P36_MTP_MAX_DRAFT) return false;
 
-    const uint64_t row_bytes = (uint64_t)P36_N_VOCAB * sizeof(float);
     bool pen_uploaded = false;
     if (pt && pt->active && pt->n > 0u) {
         pen_uploaded = p36_gpu_logits_penalize_upload(pt->entries, pt->n) != 0;
@@ -615,6 +630,30 @@ static bool p36_vulkan_verify_suffix_spec(p36_session *s,
 
     if (!p36_vulkan_verify_suffix_forward(s, verify, (uint32_t)verify_n, start_pos))
         return false;
+    return p36_vulkan_verify_suffix_spec_post(s, verify, verify_n, eos_token, sp, pt, draft_dists,
+                                              stochastic, pen_uploaded, out_commit_n, out_bonus,
+                                              out_have_bonus);
+}
+
+/* The part of p36_vulkan_verify_suffix_spec after the target forward: rt->spec_logits holds the
+ * verify rows.  Pooled MTP: the last pipeline stage runs its verify forward through the stage API and
+ * then this, so the acceptance code exists once. */
+static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
+                                               const int *verify,
+                                               int verify_n,
+                                               int eos_token,
+                                               const p36_spec_params *sp,
+                                               const p36_spec_pen_table *pt,
+                                               const p36_spec_dist *draft_dists,
+                                               bool stochastic,
+                                               bool pen_uploaded,
+                                               int *out_commit_n,
+                                               int *out_bonus,
+                                               bool *out_have_bonus) {
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    const uint64_t row_bytes = (uint64_t)P36_N_VOCAB * sizeof(float);
+    if (!rt || !rt->spec_logits || !rt->spec_tops || verify_n <= 0 ||
+        verify_n > P36_MTP_MAX_DRAFT) return false;
 
     bool pen_applied = false;
     if (pt && pt->active && pt->n > 0u && pen_uploaded) {
@@ -1008,6 +1047,316 @@ static int p36_session_eval_clover(p36_session *s, int first_token, int max_toke
 }
 #endif
 
+#ifndef P36_NO_GPU
+/* One MTP speculative cycle in two phases.
+ *
+ * p36_spec_draft_phase sets the row budget, proposes lookup chains and runs
+ * the MTP draft loop.  p36_spec_verify_phase snapshots the frontier, runs the
+ * target verify forward, accepts and commits.  The verify forward goes
+ * through a p36_spec_verify_ops table, so a pooled caller can substitute a
+ * remote verify.  p36_session_eval_speculative calls both phases in order
+ * with the local ops: the single-node cycle is unchanged. */
+typedef struct {
+    /* Greedy verify: one target forward over tokens[0..n_tok), the argmax of
+     * every row into row_tops. */
+    bool (*verify_tops)(p36_session *s, const int *tokens, uint32_t n_tok,
+                        uint32_t pos0, int *row_tops);
+    /* Sampled or penalized verify: the target forward plus the acceptance
+     * against the draft distributions. */
+    bool (*verify_spec)(p36_session *s, const int *verify, int verify_n,
+                        uint32_t start_pos, int eos_token,
+                        const p36_spec_params *sp, const p36_spec_pen_table *pt,
+                        const p36_spec_dist *draft_dists, bool stochastic,
+                        int *out_commit_n, int *out_bonus, bool *out_have_bonus);
+} p36_spec_verify_ops;
+
+static const p36_spec_verify_ops p36_spec_verify_local = {
+    p36_vulkan_verify_suffix_tops,
+    p36_vulkan_verify_suffix_spec,
+};
+
+/* State that one cycle carries from the draft phase to the verify phase. */
+typedef struct {
+    int verify[P36_MTP_MAX_DRAFT];
+    p36_spec_dist draft_dists[P36_MTP_MAX_DRAFT];
+    p36_spec_pen_table pt;
+    int verify_n;
+    int head_covered;
+    int n_lookup;
+    int n_draft;
+    uint32_t start_pos;
+    bool stochastic;
+    bool use_spec_path;
+    bool mtp_timing;
+    double tc0, tc_fwd, tc_draft;
+    uint64_t tr0, tf0;
+} p36_spec_cycle;
+
+static void p36_spec_cycle_release(p36_session *s, p36_spec_cycle *c) {
+    for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&c->draft_dists[i]);
+    p36_spec_pen_cleanup(s, &c->pt);
+}
+
+/* Result of p36_spec_draft_rows. */
+enum {
+    P36_DR_ERR = -1,          /* failed, err set (the session may be invalidated) */
+    P36_DR_NOTHING = 0,       /* no runtime state to draft from: the cycle returns 0 */
+    P36_DR_PLAIN = 1,         /* no draft budget (or first_token is EOS): decode first_token plainly */
+    P36_DR_PLAIN_GATED = 2,   /* the drafter ran but produced no row: decode plainly, "no-draft" report */
+    P36_DR_VERIFY = 3         /* c holds verify rows (verify_n >= 2) */
+};
+
+/* Plan and draft the rows of one cycle for first_token at the session position: caps, KV
+ * reserve, penalty table, prompt lookup, the MTP draft loop with the margin gate.  No target
+ * forward.  Pooled MTP: the last pipeline stage calls this alone; p36_spec_draft_phase adds the plain
+ * forward of the no-draft cases.  On every result except P36_DR_VERIFY, c holds nothing to free
+ * (its timing fields stay valid). */
+static int p36_spec_draft_rows(p36_session *s, int first_token,
+                               int max_tokens, int eos_token,
+                               const p36_spec_params *params,
+                               int accepted_cap, p36_spec_cycle *c,
+                               char *err, size_t errlen) {
+    p36_engine *e = s->engine;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    int lookup[P36_MTP_MAX_DRAFT];
+    int mtp_cap = e->mtp_draft_tokens - 1;
+    int draft_cap = mtp_cap;
+    int lookup_n = 0;
+    int prev_token;
+
+    memset(c, 0, sizeof(*c));
+    if (!rt || !rt->last_h || !rt->logits) return P36_DR_NOTHING;
+
+    c->stochastic = (params && params->temperature > 0.0f && params->rng != NULL);
+
+    /* P36_MTP_TIMING: per-phase wall clock for one speculative cycle plus
+     * the host readback volume and the GPU drains it caused.  Diagnostic
+     * only: nothing below changes the tokens produced. */
+    c->mtp_timing = getenv("P36_MTP_TIMING") != NULL;
+    if (c->mtp_timing) {
+        c->tc0 = p36_now_sec();
+        c->tr0 = p36_gpu_read_bytes();
+        c->tf0 = p36_gpu_read_flushes();
+    }
+
+    if (draft_cap > P36_MTP_MAX_DRAFT) draft_cap = P36_MTP_MAX_DRAFT;
+    if (draft_cap > accepted_cap) draft_cap = accepted_cap;
+    if (draft_cap > max_tokens) draft_cap = max_tokens;
+    if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
+    if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
+    if (mtp_cap > draft_cap) mtp_cap = draft_cap;
+    /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
+     * for free, so the row budget is whichever source asks for more. */
+    if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
+    if (mtp_cap > draft_cap) mtp_cap = draft_cap;
+    if (first_token == eos_token || draft_cap <= 1) return P36_DR_PLAIN;
+    c->start_pos = (uint32_t)s->checkpoint.len;
+    if (!p36_session_reserve_kv(s, c->start_pos + (uint32_t)draft_cap, c->start_pos)) {
+        if (err && errlen) snprintf(err, errlen, "failed to grow MTP KV cache");
+        return -1;
+    }
+    if (!p36_spec_pen_init(s, params, &c->pt)) {
+        p36_spec_pen_cleanup(s, &c->pt);
+        if (err && errlen) snprintf(err, errlen, "MTP penalty table init failed");
+        return -1;
+    }
+    c->use_spec_path = c->stochastic || c->pt.active;
+
+    /* Draft from the hidden the previous cycle left in last_h, before the
+     * target runs: the verify pass below covers the pending token and every
+     * draft in one target forward, so a cycle costs one forward no matter
+     * how deep the draft goes. */
+    if (e->lookup_k > 1 && draft_cap > 2)
+        lookup_n = p36_lookup_propose(s, e->lookup_order, draft_cap - 1, lookup);
+    c->verify[0] = first_token;
+    c->verify_n = 1;
+    prev_token = first_token;
+    rt->q4_mtp_fh_want_topk = c->use_spec_path;
+    while (c->verify_n < mtp_cap && prev_token != eos_token) {
+        float margin = 0.0f;
+        const p36_gpu_tensor *h = c->verify_n == 1
+            ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
+                                         : (rt->last_h_raw ? rt->last_h_raw : rt->last_h))
+            : (g_p36_qwen4.mtp_bcq_ready ? rt->q4_mtp_cur : rt->mtp_cur);
+        if (!p36_mtp_eval_vulkan(s, prev_token, c->start_pos + (uint32_t)c->verify_n - 1u, h)) {
+            rt->q4_mtp_fh_want_topk = false;
+            p36_spec_cycle_release(s, c);
+            if (err && errlen)
+                snprintf(err, errlen, "MTP draft failed at pos %u",
+                         c->start_pos + (uint32_t)c->verify_n - 1u);
+            p36_session_invalidate(s);
+            return -1;
+        }
+        if (c->verify_n == 1 && rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
+            (void)p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[P36_N_LAYER], 0,
+                                      rt->qsa_kraw_tail[P36_N_LAYER], 0,
+                                      4u * 128u * sizeof(float));
+        }
+        int tok = c->use_spec_path
+            ? p36_mtp_pick_spec(s, params, &c->pt, c->verify, c->verify_n, c->stochastic,
+                                &margin, &c->draft_dists[c->verify_n - 1])
+            : p36_mtp_pick(s, &margin);
+        if (tok < 0) break;
+        /* The margin gate reads only the draft, never the target, so it
+         * stays lossless under rejection sampling.  Without it sampled
+         * decode verified ~4 rows to commit 1.75 (79 vs 90 t/s plain). */
+        if (e->mtp_margin > 0.0f && margin < e->mtp_margin) break;
+        c->verify[c->verify_n++] = tok;
+        prev_token = tok;
+        c->n_draft++;
+        if (lookup_n > 2 && c->verify_n == 2 && lookup[0] == first_token &&
+            tok == lookup[1] && tok != eos_token) {
+            /* The draft agreed with the chain's first step: take the rest
+             * of the chain, it costs verify rows and no head forward. */
+            for (int li = 2; li < lookup_n && c->verify_n < draft_cap; li++) {
+                if (c->stochastic) {
+                    p36_spec_dist_set_onehot(&c->draft_dists[c->verify_n - 1], lookup[li]);
+                }
+                c->verify[c->verify_n++] = lookup[li];
+                c->n_lookup++;
+                if (lookup[li] == eos_token) break;
+            }
+            break;
+        }
+    }
+    rt->q4_mtp_fh_want_topk = false;
+    c->head_covered = c->verify_n;
+    if (c->mtp_timing) {
+        c->tc_fwd = p36_now_sec();
+        c->tc_draft = c->tc_fwd;
+    }
+    if (c->verify_n <= 1 && lookup_n > 1 && lookup[0] == first_token &&
+        first_token != eos_token) {
+        /* No usable MTP draft, but the history repeats verbatim: verify the
+         * lookup continuation in the same single target forward. */
+        for (int li = 1; li < lookup_n && c->verify_n < draft_cap; li++) {
+            if (c->stochastic) {
+                p36_spec_dist_set_onehot(&c->draft_dists[c->verify_n - 1], lookup[li]);
+            }
+            c->verify[c->verify_n++] = lookup[li];
+            c->n_lookup++;
+            if (lookup[li] == eos_token) break;
+        }
+    }
+    if (c->verify_n <= 1) {
+        /* The gate took every draft: the caller decodes the pending token plainly. */
+        p36_spec_cycle_release(s, c);
+        return P36_DR_PLAIN_GATED;
+    }
+    return P36_DR_VERIFY;
+}
+
+/* Draft phase.  *need_verify = true: the cycle holds verify rows and the
+ * caller must run p36_spec_verify_phase (return value 0).  Otherwise the
+ * cycle is finished and the return value is the result of the cycle
+ * (accepted count, 0, or -1) and c holds nothing to free. */
+static int p36_spec_draft_phase(p36_session *s, int first_token,
+                                int max_tokens, int eos_token,
+                                const p36_spec_params *params,
+                                int accepted_cap, int *accepted,
+                                p36_spec_cycle *c, bool *need_verify,
+                                char *err, size_t errlen) {
+    *need_verify = false;
+    const int r = p36_spec_draft_rows(s, first_token, max_tokens, eos_token, params, accepted_cap,
+                                      c, err, errlen);
+    switch (r) {
+    case P36_DR_NOTHING:
+        return 0;
+    case P36_DR_PLAIN:
+        if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    case P36_DR_PLAIN_GATED:
+        if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        if (c->mtp_timing) {
+            p36_mtp_timing_report(c->start_pos, "no-draft", 0, 1, 0, c->tc0, c->tc_draft,
+                                  c->tc_draft, c->tc_draft, c->tc_draft, p36_now_sec(),
+                                  c->tr0, c->tf0);
+        }
+        return 1;
+    case P36_DR_VERIFY:
+        *need_verify = true;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+/* Verify phase: snapshot, verify forward through ops, accept, commit.
+ * Returns commit_n or -1.  Always releases c. */
+static int p36_spec_verify_phase(p36_session *s, int eos_token,
+                                 const p36_spec_params *params,
+                                 int *accepted, p36_spec_cycle *c,
+                                 const p36_spec_verify_ops *ops,
+                                 char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    int row_tops[P36_MTP_MAX_DRAFT];
+    int commit_n = -1;
+    double tc_snap = 0.0, tc_verify = 0.0;
+    int bonus_tok = -1;
+    bool have_bonus = false;
+
+    if (!ops) ops = &p36_spec_verify_local;
+    if (c->use_spec_path && !p36_spec_pen_finalize_verify(s, &c->pt, c->verify, c->verify_n)) {
+        p36_spec_cycle_release(s, c);
+        if (err && errlen) snprintf(err, errlen, "MTP penalty finalize failed");
+        return -1;
+    }
+    if (!p36_vulkan_spec_frontier_snapshot(rt)) {
+        p36_spec_cycle_release(s, c);
+        if (err && errlen) snprintf(err, errlen, "MTP state snapshot failed");
+        return -1;
+    }
+    if (c->mtp_timing) tc_snap = p36_now_sec();
+
+    if (!c->use_spec_path) {
+        if (!ops->verify_tops(s, c->verify, (uint32_t)c->verify_n, c->start_pos, row_tops)) {
+            if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+            p36_spec_cycle_release(s, c);
+            if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", c->start_pos);
+            return -1;
+        }
+        if (c->mtp_timing) tc_verify = p36_now_sec();
+        s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
+        commit_n = p36_spec_commit_pending(s, c->verify, c->verify_n, c->start_pos, row_tops,
+                                           eos_token, accepted, c->head_covered, c->n_lookup,
+                                           err, errlen);
+    } else {
+        int v_commit = 1;
+        if (!ops->verify_spec(s, c->verify, c->verify_n, c->start_pos, eos_token,
+                              params, &c->pt, c->draft_dists, c->stochastic,
+                              &v_commit, &bonus_tok, &have_bonus)) {
+            if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+            p36_spec_cycle_release(s, c);
+            if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", c->start_pos);
+            return -1;
+        }
+        if (c->mtp_timing) tc_verify = p36_now_sec();
+        s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
+        commit_n = p36_spec_commit_pending_n(s, c->verify, c->verify_n, v_commit, c->start_pos,
+                                             accepted, c->head_covered, c->n_lookup,
+                                             err, errlen);
+        if (commit_n > 0 && have_bonus) {
+            p36_session_set_spec_bonus(s, bonus_tok, params, c->verify, commit_n);
+        }
+    }
+    p36_spec_cycle_release(s, c);
+    if (commit_n < 0) return -1;
+    s->spec_tail_start = c->start_pos;
+    s->spec_tail_commit = commit_n;
+    if (c->mtp_timing) {
+        p36_mtp_timing_report(c->start_pos,
+                              commit_n == c->verify_n ? "full-accept" : "partial",
+                              c->verify_n, commit_n, c->n_draft, c->tc0, c->tc_fwd, c->tc_draft,
+                              tc_snap, tc_verify, p36_now_sec(), c->tr0, c->tf0);
+    }
+    s->mtp_draft_valid = false;
+    s->mtp_draft_token = -1;
+    return commit_n;
+}
+#endif /* !P36_NO_GPU */
+
 int p36_session_eval_speculative(p36_session *s, int first_token,
                                  int max_tokens, int eos_token,
                                  const p36_spec_params *params,
@@ -1043,219 +1392,14 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
     }
 #ifndef P36_NO_GPU
     {
-        p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
-        int verify[P36_MTP_MAX_DRAFT];
-        int row_tops[P36_MTP_MAX_DRAFT];
-        int lookup[P36_MTP_MAX_DRAFT];
-        p36_spec_dist draft_dists[P36_MTP_MAX_DRAFT];
-        memset(draft_dists, 0, sizeof(draft_dists));
-        int mtp_cap = e->mtp_draft_tokens - 1;
-        int draft_cap = mtp_cap;
-        int lookup_n = 0;
-        int n_lookup = 0;
-        int head_covered = 0;
-        int verify_n;
-        int commit_n = -1;
-        uint32_t start_pos;
-        int prev_token;
-        if (!rt || !rt->last_h || !rt->logits) return 0;
-
-        const bool stochastic = (params && params->temperature > 0.0f && params->rng != NULL);
-        p36_spec_pen_table pt = {0};
-
-        /* P36_MTP_TIMING: per-phase wall clock for one speculative cycle plus
-         * the host readback volume and the GPU drains it caused.  Diagnostic
-         * only: nothing below changes the tokens produced. */
-        const bool mtp_timing = getenv("P36_MTP_TIMING") != NULL;
-        double tc0 = 0.0, tc_fwd = 0.0, tc_draft = 0.0, tc_snap = 0.0;
-        double tc_verify = 0.0;
-        uint64_t tr0 = 0, tf0 = 0;
-        int n_draft = 0;
-        if (mtp_timing) {
-            tc0 = p36_now_sec();
-            tr0 = p36_gpu_read_bytes();
-            tf0 = p36_gpu_read_flushes();
-        }
-
-        if (draft_cap > P36_MTP_MAX_DRAFT) draft_cap = P36_MTP_MAX_DRAFT;
-        if (draft_cap > accepted_cap) draft_cap = accepted_cap;
-        if (draft_cap > max_tokens) draft_cap = max_tokens;
-        if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
-        if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
-        if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-        /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
-         * for free, so the row budget is whichever source asks for more. */
-        if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
-        if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-        if (first_token == eos_token || draft_cap <= 1) {
-            if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
-            accepted[0] = first_token;
-            return 1;
-        }
-        start_pos = (uint32_t)s->checkpoint.len;
-        if (!p36_session_reserve_kv(s, start_pos + (uint32_t)draft_cap, start_pos)) {
-            if (err && errlen) snprintf(err, errlen, "failed to grow MTP KV cache");
-            return -1;
-        }
-        if (!p36_spec_pen_init(s, params, &pt)) {
-            p36_spec_pen_cleanup(s, &pt);
-            if (err && errlen) snprintf(err, errlen, "MTP penalty table init failed");
-            return -1;
-        }
-        const bool use_spec_path = stochastic || pt.active;
-
-        /* Draft from the hidden the previous cycle left in last_h, before the
-         * target runs: the verify pass below covers the pending token and every
-         * draft in one target forward, so a cycle costs one forward no matter
-         * how deep the draft goes. */
-        if (e->lookup_k > 1 && draft_cap > 2)
-            lookup_n = p36_lookup_propose(s, e->lookup_order, draft_cap - 1, lookup);
-        verify[0] = first_token;
-        verify_n = 1;
-        prev_token = first_token;
-        rt->q4_mtp_fh_want_topk = use_spec_path;
-        while (verify_n < mtp_cap && prev_token != eos_token) {
-            float margin = 0.0f;
-            const p36_gpu_tensor *h = verify_n == 1
-                ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
-                                             : (rt->last_h_raw ? rt->last_h_raw : rt->last_h))
-                : (g_p36_qwen4.mtp_bcq_ready ? rt->q4_mtp_cur : rt->mtp_cur);
-            if (!p36_mtp_eval_vulkan(s, prev_token, start_pos + (uint32_t)verify_n - 1u, h)) {
-                rt->q4_mtp_fh_want_topk = false;
-                for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-                p36_spec_pen_cleanup(s, &pt);
-                if (err && errlen)
-                    snprintf(err, errlen, "MTP draft failed at pos %u",
-                             start_pos + (uint32_t)verify_n - 1u);
-                p36_session_invalidate(s);
-                return -1;
-            }
-            if (verify_n == 1 && rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
-                (void)p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[P36_N_LAYER], 0,
-                                          rt->qsa_kraw_tail[P36_N_LAYER], 0,
-                                          4u * 128u * sizeof(float));
-            }
-            int tok = use_spec_path
-                ? p36_mtp_pick_spec(s, params, &pt, verify, verify_n, stochastic,
-                                    &margin, &draft_dists[verify_n - 1])
-                : p36_mtp_pick(s, &margin);
-            if (tok < 0) break;
-            /* The margin gate reads only the draft, never the target, so it
-             * stays lossless under rejection sampling.  Without it sampled
-             * decode verified ~4 rows to commit 1.75 (79 vs 90 t/s plain). */
-            if (e->mtp_margin > 0.0f && margin < e->mtp_margin) break;
-            verify[verify_n++] = tok;
-            prev_token = tok;
-            n_draft++;
-            if (lookup_n > 2 && verify_n == 2 && lookup[0] == first_token &&
-                tok == lookup[1] && tok != eos_token) {
-                /* The draft agreed with the chain's first step: take the rest
-                 * of the chain, it costs verify rows and no head forward. */
-                for (int li = 2; li < lookup_n && verify_n < draft_cap; li++) {
-                    if (stochastic) {
-                        p36_spec_dist_set_onehot(&draft_dists[verify_n - 1], lookup[li]);
-                    }
-                    verify[verify_n++] = lookup[li];
-                    n_lookup++;
-                    if (lookup[li] == eos_token) break;
-                }
-                break;
-            }
-        }
-        rt->q4_mtp_fh_want_topk = false;
-        head_covered = verify_n;
-        if (mtp_timing) {
-            tc_fwd = p36_now_sec();
-            tc_draft = tc_fwd;
-        }
-        if (verify_n <= 1 && lookup_n > 1 && lookup[0] == first_token &&
-            first_token != eos_token) {
-            /* No usable MTP draft, but the history repeats verbatim: verify the
-             * lookup continuation in the same single target forward. */
-            for (int li = 1; li < lookup_n && verify_n < draft_cap; li++) {
-                if (stochastic) {
-                    p36_spec_dist_set_onehot(&draft_dists[verify_n - 1], lookup[li]);
-                }
-                verify[verify_n++] = lookup[li];
-                n_lookup++;
-                if (lookup[li] == eos_token) break;
-            }
-        }
-        if (verify_n <= 1) {
-            for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-            p36_spec_pen_cleanup(s, &pt);
-            /* The gate took every draft: decode the pending token plainly. */
-            if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
-            accepted[0] = first_token;
-            if (mtp_timing) {
-                p36_mtp_timing_report(start_pos, "no-draft", 0, 1, 0, tc0, tc_draft,
-                                      tc_draft, tc_draft, tc_draft, p36_now_sec(), tr0, tf0);
-            }
-            return 1;
-        }
-        if (use_spec_path && !p36_spec_pen_finalize_verify(s, &pt, verify, verify_n)) {
-            for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-            p36_spec_pen_cleanup(s, &pt);
-            if (err && errlen) snprintf(err, errlen, "MTP penalty finalize failed");
-            return -1;
-        }
-        if (!p36_vulkan_spec_frontier_snapshot(rt)) {
-            for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-            p36_spec_pen_cleanup(s, &pt);
-            if (err && errlen) snprintf(err, errlen, "MTP state snapshot failed");
-            return -1;
-        }
-        if (mtp_timing) tc_snap = p36_now_sec();
-
-        int bonus_tok = -1;
-        bool have_bonus = false;
-        if (!use_spec_path) {
-            if (!p36_vulkan_verify_suffix_tops(s, verify, (uint32_t)verify_n, start_pos, row_tops)) {
-                if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
-                for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-                p36_spec_pen_cleanup(s, &pt);
-                if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", start_pos);
-                return -1;
-            }
-            if (mtp_timing) tc_verify = p36_now_sec();
-            s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
-            commit_n = p36_spec_commit_pending(s, verify, verify_n, start_pos, row_tops,
-                                               eos_token, accepted, head_covered, n_lookup,
-                                               err, errlen);
-        } else {
-            int v_commit = 1;
-            if (!p36_vulkan_verify_suffix_spec(s, verify, verify_n, start_pos, eos_token,
-                                               params, &pt, draft_dists, stochastic,
-                                               &v_commit, &bonus_tok, &have_bonus)) {
-                if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
-                for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-                p36_spec_pen_cleanup(s, &pt);
-                if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", start_pos);
-                return -1;
-            }
-            if (mtp_timing) tc_verify = p36_now_sec();
-            s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
-            commit_n = p36_spec_commit_pending_n(s, verify, verify_n, v_commit, start_pos,
-                                                 accepted, head_covered, n_lookup,
-                                                 err, errlen);
-            if (commit_n > 0 && have_bonus) {
-                p36_session_set_spec_bonus(s, bonus_tok, params, verify, commit_n);
-            }
-        }
-        for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-        p36_spec_pen_cleanup(s, &pt);
-        if (commit_n < 0) return -1;
-        s->spec_tail_start = start_pos;
-        s->spec_tail_commit = commit_n;
-        if (mtp_timing) {
-            p36_mtp_timing_report(start_pos,
-                                  commit_n == verify_n ? "full-accept" : "partial",
-                                  verify_n, commit_n, n_draft, tc0, tc_fwd, tc_draft,
-                                  tc_snap, tc_verify, p36_now_sec(), tr0, tf0);
-        }
-        s->mtp_draft_valid = false;
-        s->mtp_draft_token = -1;
-        return commit_n;
+        p36_spec_cycle cycle;
+        bool need_verify = false;
+        int rc = p36_spec_draft_phase(s, first_token, max_tokens, eos_token, params,
+                                      accepted_cap, accepted, &cycle, &need_verify,
+                                      err, errlen);
+        if (!need_verify) return rc;
+        return p36_spec_verify_phase(s, eos_token, params, accepted, &cycle,
+                                     &p36_spec_verify_local, err, errlen);
     }
 #else
     (void)eos_token;
@@ -1323,6 +1467,12 @@ void p36_session_rewind(p36_session *s, int pos) {
     if (pos == s->checkpoint.len) return;
     s->spec_bonus_valid = false;
 #ifndef P36_NO_GPU
+    /* Qwen4 pool: a cut inside the last pooled spec cycle rewinds every stage cheaply. Any
+     * other cut is the full resync below, a position-0 restart through the forward hook. */
+    if (s->engine && s->engine->qpool) {
+        if (q4pool_rewind_tail(s, pos)) return;
+        s->spec_tail_valid = false;
+    }
     /* Cheap path: the cut is inside the verified tail of the last speculative step. */
     if (s->spec_tail_valid && !getenv("P36_REWIND_FULL") && p36_engine_uses_vulkan_runtime(s->engine) &&
         s->checkpoint.len == (int)s->spec_tail_start + s->spec_tail_commit &&
@@ -1340,6 +1490,12 @@ void p36_session_rewind(p36_session *s, int pos) {
     s->spec_tail_valid = false;
     if (getenv("P36_LOOKUP_TIME")) fprintf(stderr, "rewind: FULL resync to pos=%d (len=%d tail_start=%u tail_commit=%d)\n", pos, s->checkpoint.len, s->spec_tail_start, s->spec_tail_commit);
     for (int i = 0; i < pos; i++) p36_tokens_push(&prefix, s->checkpoint.v[i]);
+    if (s->engine && s->engine->qpool && pos > 1 && p36_pool_rewind(s, pos - 1) > 0) {
+        /* --qpool: every stage rolled back to a snapshot before pos; evaluate the rest (at least one token) */
+        if (p36_session_sync(s, &prefix, NULL, 0) != 0) p36_session_invalidate(s);
+        p36_tokens_free(&prefix);
+        return;
+    }
     p36_session_reset_runtime(s);
     s->mtp_draft_valid = false;
     s->mtp_draft_token = -1;
@@ -1470,17 +1626,30 @@ static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
                                     uint64_t bytes, char *err, size_t errlen) {
     unsigned char buf[64 * 1024];
     uint64_t off = 0;
+    static int prof = -1;
+    if (prof < 0) prof = getenv("P36_PAYLOAD_PROF") ? 1 : 0;
+    double t_read = 0.0, t_write = 0.0;
+    struct timespec ta, tb, tc;
     while (off < bytes) {
         uint64_t n = bytes - off;
         if (n > sizeof(buf)) n = sizeof(buf);
-        if (!p36_gpu_tensor_read(tensor, off, buf, n) ||
-            fwrite(buf, 1, (size_t)n, fp) != n)
+        if (prof) clock_gettime(CLOCK_MONOTONIC, &ta);
+        const bool rd = p36_gpu_tensor_read(tensor, off, buf, n);
+        if (prof) clock_gettime(CLOCK_MONOTONIC, &tb);
+        if (!rd || fwrite(buf, 1, (size_t)n, fp) != n)
         {
             p36_payload_set_err(err, errlen, "failed to write GPU session payload");
             return 1;
         }
+        if (prof) {
+            clock_gettime(CLOCK_MONOTONIC, &tc);
+            t_read += (double)(tb.tv_sec - ta.tv_sec) * 1e3 + (double)(tb.tv_nsec - ta.tv_nsec) / 1e6;
+            t_write += (double)(tc.tv_sec - tb.tv_sec) * 1e3 + (double)(tc.tv_nsec - tb.tv_nsec) / 1e6;
+        }
         off += n;
     }
+    if (prof && bytes >= (1u << 20))
+        fprintf(stderr, "payload prof tensor %.2f MiB read %.1f ms write %.1f ms\n", (double)bytes / 1048576.0, t_read, t_write);
     return 0;
 }
 
@@ -1661,6 +1830,7 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
 
 uint64_t p36_session_payload_bytes(p36_session *s) {
     if (!s || s->vision_state) return 0;
+    if (s->engine && s->engine->qpool) return q4pool_payload_bytes(s);   /* --qpool: S1 record + key, workers keep theirs */
     uint32_t rows = (uint32_t)s->checkpoint.len;
     bool typed = s->engine &&
         (s->engine->cache_type_k != P36_KV_CACHE_F16 ||
@@ -1729,6 +1899,20 @@ void p36_session_payload_file_free(p36_session_payload_file *payload) {
     memset(payload, 0, sizeof(*payload));
 }
 
+/* A Qwen4 pipeline-stage session holds state for its own layers only.  The payload format covers every
+ * layer, so save and load refuse such a session (per-stage checkpoints are separate work). */
+static bool p36_session_is_qwen4_stage(const p36_session *s) {
+#ifndef P36_NO_GPU
+    const p36_vulkan_runtime *rt = s && s->engine && s->engine->variant == P36_VARIANT_QWEN4EXP &&
+                                   p36_engine_uses_vulkan_runtime(s->engine)
+        ? (const p36_vulkan_runtime *)s->runtime : NULL;
+    return rt && (rt->layer_lo != 0u || rt->layer_hi != P36_N_LAYER);
+#else
+    (void)s;
+    return false;
+#endif
+}
+
 int p36_session_stage_payload(p36_session *s, p36_session_payload_file *out,
                               char *err, size_t errlen) {
     if (!out) {
@@ -1736,6 +1920,10 @@ int p36_session_stage_payload(p36_session *s, p36_session_payload_file *out,
         return 1;
     }
     memset(out, 0, sizeof(*out));
+    if (p36_session_is_qwen4_stage(s)) {
+        p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
+        return 1;
+    }
     if (!s || !s->checkpoint_valid || s->vision_state) {
         p36_payload_set_err(err, errlen, "session has no valid checkpoint to stage");
         return 1;
@@ -1799,6 +1987,11 @@ int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen)
     }
     if (!s->checkpoint_valid) {
         p36_payload_set_err(err, errlen, "session has no valid checkpoint to save");
+        return 1;
+    }
+    if (s->engine && s->engine->qpool) return q4pool_payload_save(s, fp, err, errlen) == 0 ? 0 : 1;   /* pool payload */
+    if (p36_session_is_qwen4_stage(s)) {
+        p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
         return 1;
     }
     if (s->vision_state) {
@@ -2143,6 +2336,15 @@ static int p36_session_load_payload_impl(p36_session *s, FILE *fp, uint64_t payl
 }
 
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    if (s && s->engine && s->engine->qpool) {   /* pool payload: S1 record here, the workers load theirs by key */
+        int rc = q4pool_payload_load(s, fp, payload_bytes, err, errlen) == 0 ? 0 : 1;
+        if (rc == 0) P36_SESSION_ASSERT(s, "load_payload");
+        return rc;
+    }
+    if (p36_session_is_qwen4_stage(s)) {
+        p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
+        return 1;
+    }
     int rc = p36_session_load_payload_impl(s, fp, payload_bytes, err, errlen);
     /* A load that fails after pushing tokens leaves valid=false with len>0
      * (BROKEN); make that an explicit empty session instead. */
@@ -2150,6 +2352,302 @@ int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, c
     if (rc == 0) P36_SESSION_ASSERT(s, "load_payload");
     return rc;
 }
+
+
+/* ---- per-stage checkpoint: snapshot and restore of a layer range (docs/distributed-inference.md) ---- */
+#define P36_STAGE_CKPT_MAGIC 0x31504b43u   /* "CKP1" */
+/* parts: P36_CKPT_KV full-attention KV rows [kv_from, rows) (append-only), P36_CKPT_TAIL SWA rings + conv state (replaced at every checkpoint) */
+#ifndef P36_NO_GPU
+static int p36_payload_write_tensor_at(FILE *fp, const p36_gpu_tensor *tensor, uint64_t base, uint64_t bytes,
+                                       char *err, size_t errlen) {
+    unsigned char buf[64 * 1024];
+    uint64_t off = 0;
+    while (off < bytes) {
+        uint64_t n = bytes - off;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (!p36_gpu_tensor_read(tensor, base + off, buf, n) || fwrite(buf, 1, (size_t)n, fp) != n) {
+            p36_payload_set_err(err, errlen, "failed to write GPU session payload");
+            return 1;
+        }
+        off += n;
+    }
+    return 0;
+}
+
+static int p36_payload_read_tensor_at(p36_gpu_tensor *tensor, FILE *fp, uint64_t base, uint64_t bytes,
+                                      uint64_t *remaining, char *err, size_t errlen) {
+    unsigned char buf[64 * 1024];
+    uint64_t off = 0;
+    if (*remaining < bytes) {
+        p36_payload_set_err(err, errlen, "truncated stage checkpoint");
+        return 1;
+    }
+    while (off < bytes) {
+        uint64_t n = bytes - off;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (fread(buf, 1, (size_t)n, fp) != n || !p36_gpu_tensor_write(tensor, base + off, buf, n)) {
+            p36_payload_set_err(err, errlen, "failed to restore stage checkpoint tensor");
+            return 1;
+        }
+        off += n;
+    }
+    *remaining -= bytes;
+    return 0;
+}
+
+static p36_inkling2_runtime *p36_stage_ckpt_ink(p36_session *s, uint32_t il_start, uint32_t il_end, p36_vulkan_runtime **rt_out,
+                                                char *err, size_t errlen) {
+    if (!s || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP || !s->runtime) {
+        p36_payload_set_err(err, errlen, "stage checkpoint needs an Inkling2 Vulkan session");
+        return NULL;
+    }
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
+    if (!ink || il_start >= il_end || il_end > ink->n_logical) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: bad layer range");
+        return NULL;
+    }
+    *rt_out = rt;
+    return ink;
+}
+
+int p36_inkling2_stage_snapshot(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts,
+                                FILE *fp, char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = NULL;
+    p36_inkling2_runtime *ink = p36_stage_ckpt_ink(s, il_start, il_end, &rt, err, errlen);
+    if (!ink || !fp) return 1;
+    if ((parts & ~(P36_CKPT_KV | P36_CKPT_TAIL)) != 0u || parts == 0u) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: bad parts");
+        return 1;
+    }
+    if (!s->checkpoint_valid || s->checkpoint.len <= 0) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: session has no valid checkpoint");
+        return 1;
+    }
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    const uint32_t padded = (rows + 31u) & ~31u;
+    const uint32_t from = kv_from & ~31u;
+    if (from > padded) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: kv_from is beyond the session");
+        return 1;
+    }
+    const uint32_t hdr[9] = { P36_STAGE_CKPT_MAGIC, 2u, il_start, il_end, rows, from,
+                              (uint32_t)s->engine->cache_type_k, (uint32_t)s->engine->cache_type_v, parts };
+    for (int i = 0; i < 9; i++)
+        if (p36_payload_write_u32(fp, hdr[i], err, errlen) != 0) return 1;
+    const uint64_t conv_kv_bytes = 3ull * 1024ull * sizeof(float);
+    const uint64_t conv_post_bytes = 3ull * 2304ull * sizeof(float);
+    const uint64_t rowb = p36_ink_kv_row_bytes();
+    for (uint32_t il = il_start; il < il_end; il++) {
+        const bool swa = ink->is_swa_logical[il];
+        const bool kv_here = (parts & P36_CKPT_KV) != 0u && !swa;       /* full-attention rows from `from` */
+        const bool ring_here = (parts & P36_CKPT_TAIL) != 0u && swa;    /* the whole SWA ring */
+        if (kv_here || ring_here) {
+            const uint32_t start = swa ? 0u : from;
+            const uint32_t count = swa ? (rows < ink->swa_kv_cap ? rows : ink->swa_kv_cap) : padded - from;
+            const uint32_t cap = swa ? ink->swa_kv_cap : ink->full_kv_cap;
+            if (!ink->kv_k[il] || !ink->kv_v[il] || cap < start + count) {
+                p36_payload_set_err(err, errlen, "stage checkpoint: KV cache is shorter than the session");
+                return 1;
+            }
+            if (p36_payload_write_u32(fp, start, err, errlen) != 0 || p36_payload_write_u32(fp, count, err, errlen) != 0 ||
+                p36_payload_write_tensor_at(fp, ink->kv_k[il], (uint64_t)start * rowb, (uint64_t)count * rowb, err, errlen) != 0 ||
+                p36_payload_write_tensor_at(fp, ink->kv_v[il], (uint64_t)start * rowb, (uint64_t)count * rowb, err, errlen) != 0)
+                return 1;
+        }
+        if ((parts & P36_CKPT_TAIL) != 0u &&
+            (p36_payload_write_tensor_at(fp, ink->conv_k[il], 0, conv_kv_bytes, err, errlen) != 0 ||
+             p36_payload_write_tensor_at(fp, ink->conv_v[il], 0, conv_kv_bytes, err, errlen) != 0 ||
+             p36_payload_write_tensor_at(fp, ink->conv_attn_post[il], 0, conv_post_bytes, err, errlen) != 0 ||
+             p36_payload_write_tensor_at(fp, ink->conv_ffn_post[il], 0, conv_post_bytes, err, errlen) != 0))
+            return 1;
+    }
+    return 0;
+}
+
+/* Apply one snapshot.  The session is NOT invalidated here (several ranges are applied into one session); p36_inkling2_ckpt_restore does it once when asked.
+ * The caller supplies the exact byte length of the snapshot.  *rows_out is the position the snapshot was taken at. */
+int p36_inkling2_stage_restore(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes,
+                               uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = NULL;
+    p36_inkling2_runtime *ink = p36_stage_ckpt_ink(s, il_start, il_end, &rt, err, errlen);
+    if (!ink || !fp) return 1;
+    uint64_t remaining = bytes;
+    uint32_t h[9];
+    for (int i = 0; i < 9; i++)
+        if (p36_payload_read_u32(fp, &h[i], &remaining, err, errlen) != 0) return 1;
+    if (h[0] != P36_STAGE_CKPT_MAGIC || h[1] != 2u || h[8] == 0u || (h[8] & ~(P36_CKPT_KV | P36_CKPT_TAIL)) != 0u || h[2] != il_start || h[3] != il_end ||
+        h[6] != (uint32_t)s->engine->cache_type_k || h[7] != (uint32_t)s->engine->cache_type_v) {
+        p36_payload_set_err(err, errlen, "stage checkpoint does not match this stage (range, version or cache type)");
+        return 1;
+    }
+    const uint32_t rows = h[4], from = h[5];
+    if (rows == 0 || rows >= (uint32_t)s->ctx_size || (from & 31u) != 0 || from > ((rows + 31u) & ~31u)) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: bad position");
+        return 1;
+    }
+    const uint32_t padded = (rows + 31u) & ~31u;
+    const uint32_t parts = h[8];
+    if ((parts & P36_CKPT_KV) != 0u && padded > ink->full_kv_cap &&
+        !p36_inkling2_vulkan_runtime_reserve_kv(rt, padded, ink->full_kv_limit, from)) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: failed to grow the KV cache");
+        return 1;
+    }
+    const uint64_t conv_kv_bytes = 3ull * 1024ull * sizeof(float);
+    const uint64_t conv_post_bytes = 3ull * 2304ull * sizeof(float);
+    const uint64_t rowb = p36_ink_kv_row_bytes();
+    for (uint32_t il = il_start; il < il_end; il++) {
+        const bool swa = ink->is_swa_logical[il];
+        const bool kv_here = (parts & P36_CKPT_KV) != 0u && !swa;
+        const bool ring_here = (parts & P36_CKPT_TAIL) != 0u && swa;
+        if (kv_here || ring_here) {
+            const uint32_t exp_start = swa ? 0u : from;
+            const uint32_t exp_count = swa ? (rows < ink->swa_kv_cap ? rows : ink->swa_kv_cap) : padded - from;
+            uint32_t start = 0, count = 0;
+            if (p36_payload_read_u32(fp, &start, &remaining, err, errlen) != 0 ||
+                p36_payload_read_u32(fp, &count, &remaining, err, errlen) != 0)
+                return 1;
+            if (start != exp_start || count != exp_count || !ink->kv_k[il] || !ink->kv_v[il] ||
+                (swa ? ink->swa_kv_cap : ink->full_kv_cap) < start + count) {
+                p36_payload_set_err(err, errlen, "stage checkpoint: layer record does not match");
+                return 1;
+            }
+            if (p36_payload_read_tensor_at(ink->kv_k[il], fp, (uint64_t)start * rowb, (uint64_t)count * rowb, &remaining, err, errlen) != 0 ||
+                p36_payload_read_tensor_at(ink->kv_v[il], fp, (uint64_t)start * rowb, (uint64_t)count * rowb, &remaining, err, errlen) != 0)
+                return 1;
+        }
+        if ((parts & P36_CKPT_TAIL) != 0u &&
+            (p36_payload_read_tensor_at(ink->conv_k[il], fp, 0, conv_kv_bytes, &remaining, err, errlen) != 0 ||
+             p36_payload_read_tensor_at(ink->conv_v[il], fp, 0, conv_kv_bytes, &remaining, err, errlen) != 0 ||
+             p36_payload_read_tensor_at(ink->conv_attn_post[il], fp, 0, conv_post_bytes, &remaining, err, errlen) != 0 ||
+             p36_payload_read_tensor_at(ink->conv_ffn_post[il], fp, 0, conv_post_bytes, &remaining, err, errlen) != 0))
+            return 1;
+    }
+    if (remaining != 0) {
+        p36_payload_set_err(err, errlen, "stage checkpoint: trailing bytes");
+        return 1;
+    }
+    if (rows_out) *rows_out = rows;
+    if (parts_out) *parts_out = parts;
+    return 0;
+}
+
+/* Last step after the base and all deltas were applied: the session now stands at tokens[0..n). */
+int p36_inkling2_stage_restore_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen) {
+    if (!s || !tokens || n == 0 || n >= (uint32_t)s->ctx_size) {
+        p36_payload_set_err(err, errlen, "stage restore finish: bad arguments");
+        return 1;
+    }
+    s->checkpoint.len = 0;
+    for (uint32_t i = 0; i < n; i++) p36_tokens_push(&s->checkpoint, tokens[i]);
+    s->spec_tail_valid = false;
+    s->mtp_draft_valid = false;
+    s->logits_stale = true;
+    s->checkpoint_valid = true;
+    return 0;
+}
+#else
+int p36_inkling2_stage_snapshot(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts, FILE *fp, char *err, size_t errlen) {
+    (void)s; (void)il_start; (void)il_end; (void)kv_from; (void)parts; (void)fp;
+    p36_payload_set_err(err, errlen, "stage checkpoint needs the Vulkan backend");
+    return 1;
+}
+int p36_inkling2_stage_restore(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes, uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen) {
+    (void)s; (void)il_start; (void)il_end; (void)fp; (void)bytes; (void)rows_out; (void)parts_out;
+    p36_payload_set_err(err, errlen, "stage checkpoint needs the Vulkan backend");
+    return 1;
+}
+int p36_inkling2_stage_restore_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen) {
+    (void)s; (void)tokens; (void)n;
+    p36_payload_set_err(err, errlen, "stage checkpoint needs the Vulkan backend");
+    return 1;
+}
+#endif
+
+
+#include "p36_ckpt.h"
+#ifndef P36_NO_GPU
+int p36_inkling2_ckpt_take(p36_session *s, p36_ckpt_store *st, uint32_t il_start, uint32_t il_end, char *err, size_t errlen) {
+    if (!s || !st || !s->checkpoint_valid || s->checkpoint.len <= 0) { p36_payload_set_err(err, errlen, "ckpt take: no valid session"); return -1; }
+    if (p36_ckpt_busy(st)) return 1;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    uint32_t c_rows = 0, kv_end = 0;
+    p36_ckpt_committed(st, &c_rows, &kv_end, NULL);
+    if (c_rows > 0 && (c_rows >= rows || p36_ckpt_committed_hash(st) != p36_ckpt_hash_tokens(s->checkpoint.v, c_rows))) {
+        p36_ckpt_reset(st);   /* another conversation took the slot, or it was rewound: start the chain again */
+        kv_end = 0;
+        c_rows = 0;
+    }
+    /* rows [c_rows, padded(c_rows)) were padding in the last part: start at the last full 32-row block */
+    const uint32_t kv_from = c_rows ? (c_rows & ~31u) : kv_end;
+    const uint32_t to = (rows + 31u) & ~31u;
+    char *kv = NULL, *tail = NULL;
+    size_t kv_len = 0, tail_len = 0;
+    int rc = 0;
+    if (to > kv_from) {
+        FILE *f = open_memstream(&kv, &kv_len);
+        if (!f) { p36_payload_set_err(err, errlen, "ckpt take: no memory stream"); return -1; }
+        rc = p36_inkling2_stage_snapshot(s, il_start, il_end, kv_from, P36_CKPT_KV, f, err, errlen);
+        fclose(f);
+        if (rc != 0) { free(kv); return -1; }
+    }
+    FILE *g = open_memstream(&tail, &tail_len);
+    if (!g) { free(kv); p36_payload_set_err(err, errlen, "ckpt take: no memory stream"); return -1; }
+    rc = p36_inkling2_stage_snapshot(s, il_start, il_end, 0, P36_CKPT_TAIL, g, err, errlen);
+    fclose(g);
+    if (rc != 0) { free(kv); free(tail); return -1; }
+    rc = p36_ckpt_submit(st, kv_from, to, kv, kv_len, tail, tail_len, rows, p36_ckpt_hash_tokens(s->checkpoint.v, rows));
+    if (rc != 0) { free(kv); free(tail); if (rc < 0) p36_payload_set_err(err, errlen, "ckpt take: store refused the checkpoint"); return rc < 0 ? -1 : 1; }
+    return 0;
+}
+
+int p36_inkling2_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end, const int32_t *tokens, uint32_t n_tokens,
+                              uint32_t want_rows, bool reset, uint32_t *rows_out, char *err, size_t errlen) {
+    p36_ckpt_info info;
+    int lr = p36_ckpt_load(root, slot, il_start, il_end, true, &info, err, errlen);
+    if (lr == 1) return 1;
+    if (lr != 0) return -1;
+    int rc = -1;
+    if (info.rows > n_tokens || (want_rows && info.rows != want_rows) || info.tok_hash != p36_ckpt_hash_tokens(tokens, info.rows)) {
+        p36_payload_set_err(err, errlen, "ckpt restore: stored position or token hash does not match the history");
+        rc = 1;
+        goto done;
+    }
+    if (reset) p36_session_invalidate(s);   /* drops vision spans, rope_delta, the MTP draft and the token list along with the checkpoint */
+    for (uint32_t i = 0; i <= info.n_kv; i++) {
+        const char *nm = i < info.n_kv ? info.kv[i].name : info.tail_name;
+        const uint64_t len = i < info.n_kv ? info.kv[i].len : info.tail_len;
+        char path[640];
+        snprintf(path, sizeof(path), "%s/%s", info.dir, nm);
+        FILE *f = fopen(path, "rb");
+        if (!f) { p36_payload_set_err(err, errlen, "ckpt restore: cannot open a checkpoint file"); goto done; }
+        uint32_t rows = 0, parts = 0;
+        int r = p36_inkling2_stage_restore(s, il_start, il_end, f, len, &rows, &parts, err, errlen);
+        fclose(f);
+        if (r != 0) goto done;
+        const bool is_tail = i == info.n_kv;
+        if (is_tail ? (rows != info.rows || parts != P36_CKPT_TAIL) : (((rows + 31u) & ~31u) != info.kv[i].to || parts != P36_CKPT_KV)) {
+            p36_payload_set_err(err, errlen, "ckpt restore: a file does not match the manifest entry");
+            goto done;
+        }
+    }
+    if (p36_inkling2_stage_restore_finish(s, tokens, info.rows, err, errlen) != 0) goto done;
+    if (rows_out) *rows_out = info.rows;
+    rc = 0;
+done:
+    p36_ckpt_info_free(&info);
+    return rc;
+}
+#else
+int p36_inkling2_ckpt_take(p36_session *s, p36_ckpt_store *st, uint32_t il_start, uint32_t il_end, char *err, size_t errlen) {
+    (void)s; (void)st; (void)il_start; (void)il_end; p36_payload_set_err(err, errlen, "needs the Vulkan backend"); return -1;
+}
+int p36_inkling2_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end, const int32_t *tokens, uint32_t n_tokens,
+                              uint32_t want_rows, bool reset, uint32_t *rows_out, char *err, size_t errlen) {
+    (void)reset; (void)s; (void)root; (void)slot; (void)il_start; (void)il_end; (void)tokens; (void)n_tokens; (void)want_rows; (void)rows_out;
+    p36_payload_set_err(err, errlen, "needs the Vulkan backend"); return -1;
+}
+#endif
 
 int p36_session_save_snapshot(p36_session *s, p36_session_snapshot *snap, char *err, size_t errlen) {
     p36_payload_header hdr;

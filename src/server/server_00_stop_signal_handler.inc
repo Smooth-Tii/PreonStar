@@ -892,6 +892,7 @@ typedef struct {
     bool stream;
     bool stream_include_usage;
     bool ignore_eos;
+    bool mtp_set, mtp;         /* "mtp": true|false, per request (--qpool only; ignored elsewhere); mtp_set = the field was given */
     bool cache_prompt_off;     /* "cache_prompt": false: no prefix reuse, same answer whatever ran before */
     int json_mode;             /* response_format: 0 text, 1 json_object, 2 json_schema (not enforced) */
     p36_think_mode think_mode;
