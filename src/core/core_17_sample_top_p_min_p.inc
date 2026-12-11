@@ -1119,6 +1119,27 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
                 return 1;
             }
             e->chat_template = buf;
+        } else if (opt->use_model_template) {
+            /* --jinja: the template embedded in the GGUF, as llama.cpp renders
+             * it.  One our jinja engine cannot parse falls back to the
+             * built-in renderer instead of failing the load. */
+            p36_str t = {0};
+            if (model_get_string(&e->model, "tokenizer.chat_template", &t) && t.len &&
+                t.len <= 1024 * 1024) {
+                char *buf = xmalloc((size_t)t.len + 1);
+                memcpy(buf, t.ptr, (size_t)t.len);
+                buf[t.len] = '\0';
+                char err[256] = {0};
+                if (p36_jinja_validate(buf, err, sizeof(err))) {
+                    e->chat_template = buf;
+                } else {
+                    fprintf(stderr, "p36: GGUF chat template not usable (%s); using the built-in renderer\n",
+                            err[0] ? err : "validation failed");
+                    free(buf);
+                }
+            } else {
+                fprintf(stderr, "p36: --jinja: GGUF has no tokenizer.chat_template; using the built-in renderer\n");
+            }
         }
     }
     config_validate_model(&e->model);

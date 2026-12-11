@@ -196,7 +196,9 @@ object (`prompt_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`,
 `predicted_ms`, `predicted_per_second`, ...). When streaming, it's on the final
 chunk: the usage chunk if `stream_options.include_usage` is set, otherwise the
 `finish_reason` chunk. llama-server flag spellings (`--ctx-size`, `--mmproj`,
-`-ngl`, `-fa`, ...) are accepted; see [llama-compat.md](llama-compat.md).
+`--jinja`, `--seed`, `--alias`, `-np`, `--chat-template-kwargs`,
+`--reasoning-budget`, ...) work with their llama.cpp meaning; see
+[llama-compat.md](llama-compat.md).
 
 ### API keys
 

@@ -36,9 +36,11 @@ static int in(const char *s, const char *const *list) {
 /* Flags p36-server takes with the same spelling and meaning (value-taking). */
 static const char *const pass_val[] = {
     "-m", "--model", "--host", "--port", "--api-key", "--api-key-file", "--temp", "--top-k", "--top-p",
-    "--min-p", "--repeat-penalty", "--presence-penalty", "--frequency-penalty", 0};
+    "--min-p", "--repeat-penalty", "--presence-penalty", "--frequency-penalty",
+    "-s", "--seed", "-a", "--alias", "-np", "--parallel", "--chat-template-kwargs",
+    "--reasoning-budget", 0};
 /* Same, but bare switches. */
-static const char *const pass_bare[] = {"--metrics", "--slots", "--no-slots", 0};
+static const char *const pass_bare[] = {"--metrics", "--slots", "--no-slots", "--jinja", "--no-jinja", 0};
 /* Value flags whose llama.cpp "auto/unlimited" values (<= 0) p36 rejects. */
 static const char *const pass_positive[] = {
     "-c", "--ctx-size", "-n", "--n-predict", "--predict", "-t", "--threads", 0};
@@ -147,8 +149,8 @@ int main(void) {
     char *a1[] = {"-m", "x.gguf", "--ctx-size", "8192", "-ngl", "99", "-fa", "on", "--jinja",
                   "--mmproj", "mm.gguf", "-n", "-1", "-ctk", "q8_0", "-ctv", "q4_1", "--seed", "-1"};
     translate(19, a1, out, 0);
-    const char *w1[] = {"-m", "x.gguf", "-c", "8192", "--vision", "mm.gguf", "-ctk", "q8_0",
-                        "--port", "8080", 0};
+    const char *w1[] = {"-m", "x.gguf", "-c", "8192", "--jinja", "--vision", "mm.gguf", "-ctk", "q8_0",
+                        "--seed", "-1", "--port", "8080", 0};
     if (!same(out, w1)) { fprintf(stderr, "FAIL translate 1\n"); return 1; }
     char *a2[] = {"-m", "x.gguf", "--port", "9000", "-fa", "--host", "0.0.0.0", "--metrics"};
     translate(8, a2, out, 0);

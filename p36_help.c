@@ -340,7 +340,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
     para(fp, c, "The model ID follows the loaded GGUF: qwen3.6-35b-a3b or kat-coder-v2.5-dev.");
-    para(fp, c, "llama-server spellings also work: --ctx-size, --mmproj, --chat-template-file, --n-predict, -c 0, -n -1; GPU/batching flags such as -ngl, -fa, --jinja, -np are accepted and ignored. Responses carry llama.cpp timings.");
+    para(fp, c, "llama-server flags work with their llama.cpp meaning: --ctx-size, --mmproj, --chat-template-file, --n-predict, --jinja, --seed, --alias, -np/--parallel (-c split across slots), --chat-template-kwargs, --reasoning-budget; device/batch flags (-ngl, -fa, -b, -ub, ...) are accepted. Responses carry llama.cpp timings.");
     fputc('\n', fp);
 }
 

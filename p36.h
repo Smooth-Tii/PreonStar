@@ -89,6 +89,7 @@ typedef struct {
     const char *mtp_path;
     const char *vision_path;
     const char *chat_template;
+    bool use_model_template; /* llama.cpp --jinja: render with the GGUF's tokenizer.chat_template */
     p36_backend backend;
     int n_threads;
     int context_size;   /* Planned context per session; zero uses 4096. */

@@ -109,21 +109,33 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
     return true;
 }
 
-/* llama-server flags that have no p36 equivalent (GPU offload, batching,
- * llama.cpp's template engine, mmap, ...).  Typos still fail as unknown
- * options; only these exact spellings are accepted, each with a note. */
+/* llama-server flags with no p36 equivalent (device split, batch sizes, mmap,
+ * ...) are accepted with a note; ones that already match p36's behavior are
+ * accepted silently.  Typos still fail as unknown options. */
 static bool llama_noop_flag(int *i, int argc, char **argv) {
     static const char *const with_value[] = {
-        "-ngl", "--n-gpu-layers", "--gpu-layers", "-np", "--parallel", "-a", "--alias",
-        "-s", "--seed", "-b", "--batch-size", "-ub", "--ubatch-size", "--fit", "--fit-target",
+        "-b", "--batch-size", "-ub", "--ubatch-size", "--fit", "--fit-target",
         "-sm", "--split-mode", "-mg", "--main-gpu", "-ts", "--tensor-split", "-dev", "--device",
-        "-tb", "--threads-batch", "--chat-template-kwargs", "--reasoning-format",
-        "--reasoning-budget", "-to", "--timeout", "--cache-reuse", NULL};
+        "-tb", "--threads-batch", "--reasoning-format", "-to", "--timeout", NULL};
     static const char *const bare[] = {
-        "--jinja", "--no-jinja", "--no-mmap", "--mlock", "-cb", "--cont-batching",
-        "-nocb", "--no-cont-batching", "--context-shift", "--no-context-shift", "--no-webui",
+        "--no-mmap", "--mlock", "-nocb", "--no-cont-batching", "--context-shift", "--no-webui",
         "--swa-full", "-kvu", "--kv-unified", "--no-warmup", "--spec-default", "--log-disable", NULL};
+    /* Already how p36 behaves: accepted silently. */
+    static const char *const same_value[] = {"--cache-reuse", NULL};
+    static const char *const same_bare[] = {"--no-context-shift", "-cb", "--cont-batching", NULL};
     const char *a = argv[*i];
+    for (const char *const *f = same_value; *f; f++)
+        if (!strcmp(a, *f) && *i + 1 < argc) { (*i)++; return true; }
+    for (const char *const *f = same_bare; *f; f++)
+        if (!strcmp(a, *f)) return true;
+    if (!strcmp(a, "-ngl") || !strcmp(a, "--n-gpu-layers") || !strcmp(a, "--gpu-layers")) {
+        /* p36 always runs the whole model on the GPU. */
+        if (*i + 1 >= argc) return false;
+        const char *v = argv[++(*i)];
+        if (!strcmp(v, "0"))
+            server_log(P36_LOG_DEFAULT, "p36-server: %s 0 ignored: p36 runs the whole model on the GPU (use --cpu for the CPU reference path)", a);
+        return true;
+    }
     for (const char *const *f = with_value; *f; f++) {
         if (strcmp(a, *f)) continue;
         if (*i + 1 >= argc) return false;  /* let the unknown-option path report it */
@@ -140,7 +152,9 @@ static bool llama_noop_flag(int *i, int argc, char **argv) {
         /* bare in older llama.cpp, on|off|auto in newer */
         const char *v = *i + 1 < argc ? argv[*i + 1] : "";
         bool has_v = !strcmp(v, "on") || !strcmp(v, "off") || !strcmp(v, "auto");
-        server_log(P36_LOG_DEFAULT, "p36-server: ignoring llama.cpp option %s%s%s", a, has_v ? " " : "", has_v ? v : "");
+        /* p36's attention is always fused; only "off" asks for something else. */
+        if (!strcmp(v, "off"))
+            server_log(P36_LOG_DEFAULT, "p36-server: %s off ignored: p36 attention is always fused", a);
         if (has_v) (*i)++;
         return true;
     }
@@ -449,6 +463,51 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.backend = parse_backend_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cpu")) {
             c.engine.backend = P36_BACKEND_CPU;
+        } else if (!strcmp(arg, "--jinja")) {
+            c.engine.use_model_template = true;
+        } else if (!strcmp(arg, "--no-jinja")) {
+            c.engine.use_model_template = false;
+        } else if (!strcmp(arg, "-s") || !strcmp(arg, "--seed")) {
+            /* llama.cpp: -1 = random, which is p36's per-request default. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            char *end = NULL;
+            errno = 0;
+            unsigned long long seed = strtoull(v, &end, 10);
+            if (!strcmp(v, "-1")) c.default_seed = 0;
+            else if (v[0] == '-' || !v[0] || *end || errno) {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid value for %s: %s", arg, v);
+                exit(2);
+            } else c.default_seed = seed ? (uint64_t)seed : 1;  /* 0 would mean random */
+        } else if (!strcmp(arg, "-a") || !strcmp(arg, "--alias")) {
+            /* llama.cpp allows a comma-separated list; the first is the id. */
+            char *alias = xstrdup(need_arg(&i, argc, argv, arg));
+            alias[strcspn(alias, ",")] = '\0';
+            g_model_alias = alias[0] ? alias : NULL;
+        } else if (!strcmp(arg, "-np") || !strcmp(arg, "--parallel")) {
+            /* llama.cpp slots = p36 batched sessions; 1 and -1 (auto) keep one. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strcmp(v, "-1") && strcmp(v, "1")) {
+                int n = parse_int_arg(v, arg);
+                if (!c.batched_sessions) c.batched_sessions = c.llama_parallel = n;
+            }
+        } else if (!strcmp(arg, "--chat-template-kwargs")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            request probe = {0};
+            bool te = true, gt = false, pt = false;
+            p36_think_mode eff = P36_THINK_HIGH;
+            const char *q = v;
+            bool ok = parse_chat_template_kwargs_ex(&q, &te, &gt, &pt, &eff, &probe);
+            request_free(&probe);
+            if (!ok) {
+                server_log(P36_LOG_DEFAULT, "p36-server: %s needs a JSON object: %s", arg, v);
+                exit(2);
+            }
+            g_default_tmpl_kwargs = v;
+        } else if (!strcmp(arg, "--reasoning-budget")) {
+            /* llama.cpp: -1 unlimited (default), 0 thinking off, N token cap. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "0")) g_default_thinking_off = true;
+            else if (strcmp(v, "-1")) g_default_thinking_budget = parse_int_arg(v, arg);
         } else if (llama_noop_flag(&i, argc, argv)) {
             /* llama.cpp flag with no meaning here; accepted so llama-server
              * command lines run unchanged. */
@@ -484,6 +543,10 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    /* llama.cpp's -c is the total across -np slots; p36 gives each batched
+     * session its own -c, so split it to keep llama.cpp's memory footprint. */
+    if (c.llama_parallel > 1 && c.batched_sessions == c.llama_parallel)
+        c.ctx_size = c.ctx_size / c.llama_parallel > 0 ? c.ctx_size / c.llama_parallel : 1;
     if (!show_help) {
         char qerr[256];
         if (!server_qpool_check(&c, getenv("P36_SERVER_CONTINUOUS"), getenv("P36_QPOOL_HOP_F16"), qerr, sizeof(qerr))) {
@@ -548,6 +611,10 @@ int main(int argc, char **argv) {
 
     server_config cfg = parse_options(argc, argv);
     g_enable_cors = cfg.enable_cors;
+    if (g_model_alias && cfg.n_models_dirs) {
+        server_log(P36_LOG_DEFAULT, "p36-server: --alias is ignored with --models-dir (catalog ids are used)");
+        g_model_alias = NULL;
+    }
     if (cfg.n_models_dirs && cfg.batched_sessions > 0) {
         server_log(P36_LOG_DEFAULT, "p36-server: --models-dir cannot be combined with --batched-session");
         return 2;
@@ -634,6 +701,7 @@ int main(int argc, char **argv) {
     s.default_top_p_set = cfg.default_top_p_set;
     s.default_min_p_set = cfg.default_min_p_set;
     s.default_repeat_penalty_set = cfg.default_repeat_penalty_set;
+    s.default_seed = cfg.default_seed;
     memcpy(s.ban_text, cfg.ban_text, sizeof(s.ban_text));
     s.n_ban_text = cfg.n_ban_text;
     server_scan_bans(&s);
@@ -5085,9 +5153,35 @@ static void test_telemetry_flags_parse(void) {
 static void test_llama_flag_spellings(void) {
     char *argv[] = {"p36-server", "-m", "x.gguf", "--ctx-size", "8192", "--mmproj", "mm.gguf",
                     "--chat-template-file", "t.jinja", "--n-predict", "-1", "-ngl", "99",
-                    "-fa", "on", "--jinja", "-fa", "--alias", "foo", "--no-mmap", "-np", "4"};
+                    "-fa", "on", "--jinja", "-fa", "--alias", "foo,bar", "--no-mmap", "-np", "4",
+                    "--seed", "1234", "--reasoning-budget", "0",
+                    "--chat-template-kwargs", "{\"enable_thinking\":true,\"custom\":\"x\"}"};
     server_config c = parse_options((int)(sizeof(argv) / sizeof(argv[0])), argv);
-    TEST_ASSERT(c.ctx_size == 8192);
+    TEST_ASSERT(c.engine.use_model_template);
+    TEST_ASSERT(c.default_seed == 1234);
+    TEST_ASSERT(c.batched_sessions == 4);
+    TEST_ASSERT(g_model_alias && !strcmp(g_model_alias, "foo"));
+    TEST_ASSERT(g_default_thinking_off);
+    TEST_ASSERT(g_default_tmpl_kwargs != NULL);
+    {
+        /* defaults apply first; the kwargs re-enable thinking and add "custom" */
+        request r = {0};
+        bool te = true, gt = false;
+        p36_think_mode eff = P36_THINK_HIGH;
+        apply_server_template_defaults(&r, &te, &gt, &eff);
+        TEST_ASSERT(te && gt);
+        TEST_ASSERT(r.tmpl_kwarg_count == 1 && !strcmp(r.tmpl_kwargs[0].name, "custom"));
+        request_free(&r);
+    }
+    g_model_alias = NULL;
+    g_default_thinking_off = false;
+    g_default_tmpl_kwargs = NULL;
+    char *seed_argv[] = {"p36-server", "--seed", "-1", "--reasoning-budget", "256", "-np", "1"};
+    server_config sd = parse_options(7, seed_argv);
+    TEST_ASSERT(sd.default_seed == 0 && sd.batched_sessions == 0);
+    TEST_ASSERT(g_default_thinking_budget == 256);
+    g_default_thinking_budget = 0;
+    TEST_ASSERT(c.ctx_size == 2048);   /* 8192 split across -np 4, as llama.cpp does */
     TEST_ASSERT(c.engine.vision_path && !strcmp(c.engine.vision_path, "mm.gguf"));
     TEST_ASSERT(c.engine.chat_template && !strcmp(c.engine.chat_template, "t.jinja"));
     char *def_argv[] = {"p36-server"};

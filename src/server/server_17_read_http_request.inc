@@ -170,7 +170,7 @@ static void append_model_json_values(buf *b, int ctx, int default_tokens) {
 static void append_model_json(buf *b, const server *s) {
     const bool kat = p36_engine_is_kat_coder(s->engine);
     append_model_json_profile(b, p36_session_ctx(s->session), s->default_tokens,
-                              p36_engine_model_name(s->engine),
+                              server_model_id(s->engine),
                               kat ? "KAT-Coder V2.5 Dev" : "Qwen 3.6 35B A3B",
                               p36_engine_has_vision(s->engine));
 }
@@ -181,7 +181,7 @@ static bool send_props(server *s, int fd) {
     const int ctx = p36_session_ctx(s->session);
     const bool vision = p36_engine_has_vision(s->engine);
     const char *id = s->model_count > 0 ? s->models[s->model_current].id
-                                        : p36_engine_model_name(s->engine);
+                                        : server_model_id(s->engine);
     buf b = {0};
     buf_printf(&b,
         "{\"default_generation_settings\":{\"n_ctx\":%d,\"params\":{\"n_predict\":%d}},"
@@ -855,7 +855,7 @@ static void *client_main(void *arg) {
     }
     char model_path[320];
     snprintf(model_path, sizeof(model_path), "/v1/models/%s",
-             p36_engine_model_name(s->engine));
+             server_model_id(s->engine));
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, model_path)) {
         send_model(s, fd);
         http_request_free(&hr);
@@ -975,6 +975,7 @@ typedef struct {
     int port;
     int ctx_size;
     int default_tokens;
+    uint64_t default_seed;
     float default_presence_penalty;
     float default_frequency_penalty;
     bool default_presence_penalty_set;
@@ -1006,6 +1007,7 @@ typedef struct {
     int tool_memory_max_ids;
     bool enable_cors;
     int batched_sessions;
+    int llama_parallel;   /* -np/--parallel: llama.cpp splits -c across the slots */
     int mixed_prefill_quantum;
     bool enable_metrics;
     bool enable_slots;

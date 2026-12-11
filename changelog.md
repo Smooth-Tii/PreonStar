@@ -17,8 +17,11 @@
   completion responses carry llama-server's top-level `timings`, on the final
   stream chunk, so llama.cpp UIs show tok/s (seen in Unsloth Studio's monitor).
   `--ctx-size`, `--mmproj`, `--chat-template-file`, `--n-predict`, `-c 0`,
-  `-n -1` work, and GPU/batching flags (`-ngl`, `-fa`, `--jinja`, `-np`, ...) are
-  accepted and ignored; other unknown flags still fail.
+  `-n -1` work. `--jinja` (the GGUF's embedded template), `--seed`, `--alias`,
+  `-np`/`--parallel` (batched sessions, `-c` split across slots),
+  `--chat-template-kwargs` and `--reasoning-budget` do what they do in
+  llama.cpp; device and batch-size flags are accepted and logged; other
+  unknown flags still fail.
 
 ## 2026-12-08
 

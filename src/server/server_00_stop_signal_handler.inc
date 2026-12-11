@@ -1086,9 +1086,15 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
 /* Defined after struct server is complete; dereferences s->default_*_penalty*. */
 static void request_apply_default_penalties(request *r, server *s);
 
+static const char *g_model_alias;  /* --alias: model id reported to clients */
+
+static const char *server_model_id(p36_engine *e) {
+    return g_model_alias ? g_model_alias : p36_engine_model_name(e);
+}
+
 static void request_set_model_profile(request *r, p36_engine *e) {
     free(r->model);
-    r->model = xstrdup(p36_engine_model_name(e));
+    r->model = xstrdup(server_model_id(e));
     r->kat_coder = p36_engine_is_kat_coder(e);
     r->qwen38 = p36_engine_is_qwen38(e);
     r->inkling2 = p36_engine_is_inkling2(e);
