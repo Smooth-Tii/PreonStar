@@ -516,9 +516,64 @@ int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margi
     return *draft >= 0 ? 0 : -EIO;
 }
 
+static uint64_t q4s_hash_host(const unsigned char *p, uint64_t n) {
+    uint64_t h = 0xcbf29ce484222325ull, i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        memcpy(&w, p + i, 8u);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h ^ n;
+}
+
+/* Content hash of every tensor this BCQ engine loaded: host raw arena tensors, the host-mapped
+ * embedding, registered GPU dense tensors and the MoE layers (named "moe.<il>").  Returns the count,
+ * or a negative errno. */
+int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud) {
+    if (!e || !fn || !e->model.is_bcq) return -EINVAL;
+    int n = 0;
+    char name[160];
+    for (uint64_t i = 0; i < e->model.n_tensors; i++) {
+        const p36_tensor *t = &e->model.tensors[i];
+        uint64_t h = 0, b = t->bytes;
+        if (t->bcq_id >= 0) {
+            if (!p36_gpu_bcq_dense_hash(t->bcq_id, &h, &b)) return -EIO;
+        } else if (t->in_head_map) {
+            if (!e->model.bcq_head_map || t->abs_offset + t->bytes > e->model.bcq_head_size) return -EIO;
+            h = q4s_hash_host(e->model.bcq_head_map + t->abs_offset, t->bytes);
+        } else {
+            if (!e->model.map || t->abs_offset + t->bytes > e->model.size) return -EIO;
+            h = q4s_hash_host(e->model.map + t->abs_offset, t->bytes);
+        }
+        size_t len = t->name.len < sizeof(name) - 1u ? (size_t)t->name.len : sizeof(name) - 1u;
+        memcpy(name, t->name.ptr, len);
+        name[len] = '\0';
+        fn(ud, name, b, h);
+        n++;
+    }
+    uint32_t lo = 0, hi = 0;
+    p36_qwen4_engine_range(e, &lo, &hi);
+    for (uint32_t il = lo; il <= hi && il <= P36_N_LAYER; il++) {
+        if (il == hi && !(hi == P36_N_LAYER && e->mtp_ready)) break;   /* layer 40 = MTP experts */
+        uint64_t h = 0, b = 0;
+        if (!p36_gpu_bcq_moe_hash(il, &h, &b)) return -EIO;
+        snprintf(name, sizeof(name), "moe.%u", il);
+        fn(ud, name, b, h);
+        n++;
+    }
+    return n;
+}
+
 #undef Q4S_FAIL
 
 #else  /* P36_NO_GPU */
+
+int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud) {
+    (void)e; (void)fn; (void)ud;
+    return -ENOSYS;
+}
 
 int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
                               uint32_t il_start, uint32_t il_end,

@@ -1288,3 +1288,77 @@ int p36_gpu_bcq_flashhead_topk(const p36_gpu_tensor *h, uint32_t top_p,
     }
     return n;
 }
+
+/* ---- inspection for the pipeline-stage gate.  The arena is host-mapped (uploads are
+ * plain memcpy into root->data), so contents are read on the host without a GPU copy. ---- */
+
+static uint64_t p36_vk_bcq_hash_bytes(uint64_t h, const unsigned char *p, uint64_t n) {
+    uint64_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        memcpy(&w, p + i, 8u);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h ^ n;
+}
+
+static int p36_vk_bcq_hash_tensor_unlocked(const p36_gpu_tensor *t, uint64_t *h) {
+    if (!t) return 1;
+    uint64_t off = 0;
+    p36_gpu_tensor *root = p36_gpu_tensor_root((p36_gpu_tensor *)t, &off);
+    if (!root || !root->data) return 0;
+    *h = p36_vk_bcq_hash_bytes(*h, root->data + off, t->bytes);
+    return 1;
+}
+
+/* Allocated block bytes, used bytes (256-byte rounded allocations) and block count of the BCQ arena. */
+int p36_gpu_bcq_arena_stats(uint64_t *alloc_bytes, uint64_t *used_bytes, uint32_t *blocks) {
+    uint64_t a = 0, u = 0;
+    uint32_t n = 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    for (p36_vk_bcq_arena_block *b = p36_vk_bcq.arena; b; b = b->next) {
+        a += b->base->alloc_bytes;
+        u += b->used;
+        n++;
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    if (alloc_bytes) *alloc_bytes = a;
+    if (used_bytes) *used_bytes = u;
+    if (blocks) *blocks = n;
+    return 1;
+}
+
+/* Content hash of a registered dense tensor (weights + FlashHead permutation if any). */
+int p36_gpu_bcq_dense_hash(int32_t id, uint64_t *hash, uint64_t *bytes) {
+    int ok = 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    if (id >= 0 && (uint32_t)id < p36_vk_bcq.n_dense && p36_vk_bcq.dense[id].buf) {
+        const p36_vk_bcq_dense_entry *d = &p36_vk_bcq.dense[id];
+        uint64_t h = 0xcbf29ce484222325ull ^ d->codec_id ^ ((uint64_t)d->N << 8) ^ ((uint64_t)d->K << 32);
+        ok = p36_vk_bcq_hash_tensor_unlocked(d->buf, &h) && p36_vk_bcq_hash_tensor_unlocked(d->perm_buf, &h);
+        if (hash) *hash = h;
+        if (bytes) *bytes = d->buf->bytes + (d->perm_buf ? d->perm_buf->bytes : 0u);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
+/* Content hash of a registered MoE layer (expert blob + expert table + own signs). 0 if not loaded. */
+int p36_gpu_bcq_moe_hash(uint32_t layer, uint64_t *hash, uint64_t *bytes) {
+    int ok = 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    if (layer < P36_VK_BCQ_MAX_LAYERS && p36_vk_bcq.moe[layer].ready) {
+        const p36_vk_bcq_moe_entry *m = &p36_vk_bcq.moe[layer];
+        uint64_t h = 0xcbf29ce484222325ull ^ m->gu_signs_off ^ ((uint64_t)m->dn_signs_off << 32) ^
+                     ((uint64_t)m->gu_rot << 1) ^ ((uint64_t)m->dn_rot << 2);
+        ok = p36_vk_bcq_hash_tensor_unlocked(m->blob, &h) && p36_vk_bcq_hash_tensor_unlocked(m->et, &h) &&
+             p36_vk_bcq_hash_tensor_unlocked(m->signs_buf, &h);
+        if (hash) *hash = h;
+        if (bytes) *bytes = m->blob->bytes + m->et->bytes + (m->signs_buf ? m->signs_buf->bytes : 0u);
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+

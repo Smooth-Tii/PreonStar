@@ -1353,7 +1353,13 @@ void p36_engine_close(p36_engine *e) {
     model_close(&e->vision_model);
     model_close(&e->mtp_model);
     model_close(&e->model);
-    model_close(&g_p36_qwen4.ple_model);
+    {
+        /* A Qwen4 stage without the PLE layer never mapped the n-gram table: another stage
+         * engine in this process may own it. */
+        uint32_t lo = 0, hi = 0;
+        p36_qwen4_engine_range(e, &lo, &hi);
+        if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER)) model_close(&g_p36_qwen4.ple_model);
+    }
     free(e->directional_steering_file);
     free(e->chat_template);
     free(e->ink_hparams);

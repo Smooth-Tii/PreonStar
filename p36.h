@@ -506,6 +506,9 @@ int p36_test_qwen4_commit(p36_session *s, const int *verify, int verify_n, int c
                           char *err, size_t errlen);
 int p36_test_qwen4_last_h(p36_session *s, float *out);
 int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margin);
+/* Content hash of every tensor a BCQ engine loaded (stage gate).  Returns the count or a negative errno. */
+typedef void (*p36_tensor_hash_fn)(void *ud, const char *name, uint64_t bytes, uint64_t hash);
+int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud);
 
 /* Frees the prefill slab of a stage session after its prefill is done (no-op if it has none). */
 void p36_inkling2_stage_release_prefill(p36_session *s);
