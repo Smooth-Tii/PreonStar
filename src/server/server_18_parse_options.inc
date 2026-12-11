@@ -55,9 +55,18 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
     const p36_engine_options *e = &c->engine;
     if (!e->qpool_addr) {
         const char *needs = e->qpool_cuts ? "--qpool-cuts" : e->qpool_mtp ? "--qpool-mtp" :
-                            e->qpool_mtp_fill ? "--qpool-mtp-fill" : e->qpool_parity ? "--parity" : NULL;
+                            e->qpool_mtp_fill ? "--qpool-mtp-fill" : e->qpool_parity ? "--parity" :
+                            c->qpool_mtp_load ? "--qpool-mtp-load" : NULL;
         if (needs) { snprintf(err, errlen, "%s needs --qpool", needs); return false; }
         return true;
+    }
+    if (c->qpool_mtp_load) {
+        p36_mtp_load_table t;
+        char terr[96];
+        if (p36_mtp_load_parse(c->qpool_mtp_load, &t, terr, sizeof(terr)) != 0) {
+            snprintf(err, errlen, "--qpool-mtp-load '%s': %s", c->qpool_mtp_load, terr);
+            return false;
+        }
     }
     const int workers = server_qpool_count_workers(e->qpool_addr);
     if (workers == 0) {
@@ -242,6 +251,8 @@ static server_config parse_options(int argc, char **argv) {
                 server_log(P36_LOG_DEFAULT, "p36-server: invalid %s value: %s (request or always)", arg, v);
                 exit(2);
             }
+        } else if (!strcmp(arg, "--qpool-mtp-load")) {
+            c.qpool_mtp_load = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--parity")) {
             c.engine.qpool_parity = true;
         } else if (!strcmp(arg, "--chat-template") || !strcmp(arg, "--chat-template-file")) {
@@ -675,6 +686,12 @@ int main(int argc, char **argv) {
     s.qpool = cfg.engine.qpool_addr != NULL;
     s.qpool_mtp_default = cfg.engine.qpool_mtp == 2;
     s.qpool_mtp_fill_always = cfg.engine.qpool_mtp_fill == 2;
+    if (p36_mtp_load_parse(cfg.qpool_mtp_load ? cfg.qpool_mtp_load : "fixed", &s.qpool_mtp_load, NULL, 0) != 0)
+        p36_mtp_load_fixed(&s.qpool_mtp_load);   /* server_qpool_check refused a bad table already */
+    if (p36_mtp_load_force_parse(getenv("P36_QPOOL_MTP_LOAD_FORCE"), &s.qpool_mtp_force) < 0) {
+        server_log(P36_LOG_DEFAULT, "p36-server: invalid P36_QPOOL_MTP_LOAD_FORCE (POS:K[,POS:K...], positions increasing)");
+        exit(2);
+    }
     s.qpool_parity = cfg.engine.qpool_parity;
     s.telemetry_enabled = cfg.enable_metrics;
     s.slots_enabled = cfg.enable_slots;
@@ -775,6 +792,11 @@ int main(int argc, char **argv) {
                    cfg.engine.qpool_addr, cfg.engine.qpool_cuts ? cfg.engine.qpool_cuts : "default", slot_count,
                    s.qpool_mtp_default ? "on" : "off", s.qpool_mtp_fill_always ? "always" : "request",
                    s.qpool_parity ? "on" : "off");
+        char lt[160];
+        p36_mtp_load_format(&s.qpool_mtp_load, lt, sizeof(lt));
+        server_log(P36_LOG_DEFAULT, "p36-server: qpool mtp-load=%s worker draft=%d batched MTP-fill rows=%s force=%d entries",
+                   lt, p36_pool_mtp_draft_tokens(engine), p36_pool_batch_mtp(engine) ? "yes" : "no",
+                   s.qpool_mtp_force.n);
     }
     if (cfg.trace_path) {
         s.trace = fopen(cfg.trace_path, "w");
@@ -5376,8 +5398,23 @@ static void test_qpool_options(void) {
     TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-mtp-fill needs --qpool"));
     r.engine.qpool_mtp_fill = 0; r.engine.qpool_parity = true;
     TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--parity needs --qpool"));
-    r.engine.qpool_parity = false;
+    r.engine.qpool_parity = false; r.qpool_mtp_load = "default";
+    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-mtp-load needs --qpool"));
+    r.qpool_mtp_load = NULL;
     TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));   /* no flags at all: nothing to refuse */
+    {   /* MTP by load: the table is parsed and checked with --qpool */
+        char *ml_argv[] = {"p36-server", "--vulkan", "--qpool", "10.2.0.2:9000", "--qpool-mtp-load", "1:d,2:0"};
+        server_config m = parse_options((int)(sizeof(ml_argv) / sizeof(ml_argv[0])), ml_argv);
+        TEST_ASSERT(m.qpool_mtp_load && !strcmp(m.qpool_mtp_load, "1:d,2:0"));
+        TEST_ASSERT(server_qpool_check(&m, NULL, NULL, err, sizeof(err)));
+        m.qpool_mtp_load = "2:0";
+        TEST_ASSERT(!server_qpool_check(&m, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool-mtp-load"));
+        m.qpool_mtp_load = "default";
+        TEST_ASSERT(server_qpool_check(&m, NULL, NULL, err, sizeof(err)));
+        char *pl_argv[] = {"p36-server", "--vulkan"};
+        server_config p = parse_options(2, pl_argv);
+        TEST_ASSERT(p.qpool_mtp_load == NULL);   /* fixed mode unless asked */
+    }
     r.kv_disk_dir = "/tmp/x"; r.n_models_dirs = 1; r.engine.backend = P36_BACKEND_CPU;
     TEST_ASSERT(server_qpool_check(&r, "0", "1", err, sizeof(err)));     /* every refusal is gated on --qpool */
 }

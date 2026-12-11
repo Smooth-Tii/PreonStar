@@ -354,7 +354,8 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
             Q4S_FAIL(-ENOSPC, "qwen4 stage_run: outgoing boundary needs %zu bytes, buffer is %zu", need, out_cap);
     }
     const size_t out_stride = (flags & P36_STAGE_TOP2) ? 2u : (size_t)P36_N_VOCAB;   /* floats, or int32 pairs */
-    if (n_rows >= 2u && p36_qwen4_batch_rows_supported(sessions, (int)n_rows, e, il_start, il_end)) {
+    /* rows with the MTP fill on are filled one by one inside the rows driver (MTP by load, QS_BR_MTP_FILL) */
+    if (n_rows >= 2u && p36_qwen4_batch_rows_supported_ex(sessions, (int)n_rows, e, il_start, il_end, true)) {
         /* Pool batch: one forward over the rows (batched rows driver on this range). Every row's KV first. */
         for (uint32_t r = 0; r < n_rows; r++) {
             if (!p36_session_reserve_kv(sessions[r], rd[r].pos + 1u, rd[r].pos))

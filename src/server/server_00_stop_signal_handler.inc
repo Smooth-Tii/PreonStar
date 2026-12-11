@@ -3,6 +3,7 @@
 #include "p36_image.h"
 #include "rax.h"
 #include "p36_cli_args.h"
+#include "p36_mtp_load.h"
 
 /* OpenAI/Anthropic compatible local server.
  *

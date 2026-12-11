@@ -1610,6 +1610,9 @@ static bool q4p_batch_ok(q4p_pool *Q) {
     return Q->batch_on && Q->nw == 1 && qs_caps_batch(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE));
 }
 
+/* Does a plain step of s fill the MTP KV on the last stage? (as q4p_step: an MTP-on request, or --qpool-mtp-fill always) */
+static bool q4p_row_fill(const q4p_pool *Q, const p36_session *s) { return s->q4p_mtp || Q->mtp_fill == 2; }
+
 /* Push a batch ring entry, then send the QS_STEP_BATCH frame in Q->m1 to the worker (one worker: the last stage). */
 static bool q4p_push_send_batch(q4p_pool *Q, const q4p_ent *tmpl, size_t frame_len) {
     pthread_mutex_lock(&Q->mu);
@@ -1660,6 +1663,9 @@ static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, ui
         rows[r].slot = t.bslot[r];
         rows[r].pos0 = t.bpos[r];
         rows[r].extra_len = sample ? s->q4p_extra_len : 0u;
+        /* MTP by load: an MTP-fill row keeps the MTP KV complete through plain batched steps (QS_BR_MTP_FILL, sent only
+         * when the last stage reported QS_CAP_BATCH_MTP: submit_many checked qs_batch_row_ok) */
+        rows[r].rflags = q4p_row_fill(Q, s) ? QS_BR_MTP_FILL : 0u;
         extras[r] = sample ? s->q4p_extra : NULL;
         tk[r] = (int32_t)tokens[r];
     }
@@ -1692,7 +1698,7 @@ static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, ui
     for (uint32_t r = 0; r < n; r++) {   /* as q4p_step for each row (pos0 > 0: a decode never restarts a slot) */
         p36_session *s = ss[r];
         const uint32_t slot = t.bslot[r];
-        Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], t.bpos[r], 1u, 0);
+        Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], t.bpos[r], 1u, (rows[r].rflags & QS_BR_MTP_FILL) != 0u);
         if (sample) {
             qs_sample_req rq;
             memcpy(&rq, s->q4p_extra, sizeof(rq));
@@ -1736,7 +1742,8 @@ int p36_pool_decode_submit_many(p36_engine *e, p36_session **ss, const int *toke
         p36_session *s = ss[i];
         if (!s || q4p_of(s->engine) != Q) { if (Q4P_ERR(i)) snprintf(Q4P_ERR(i), errlen, "not a session of this pool"); continue; }
         if (q4p_cont_check(Q, s, Q4P_ERR(i), errlen) != 0) continue;
-        const bool batchable = q4p_batch_ok(Q) && !s->q4p_mtp && Q->mtp_fill != 2;
+        /* MTP by load: an MTP-fill row joins a group when the last stage fills batch rows (QS_CAP_BATCH_MTP) */
+        const bool batchable = q4p_batch_ok(Q) && qs_batch_row_ok(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE), q4p_row_fill(Q, s));
         if (!batchable) { single[ns++] = i; continue; }
         const int k = s->q4p_armed ? 1 : 0;
         lst[k][nl[k]++] = i;
@@ -2148,6 +2155,22 @@ fail:
 /* ---- Pooled MTP, the p36_pool_spec_* interface ---- */
 void p36_pool_session_set_mtp(p36_session *s, bool on) { if (s) s->q4p_mtp = on; }
 
+/* MTP by load: verify-row cap of the next spec steps (qs_spec_req.draft_cap; above QS_MAX_VERIFY = the worker's own). */
+void p36_pool_session_set_draft_cap(p36_session *s, uint32_t verify_rows) {
+    if (s) s->q4p_draft_cap = verify_rows > QS_MAX_VERIFY ? 0u : verify_rows;
+}
+
+int p36_pool_mtp_draft_tokens(p36_engine *e) {
+    q4p_pool *Q = q4p_of(e);
+    const uint32_t caps = Q ? __atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE) : 0u;
+    return qs_caps_mtp(caps) ? qs_caps_mtp_draft(caps) : 0;
+}
+
+bool p36_pool_batch_mtp(p36_engine *e) {
+    q4p_pool *Q = q4p_of(e);
+    return Q && q4p_batch_ok(Q) && qs_caps_batch_mtp(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE));
+}
+
 /* One worker whose CREATE reply carried QS_CAP_MTP. Two workers (3 stages) are refused: QS_SPEC_COMMIT / _REWIND replies
  * on worker A's fd would be read by the relay thread, which expects STEP results (not solved yet). */
 bool p36_pool_spec_supported(p36_engine *e) {
@@ -2169,7 +2192,8 @@ static int q4p_spec_refusal(q4p_pool *Q, char *err, size_t errlen) {
 static int q4p_spec_extra(q4p_pool *Q, p36_session *s, const p36_remote_sample *rq, uint32_t budget, int forced,
                           char *err, size_t errlen) {
     if (q4p_build_extra(Q, s, rq, err, errlen) != 0) return -1;
-    const qs_spec_req sq = { budget, 0u, forced >= 0 ? QS_SQ_TOKEN : 0u, forced >= 0 ? (uint32_t)forced : 0u };
+    /* draft_cap: MTP by load (k drafts = k + 1 verify rows), 0 = the worker's own cap (the fixed-mode path) */
+    const qs_spec_req sq = { budget, s->q4p_draft_cap, forced >= 0 ? QS_SQ_TOKEN : 0u, forced >= 0 ? (uint32_t)forced : 0u };
     memcpy(s->q4p_extra + s->q4p_extra_len, &sq, sizeof(sq));
     s->q4p_extra_len += (uint32_t)sizeof(sq);
     return 0;
@@ -2404,6 +2428,9 @@ int p36_pool_sample_now(p36_session *s, const p36_remote_sample *rq, p36_remote_
 }
 void p36_pool_session_set_mtp(p36_session *s, bool on) { (void)s; (void)on; }
 bool p36_pool_spec_supported(p36_engine *e) { (void)e; return false; }
+void p36_pool_session_set_draft_cap(p36_session *s, uint32_t verify_rows) { (void)s; (void)verify_rows; }
+int p36_pool_mtp_draft_tokens(p36_engine *e) { (void)e; return 0; }
+bool p36_pool_batch_mtp(p36_engine *e) { (void)e; return false; }
 int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, p36_pool_spec_result *out,
                         char *err, size_t errlen) {
     (void)s; (void)rq; (void)draft_cap; (void)out; if (err && errlen) snprintf(err, errlen, "no GPU"); return -1;

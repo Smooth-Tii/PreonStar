@@ -263,6 +263,7 @@ typedef struct {
     float *lg;             /* QS_MAX_VERIFY x n_vocab */
     uint64_t n_dec1;       /* pool batch counters: single-slot decode STEPs, QS_STEP_BATCH frames by rows */
     uint64_t n_batch[QS_MAX_BATCH + 1u];
+    uint64_t n_batch_fill;  /* MTP by load: batch rows that carried QS_BR_MTP_FILL (or --mtp-fill always) */
 } q4w_t;
 
 /* "worker: batch stats ..." every P36_QSTAGE_BATCH_STATS_EVERY (64) batch frames and at FREE (the gate reads the last line). */
@@ -270,10 +271,10 @@ static void q4w_batch_stats(const q4w_t *W, const char *when) {
     uint64_t fwd[P36_QWEN4_BATCH_HIST] = {0}, serial = 0;
     p36_qwen4_stage_batch_stats(fwd, P36_QWEN4_BATCH_HIST, &serial);
     fprintf(stderr, "worker: batch stats (%s): decode_steps=%llu batch_frames rows2=%llu rows3=%llu rows4=%llu "
-                    "batched_forwards rows2=%llu rows3=%llu rows4=%llu serial_fallbacks=%llu\n", when,
+                    "batched_forwards rows2=%llu rows3=%llu rows4=%llu serial_fallbacks=%llu mtp_fill_rows=%llu\n", when,
             (unsigned long long)W->n_dec1, (unsigned long long)W->n_batch[2], (unsigned long long)W->n_batch[3],
             (unsigned long long)W->n_batch[4], (unsigned long long)fwd[2], (unsigned long long)fwd[3],
-            (unsigned long long)fwd[4], (unsigned long long)serial);
+            (unsigned long long)fwd[4], (unsigned long long)serial, (unsigned long long)W->n_batch_fill);
 }
 
 static int q4w_reply_int(int fd, int32_t v) { return rpc_send(fd, P36_RPC_MSG_RESULT, &v, sizeof(v), NULL); }
@@ -537,6 +538,7 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     p36_session *ss[QS_MAX_BATCH];
     q4w_slot *sl[QS_MAX_BATCH];
     int tk[QS_MAX_BATCH];
+    bool fillr[QS_MAX_BATCH] = {false};
     for (uint32_t r = 0; r < n; r++) {
         int32_t t;
         memcpy(&t, v.toks + (size_t)r * 4u, 4);
@@ -560,13 +562,18 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         }
         if (sl[r]->spec) p36_qwen4_stage_spec_drop(ss[r], sl[r]->spec);   /* any other STEP ends a drafted cycle */
         sl[r]->nd_pending = false;
-        /* no MTP fill in a batch (refused by the parse); --mtp-fill always makes the stage API run the rows one by one */
-        if (W->last && W->mtp_cap && p36_qwen4_stage_mtp_fill(ss[r], W->fill_always ? 1 : 0) < 0) {
+        /* MTP by load: QS_BR_MTP_FILL (or --mtp-fill always) fills this row's MTP KV; the rows driver runs the
+         * single-session fill per row after the batched layers (rebase/mtp_by_load/DESIGN.md section 3) */
+        if ((v.rows[r].rflags & QS_BR_MTP_FILL) && !W->mtp_cap) {
+            worker_err(fd, "STEP_BATCH refused", "QS_BR_MTP_FILL on a worker without an MTP head (--no-mtp)");
+            return 1;
+        }
+        fillr[r] = W->last && W->mtp_cap && qs_brow_fill(v.rows[r].rflags, W->fill_always);
+        if (W->last && W->mtp_cap && p36_qwen4_stage_mtp_fill(ss[r], fillr[r] ? 1 : 0) < 0) {
             worker_err(fd, "STEP_BATCH", "cannot switch the MTP fill");
             return 1;
         }
     }
-    const bool fill = W->last && W->mtp_cap && W->fill_always;
     const size_t echo = qs_bstep_echo_len(n);
     uint8_t *body = W->out + echo;
     const size_t body_cap = W->out_cap - echo;
@@ -581,7 +588,8 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t pos0 = v.rows[r].pos0;
         sl[r]->v_pending = false;
-        sl[r]->mtp_kv_end = qs_mtp_kv_advance(sl[r]->mtp_kv_end, pos0, 1u, fill);
+        sl[r]->mtp_kv_end = qs_mtp_kv_advance(sl[r]->mtp_kv_end, pos0, 1u, fillr[r]);
+        if (fillr[r]) W->n_batch_fill++;
         if (q4w_store_toks(sl[r], pos0, &tk[r], 1u) != 0) { worker_err(fd, "STEP_BATCH", "token history allocation failed"); return 1; }
         sl[r]->logits_pos = (f & (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT)) ? pos0 + 1u : UINT32_MAX;
     }
@@ -817,10 +825,12 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
             /* capability bits in the former pad (0 from an older worker = no MTP) */
             const int mtp_sessions = W->last && W->mtp_cap && p36_engine_has_mtp(W->e);
             r.pad = qs_caps_make(mtp_sessions, p36_engine_mtp_draft_tokens(W->e));
-            /* pool batch: QS_STEP_BATCH will run batched. Not with MTP sessions (they would run row by row), not with
-             * P36_QSTAGE_BATCH=0 (A/B) */
+            /* pool batch: QS_STEP_BATCH will run batched. With MTP sessions also QS_CAP_BATCH_MTP: rows that carry
+             * QS_BR_MTP_FILL are filled one by one after the batched layers (MTP by load). P36_QSTAGE_BATCH=0: no
+             * batching (A/B); P36_QSTAGE_BATCH_MTP=0: the old rule (an MTP worker does not batch) */
             const char *qb = getenv("P36_QSTAGE_BATCH");
-            r.pad |= qs_caps_batch_bit(mtp_sessions, qb && qb[0] == '0');
+            const char *qbm = getenv("P36_QSTAGE_BATCH_MTP");
+            r.pad |= qs_caps_batch_bits(mtp_sessions, qb && qb[0] == '0', qbm && qbm[0] == '0');
         }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }

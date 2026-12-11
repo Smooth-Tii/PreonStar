@@ -555,6 +555,39 @@ static int server_remote_select(server *s, server_slot *slot, int pend, bool for
     return res.token;
 }
 
+/* MTP by load (rebase/mtp_by_load/DESIGN.md): active decode streams = generations past their prefill (batched mode
+ * counts them in active_generations; a single-slot server has one). */
+static int server_active_decode_streams(server *s) {
+    if (!s->batched_mode) return 1;
+    const int n = __atomic_load_n(&s->active_generations, __ATOMIC_RELAXED);
+    return n < 1 ? 1 : n;
+}
+
+/* k for this iteration: the table at `streams`, or the forced schedule at `pos` when one is given (gate replay arm). */
+static int server_mtp_load_k(const server *s, int streams, uint32_t pos, const p36_mtp_load_force *force) {
+    const int k = p36_mtp_load_k(&s->qpool_mtp_load, streams);
+    return force && force->n ? p36_mtp_load_force_k(force, pos, k) : k;
+}
+
+/* The request's forced schedule: P36_QPOOL_MTP_LOAD_FORCE (whole process), or the file named by
+ * P36_QPOOL_MTP_LOAD_FORCE_FILE, read at each request start (the gate rewrites it before each replay request). */
+static void server_mtp_load_force_for_request(const server *s, p36_mtp_load_force *out) {
+    *out = s->qpool_mtp_force;
+    const char *path = getenv("P36_QPOOL_MTP_LOAD_FORCE_FILE");
+    if (!path || !path[0]) return;
+    char buf[4096];
+    FILE *fp = fopen(path, "r");
+    if (!fp) { out->n = 0; return; }
+    const size_t n = fread(buf, 1, sizeof(buf) - 1u, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    for (size_t i = n; i > 0 && (buf[i - 1] == '\n' || buf[i - 1] == '\r' || buf[i - 1] == ' '); i--) buf[i - 1] = '\0';
+    if (p36_mtp_load_force_parse(buf, out) < 0) {
+        server_log(P36_LOG_DEFAULT, "p36-server: %s: invalid MTP load schedule, ignored", path);
+        out->n = 0;
+    }
+}
+
 /* Pooled MTP, start of a stream of cycles (design section 2.2 step 1): sample the first token and draft from it on the
  * last stage, synchronously. 0 = ok, -2 = soft refusal (the caller decodes plain), -1 = failed with err set. */
 static int server_spec_start(server *s, server_slot *slot, const p36_remote_sample *rq, uint32_t cap,

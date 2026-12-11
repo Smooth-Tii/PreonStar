@@ -408,6 +408,8 @@ struct server {
     bool qpool;
     bool qpool_mtp_default;        /* --qpool-mtp on: a request without "mtp" runs MTP */
     bool qpool_mtp_fill_always;    /* --qpool-mtp-fill always */
+    p36_mtp_load_table qpool_mtp_load;   /* --qpool-mtp-load: draft depth by active decode streams (on = 0: fixed mode) */
+    p36_mtp_load_force qpool_mtp_force;  /* P36_QPOOL_MTP_LOAD_FORCE: per-position depth schedule (gate replay arm) */
     bool qpool_parity;             /* --parity */
     bool telemetry_enabled;
     bool slots_enabled;

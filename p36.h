@@ -648,6 +648,13 @@ int p36_pool_sample_now(p36_session *s, const p36_remote_sample *rq, p36_remote_
 void p36_pool_session_set_mtp(p36_session *s, bool on);
 /* NEW. True when the pool can run spec cycles (workers started with --mtp, protocol v3+). Engine-wide. */
 bool p36_pool_spec_supported(p36_engine *e);
+/* MTP by load (rebase/mtp_by_load/DESIGN.md). The verify-row cap of the session's next spec steps, sent as
+ * qs_spec_req.draft_cap (k drafts = k + 1 rows; 0 = the worker's own cap, the fixed-mode path). Set per iteration. */
+void p36_pool_session_set_draft_cap(p36_session *s, uint32_t verify_rows);
+/* The last stage's MTP draft depth (its CREATE capability bits 8..15), 0 without an MTP worker. */
+int p36_pool_mtp_draft_tokens(p36_engine *e);
+/* Plain steps of MTP-fill sessions run batched (the last stage reported QS_CAP_BATCH_MTP). For the startup log. */
+bool p36_pool_batch_mtp(p36_engine *e);
 #define P36_POOL_SPEC_MAX_DRAFT 16
 #define P36_POOL_SPEC_MAX_VERIFY (1 + P36_POOL_SPEC_MAX_DRAFT)
 /* Result of a sample-and-draft start or of a finished spec cycle. For a start, commit_n and accepted are unused and

@@ -242,7 +242,8 @@ static inline int qs_bstep_parse(const uint8_t *buf, size_t len, int last, int p
     memcpy(v->rows, buf + off, (size_t)n * sizeof(qs_brow));
     off += (size_t)n * sizeof(qs_brow);
     for (uint32_t r = 0; r < n; r++) {
-        if (v->rows[r].pad != 0u) return QS_PE_BATCH;   /* reserved, must be zero (room for a per-row field later) */
+        if (v->rows[r].rflags & ~QS_BR_KNOWN) return QS_PE_BATCH;   /* reserved bits must be zero */
+        if ((v->rows[r].rflags & QS_BR_MTP_FILL) && !last) return QS_PE_HEAD;   /* the MTP head is on the last stage */
         if (v->rows[r].slot >= QS_MAX_SLOTS) return QS_PE_BATCH;
         for (uint32_t q = 0; q < r; q++) if (v->rows[q].slot == v->rows[r].slot) return QS_PE_BATCH;
     }

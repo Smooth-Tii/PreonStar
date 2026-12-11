@@ -2807,8 +2807,33 @@ static bool p36_qwen4_batch_rows(p36_session **ss, const int *tok_in, int count,
         }
     }
     if (hi < P36_N_LAYER) return true;   /* not the last stage: the boundary rows stay in b->q4_x */
+    /* MTP by load (rebase/mtp_by_load/DESIGN.md section 3): a row whose runtime has the MTP fill on gets exactly the
+     * fill of its 1-row forward (p36_qwen4_stage_rows: before the head mixer, h_before = its q4_last_h, its token
+     * embedded through its own staging buffer, its own MTP KV), one row at a time on its own runtime. The fill's
+     * attention writes that runtime's next_hidden row 0, which its single forward then leaves in last_h_raw. */
+    bool filled[P36_Q4B_MAX] = {false};
+    if (q->mtp_bcq_ready) {
+        for (uint32_t r = 0; r < rows; r++) {
+            p36_vulkan_runtime *rt = row[r].rt;
+            if (!rt->mtp_enabled) continue;
+            p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
+            rt->embed_flip ^= 1u;
+            p36_gpu_tensor *h_row = p36_gpu_tensor_view(b->q4_x, (uint64_t)r * hc_dim * sizeof(float),
+                                                        (uint64_t)hc_dim * sizeof(float));
+            const bool ok = h_row && p36_gpu_embed_tokens(&e->model, e->weights.token_embd, &tokens[r], 1u, stage) &&
+                            p36_qwen4_mtp_prefill_kv(row[r].s, &tokens[r], rt->q4_last_h, h_row, stage, row[r].pos, 1u);
+            p36_gpu_tensor_free(h_row);
+            if (!ok) {
+                fprintf(stderr, "p36: qwen4 batch MTP KV fill of row %u failed at pos=%u\n", r, row[r].pos);
+                return false;
+            }
+            filled[r] = true;
+        }
+    }
     if (!p36_qwen4_mix_vulkan(e, b, q->output_hc_norm, q->output_hc_down, q->output_hc_up, rows))
         return false;
+#define Q4B_RAW_SRC(r) (filled[r] ? row[r].rt->next_hidden : b->next_hidden)
+#define Q4B_RAW_OFF(r) (filled[r] ? 0u : (uint64_t)(r) * P36_N_EMBD * sizeof(float))
     if (!want_logits) {   /* a last stage asked for no logits: only the head state (p36_vulkan_update_last_h) per row */
         for (uint32_t r = 0; r < rows; r++) {
             p36_vulkan_runtime *rt = row[r].rt;
@@ -2816,8 +2841,7 @@ static bool p36_qwen4_batch_rows(p36_session **ss, const int *tok_in, int count,
                 !p36_gpu_tensor_copy(rt->last_h, 0, b->norm,
                                      (uint64_t)r * P36_N_EMBD * sizeof(float), P36_N_EMBD * sizeof(float)) ||
                 (rt->last_h_raw &&
-                 !p36_gpu_tensor_copy(rt->last_h_raw, 0, b->next_hidden,
-                                      (uint64_t)r * P36_N_EMBD * sizeof(float), P36_N_EMBD * sizeof(float))) ||
+                 !p36_gpu_tensor_copy(rt->last_h_raw, 0, Q4B_RAW_SRC(r), Q4B_RAW_OFF(r), P36_N_EMBD * sizeof(float))) ||
                 (rt->q4_last_h &&
                  !p36_gpu_tensor_copy(rt->q4_last_h, 0, b->q4_x,
                                       (uint64_t)r * hc_dim * sizeof(float), (uint64_t)hc_dim * sizeof(float))))
@@ -2854,14 +2878,15 @@ static bool p36_qwen4_batch_rows(p36_session **ss, const int *tok_in, int count,
             !p36_gpu_tensor_copy(rt->last_h, 0, b->norm,
                                  (uint64_t)r * P36_N_EMBD * sizeof(float), P36_N_EMBD * sizeof(float)) ||
             (rt->last_h_raw &&
-             !p36_gpu_tensor_copy(rt->last_h_raw, 0, b->next_hidden,
-                                  (uint64_t)r * P36_N_EMBD * sizeof(float), P36_N_EMBD * sizeof(float))) ||
+             !p36_gpu_tensor_copy(rt->last_h_raw, 0, Q4B_RAW_SRC(r), Q4B_RAW_OFF(r), P36_N_EMBD * sizeof(float))) ||
             (rt->q4_last_h &&
              !p36_gpu_tensor_copy(rt->q4_last_h, 0, b->q4_x,
                                   (uint64_t)r * hc_dim * sizeof(float), (uint64_t)hc_dim * sizeof(float)))) {
             return false;
         }
     }
+#undef Q4B_RAW_SRC
+#undef Q4B_RAW_OFF
     for (uint32_t r = 0; host_logits && r < rows; r++) {
         p36_session *s = row[r].s;
         if (!p36_gpu_tensor_read(e->session_batch_logits, (uint64_t)r * vb, s->logits, vb)) return false;
@@ -2894,8 +2919,12 @@ static bool p36_qwen4_sessions_eval_batch_vulkan(p36_decode_item *items, int cou
  * exactly keeps the ordered single-session path. */
 /* Rows of `count` sessions over layers [lo, hi) (pool batch: a stage range).  Same rules as the full-model check;
  * the runtime must hold the range, and the PLE state is needed only when layer 1 is in it. */
-static bool p36_qwen4_batch_rows_supported(p36_session **ss, int count, p36_engine *e, uint32_t lo, uint32_t hi) {
+/* mtp_fill_rows: the caller accepts rows whose MTP fill is on (the rows driver fills them one by one, MTP by load);
+ * without it such rows keep the serial path. Below the last layer the fill never runs, so it does not matter there. */
+static bool p36_qwen4_batch_rows_supported_ex(p36_session **ss, int count, p36_engine *e, uint32_t lo, uint32_t hi,
+                                              bool mtp_fill_rows) {
     if (!ss || !e || count < 2 || count > P36_Q4B_MAX || lo >= hi || hi > P36_N_LAYER) return false;
+    const bool fill_ok = mtp_fill_rows || hi < P36_N_LAYER;
     if (e->variant != P36_VARIANT_QWEN4EXP) return false;
     const char *en = getenv("P36_Q4_SESSION_BATCH");
     if (en && en[0] == '0') return false;
@@ -2913,12 +2942,16 @@ static bool p36_qwen4_batch_rows_supported(p36_session **ss, int count, p36_engi
         if (!s || s->engine != e || s->vision_state || !s->checkpoint_valid || !rt ||
             rt->prefill_cap < (uint32_t)count ||
             rt->layer_lo > lo || rt->layer_hi < hi ||
-            rt->mtp_enabled || rt->clover_preview || rt->qsa_split_verify || rt->attn_kv_only ||
+            (rt->mtp_enabled && !fill_ok) || rt->clover_preview || rt->qsa_split_verify || rt->attn_kv_only ||
             !rt->q4_x || (ple && (!rt->q4_seq || !rt->q4_ple_state)))
             return false;
         for (int j = 0; j < i; j++) if (ss[j] == s) return false;
     }
     return true;
+}
+
+static bool p36_qwen4_batch_rows_supported(p36_session **ss, int count, p36_engine *e, uint32_t lo, uint32_t hi) {
+    return p36_qwen4_batch_rows_supported_ex(ss, count, e, lo, hi, false);
 }
 
 static bool p36_qwen4_sessions_batch_supported(p36_decode_item *items, int count, p36_engine *e) {

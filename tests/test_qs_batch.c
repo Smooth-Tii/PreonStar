@@ -162,12 +162,23 @@ int main(void) {
         b = base(2, QS_F_LOGITS); b.slots[1] = b.slots[0];
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_BATCH, "a repeated slot is refused");
         b = base(2, QS_F_LOGITS);
-        {   /* qs_brow.pad is reserved: must be zero */
+        {   /* qs_brow.rflags (the former pad): unknown bits must be zero; bit 0 = MTP fill, last stage */
             size_t len = bframe(&b);
-            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == 0, "pad 0 parses");
-            const uint32_t one = 1u;
-            memcpy(buf + sizeof(qs_bstep) + sizeof(qs_brow) + offsetof(qs_brow, pad), &one, 4);   /* row 1 pad */
-            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == QS_PE_BATCH, "a nonzero qs_brow.pad is refused");
+            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == 0, "rflags 0 parses");
+            const uint32_t two = 2u;
+            memcpy(buf + sizeof(qs_bstep) + sizeof(qs_brow) + offsetof(qs_brow, rflags), &two, 4);   /* row 1 */
+            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == QS_PE_BATCH, "an unknown qs_brow.rflags bit is refused");
+            const uint32_t one = QS_BR_MTP_FILL;
+            memcpy(buf + sizeof(qs_bstep) + sizeof(qs_brow) + offsetof(qs_brow, rflags), &one, 4);
+            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == 0 && v.rows[1].rflags == QS_BR_MTP_FILL && v.rows[0].rflags == 0u,
+                  "QS_BR_MTP_FILL parses on the last stage, per row");
+        }
+        b = base(2, QS_F_NEED_HIDDEN);
+        {
+            size_t len = bframe(&b);
+            const uint32_t one = QS_BR_MTP_FILL;
+            memcpy(buf + sizeof(qs_bstep) + offsetof(qs_brow, rflags), &one, 4);
+            CHECK(qs_bstep_parse(buf, len, 0, 0, &v) == QS_PE_HEAD, "QS_BR_MTP_FILL is refused on a non-last stage");
         }
         b = base(2, QS_F_LOGITS); b.slots[0] = QS_MAX_SLOTS;
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_BATCH, "a slot out of range is refused");

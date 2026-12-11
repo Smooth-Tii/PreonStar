@@ -93,6 +93,19 @@ static inline int qs_caps_batch(uint32_t caps) { return (caps & QS_CAP_BATCH) !=
 static inline uint32_t qs_caps_batch_bit(int mtp_sessions, int disabled) {
     return (mtp_sessions || disabled) ? 0u : QS_CAP_BATCH;
 }
+/* MTP by load (rebase/mtp_by_load/DESIGN.md, PROPOSED, needs Enki's sign-off): bit 2 QS_CAP_BATCH_MTP = this last stage
+ * holds an MTP head AND runs a QS_STEP_BATCH whose rows carry QS_BR_MTP_FILL as one forward plus a per-row MTP fill
+ * (the single-session fill call of a 1-row STEP). Such a worker also sets QS_CAP_BATCH: the bit means "batches run as
+ * one forward" again, now true for MTP workers. batch_mtp_disabled = P36_QSTAGE_BATCH_MTP=0: the old rule. */
+#define QS_CAP_BATCH_MTP 4u
+static inline int qs_caps_batch_mtp(uint32_t caps) { return qs_caps_batch(caps) && (caps & QS_CAP_BATCH_MTP) != 0u; }
+static inline uint32_t qs_caps_batch_bits(int mtp_sessions, int disabled, int batch_mtp_disabled) {
+    if (disabled) return 0u;
+    if (!mtp_sessions) return QS_CAP_BATCH;
+    return batch_mtp_disabled ? 0u : (QS_CAP_BATCH | QS_CAP_BATCH_MTP);
+}
+/* May a plain continuous row go into a QS_STEP_BATCH? fill = the row fills the MTP KV on the last stage. */
+static inline int qs_batch_row_ok(uint32_t caps, int fill) { return fill ? qs_caps_batch_mtp(caps) : qs_caps_batch(caps); }
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* QS_STEP_BATCH header and row. magic tells a batch reply from a STEP reply (a STEP echo starts with its slot, which is
  * < QS_MAX_SLOTS). seq: chosen by the coordinator, echoed, matches the reply to its ring entry. extra_len: bytes of this
@@ -100,7 +113,14 @@ typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 #define QS_BSTEP_MAGIC 0x31425351u   /* "QSB1" */
 #define QS_MAX_BATCH 4u              /* == P36_RPC_MAX_ROWS: rows of one decode boundary */
 typedef struct { uint32_t magic, n_rows, flags, seq; } qs_bstep;
-typedef struct { uint32_t slot, pos0, extra_len, pad; } qs_brow;
+typedef struct { uint32_t slot, pos0, extra_len, rflags; } qs_brow;
+/* qs_brow.rflags (was the reserved pad, which had to be 0): per-row flags. MTP by load (PROPOSED): bit 0
+ * QS_BR_MTP_FILL = last stage only, fill this row's MTP KV (as QS_F_MTP_FILL on a 1-row STEP); only to a worker with
+ * QS_CAP_BATCH_MTP. Every other bit is reserved and must be 0 (QS_PE_BATCH). */
+#define QS_BR_MTP_FILL 1u
+#define QS_BR_KNOWN QS_BR_MTP_FILL
+/* Does the last stage fill this row? (--mtp-fill always fills every row, as for a STEP.) */
+static inline int qs_brow_fill(uint32_t rflags, int fill_always) { return fill_always || (rflags & QS_BR_MTP_FILL) != 0u; }
 /* commit: n = commit_n; rewind: n = keep_n. start = position of the verify's first row (the session position before
  * the verify). verify_n = rows of that verify. The worker keeps the verify tokens from the STEP, none travel here. */
 typedef struct { uint32_t slot, start, verify_n, n; } qs_spec_ctl;

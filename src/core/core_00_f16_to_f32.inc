@@ -935,6 +935,7 @@ struct p36_session {
     bool q4p_armed;             /* p36_pool_sample_arm: the next head step also samples */
     bool q4p_res_valid;         /* a remote sample result is waiting for p36_pool_sample_take */
     bool q4p_mtp;               /* p36_pool_session_set_mtp: this request runs MTP (pooled) */
+    uint32_t q4p_draft_cap;     /* p36_pool_session_set_draft_cap: qs_spec_req.draft_cap, 0 = the worker's own */
     int q4p_res_token, q4p_res_rank;
     uint64_t q4p_res_rng;
     uint8_t *q4p_extra;         /* qs_sample_req + bias pairs for the last stage */

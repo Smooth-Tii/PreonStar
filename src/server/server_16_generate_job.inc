@@ -110,6 +110,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         req_mtp = j->req.mtp_set ? j->req.mtp : s->qpool_mtp_default;
         if (req_mtp && (multimodal || !p36_pool_spec_supported(s->engine))) req_mtp = false;
         p36_pool_session_set_mtp(slot->session, req_mtp);
+        p36_pool_session_set_draft_cap(slot->session, 0u);   /* the worker's own depth unless MTP by load lowers it */
         telemetry_set_mtp(s, slot, req_mtp ? MTP_STATE_ON : MTP_STATE_OFF);
     }
     const double t0 = now_sec();
@@ -359,6 +360,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
      * next t0 and its drafts. pool_spec is false unless this request runs MTP on a pool that can. In this mode `pend`
      * stays -1 (everything before t0 is evaluated) and spec_have says t0 and the drafts below are already chosen. */
     bool pool_spec = head_remote && req_mtp && !multimodal && p36_pool_spec_supported(s->engine);
+    /* MTP by load (--qpool-mtp-load, rebase/mtp_by_load/DESIGN.md section 2): an MTP-eligible request switches between
+     * plain steps (k = 0) and spec cycles (k > 0) at the top of each iteration, k from the active decode streams. Its
+     * plain steps keep filling the MTP KV (q4p_mtp), so a switch back to spec needs no catch-up. ml_on = false: the
+     * request is in fixed mode (the table is off, or a hole ended MTP for it). */
+    bool ml_on = pool_spec && s->qpool_mtp_load.on;
+    int ml_k = P36_MTP_LOAD_D;
+    bool ml_seen = false;
+    p36_mtp_load_state mls;
+    memset(&mls, 0, sizeof(mls));
+    p36_mtp_load_force mlf;
+    if (ml_on) server_mtp_load_force_for_request(s, &mlf);
+    else memset(&mlf, 0, sizeof(mlf));
+    if (ml_on) pool_spec = false;   /* the first decision starts spec mode when k > 0 */
     bool spec_have = false;
     int spec_t0 = -1, spec_close_rank = 0, spec_n_draft = 0;   /* the cycle's next t0, its think-close rank, its draft count */
     int spec_drafts[P36_POOL_SPEC_MAX_DRAFT];
@@ -436,6 +450,68 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             else if (limit > 0)
                 close_rank = p36_session_token_rank(slot->session, think_close_id, limit);
         }
+        if (ml_on && head_remote) {
+            /* MTP by load: k for this iteration. lpos counts the pending token, so it grows every iteration and a
+             * forced schedule (P36_QPOOL_MTP_LOAD_FORCE, the gate's replay arm) hits the logged positions exactly. */
+            const uint32_t lpos = (uint32_t)(p36_session_pos(slot->session) + (pend >= 0 ? 1 : 0));
+            if (!ml_seen) p36_mtp_load_force_anchor(&mlf, lpos);   /* "+N:K" schedules start at the first decision */
+            const int streams = server_active_decode_streams(s);
+            const int k = server_mtp_load_k(s, streams, lpos, &mlf);
+            const int was_spec = mls.spec, prev_k = mls.k;
+            const int act = p36_mtp_load_decide(&mls, k, pend >= 0, spec_have, !hard_think_close && remote_close_limit == 0);
+            ml_k = k;
+            if (k != 0)
+                p36_pool_session_set_draft_cap(slot->session, p36_mtp_load_draft_cap(k, p36_pool_mtp_draft_tokens(s->engine)));
+            if (act == P36_ML_TO_PLAIN || (act == P36_ML_PLAIN && was_spec)) {
+                pool_spec = false;
+                telemetry_set_mtp(s, slot, MTP_STATE_OFF);
+            } else if (act == P36_ML_TO_SPEC_START) {
+                pool_spec = true;
+                telemetry_set_mtp(s, slot, MTP_STATE_ON);
+            } else if (act == P36_ML_TO_SPEC_STEP) {
+                /* The pending plain token goes through ONE 1-row spec step: it is evaluated, the next token is sampled
+                 * (as the plain step would: same settings, same rng; n_gen excludes pend, the step adds its row) and
+                 * drafted for. The budget counts pend's row, as a cycle's budget counts t0. */
+                p36_remote_sample rq1 = {
+                    temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
+                    -1, 0, (int)generated_tokens.len - 1, j->req.ignore_eos, bias, rng };
+                p36_pool_spec_result sr1;
+                const int one = pend;
+                const int src1 = server_spec_step(s, slot, &one, 1, &rq1, (uint32_t)(max_tokens - completion + 1), &sr1,
+                                                  err, sizeof(err));
+                if (src1 == -2) {   /* MTP KV hole (a fill-less step): this request stays plain, fixed mode */
+                    telemetry_set_mtp(s, slot, MTP_STATE_OFF_HOLE);
+                    trace_event(s, trace_id, "mtp off: prefix filled without MTP");
+                    req_mtp = false;
+                    pool_spec = false;
+                    ml_on = false;
+                    err[0] = '\0';
+                } else if (src1 != 0 || sr1.commit_n != 1) {
+                    finish = "error";
+                    if (!err[0]) snprintf(err, sizeof(err), "mtp load: switch step failed");
+                    break;
+                } else {
+                    pend = -1;
+                    rng = sr1.rng_after;
+                    spec_have = true;
+                    spec_t0 = sr1.next_t0;
+                    spec_rng_acc = sr1.rng_accepted;
+                    spec_rng_smp = sr1.rng_sampled;
+                    spec_close_rank = sr1.close_rank;
+                    spec_n_draft = sr1.n_draft > P36_POOL_SPEC_MAX_DRAFT ? P36_POOL_SPEC_MAX_DRAFT : sr1.n_draft;
+                    if (spec_n_draft > 0) memcpy(spec_drafts, sr1.drafts, (size_t)spec_n_draft * sizeof(int));
+                    pool_spec = true;
+                    telemetry_set_mtp(s, slot, MTP_STATE_ON);
+                }
+            }
+            /* every change of k and the first decision: the gate rebuilds a replay schedule from these lines */
+            if (k != prev_k || !ml_seen) {
+                ml_seen = true;
+                trace_event(s, trace_id, "mtp load: pos=%u streams=%d k=%d action=%d", lpos, streams, k, act);
+                server_log(P36_LOG_DEFAULT, "p36-server: mtp-load prompt=%d pos=%u streams=%d k=%d action=%d", prompt_tokens,
+                           lpos, streams, k, act);
+            }
+        }
         int token;
         int blk_n_draft = 0;   /* drafts that go with `token` into this iteration's spec cycle, in spec_drafts */
         int draft_for = -1;    /* the token S_last drafted for this iteration (-1: none) */
@@ -453,6 +529,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 blk_n_draft = hard_think_close || spec_close_rank > 0 ? 0 : spec_n_draft;
                 draft_for = spec_t0; rng_acc = spec_rng_acc; rng_smp = spec_rng_smp;
                 spec_have = false;
+            } else if (spec_have) {
+                /* MTP by load, spec -> plain: the last cycle sampled t0; it is this iteration's token and goes through a
+                 * plain step (batchable). Its drafts are dropped, so the rng is the one right after t0's sample (before
+                 * the drafts), or the unsampled one when a hard close replaces t0 (nothing was sampled for it). */
+                token = hard_think_close ? think_close_id : spec_close_rank > 0 ? think_close_id : spec_t0;
+                close_rank = hard_think_close ? 0 : spec_close_rank;
+                rq.rng = hard_think_close ? spec_rng_acc : spec_rng_smp;
+                spec_have = false;
             } else if (pool_spec && !hard_think_close) {
                 /* first token after the prefill, or after a plain step: sample and draft on the last stage */
                 p36_pool_spec_result sr;
@@ -464,6 +548,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                     trace_event(s, trace_id, "mtp off: prefix filled without MTP");
                     req_mtp = false;
                     pool_spec = false;
+                    ml_on = false;
                     err[0] = '\0';
                     token = server_remote_select(s, slot, pend, false, think_close_id, &rq, &close_rank,
                                                  err, sizeof(err));
@@ -596,6 +681,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             const int room_ctx = p36_session_ctx(slot->session) - block_start - 1;
             if (nd > room_tokens) nd = room_tokens;
             if (nd > room_ctx) nd = room_ctx;
+            if (ml_on && ml_k > 0 && nd > ml_k) nd = ml_k;   /* MTP by load: drafts held from a deeper k */
             if (nd < 0) nd = 0;
             int verify[P36_POOL_SPEC_MAX_VERIFY];
             verify[0] = token;
@@ -612,6 +698,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 trace_event(s, trace_id, "mtp off: prefix filled without MTP");
                 req_mtp = false;
                 pool_spec = false;
+                ml_on = false;
                 err[0] = '\0';
             } else if (src != 0 || sr.commit_n < 1 || sr.commit_n > 1 + nd) {
                 finish = "error";
@@ -977,6 +1064,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             trace_event(s, trace_id, "head on the last stage: evaluating the last token failed: %s", ferr);
         pend = -1;
     }
+    if (mls.n_on || mls.n_off || mls.n_defer)
+        server_log(P36_LOG_DEFAULT, "p36-server: mtp-load done prompt=%d completion=%d on=%u off=%u defer=%u", prompt_tokens,
+                   completion, mls.n_on, mls.n_off, mls.n_defer);
 
     server_generation_leave(s);
     free(leak);
