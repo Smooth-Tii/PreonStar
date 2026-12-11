@@ -466,9 +466,14 @@ int main(int argc, char **argv) {
         g_stop_pipe_wr = stop_pipe[1];
     }
     const int max_clients = 64;
+    p36_power_hint_init("p36-server");
     server_log(P36_LOG_DEFAULT, "p36-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
+        pthread_mutex_lock(&s.mu);
+        bool srv_busy = s.clients > 0 || s.model_busy || s.decode_pending > 0;
+        pthread_mutex_unlock(&s.mu);
+        p36_power_hint_busy(srv_busy);
         if (stop_pipe[0] >= 0) {
             struct pollfd pfds[2] = {
                 {.fd = lfd, .events = POLLIN},
@@ -559,6 +564,7 @@ int main(int argc, char **argv) {
         server_kv_store_current(&s, slot, "shutdown");
     }
     server_close_resources(&s);
+    p36_power_hint_shutdown();
     return 0;
 }
 #else

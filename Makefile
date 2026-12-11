@@ -1238,8 +1238,8 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 
 # Vulkan is the default backend. CORE_OBJS holds the GPU engine; CPU_CORE_OBJS
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
-CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o
-CPU_CORE_OBJS := p36_cpu.o p36_image.o
+CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_power_hint.o
+CPU_CORE_OBJS := p36_cpu.o p36_image.o p36_power_hint.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
 # translation unit that #includes it; without them an incremental build silently
@@ -1283,6 +1283,9 @@ vulkan-generic:
 
 vulkan-bc250:
 	$(MAKE) -B all VULKAN_CFLAGS=-DP36_VULKAN_REQUIRE_BC250
+
+p36_power_hint.o: p36_power_hint.c p36_power_hint.h
+	$(CC) $(CFLAGS) -c -o $@ p36_power_hint.c
 
 p36: p36_cli.o p36_ssd.o p36_prompt_prefix.o linenoise.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_cli.o p36_ssd.o p36_prompt_prefix.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
@@ -1594,6 +1597,11 @@ $(SAMPLING_TEST): tests/test_sampling.o p36_sampling_test_core.o p36_ssd_cpu.o p
 $(WEB_STATE_TEST): tests/test_web_state.c p36_web.c p36_web.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -D_GNU_SOURCE -I. -o $@ $< $(LDLIBS)
 
+POWER_HINT_TEST := tests/test_power_hint
+
+$(POWER_HINT_TEST): tests/test_power_hint.c p36_power_hint.c p36_power_hint.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -I. -o $@ tests/test_power_hint.c p36_power_hint.c -lpthread
+
 linenoise_cpu.o: linenoise.c linenoise.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ linenoise.c
 
@@ -1624,9 +1632,11 @@ test-unit: test
 # model nor a Vulkan device, so a red run means the tree is broken rather than
 # the machine is bare.  This is what .github/workflows/ci.yml runs; the
 # model-backed suites in "test" stay on a workstation.
-check: all $(WEB_STATE_TEST) tests/test_json_mode
+check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST)
 	./$(WEB_STATE_TEST)
 	./tests/test_json_mode
+	./$(POWER_HINT_TEST)
+	./$(POWER_HINT_TEST) off
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
