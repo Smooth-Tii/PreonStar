@@ -71,10 +71,20 @@ board and a few model families, with kernels tuned for each.
   **Qwen3.8-27B**, and **Inkling-2-Mini** (`inkling2_loop`, 24 physical and 48
   looped logical layers), resident or streamed from disk.
 - An interactive CLI, an HTTP server with OpenAI and Anthropic wire formats, a
-  native coding agent, and a batch evaluation harness.
+  native coding agent, and a batch evaluation harness. The server supports
+  OpenAI `response_format` JSON mode (`json_object`, and `json_schema` without
+  `strict`) and caps image tokens per server (`--image-max-tokens`) and per
+  request (`image_max_tokens`).
+- `p36-perplexity` for perplexity and for KL divergence against a saved
+  reference run (`--kld-save` / `--kld-base`, the llama.cpp method).
 - Kernels tuned and measured on the AMD BC-250 (gfx1013, Vulkan/RADV). Other
   Vulkan 1.1 devices run through generic fallbacks, which are untuned and
-  unvalidated.
+  unvalidated; GPUs with 32-lane subgroups (e.g. NVIDIA) load a separate wave32
+  shader set.
+- Experimental distributed inference (`p36-stage`): Inkling-2-Mini split over
+  two machines, see [distributed-inference.md](docs/distributed-inference.md).
+  Qwen4 BCQ stages are merged but not documented yet. Neither is part of the
+  release gates; a single-board run never touches this code.
 
 ## Supported runtimes
 
@@ -85,8 +95,9 @@ board and a few model families, with kernels tuned for each.
 
 Windows and macOS are not build targets.
 
-`make` produces six binaries: `p36`, `p36-server`, `p36-agent`, `p36-bench`,
-`p36-eval`, `p36_test`.
+`make` produces seven binaries: `p36`, `p36-server`, `p36-agent`, `p36-bench`,
+`p36-eval`, `p36-stage` and `p36_test`. `make p36-perplexity` builds the
+perplexity and KL tool.
 
 ## Requirements
 
@@ -139,6 +150,21 @@ Check the build without a model or a GPU:
 make check
 ```
 
+Install system-wide (binaries and shaders go to `$PREFIX/lib/preonstar`, with
+symlinks in `$PREFIX/bin`; build first so nothing compiles as root):
+
+```sh
+make -j"$(nproc)" all p36-perplexity
+sudo make install                  # PREFIX=/usr/local by default; DESTDIR= for packaging
+```
+
+On Arch, [packaging/aur/preonstar-git](packaging/aur/preonstar-git/PKGBUILD)
+builds and installs a package from `main`:
+
+```sh
+cd packaging/aur/preonstar-git && makepkg -si
+```
+
 ## Configuration
 
 These flags cover most use. The rest are in [configuration.md](docs/configuration.md).
@@ -148,6 +174,7 @@ These flags cover most use. The rest are in [configuration.md](docs/configuratio
 | `-m, --model PATH` | Model file (`.gguf`) or BCQ model directory. Defaults to the q2 imatrix download |
 | `--ctx N` | Context window in tokens |
 | `--vision FILE` | Multimodal projector GGUF (e.g. `mmproj-Qwen4-35B-A3B-Q8_0.gguf`) |
+| `--image-max-tokens N` | Server image token cap, 1..16384 (one token = 32x32 px, default 4096). Larger images are downscaled; a request can lower it with `image_max_tokens` |
 | `--mtp-draft N` | Qwen4 MTP speculative draft depth (recommended: `5` with `--mtp-margin 1.0`) |
 | `--ssd-streaming` | Stream experts from disk instead of keeping them resident |
 | `-ctk` / `-ctv` | Qwen KV cache types: `f16`, `q8_0`, `q4_0` (GPU default `q8_0` / `q4_0`). Inkling-2 defaults to affine `Q4_1` KV (`P36_INK_KV_Q8=1` or `P36_INK_KV_F16=1` to override) |
@@ -422,7 +449,8 @@ shaped this way and what each module owns.
 - [Configuration](docs/configuration.md): all flags, the KV cache, migrating from q36.
 - [Server](docs/server.md) and [Agent](docs/agent.md): the two long-running programs.
 - [Backends](docs/backends.md): Vulkan and CPU requirements.
-- [Benchmarks](docs/benchmarks.md): how to measure and report results.
+- [Benchmarks](docs/benchmarks.md): how to measure and report results, including perplexity and KL divergence.
+- [Distributed inference](docs/distributed-inference.md): experimental, Inkling-2-Mini over two machines.
 - [Streaming](docs/streaming.md): running models larger than memory.
 - [Models](docs/models.md): supported families, quants, vision.
 - [Troubleshooting](docs/troubleshooting.md): steering, debug switches, failure modes.
