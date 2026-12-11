@@ -193,8 +193,15 @@ expect a llama.cpp build folder (point the UI's custom llama.cpp folder at
 `--vision`, `--chat-template-file` -> `--chat-template`, default port 8080),
 ignores the ones that have no meaning here (`-ngl`, `-fa`, `--jinja`, ...), and
 execs `p36-server` (next to it, one level up, `$P36_SERVER`, or `PATH`).
-`--api-key`, TLS and `-hf` downloads are refused rather than dropped. The
+`--api-key`/`--api-key-file` pass through to `p36-server`; TLS and `-hf`
+downloads are refused rather than dropped. The
 server answers `/health`; only the model families in [COMPAT.md](COMPAT.md) load.
+
+UIs only hand `.gguf` files to llama-server. For a BCQ directory, write a
+tensor-less pointer once with `scripts/bcq_gguf_pointer.py DIR` (creates
+`DIR.gguf`) and load that; the launcher swaps the directory back in. Tested with
+Unsloth Studio (`install.sh --no-torch --with-llama-cpp-dir compat/`) on GGUF
+and BCQ models.
 
 ## Performance
 

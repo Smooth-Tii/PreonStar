@@ -62,6 +62,7 @@ static bool read_http_request(int fd, http_request *r) {
         r->chunked = true;
         goto fail;
     }
+    header_api_key(b.ptr, (size_t)hend, r->api_key, sizeof(r->api_key));
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
     if (clen > 0 && b.len < (size_t)hend + (size_t)clen &&
@@ -766,6 +767,12 @@ static void *client_main(void *arg) {
     if (!strcmp(hr.method, "GET") &&
         (!strcmp(hr.path, "/health") || !strcmp(hr.path, "/v1/health"))) {
         http_response(fd, 200, "application/json", "{\"status\":\"ok\"}\n");
+        http_request_free(&hr);
+        goto done;
+    }
+    /* Everything but OPTIONS and /health needs the key when one is set. */
+    if (!api_key_ok(hr.api_key)) {
+        http_error_typed(fd, 401, "authentication_error", "Invalid API Key");
         http_request_free(&hr);
         goto done;
     }

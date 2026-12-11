@@ -109,6 +109,15 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
     return true;
 }
 
+static void server_add_api_key(const char *k) {
+    if (!*k) return;
+    if (g_n_api_keys >= P36_MAX_API_KEYS) {
+        server_log(P36_LOG_DEFAULT, "p36-server: more than %d API keys", P36_MAX_API_KEYS);
+        exit(2);
+    }
+    g_api_keys[g_n_api_keys++] = xstrdup(k);
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -276,6 +285,27 @@ static server_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--api-key")) {
+            /* Comma-separated, as llama-server takes it. */
+            char *keys = xstrdup(need_arg(&i, argc, argv, arg));
+            for (char *k = strtok(keys, ","); k; k = strtok(NULL, ",")) server_add_api_key(k);
+        } else if (!strcmp(arg, "--api-key-file")) {
+            const char *path = need_arg(&i, argc, argv, arg);
+            FILE *fp = fopen(path, "r");
+            if (!fp) {
+                server_log(P36_LOG_DEFAULT, "p36-server: cannot read %s: %s", path, strerror(errno));
+                exit(2);
+            }
+            char line[512];
+            while (fgets(line, sizeof(line), fp)) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (line[0]) server_add_api_key(line);
+            }
+            fclose(fp);
+            if (g_n_api_keys == 0) {
+                server_log(P36_LOG_DEFAULT, "p36-server: %s holds no API key", path);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--metrics")) {
@@ -4605,6 +4635,27 @@ static void test_cors_headers_are_opt_in(void) {
     close(sv[1]);
 }
 
+static void test_api_key_auth(void) {
+    char k[256];
+    const char h1[] = "GET /v1/models HTTP/1.1\r\nHost: x\r\nauthorization: Bearer  sek,ret \r\n\r\n";
+    header_api_key(h1, sizeof(h1) - 1, k, sizeof(k));
+    TEST_ASSERT(!strcmp(k, "sek,ret"));
+    const char h2[] = "GET / HTTP/1.1\r\nX-Api-Key: abc\r\n\r\n";
+    header_api_key(h2, sizeof(h2) - 1, k, sizeof(k));
+    TEST_ASSERT(!strcmp(k, "abc"));
+    const char h3[] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    header_api_key(h3, sizeof(h3) - 1, k, sizeof(k));
+    TEST_ASSERT(k[0] == '\0');
+
+    int old_n = g_n_api_keys;
+    TEST_ASSERT(old_n == 0);
+    TEST_ASSERT(api_key_ok(""));          /* no keys configured: open */
+    g_api_keys[0] = "abc"; g_api_keys[1] = "xyz"; g_n_api_keys = 2;
+    TEST_ASSERT(api_key_ok("abc") && api_key_ok("xyz"));
+    TEST_ASSERT(!api_key_ok("") && !api_key_ok("ab") && !api_key_ok("abcd") && !api_key_ok("abd"));
+    g_n_api_keys = old_n;
+}
+
 static void test_http_response_ex_extra_headers(void) {
     int sv[2] = {-1, -1};
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -6187,6 +6238,7 @@ static void p36_server_unit_tests_run(void) {
     test_context_length_error_uses_protocol_standard_shape();
     test_cors_headers_are_opt_in();
     test_http_response_ex_extra_headers();
+    test_api_key_auth();
     test_http_error_not_supported_shape();
     test_telemetry_progress_values();
     test_telemetry_metrics_golden();

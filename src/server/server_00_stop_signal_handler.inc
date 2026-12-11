@@ -42,6 +42,10 @@
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_stop_pipe_wr = -1;
 static bool g_enable_cors = false;
+/* --api-key / --api-key-file (llama-server spelling).  Empty = no auth. */
+#define P36_MAX_API_KEYS 16
+static char *g_api_keys[P36_MAX_API_KEYS];
+static int g_n_api_keys = 0;
 
 #define P36_SERVER_IO_TIMEOUT_SEC 10
 #define P36_SERVER_SEND_STALL_TIMEOUT_MS 2000
