@@ -96,6 +96,7 @@ warm wall time by `18.5%` (`6.12 s` vs `7.51 s` ordered).
 
 Supported endpoints:
 
+- `GET /health` (also `/v1/health`; ready probe, no API key needed)
 - `GET /v1/models`
 - `GET /v1/models/<loaded-model-id>`
 - `GET /metrics` (requires `--metrics`)
@@ -187,6 +188,13 @@ structured `tool_use` blocks when the generated tool block is complete.
 Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
 default.
+
+### API keys
+
+`--api-key KEY[,KEY]` or `--api-key-file FILE` (one key per line) makes every
+route except `OPTIONS` and `/health` require `Authorization: Bearer KEY` or
+`X-Api-Key: KEY`; otherwise the server answers 401 `authentication_error`. Same
+spelling as llama-server; see [llama-compat.md](llama-compat.md).
 
 ### Telemetry flags
 

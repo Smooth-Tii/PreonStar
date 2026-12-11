@@ -187,21 +187,10 @@ are documented with the backend they affect.
 
 ### llama.cpp drop-in (optional)
 
-`make llama-compat` builds `compat/llama-server`, a small launcher for UIs that
-expect a llama.cpp build folder (point the UI's custom llama.cpp folder at
-`compat/`). It translates llama.cpp flags (`--ctx-size` -> `-c`, `--mmproj` ->
-`--vision`, `--chat-template-file` -> `--chat-template`, default port 8080),
-ignores the ones that have no meaning here (`-ngl`, `-fa`, `--jinja`, ...), and
-execs `p36-server` (next to it, one level up, `$P36_SERVER`, or `PATH`).
-`--api-key`/`--api-key-file` pass through to `p36-server`; TLS and `-hf`
-downloads are refused rather than dropped. The
-server answers `/health`; only the model families in [COMPAT.md](COMPAT.md) load.
-
-UIs only hand `.gguf` files to llama-server. For a BCQ directory, write a
-tensor-less pointer once with `scripts/bcq_gguf_pointer.py DIR` (creates
-`DIR.gguf`) and load that; the launcher swaps the directory back in. Tested with
-Unsloth Studio (`install.sh --no-torch --with-llama-cpp-dir compat/`) on GGUF
-and BCQ models.
+`make llama-compat` builds `compat/llama-server`, so UIs that run a llama.cpp
+folder (Unsloth Studio and others) can run `p36-server` instead. BCQ models load
+through a small pointer GGUF (`scripts/bcq_gguf_pointer.py`). Setup, the flag
+mapping and the limits are in [docs/llama-compat.md](docs/llama-compat.md).
 
 ## Performance
 
@@ -468,6 +457,7 @@ shaped this way and what each module owns.
 - [Server](docs/server.md) and [Agent](docs/agent.md): the two long-running programs.
 - [Backends](docs/backends.md): Vulkan and CPU requirements.
 - [Benchmarks](docs/benchmarks.md): how to measure and report results, including perplexity and KL divergence.
+- [llama.cpp drop-in](docs/llama-compat.md): optional `compat/llama-server` for UIs that run a llama.cpp folder (Unsloth Studio), BCQ included.
 - [Distributed inference](docs/distributed-inference.md): experimental, Inkling-2-Mini over two machines.
 - [Streaming](docs/streaming.md): running models larger than memory.
 - [Models](docs/models.md): supported families, quants, vision.
