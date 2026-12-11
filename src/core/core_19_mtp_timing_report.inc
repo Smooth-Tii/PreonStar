@@ -1008,6 +1008,283 @@ static int p36_session_eval_clover(p36_session *s, int first_token, int max_toke
 }
 #endif
 
+#ifndef P36_NO_GPU
+/* One MTP speculative cycle in two phases.
+ *
+ * p36_spec_draft_phase sets the row budget, proposes lookup chains and runs
+ * the MTP draft loop.  p36_spec_verify_phase snapshots the frontier, runs the
+ * target verify forward, accepts and commits.  The verify forward goes
+ * through a p36_spec_verify_ops table, so a pooled caller can substitute a
+ * remote verify.  p36_session_eval_speculative calls both phases in order
+ * with the local ops: the single-node cycle is unchanged. */
+typedef struct {
+    /* Greedy verify: one target forward over tokens[0..n_tok), the argmax of
+     * every row into row_tops. */
+    bool (*verify_tops)(p36_session *s, const int *tokens, uint32_t n_tok,
+                        uint32_t pos0, int *row_tops);
+    /* Sampled or penalized verify: the target forward plus the acceptance
+     * against the draft distributions. */
+    bool (*verify_spec)(p36_session *s, const int *verify, int verify_n,
+                        uint32_t start_pos, int eos_token,
+                        const p36_spec_params *sp, const p36_spec_pen_table *pt,
+                        const p36_spec_dist *draft_dists, bool stochastic,
+                        int *out_commit_n, int *out_bonus, bool *out_have_bonus);
+} p36_spec_verify_ops;
+
+static const p36_spec_verify_ops p36_spec_verify_local = {
+    p36_vulkan_verify_suffix_tops,
+    p36_vulkan_verify_suffix_spec,
+};
+
+/* State that one cycle carries from the draft phase to the verify phase. */
+typedef struct {
+    int verify[P36_MTP_MAX_DRAFT];
+    p36_spec_dist draft_dists[P36_MTP_MAX_DRAFT];
+    p36_spec_pen_table pt;
+    int verify_n;
+    int head_covered;
+    int n_lookup;
+    int n_draft;
+    uint32_t start_pos;
+    bool stochastic;
+    bool use_spec_path;
+    bool mtp_timing;
+    double tc0, tc_fwd, tc_draft;
+    uint64_t tr0, tf0;
+} p36_spec_cycle;
+
+static void p36_spec_cycle_release(p36_session *s, p36_spec_cycle *c) {
+    for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&c->draft_dists[i]);
+    p36_spec_pen_cleanup(s, &c->pt);
+}
+
+/* Draft phase.  *need_verify = true: the cycle holds verify rows and the
+ * caller must run p36_spec_verify_phase (return value 0).  Otherwise the
+ * cycle is finished and the return value is the result of the cycle
+ * (accepted count, 0, or -1) and c holds nothing to free. */
+static int p36_spec_draft_phase(p36_session *s, int first_token,
+                                int max_tokens, int eos_token,
+                                const p36_spec_params *params,
+                                int accepted_cap, int *accepted,
+                                p36_spec_cycle *c, bool *need_verify,
+                                char *err, size_t errlen) {
+    p36_engine *e = s->engine;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    int lookup[P36_MTP_MAX_DRAFT];
+    int mtp_cap = e->mtp_draft_tokens - 1;
+    int draft_cap = mtp_cap;
+    int lookup_n = 0;
+    int prev_token;
+
+    *need_verify = false;
+    memset(c, 0, sizeof(*c));
+    if (!rt || !rt->last_h || !rt->logits) return 0;
+
+    c->stochastic = (params && params->temperature > 0.0f && params->rng != NULL);
+
+    /* P36_MTP_TIMING: per-phase wall clock for one speculative cycle plus
+     * the host readback volume and the GPU drains it caused.  Diagnostic
+     * only: nothing below changes the tokens produced. */
+    c->mtp_timing = getenv("P36_MTP_TIMING") != NULL;
+    if (c->mtp_timing) {
+        c->tc0 = p36_now_sec();
+        c->tr0 = p36_gpu_read_bytes();
+        c->tf0 = p36_gpu_read_flushes();
+    }
+
+    if (draft_cap > P36_MTP_MAX_DRAFT) draft_cap = P36_MTP_MAX_DRAFT;
+    if (draft_cap > accepted_cap) draft_cap = accepted_cap;
+    if (draft_cap > max_tokens) draft_cap = max_tokens;
+    if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
+    if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
+    if (mtp_cap > draft_cap) mtp_cap = draft_cap;
+    /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
+     * for free, so the row budget is whichever source asks for more. */
+    if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
+    if (mtp_cap > draft_cap) mtp_cap = draft_cap;
+    if (first_token == eos_token || draft_cap <= 1) {
+        if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+    c->start_pos = (uint32_t)s->checkpoint.len;
+    if (!p36_session_reserve_kv(s, c->start_pos + (uint32_t)draft_cap, c->start_pos)) {
+        if (err && errlen) snprintf(err, errlen, "failed to grow MTP KV cache");
+        return -1;
+    }
+    if (!p36_spec_pen_init(s, params, &c->pt)) {
+        p36_spec_pen_cleanup(s, &c->pt);
+        if (err && errlen) snprintf(err, errlen, "MTP penalty table init failed");
+        return -1;
+    }
+    c->use_spec_path = c->stochastic || c->pt.active;
+
+    /* Draft from the hidden the previous cycle left in last_h, before the
+     * target runs: the verify pass below covers the pending token and every
+     * draft in one target forward, so a cycle costs one forward no matter
+     * how deep the draft goes. */
+    if (e->lookup_k > 1 && draft_cap > 2)
+        lookup_n = p36_lookup_propose(s, e->lookup_order, draft_cap - 1, lookup);
+    c->verify[0] = first_token;
+    c->verify_n = 1;
+    prev_token = first_token;
+    rt->q4_mtp_fh_want_topk = c->use_spec_path;
+    while (c->verify_n < mtp_cap && prev_token != eos_token) {
+        float margin = 0.0f;
+        const p36_gpu_tensor *h = c->verify_n == 1
+            ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
+                                         : (rt->last_h_raw ? rt->last_h_raw : rt->last_h))
+            : (g_p36_qwen4.mtp_bcq_ready ? rt->q4_mtp_cur : rt->mtp_cur);
+        if (!p36_mtp_eval_vulkan(s, prev_token, c->start_pos + (uint32_t)c->verify_n - 1u, h)) {
+            rt->q4_mtp_fh_want_topk = false;
+            p36_spec_cycle_release(s, c);
+            if (err && errlen)
+                snprintf(err, errlen, "MTP draft failed at pos %u",
+                         c->start_pos + (uint32_t)c->verify_n - 1u);
+            p36_session_invalidate(s);
+            return -1;
+        }
+        if (c->verify_n == 1 && rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
+            (void)p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[P36_N_LAYER], 0,
+                                      rt->qsa_kraw_tail[P36_N_LAYER], 0,
+                                      4u * 128u * sizeof(float));
+        }
+        int tok = c->use_spec_path
+            ? p36_mtp_pick_spec(s, params, &c->pt, c->verify, c->verify_n, c->stochastic,
+                                &margin, &c->draft_dists[c->verify_n - 1])
+            : p36_mtp_pick(s, &margin);
+        if (tok < 0) break;
+        /* The margin gate reads only the draft, never the target, so it
+         * stays lossless under rejection sampling.  Without it sampled
+         * decode verified ~4 rows to commit 1.75 (79 vs 90 t/s plain). */
+        if (e->mtp_margin > 0.0f && margin < e->mtp_margin) break;
+        c->verify[c->verify_n++] = tok;
+        prev_token = tok;
+        c->n_draft++;
+        if (lookup_n > 2 && c->verify_n == 2 && lookup[0] == first_token &&
+            tok == lookup[1] && tok != eos_token) {
+            /* The draft agreed with the chain's first step: take the rest
+             * of the chain, it costs verify rows and no head forward. */
+            for (int li = 2; li < lookup_n && c->verify_n < draft_cap; li++) {
+                if (c->stochastic) {
+                    p36_spec_dist_set_onehot(&c->draft_dists[c->verify_n - 1], lookup[li]);
+                }
+                c->verify[c->verify_n++] = lookup[li];
+                c->n_lookup++;
+                if (lookup[li] == eos_token) break;
+            }
+            break;
+        }
+    }
+    rt->q4_mtp_fh_want_topk = false;
+    c->head_covered = c->verify_n;
+    if (c->mtp_timing) {
+        c->tc_fwd = p36_now_sec();
+        c->tc_draft = c->tc_fwd;
+    }
+    if (c->verify_n <= 1 && lookup_n > 1 && lookup[0] == first_token &&
+        first_token != eos_token) {
+        /* No usable MTP draft, but the history repeats verbatim: verify the
+         * lookup continuation in the same single target forward. */
+        for (int li = 1; li < lookup_n && c->verify_n < draft_cap; li++) {
+            if (c->stochastic) {
+                p36_spec_dist_set_onehot(&c->draft_dists[c->verify_n - 1], lookup[li]);
+            }
+            c->verify[c->verify_n++] = lookup[li];
+            c->n_lookup++;
+            if (lookup[li] == eos_token) break;
+        }
+    }
+    if (c->verify_n <= 1) {
+        p36_spec_cycle_release(s, c);
+        /* The gate took every draft: decode the pending token plainly. */
+        if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        if (c->mtp_timing) {
+            p36_mtp_timing_report(c->start_pos, "no-draft", 0, 1, 0, c->tc0, c->tc_draft,
+                                  c->tc_draft, c->tc_draft, c->tc_draft, p36_now_sec(),
+                                  c->tr0, c->tf0);
+        }
+        return 1;
+    }
+    *need_verify = true;
+    return 0;
+}
+
+/* Verify phase: snapshot, verify forward through ops, accept, commit.
+ * Returns commit_n or -1.  Always releases c. */
+static int p36_spec_verify_phase(p36_session *s, int eos_token,
+                                 const p36_spec_params *params,
+                                 int *accepted, p36_spec_cycle *c,
+                                 const p36_spec_verify_ops *ops,
+                                 char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    int row_tops[P36_MTP_MAX_DRAFT];
+    int commit_n = -1;
+    double tc_snap = 0.0, tc_verify = 0.0;
+    int bonus_tok = -1;
+    bool have_bonus = false;
+
+    if (!ops) ops = &p36_spec_verify_local;
+    if (c->use_spec_path && !p36_spec_pen_finalize_verify(s, &c->pt, c->verify, c->verify_n)) {
+        p36_spec_cycle_release(s, c);
+        if (err && errlen) snprintf(err, errlen, "MTP penalty finalize failed");
+        return -1;
+    }
+    if (!p36_vulkan_spec_frontier_snapshot(rt)) {
+        p36_spec_cycle_release(s, c);
+        if (err && errlen) snprintf(err, errlen, "MTP state snapshot failed");
+        return -1;
+    }
+    if (c->mtp_timing) tc_snap = p36_now_sec();
+
+    if (!c->use_spec_path) {
+        if (!ops->verify_tops(s, c->verify, (uint32_t)c->verify_n, c->start_pos, row_tops)) {
+            if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+            p36_spec_cycle_release(s, c);
+            if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", c->start_pos);
+            return -1;
+        }
+        if (c->mtp_timing) tc_verify = p36_now_sec();
+        s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
+        commit_n = p36_spec_commit_pending(s, c->verify, c->verify_n, c->start_pos, row_tops,
+                                           eos_token, accepted, c->head_covered, c->n_lookup,
+                                           err, errlen);
+    } else {
+        int v_commit = 1;
+        if (!ops->verify_spec(s, c->verify, c->verify_n, c->start_pos, eos_token,
+                              params, &c->pt, c->draft_dists, c->stochastic,
+                              &v_commit, &bonus_tok, &have_bonus)) {
+            if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+            p36_spec_cycle_release(s, c);
+            if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", c->start_pos);
+            return -1;
+        }
+        if (c->mtp_timing) tc_verify = p36_now_sec();
+        s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
+        commit_n = p36_spec_commit_pending_n(s, c->verify, c->verify_n, v_commit, c->start_pos,
+                                             accepted, c->head_covered, c->n_lookup,
+                                             err, errlen);
+        if (commit_n > 0 && have_bonus) {
+            p36_session_set_spec_bonus(s, bonus_tok, params, c->verify, commit_n);
+        }
+    }
+    p36_spec_cycle_release(s, c);
+    if (commit_n < 0) return -1;
+    s->spec_tail_start = c->start_pos;
+    s->spec_tail_commit = commit_n;
+    if (c->mtp_timing) {
+        p36_mtp_timing_report(c->start_pos,
+                              commit_n == c->verify_n ? "full-accept" : "partial",
+                              c->verify_n, commit_n, c->n_draft, c->tc0, c->tc_fwd, c->tc_draft,
+                              tc_snap, tc_verify, p36_now_sec(), c->tr0, c->tf0);
+    }
+    s->mtp_draft_valid = false;
+    s->mtp_draft_token = -1;
+    return commit_n;
+}
+#endif /* !P36_NO_GPU */
+
 int p36_session_eval_speculative(p36_session *s, int first_token,
                                  int max_tokens, int eos_token,
                                  const p36_spec_params *params,
@@ -1043,219 +1320,14 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
     }
 #ifndef P36_NO_GPU
     {
-        p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
-        int verify[P36_MTP_MAX_DRAFT];
-        int row_tops[P36_MTP_MAX_DRAFT];
-        int lookup[P36_MTP_MAX_DRAFT];
-        p36_spec_dist draft_dists[P36_MTP_MAX_DRAFT];
-        memset(draft_dists, 0, sizeof(draft_dists));
-        int mtp_cap = e->mtp_draft_tokens - 1;
-        int draft_cap = mtp_cap;
-        int lookup_n = 0;
-        int n_lookup = 0;
-        int head_covered = 0;
-        int verify_n;
-        int commit_n = -1;
-        uint32_t start_pos;
-        int prev_token;
-        if (!rt || !rt->last_h || !rt->logits) return 0;
-
-        const bool stochastic = (params && params->temperature > 0.0f && params->rng != NULL);
-        p36_spec_pen_table pt = {0};
-
-        /* P36_MTP_TIMING: per-phase wall clock for one speculative cycle plus
-         * the host readback volume and the GPU drains it caused.  Diagnostic
-         * only: nothing below changes the tokens produced. */
-        const bool mtp_timing = getenv("P36_MTP_TIMING") != NULL;
-        double tc0 = 0.0, tc_fwd = 0.0, tc_draft = 0.0, tc_snap = 0.0;
-        double tc_verify = 0.0;
-        uint64_t tr0 = 0, tf0 = 0;
-        int n_draft = 0;
-        if (mtp_timing) {
-            tc0 = p36_now_sec();
-            tr0 = p36_gpu_read_bytes();
-            tf0 = p36_gpu_read_flushes();
-        }
-
-        if (draft_cap > P36_MTP_MAX_DRAFT) draft_cap = P36_MTP_MAX_DRAFT;
-        if (draft_cap > accepted_cap) draft_cap = accepted_cap;
-        if (draft_cap > max_tokens) draft_cap = max_tokens;
-        if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
-        if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
-        if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-        /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
-         * for free, so the row budget is whichever source asks for more. */
-        if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
-        if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-        if (first_token == eos_token || draft_cap <= 1) {
-            if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
-            accepted[0] = first_token;
-            return 1;
-        }
-        start_pos = (uint32_t)s->checkpoint.len;
-        if (!p36_session_reserve_kv(s, start_pos + (uint32_t)draft_cap, start_pos)) {
-            if (err && errlen) snprintf(err, errlen, "failed to grow MTP KV cache");
-            return -1;
-        }
-        if (!p36_spec_pen_init(s, params, &pt)) {
-            p36_spec_pen_cleanup(s, &pt);
-            if (err && errlen) snprintf(err, errlen, "MTP penalty table init failed");
-            return -1;
-        }
-        const bool use_spec_path = stochastic || pt.active;
-
-        /* Draft from the hidden the previous cycle left in last_h, before the
-         * target runs: the verify pass below covers the pending token and every
-         * draft in one target forward, so a cycle costs one forward no matter
-         * how deep the draft goes. */
-        if (e->lookup_k > 1 && draft_cap > 2)
-            lookup_n = p36_lookup_propose(s, e->lookup_order, draft_cap - 1, lookup);
-        verify[0] = first_token;
-        verify_n = 1;
-        prev_token = first_token;
-        rt->q4_mtp_fh_want_topk = use_spec_path;
-        while (verify_n < mtp_cap && prev_token != eos_token) {
-            float margin = 0.0f;
-            const p36_gpu_tensor *h = verify_n == 1
-                ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
-                                             : (rt->last_h_raw ? rt->last_h_raw : rt->last_h))
-                : (g_p36_qwen4.mtp_bcq_ready ? rt->q4_mtp_cur : rt->mtp_cur);
-            if (!p36_mtp_eval_vulkan(s, prev_token, start_pos + (uint32_t)verify_n - 1u, h)) {
-                rt->q4_mtp_fh_want_topk = false;
-                for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-                p36_spec_pen_cleanup(s, &pt);
-                if (err && errlen)
-                    snprintf(err, errlen, "MTP draft failed at pos %u",
-                             start_pos + (uint32_t)verify_n - 1u);
-                p36_session_invalidate(s);
-                return -1;
-            }
-            if (verify_n == 1 && rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
-                (void)p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[P36_N_LAYER], 0,
-                                          rt->qsa_kraw_tail[P36_N_LAYER], 0,
-                                          4u * 128u * sizeof(float));
-            }
-            int tok = use_spec_path
-                ? p36_mtp_pick_spec(s, params, &pt, verify, verify_n, stochastic,
-                                    &margin, &draft_dists[verify_n - 1])
-                : p36_mtp_pick(s, &margin);
-            if (tok < 0) break;
-            /* The margin gate reads only the draft, never the target, so it
-             * stays lossless under rejection sampling.  Without it sampled
-             * decode verified ~4 rows to commit 1.75 (79 vs 90 t/s plain). */
-            if (e->mtp_margin > 0.0f && margin < e->mtp_margin) break;
-            verify[verify_n++] = tok;
-            prev_token = tok;
-            n_draft++;
-            if (lookup_n > 2 && verify_n == 2 && lookup[0] == first_token &&
-                tok == lookup[1] && tok != eos_token) {
-                /* The draft agreed with the chain's first step: take the rest
-                 * of the chain, it costs verify rows and no head forward. */
-                for (int li = 2; li < lookup_n && verify_n < draft_cap; li++) {
-                    if (stochastic) {
-                        p36_spec_dist_set_onehot(&draft_dists[verify_n - 1], lookup[li]);
-                    }
-                    verify[verify_n++] = lookup[li];
-                    n_lookup++;
-                    if (lookup[li] == eos_token) break;
-                }
-                break;
-            }
-        }
-        rt->q4_mtp_fh_want_topk = false;
-        head_covered = verify_n;
-        if (mtp_timing) {
-            tc_fwd = p36_now_sec();
-            tc_draft = tc_fwd;
-        }
-        if (verify_n <= 1 && lookup_n > 1 && lookup[0] == first_token &&
-            first_token != eos_token) {
-            /* No usable MTP draft, but the history repeats verbatim: verify the
-             * lookup continuation in the same single target forward. */
-            for (int li = 1; li < lookup_n && verify_n < draft_cap; li++) {
-                if (stochastic) {
-                    p36_spec_dist_set_onehot(&draft_dists[verify_n - 1], lookup[li]);
-                }
-                verify[verify_n++] = lookup[li];
-                n_lookup++;
-                if (lookup[li] == eos_token) break;
-            }
-        }
-        if (verify_n <= 1) {
-            for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-            p36_spec_pen_cleanup(s, &pt);
-            /* The gate took every draft: decode the pending token plainly. */
-            if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
-            accepted[0] = first_token;
-            if (mtp_timing) {
-                p36_mtp_timing_report(start_pos, "no-draft", 0, 1, 0, tc0, tc_draft,
-                                      tc_draft, tc_draft, tc_draft, p36_now_sec(), tr0, tf0);
-            }
-            return 1;
-        }
-        if (use_spec_path && !p36_spec_pen_finalize_verify(s, &pt, verify, verify_n)) {
-            for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-            p36_spec_pen_cleanup(s, &pt);
-            if (err && errlen) snprintf(err, errlen, "MTP penalty finalize failed");
-            return -1;
-        }
-        if (!p36_vulkan_spec_frontier_snapshot(rt)) {
-            for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-            p36_spec_pen_cleanup(s, &pt);
-            if (err && errlen) snprintf(err, errlen, "MTP state snapshot failed");
-            return -1;
-        }
-        if (mtp_timing) tc_snap = p36_now_sec();
-
-        int bonus_tok = -1;
-        bool have_bonus = false;
-        if (!use_spec_path) {
-            if (!p36_vulkan_verify_suffix_tops(s, verify, (uint32_t)verify_n, start_pos, row_tops)) {
-                if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
-                for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-                p36_spec_pen_cleanup(s, &pt);
-                if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", start_pos);
-                return -1;
-            }
-            if (mtp_timing) tc_verify = p36_now_sec();
-            s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
-            commit_n = p36_spec_commit_pending(s, verify, verify_n, start_pos, row_tops,
-                                               eos_token, accepted, head_covered, n_lookup,
-                                               err, errlen);
-        } else {
-            int v_commit = 1;
-            if (!p36_vulkan_verify_suffix_spec(s, verify, verify_n, start_pos, eos_token,
-                                               params, &pt, draft_dists, stochastic,
-                                               &v_commit, &bonus_tok, &have_bonus)) {
-                if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
-                for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-                p36_spec_pen_cleanup(s, &pt);
-                if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", start_pos);
-                return -1;
-            }
-            if (mtp_timing) tc_verify = p36_now_sec();
-            s->spec_tail_valid = g_p36_qwen4.mtp_bcq_ready;
-            commit_n = p36_spec_commit_pending_n(s, verify, verify_n, v_commit, start_pos,
-                                                 accepted, head_covered, n_lookup,
-                                                 err, errlen);
-            if (commit_n > 0 && have_bonus) {
-                p36_session_set_spec_bonus(s, bonus_tok, params, verify, commit_n);
-            }
-        }
-        for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
-        p36_spec_pen_cleanup(s, &pt);
-        if (commit_n < 0) return -1;
-        s->spec_tail_start = start_pos;
-        s->spec_tail_commit = commit_n;
-        if (mtp_timing) {
-            p36_mtp_timing_report(start_pos,
-                                  commit_n == verify_n ? "full-accept" : "partial",
-                                  verify_n, commit_n, n_draft, tc0, tc_fwd, tc_draft,
-                                  tc_snap, tc_verify, p36_now_sec(), tr0, tf0);
-        }
-        s->mtp_draft_valid = false;
-        s->mtp_draft_token = -1;
-        return commit_n;
+        p36_spec_cycle cycle;
+        bool need_verify = false;
+        int rc = p36_spec_draft_phase(s, first_token, max_tokens, eos_token, params,
+                                      accepted_cap, accepted, &cycle, &need_verify,
+                                      err, errlen);
+        if (!need_verify) return rc;
+        return p36_spec_verify_phase(s, eos_token, params, accepted, &cycle,
+                                     &p36_spec_verify_local, err, errlen);
     }
 #else
     (void)eos_token;
