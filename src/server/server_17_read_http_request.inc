@@ -760,6 +760,15 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    /* llama.cpp-style readiness probe.  The socket is only bound after the
+     * model is loaded, so reaching here means ready.  Answered before the
+     * catalog swap lock so a probe never waits behind a model swap. */
+    if (!strcmp(hr.method, "GET") &&
+        (!strcmp(hr.path, "/health") || !strcmp(hr.path, "/v1/health"))) {
+        http_response(fd, 200, "application/json", "{\"status\":\"ok\"}\n");
+        http_request_free(&hr);
+        goto done;
+    }
 
     /* With a catalog, hold the resident model (read side) from here until the
      * job completes; a request naming another catalog model swaps it in first. */

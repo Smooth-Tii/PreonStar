@@ -185,6 +185,17 @@ These flags cover most use. The rest are in [configuration.md](docs/configuratio
 Hardware-specific flags (prefill chunk width, cache sizing, CU occupancy hints)
 are documented with the backend they affect.
 
+### llama.cpp drop-in (optional)
+
+`make llama-compat` builds `compat/llama-server`, a small launcher for UIs that
+expect a llama.cpp build folder (point the UI's custom llama.cpp folder at
+`compat/`). It translates llama.cpp flags (`--ctx-size` -> `-c`, `--mmproj` ->
+`--vision`, `--chat-template-file` -> `--chat-template`, default port 8080),
+ignores the ones that have no meaning here (`-ngl`, `-fa`, `--jinja`, ...), and
+execs `p36-server` (next to it, one level up, `$P36_SERVER`, or `PATH`).
+`--api-key`, TLS and `-hf` downloads are refused rather than dropped. The
+server answers `/health`; only the model families in [COMPAT.md](COMPAT.md) load.
+
 ## Performance
 
 All numbers come from one BC-250 (16 GB UMA, RADV) with greedy decoding and a

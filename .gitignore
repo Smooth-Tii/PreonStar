@@ -143,3 +143,5 @@ __pycache__/
 /tests/test_qs_pick
 /tests/test_qs_sample
 /tests/test_q4snap_fmt
+/compat/llama-server
+/tests/test_llama_compat

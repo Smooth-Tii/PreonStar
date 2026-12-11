@@ -1437,7 +1437,7 @@ SERVER_INCS := $(wildcard src/server/*.inc)
 AGENT_INCS := $(wildcard src/agent/*.inc)
 VK_INCS := $(wildcard src/vulkan/*.inc)
 
-.PHONY: install test-rpc test-distributed test-state-machine test-quality test-cli all help cpu gpu vulkan vulkan-generic vulkan-bc250 p36-quality-score test test-qwen27b-vulkan-parity test-qwen27b-llama-parity test-quick test-all test-unit test-vulkan test-streaming test-mtp test-model test-session-batch test-server-live test-server-batching test-release release-build-check benchmark-gate benchmark-session-batch benchmark-qwen27b benchmark-qwen27b-gate benchmark-qwen27b-vulkan benchmark-qwen27b-llama test-reference test-reference-local test-vectors-local reference-openrouter test-llama test-llama-long test-llama-batch test-llama-all clean
+.PHONY: llama-compat test-llama-compat install test-rpc test-distributed test-state-machine test-quality test-cli all help cpu gpu vulkan vulkan-generic vulkan-bc250 p36-quality-score test test-qwen27b-vulkan-parity test-qwen27b-llama-parity test-quick test-all test-unit test-vulkan test-streaming test-mtp test-model test-session-batch test-server-live test-server-batching test-release release-build-check benchmark-gate benchmark-session-batch benchmark-qwen27b benchmark-qwen27b-gate benchmark-qwen27b-vulkan benchmark-qwen27b-llama test-reference test-reference-local test-vectors-local reference-openrouter test-llama test-llama-long test-llama-batch test-llama-all clean
 
 all: p36 p36-server p36-bench p36-agent p36-eval p36_test p36-stage
 
@@ -1450,6 +1450,7 @@ help:
 	@echo "  make test-qwen27b-llama-parity  Run short llama.cpp/CPU parity for the IQ3_S 27B model"
 	@echo "  make cpu          Build CPU-only ./p36, ./p36-server, ./p36-bench, ./p36-agent, ./p36-eval, and ./p36_test"
 	@echo "  make p36-quality-score  Build the OpenRouter/P36 local scorer"
+	@echo "  make llama-compat  Build optional compat/llama-server (llama.cpp drop-in for UIs)"
 	@echo "  make test         Build and run tests"
 	@echo "  make test-release Run the complete model, Vulkan, reference, streaming, benchmark, and build gates"
 	@echo "  make benchmark-session-batch  Benchmark old, 1/2/4/8-slot, and ordered-fallback server decode"
@@ -1480,6 +1481,18 @@ p36: p36_cli.o p36_ssd.o p36_prompt_prefix.o linenoise.o $(CORE_OBJS)
 
 p36-server: p36_server.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_server.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+
+# Optional llama.cpp drop-in: compat/llama-server execs ../p36-server with
+# translated flags.  Not part of `all`; build with `make llama-compat`.
+llama-compat: compat/llama-server p36-server
+
+compat/llama-server: p36_llama_server.c
+	@mkdir -p compat
+	$(CC) -O2 -Wall -Wextra -std=c99 -o $@ p36_llama_server.c
+
+test-llama-compat:
+	$(CC) -O2 -Wall -Wextra -std=c99 -DLLAMA_SHIM_TEST -o tests/test_llama_compat p36_llama_server.c
+	./tests/test_llama_compat
 
 p36-bench: p36_bench.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_bench.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
@@ -2190,7 +2203,7 @@ install: $(INSTALL_BINS) $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 	for b in $(INSTALL_BINS); do ln -sf $(P36_LIBDIR)/$$b $(DESTDIR)$(BINDIR)/$$b; done
 
 clean:
-	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
+	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 
 p36_prompt_prefix.o: p36_prompt_prefix.c p36_prompt_prefix.h p36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_prompt_prefix.c
