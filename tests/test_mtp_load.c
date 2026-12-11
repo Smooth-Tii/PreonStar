@@ -218,6 +218,28 @@ static void test_fill_bookkeeping(void) {
     mirror_end = qs_mtp_kv_advance(mirror_end, pos, 1u, 1);
     pos++;
     CHECK(mirror_end != pos, "a hole stays (a later filled row does not close it)");
+    /* Enki condition: old coordinator + new MTP worker. A batch row without QS_BR_MTP_FILL on an MTP-enabled worker
+     * (--mtp-fill request) runs unfilled; the worker's watermark records the gap and both worker guards refuse:
+     * q4w_sample_draft (no draft, QS_SR_HOLE) and q4w_spec_step (error frame) use qs_mtp_kv_ready. */
+    {
+        uint32_t wend = 0u, wpos = 0u;
+        wend = qs_mtp_kv_advance(wend, 0u, 200u, 1);   /* prefill filled */
+        wpos = 200u;
+        CHECK(qs_mtp_kv_ready(wend, wpos), "complete before the old coordinator's batch");
+        const uint32_t s2[2] = { 1u, 2u }, p2[2] = { wpos, 50u }, rfo[2] = { 0u, 0u };   /* old coordinator: rflags 0 */
+        qs_bstep_view vo;
+        CHECK(batch_roundtrip(2u, s2, p2, rfo, &vo) == 0, "old-coordinator batch parses on a new worker");
+        const int wf = qs_brow_fill(vo.rows[0].rflags, 0);
+        CHECK(!wf, "no fill bit, no --mtp-fill always: the row runs unfilled");
+        wend = qs_mtp_kv_advance(wend, vo.rows[0].pos0, 1u, wf);
+        wpos++;
+        CHECK(wend == 200u && wend < wpos, "the gap is recorded: mtp_kv_end < position");
+        CHECK(!qs_mtp_kv_ready(wend, wpos), "DRAFT refused (QS_SR_HOLE) and VERIFY refused (error frame) at the gap");
+        for (int i = 0; i < 5; i++) { wend = qs_mtp_kv_advance(wend, wpos, 1u, 1); wpos++; }
+        CHECK(!qs_mtp_kv_ready(wend, wpos), "later filled rows never close the gap: still refused");
+        wend = qs_mtp_kv_advance(0u, 0u, 300u, 1);   /* a restart at 0 (CREATE / pos-0 STEP) refilled from scratch */
+        CHECK(qs_mtp_kv_ready(wend, 300u), "only a full refill from position 0 makes the slot draftable again");
+    }
     /* WP7 rollback / SPEC_REWIND cut the watermark back */
     CHECK(qs_mtp_kv_rewind(1010u, 1005u, 0u) == 1005u, "rewind cuts the watermark");
 }

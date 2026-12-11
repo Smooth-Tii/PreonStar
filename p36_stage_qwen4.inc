@@ -357,6 +357,12 @@ static int q4w_spec_step(q4w_t *W, int fd, q4w_slot *sl, const qs_step_view *v, 
     uint64_t rng = 0;
     p36_spec_params sp;
     if (!sl->spec || !fill) { worker_err(fd, "STEP refused", "a spec cycle needs a drafted cycle and QS_F_MTP_FILL"); return 1; }
+    /* MTP by load (Enki condition): never verify drafts over an MTP KV with a gap (a batched row without the fill bit
+     * leaves mtp_kv_end < position). The held-cycle rule below already implies it; this does not rely on it. */
+    if (!qs_mtp_kv_ready(sl->mtp_kv_end, h.pos0)) {
+        worker_err(fd, "STEP refused", "spec cycle over an MTP KV gap (mtp_kv_end < position): no draft or verify from a hole");
+        return 1;
+    }
     if (q4w_spec_params(sl, &v->req, &bias, &rng, &sp) != 0) { worker_err(fd, "STEP", "penalty history out of range"); return 1; }
     if (p36_qwen4_stage_mtp_fill(sl->s, 1) < 0) { worker_err(fd, "STEP", "cannot switch the MTP fill"); return 1; }
     uint32_t commit = 0;
