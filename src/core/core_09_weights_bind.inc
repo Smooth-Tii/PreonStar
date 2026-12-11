@@ -242,7 +242,9 @@ static bool p36_qwen4_open_ple(const p36_model *m, const char *model_path) {
         if (q->ple_offset[h] + q->ple_vocab[h] > rows_needed)
             rows_needed = q->ple_offset[h] + q->ple_vocab[h];
     }
-    tensor_expect_layout(q->ple_table, P36_TENSOR_IQ4_NL, 2, P36_Q4_PLE_DIM, q->ple_table->dim[1], 0);
+    /* IQ4_NL (UD-Q4 builds) or Q5_1 (UD-Q5_K_M); both are only read row by row. */
+    tensor_expect_layout(q->ple_table,
+                         q->ple_table->type == P36_TENSOR_Q5_1 ? P36_TENSOR_Q5_1 : P36_TENSOR_IQ4_NL, 2, P36_Q4_PLE_DIM, q->ple_table->dim[1], 0);
     if (q->ple_table->dim[1] < rows_needed) {
         fprintf(stderr, "p36: qwen4exp: n-gram table has %" PRIu64 " rows, heads need %" PRIu64 "\n",
                 q->ple_table->dim[1], rows_needed);
