@@ -702,6 +702,11 @@ typedef struct {
     char fh_centroids_key[64];
     char fh_perm_key[64];
 
+    bool has_hb;            /* "head_bucket": lm_head = n_hot q8r rows + nf4b cold sibling + U32 perm */
+    uint32_t hb_n_hot;
+    char hb_cold[64];
+    char hb_perm_key[64];
+
     bcq_tmeta *tensors;
     uint32_t n_tensors;
     uint32_t cap_tensors;
@@ -826,6 +831,24 @@ static bool bcq_parse_manifest(bcq_manifest *mf, const char *dir) {
                     mf->has_fh = ok && mf->fh_n_clusters > 0 && mf->fh_cluster_size > 0 &&
                                  mf->fh_centroids_key[0] != '\0' && mf->fh_perm_key[0] != '\0';
                 }
+            } else if (strcmp(kbuf, "head_bucket") == 0) {
+                ok = bcq_j_eat(&c, '{');
+                if (ok && !bcq_j_eat(&c, '}')) {
+                    for (;;) {
+                        if (!bcq_j_str_buf(&c, &fbuf, &fcap, &flen) || !bcq_j_eat(&c, ':')) { ok = false; break; }
+                        int64_t iv = 0;
+                        if (strcmp(fbuf, "n_hot") == 0) { ok = bcq_j_i64(&c, &iv); mf->hb_n_hot = (uint32_t)iv; }
+                        else if (strcmp(fbuf, "cold") == 0) ok = bcq_j_str_fixed(&c, mf->hb_cold, sizeof(mf->hb_cold));
+                        else if (strcmp(fbuf, "perm_key") == 0) ok = bcq_j_str_fixed(&c, mf->hb_perm_key, sizeof(mf->hb_perm_key));
+                        else ok = bcq_j_skip(&c);
+                        if (!ok) break;
+                        if (bcq_j_eat(&c, ',')) continue;
+                        ok = bcq_j_eat(&c, '}');
+                        break;
+                    }
+                }
+                mf->has_hb = ok && mf->hb_n_hot > 0 && mf->hb_n_hot < P36_N_VOCAB &&
+                             mf->hb_cold[0] != '\0' && mf->hb_perm_key[0] != '\0';
             } else if (strcmp(kbuf, "tensors") == 0) {
                 ok = bcq_j_eat(&c, '{');
                 if (ok && !bcq_j_eat(&c, '}')) {
@@ -1692,8 +1715,24 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         }
 
         /* Upload lm_head from head.safetensors, then drop its pages from OS page cache */
-        w->output = bcq_upload_dense_tensor(&rb, &head_st, &mf, "lm_head.weight",
-                                            sign_tab, n_signs, P36_N_EMBD, P36_N_VOCAB);
+        w->output = bcq_upload_dense_tensor(&rb, &head_st, &mf, "lm_head.weight", sign_tab, n_signs,
+                                            P36_N_EMBD, mf.has_hb ? mf.hb_n_hot : P36_N_VOCAB);
+        if (mf.has_hb) {
+            if (mf.has_fh) p36_die("BCQ: head_bucket and flashhead cannot both be set");
+            const uint32_t n_cold = P36_N_VOCAB - mf.hb_n_hot;
+            const p36_tensor *cold = bcq_upload_dense_tensor(&rb, &head_st, &mf, mf.hb_cold, sign_tab, n_signs,
+                                                             P36_N_EMBD, n_cold);
+            const bcq_st_entry *sp = bcq_st_find(&head_st, mf.hb_perm_key);
+            uint64_t bp = 0;
+            const uint32_t *pp = sp ? (const uint32_t *)bcq_st_ptr(&head_st, sp, &bp) : NULL;
+            if (!pp || bp != (uint64_t)P36_N_VOCAB * sizeof(uint32_t))
+                p36_die("BCQ: head_bucket perm missing or wrong size in head.safetensors");
+            if (!p36_gpu_bcq_register_head_bucket(w->output->bcq_id, cold->bcq_id, pp, P36_N_VOCAB))
+                p36_die("BCQ: head_bucket GPU registration failed");
+            w->output->dim[1] = P36_N_VOCAB; /* callers see one [K, V] head */
+            w->output->elements = (uint64_t)P36_N_EMBD * P36_N_VOCAB;
+            fprintf(stderr, "p36: BCQ bucketed lm_head: %u hot q8r + %u cold nf4b rows\n", mf.hb_n_hot, n_cold);
+        }
         if (mf.has_fh) {
             const bcq_st_entry *sp = bcq_st_find(&head_st, mf.fh_perm_key);
             const bcq_st_entry *sc = bcq_st_find(&head_st, mf.fh_centroids_key);
@@ -1713,9 +1752,11 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                     mf.fh_n_clusters, mf.fh_cluster_size, (double)(bp + bc) / 1048576.0);
         }
         {
-            const char *drop_keys[3] = { "lm_head", mf.has_fh ? mf.fh_perm_key : NULL,
-                                         mf.has_fh ? mf.fh_centroids_key : NULL };
-            for (int dk = 0; dk < 3; dk++) {
+            const bcq_tmeta *cold_tm = mf.has_hb ? bcq_mf_find(&mf, mf.hb_cold) : NULL;
+            const char *drop_keys[5] = { "lm_head", mf.has_fh ? mf.fh_perm_key : NULL,
+                                         mf.has_fh ? mf.fh_centroids_key : NULL,
+                                         mf.has_hb ? mf.hb_perm_key : NULL, cold_tm ? cold_tm->key : NULL };
+            for (int dk = 0; dk < 5; dk++) {
                 if (!drop_keys[dk]) continue;
                 const bcq_st_entry *se = bcq_st_find(&head_st, drop_keys[dk]);
                 if (se) {

@@ -23,7 +23,10 @@ import shutil
 import time
 
 import numpy as np
-import torch
+try:
+    import torch
+except ImportError:  # the codec helpers (pack_matrix_xcoal, NF4) are NumPy-only; main() needs torch
+    torch = None
 from safetensors import safe_open
 from safetensors.numpy import save_file as save_st_numpy
 

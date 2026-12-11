@@ -342,6 +342,9 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_nf4b.spv \
 	vulkan/bcq_dense_nf4b_m8.spv \
 	vulkan/bcq_dense_nf4b_m16.spv \
+	vulkan/bcq_dense_nf4b_perm.spv \
+	vulkan/bcq_dense_nf4b_perm_m8.spv \
+	vulkan/bcq_dense_nf4b_perm_m16.spv \
 	vulkan/bcq_dense_q6r.spv \
 	vulkan/bcq_dense_q6r_m2.spv \
 	vulkan/bcq_dense_q6r_m4.spv \
@@ -407,6 +410,15 @@ vulkan/bcq_dense_nf4b_m8.spv: vulkan/bcq_dense.comp
 
 vulkan/bcq_dense_nf4b_m16.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=16 -o $@ $<
+
+vulkan/bcq_dense_nf4b_perm.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=1 -DOUT_PERM -o $@ $<
+
+vulkan/bcq_dense_nf4b_perm_m8.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=8 -DOUT_PERM -o $@ $<
+
+vulkan/bcq_dense_nf4b_perm_m16.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=6 -DBM=16 -DOUT_PERM -o $@ $<
 
 vulkan/bcq_dense_q6r.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=1 -o $@ $<

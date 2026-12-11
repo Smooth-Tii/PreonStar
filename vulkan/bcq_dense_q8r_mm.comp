@@ -26,6 +26,9 @@ layout(push_constant) uniform PC {
     uint sc_off_w;
     uint lpr;
     uint flags;
+#ifdef OUT_PERM
+    uint ldy;
+#endif
 } pc;
 
 const uint BM = 128u;
@@ -163,7 +166,11 @@ void main(void) {
                 const float v = float((t & 1u) == 0u ?
                     sum[i * 4u + (t >> 1u)].x :
                     sum[i * 4u + (t >> 1u)].y);
+#ifdef OUT_PERM
+                const uint idx = tok * pc.ldy + dst_row;
+#else
                 const uint idx = tok * pc.N + dst_row;
+#endif
                 if ((pc.flags & 1u) != 0u) y[idx] += v;
                 else y[idx] = v;
             }

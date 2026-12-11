@@ -29,6 +29,9 @@ layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
 layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer CB { uint cb[]; };
+#ifdef OUT_PERM
+layout(std430, binding = 4) readonly buffer Perm { uint perm[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint base_w;    /* matrix base offset in w1[] words (multiple of 16) */
@@ -37,6 +40,9 @@ layout(push_constant) uniform PC {
     uint sc_off_w;  /* offset from base_w in u32 words (packed f16 scales) */
     uint lpr;       /* lanes per row: XCOAL LPR (32 or 16) for nf4b/q6r; 32 or 16 for q8r */
     uint flags;     /* bit 0: accumulate into Y (Y += out) instead of overwrite */
+#ifdef OUT_PERM
+    uint ldy;       /* Y row stride: rows are scattered to perm[row] in [0, ldy) */
+#endif
 } pc;
 
 float read_scale_f16(uint row, uint g, uint ng) {
@@ -323,7 +329,11 @@ void main() {
             float a = acc[tm];
             for (uint o = LPR >> 1u; o > 0u; o >>= 1u) a += subgroupShuffleXor(a, o);
             if (j == 0u) {
+#ifdef OUT_PERM
+                const uint idx = m * pc.ldy + perm[row];
+#else
                 const uint idx = m * pc.N + row;
+#endif
                 if ((pc.flags & 1u) != 0u) y[idx] += a;
                 else y[idx] = a;
             }

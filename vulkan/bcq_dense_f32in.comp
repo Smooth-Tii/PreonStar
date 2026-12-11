@@ -39,6 +39,9 @@ layout(push_constant) uniform PC {
     uint sc_off_w;  /* offset from base_w in u32 words (q8r scales) */
     uint lpr;       /* lanes per row: power of 2 <= 32 (8, 16, or 32) */
     uint flags;     /* bit 0: accumulate into Y */
+#ifdef OUT_PERM
+    uint ldy;       /* Y row stride: rows are scattered to perm[row] in [0, ldy) */
+#endif
 } pc;
 
 #if CODEC == 8
@@ -114,7 +117,7 @@ void main() {
                         else inj[m * 4u + (row - 256u)] = v;
 #else
 #ifdef OUT_PERM
-                        const uint idx = m * pc.N + perm[row];
+                        const uint idx = m * pc.ldy + perm[row];
 #else
                         const uint idx = m * pc.N + row;
 #endif
@@ -214,7 +217,7 @@ void main() {
                 else inj[m * 4u + (row - 256u)] = v;
 #else
 #ifdef OUT_PERM
-                const uint idx = m * pc.N + perm[row];
+                const uint idx = m * pc.ldy + perm[row];
 #else
                 const uint idx = m * pc.N + row;
 #endif

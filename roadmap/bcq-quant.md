@@ -493,6 +493,37 @@ The `ci.py` paired difference is +0.0001 assistant KL, 95 % CI [0.0000, 0.0001].
 −215 MiB. Next step: the real layout. Hot and cold rows go in contiguous row ranges with a per-entry `perm`, cold
 rows are emitted as `nf4b` by the packer, and the runtime gets the existing `OUT_PERM` `q8r` path plus an `nf4b`
 perm variant. Then an interleaved A/B, M=1 and MTP.
+**Bucketed `lm_head`: LANDED 2026-12-10 (pack `qwen4-35b-bcq-v4a-cal4a-u8-hb995ml995`).**
+`gguf-tools/bcq_pack_head_bucket.py` rewrites an existing pack's `head.safetensors`: hot rows are copied
+bit-exact from the `q8r` head, cold rows go to `nf4b` (one f16 scale per XCOAL lane group, i.e. lanes `4g..4g+3`
+as the shader reads them, not 128 contiguous columns; 7-point clip search; rel_err 0.093), plus `lm_head_perm`.
+`bcq.json` gets a `head_bucket` block. The runtime keeps one `weights.output`, and `p36_gpu_bcq_dense_tensor`
+runs the hot `q8r` perm kernel, then the cold sibling's new `bcq_dense_nf4b_perm*`. Both scatter rows to
+`perm[row]` with a new `ldy` stride, so no head caller changed.
+- **Eval6 is blind to the cold rows** (it is English and code). A 7-language Wikipedia set
+  (`tests/eval6/ml/build_ml.py`, pt/es/zh/ja/ru/ar/ko, 14K tokens, scored against base u8) showed it: the
+  English-only hot set covers only 37 % of multilingual mass, and gave KL 0.0162 (uniform 4-bit sim) /
+  0.0093 (real nf4b). The fix adds hot rows fitted on a disjoint 20-language calibration set (`build_cal.py`,
+  general topics through en langlinks; `ml_mass.py`, base top-256 mass, 99.5 % cut): +44,244 rows,
+  72,700 hot in all.
+
+| head | size | eval6 asst KL | 7-lang KL vs base | M=1 t/s (2K) | MTP t/s (2K) |
+|---|---:|---:|---:|---:|---:|
+| base `q8r` | 492.6 MiB | 0.0655 | — | 90.11 | 133.35 |
+| English 99.5 % hot | 278.8 MiB | — | 0.0093 | 95.65 (+6.3 %) | 145.62 (+8.8 %) |
+| + multilingual 99 % | 310.2 MiB | — | 0.0028 | — | — |
+| **+ multilingual 99.5 %** | **322.0 MiB (−171)** | **0.0655** (CI [−0.0001, 0]) | **0.0021** (top-1 99.2 %) | **94.19 (+4.5 %)** | **143.58 (+7.7 %)** |
+
+  The A/Bs are 3 interleaved reps; every candidate rep beats every control rep. Batched WikiText (M=128 head
+  path) reads 10.092 vs 10.116. Other packs are unchanged: non-perm SPIR-V is byte-identical, and the u8 and
+  FlashHead (`v4a-cal4a`) packs produce byte-identical KL dumps from the old and new binaries.
+- **Scoring-tool fix found on the way:** `p36_perplexity.c` floored `q_tail` with `if (qt < 1e-30)`, which
+  `-ffast-math` rewrites to `sq > 1`. A position where the student's top-4096 mass rounds to exactly 1 then
+  scored KL = inf (eval6 pos 43649 on this pack; base escaped at q_tail 2.8e-15). It now uses `fmax`.
+  Old dumps differ only in `q_tail` at such positions.
+- **Left for later:** a 99.9 % multilingual cut (+82,543 rows, −134 MiB) if zh/ko (0.0035–0.0038) matter;
+  head bytes at MTP verify M=4 now that the head is smaller.
+
 The first attempt at this gate (17:25) ran on the broken slot-split path (raw KL ≈ 2.95) and is void. Its rerun
 was also needed because the u8 pack's `ple_ngram.bin` symlink pointed at the deleted `short-v3` directory. That
 dropped the PLE table silently (KL 4.0). Before any eval6, check that the log says
