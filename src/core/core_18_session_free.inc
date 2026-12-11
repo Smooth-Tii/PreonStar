@@ -1,6 +1,8 @@
 void p36_session_free(p36_session *s) {
     if (!s) return;
     p36_ink_pool_unregister(s->engine, s);
+    q4pool_unregister(s->engine, s);
+    free(s->q4p_extra);
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     p36_tokens_free(&s->checkpoint);
@@ -90,6 +92,7 @@ void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn
 /* Server hint for the pool client: more of the prompt follows after the slice that is about to be synced, so its logits are not needed and the pool may keep its pipeline full across slices. */
 void p36_session_set_prefill_more(p36_session *s, bool more) {
 #ifndef P36_NO_GPU
+    if (s && s->engine && s->engine->qpool) { s->q4p_more = more; return; }   /* Qwen4 pool: lazy prefill acks */
     if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
@@ -101,6 +104,7 @@ void p36_session_set_prefill_more(p36_session *s, bool more) {
 
 static bool p36_session_logits_deferred(const p36_session *s) {
 #ifndef P36_NO_GPU
+    if (s && s->engine && s->engine->qpool) return s->q4p_logits_deferred;
     if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return false;
     const p36_vulkan_runtime *rt = (const p36_vulkan_runtime *)s->runtime;
     const p36_inkling2_runtime *ink = (const p36_inkling2_runtime *)rt->ink;
@@ -444,8 +448,14 @@ int p36_session_common_prefix(p36_session *s, const p36_tokens *prompt) {
     return i;
 }
 
+/* --qpool: the head and the sampler run on the last stage worker. This engine has no logits, so every local
+ * reader of them refuses; the server samples through p36_pool_sample_arm / _take / _now. */
+static bool p36_session_head_remote(const p36_session *s) {
+    return s && s->engine && s->engine->qpool;
+}
+
 static bool p36_session_ensure_logits_host(p36_session *s) {
-    if (!s || !s->logits) return false;
+    if (!s || !s->logits || p36_session_head_remote(s)) return false;
     if (s->logits_host_valid) return true;
 #ifndef P36_NO_GPU
     if (p36_engine_uses_vulkan_runtime(s->engine)) {
@@ -623,7 +633,7 @@ static int p36_session_try_consume_spec_bonus(p36_session *s,
 }
 
 int p36_session_sample(p36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
-    if (!s || !s->logits) return -1;
+    if (!s || !s->logits || p36_session_head_remote(s)) return -1;
     {
         const int bonus = p36_session_try_consume_spec_bonus(
             s, temperature, top_k, top_p, min_p, NULL, 0, 0.0f, 0.0f, 1.0f, NULL);
@@ -672,7 +682,7 @@ int p36_session_sample_penalized(p36_session *s,
                                  float repeat_penalty,
                                  const p36_logit_bias *bias,
                                  uint64_t *rng) {
-    if (!s || !s->logits || !rng) return -1;
+    if (!s || !s->logits || !rng || p36_session_head_remote(s)) return -1;
     {
         const int bonus = p36_session_try_consume_spec_bonus(
             s, temperature, top_k, top_p, min_p, tokens, n_tokens,

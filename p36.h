@@ -535,8 +535,8 @@ int p36_sessions_eval_batch(p36_decode_item *items, int count,
                             char *err, size_t errlen);
 
 /* ---- Qwen4 BCQ pool coordinator, the p36_pool_* interface -----------------------------------------------------------
- * The server (server_15, server_16) calls these only behind `s->qpool`. This tree ships them as stubs in
- * src/core/core_qwen4_pool_stub.inc (every one reports "not available"). The coordinator part replaces that file.
+ * The server (server_15, server_16) calls these only behind `s->qpool`. Implemented in src/core/core_qwen4_pool.inc
+ * A CPU-only build reports "not available".
  * Names and semantics follow an earlier pool interface, so the server code ports with few edits. Deviations: no JSON
  * fields in p36_remote_sample (this tree has no response_format), err/errlen on the spec calls, and the three additions
  * marked NEW (p36_qpool_available, p36_pool_spec_supported, p36_pool_session_set_mtp). */

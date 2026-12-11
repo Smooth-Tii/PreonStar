@@ -953,6 +953,20 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         e->stage_il2_end = 48u;
         e->stage_keep_head = true;
     }
+    if (opt->qpool_addr) {   /* Qwen4 pool coordinator (--qpool): this engine is S1 = layers [0,c1), no head */
+        uint32_t cuts[2] = {0u, 0u};
+        int nw = 0;
+        char perr[160];
+        if (opt->pool_connect || !q4pool_parse_cuts(opt, cuts, &nw, perr, sizeof(perr))) {
+            fprintf(stderr, "p36 qpool: %s\n", opt->pool_connect ? "--qpool cannot be combined with --pool-connect" : perr);
+            p36_engine_close(e);
+            return 1;
+        }
+        e->stage_il_start = 0u;
+        e->stage_il_end = cuts[0];
+        e->stage_il2_start = e->stage_il2_end = 0u;
+        e->stage_keep_head = false;
+    }
     e->n_threads = p36_resolve_thread_count(opt->n_threads);
     e->cpu_prefill_cap = opt->prefill_chunk ? opt->prefill_chunk : p36_default_cpu_prefill_cap();
     e->prefill_cap_override = opt->prefill_chunk;
@@ -1024,6 +1038,10 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         }
         if (!p36_bcq_engine_load(e, opt) ||
             (opt->vision_path && opt->vision_path[0] && !p36_engine_open_vision(e, opt))) {
+            p36_engine_close(e);
+            return 1;
+        }
+        if (opt->qpool_addr && !q4pool_open(e, opt)) {   /* the BCQ path returns here: the Qwen4 pool opens here too */
             p36_engine_close(e);
             return 1;
         }
@@ -1333,6 +1351,10 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         p36_engine_close(e);
         return 1;
     }
+    if (opt->qpool_addr && !q4pool_open(e, opt)) {
+        p36_engine_close(e);
+        return 1;
+    }
     *out = e;
     return 0;
 }
@@ -1340,6 +1362,7 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
 void p36_engine_close(p36_engine *e) {
     if (!e) return;
     p36_ink_pool_close(e);
+    q4pool_close(e);
 #ifndef P36_NO_GPU
     p36_gpu_tensor_free(e->vision_gpu_buf);
     free(e->vision_gpu_offsets);
@@ -1798,8 +1821,14 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     p36_session_reset_runtime(s);
     e->session_bytes += reserved;
     e->live_sessions++;
+    s->q4p_slot = -1;
     if (e->pool && !p36_ink_pool_register(e, s)) {
         fprintf(stderr, "p36: the pool supports at most 8 sessions\n");
+        p36_session_free(s);
+        return 1;
+    }
+    if (e->qpool && !q4pool_register(e, s)) {
+        fprintf(stderr, "p36 qpool: no worker slot for this session (at most 8, every worker must create it with the same config hash)\n");
         p36_session_free(s);
         return 1;
     }

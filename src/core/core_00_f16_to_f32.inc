@@ -855,6 +855,7 @@ struct p36_engine {
     bool stage_keep_head;
     bool stage_drop_head;
     void *pool;                 /* p36_ink_pool, NULL when the engine runs every layer itself */
+    void *qpool;                /* q4p_pool (core_qwen4_pool.inc, --qpool): Qwen4 BCQ pool coordinator, NULL = off */
 };
 
 struct p36_session {
@@ -912,7 +913,28 @@ struct p36_session {
     uint32_t clover_draft_len;
     int32_t clover_last_tok;
     bool clover_has_last_tok;
+    /* Qwen4 BCQ pool coordinator (core_qwen4_pool.inc). Unused unless engine->qpool is set. */
+    int q4p_slot;               /* worker slot of this session, -1 = none */
+    bool q4p_more;              /* p36_session_set_prefill_more: the slice's logits are not needed */
+    bool q4p_logits_deferred;   /* the last prefill call skipped its logits (q4p_more) */
+    bool q4p_pref_valid;        /* continuous step: the remote part for q4p_pref_pos is done, finish only commits */
+    uint32_t q4p_pref_pos;
+    bool q4p_armed;             /* p36_pool_sample_arm: the next head step also samples */
+    bool q4p_res_valid;         /* a remote sample result is waiting for p36_pool_sample_take */
+    bool q4p_mtp;               /* p36_pool_session_set_mtp: this request runs MTP (pooled) */
+    int q4p_res_token, q4p_res_rank;
+    uint64_t q4p_res_rng;
+    uint8_t *q4p_extra;         /* qs_sample_req + bias pairs for the last stage */
+    uint32_t q4p_extra_len;
+    uint64_t q4p_bias_hash;
 };
+
+/* Qwen4 BCQ pool coordinator entry points used by the engine, the session and the forward (core_qwen4_pool.inc). */
+static bool q4pool_open(p36_engine *e, const p36_engine_options *opt);
+static void q4pool_close(p36_engine *e);
+static bool q4pool_register(p36_engine *e, p36_session *s);
+static void q4pool_unregister(p36_engine *e, p36_session *s);
+static bool q4pool_parse_cuts(const p36_engine_options *opt, uint32_t cuts[2], int *n_workers, char *err, size_t errlen);
 
 typedef struct {
     uint32_t magic;

@@ -1471,7 +1471,7 @@ cpu: p36_cli_cpu.o linenoise_cpu.o p36_server_cpu.o rax_cpu.o p36_bench_cpu.o p3
 	$(CC) $(CPU_CFLAGS) -o p36_test p36_test_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 
 # --- GPU (default) objects ---
-p36_gpu_core.o: p36.c p36.h p36_image.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
+p36_gpu_core.o: p36.c p36.h p36_qstage_proto.h p36_qstage_sample.h p36_rpc.h p36_image.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36.c
 
 p36_vulkan.o: p36_vulkan.c p36_gpu.h p36_quant.h p36_iq2_tables_vulkan.inc p36_iq_tables.h p36_iq3s_grid_values.inc $(VULKAN_SHADERS) $(VK_INCS)
@@ -1610,7 +1610,7 @@ vulkan/rms_norm_rope_kv_qwen_quant.spv: vulkan/rms_norm_rope_kv_qwen_quant.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 # --- CPU-only objects (-DP36_NO_GPU) ---
-p36_cpu.o: p36.c p36.h p36_image.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
+p36_cpu.o: p36.c p36.h p36_qstage_proto.h p36_qstage_sample.h p36_rpc.h p36_image.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36.c
 
 p36_image.o: p36_image.c p36_image.h third_party/iris/jpeg.h third_party/iris/png.h
@@ -1649,7 +1649,7 @@ p36_remote_cpu.o: p36_remote.c p36_remote.h
 p36_test_cpu.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(CPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
-p36_sampling_test_core.o: p36.c p36.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
+p36_sampling_test_core.o: p36.c p36.h p36_qstage_proto.h p36_qstage_sample.h p36_rpc.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
 	$(CC) $(CPU_CFLAGS) -Wno-unused-function -DP36_TEST_HOOKS -c -o $@ p36.c
 
 tests/test_sampling.o: tests/test_sampling.c p36.h p36_cli_args.h

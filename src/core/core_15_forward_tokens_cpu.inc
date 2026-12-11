@@ -1740,6 +1740,12 @@ static bool p36_forward_tokens_vulkan_into_range(p36_session *s,
         return p36_forward_tokens_inkling2_vulkan(s, tokens, embeddings, n_tok, pos0,
                                                   logits_out, logits_all_rows);
     }
+    if (e->qpool && q4_lo == 0u && q4_hi == P36_N_LAYER) {
+        /* --qpool: this engine holds layers [0,c1) only. Prefill and decode reach the pool through
+         * p36_forward_tokens_vulkan; every other full-model caller (spec, clover, embeddings) is refused. */
+        fprintf(stderr, "p36 qpool: a full-model forward on a pool session is refused\n");
+        return false;
+    }
     if (n_tok > rt->prefill_cap) return false;
     p36_gpu_stream_expert_cache_note_tokens(n_tok);
     if (e->variant == P36_VARIANT_QWEN4EXP) {
@@ -2473,6 +2479,32 @@ static uint64_t p36_hprof_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* P36_LOGITS_DUMP=FILE (debug, logits parity gates): every forward that computes logits appends its
+ * P36_N_VOCAB f32 row. The pool coordinator writes the rows it gets from the last stage (--parity) to the same file,
+ * so cmp of a single-node run and a pool run decides bitwise logits parity. Off unless the variable is set. */
+static FILE *p36_logits_dump_file(void) {
+    static bool init;
+    static FILE *f;
+    if (!init) {
+        init = true;
+        const char *p = getenv("P36_LOGITS_DUMP");
+        if (p && p[0]) {
+            f = fopen(p, "wb");
+            if (!f) fprintf(stderr, "p36: P36_LOGITS_DUMP: cannot open %s\n", p);
+        }
+    }
+    return f;
+}
+
+static void p36_logits_dump_row(const float *row) {
+    FILE *f = p36_logits_dump_file();
+    if (!f || !row) return;
+    if (fwrite(row, sizeof(float), P36_N_VOCAB, f) != P36_N_VOCAB) fprintf(stderr, "p36: P36_LOGITS_DUMP: write failed\n");
+    fflush(f);
+}
+
+static bool q4pool_forward(p36_session *s, const int *tokens, uint32_t n_tok, uint32_t pos0, bool compute_logits);
+
 static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_t n_tok,
                                       uint32_t pos0, bool compute_logits) {
     static bool hprof_on, hprof_init;
@@ -2485,6 +2517,8 @@ static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_
     }
     if (hprof_on) h0 = p36_hprof_ns();
     if (!s) return false;
+    /* --qpool: layers [0,c1) here, the rest and the head on the workers. This engine holds no logits. */
+    if (s->engine->qpool) return q4pool_forward(s, tokens, n_tok, pos0, compute_logits);
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!p36_forward_tokens_vulkan_into(s,
                                         tokens,
@@ -2524,6 +2558,12 @@ static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_
                 return false;
             }
             s->logits_host_valid = true;
+        }
+        if (p36_logits_dump_file()) {   /* debug only: a separate buffer, the session's logits state is unchanged */
+            float *row = (float *)malloc((size_t)P36_N_VOCAB * sizeof(float));
+            if (row && p36_gpu_tensor_read(rt->logits, 0, row, (uint64_t)P36_N_VOCAB * sizeof(float)))
+                p36_logits_dump_row(row);
+            free(row);
         }
     }
     if (hprof_on) {
