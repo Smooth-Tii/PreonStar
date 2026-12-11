@@ -397,6 +397,111 @@ void p36_image_patches_free(p36_image_patches *patches) {
     memset(patches, 0, sizeof(*patches));
 }
 
+/* Qwen-VL images are resized with a port of llama.cpp img_tool::resize_pillow
+ * (tools/mtmd/mtmd-image.cpp): the Pillow separable bicubic (a = -0.5, filter
+ * widened when downscaling, 22-bit fixed point, horizontal pass first, u8
+ * between and after the passes). HF Qwen2VLImageProcessor resizes with Pillow
+ * too, so a bit-exact port gives the same u8 pixels as both references. The
+ * image is stretched to the smart_resize size, no letterbox (the official
+ * Qwen-VL processors and llama.cpp PAD_NONE do the same). */
+static double p36_pillow_bicubic(double x) {
+    const double a = -0.5;
+    if (x < 0.0) x = -x;
+    if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
+    if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+    return 0.0;
+}
+
+static int p36_pillow_weights(int in_size, int out_size, int **bounds_out, int32_t **weights_out) {
+    const int precision_bits = 32 - 8 - 2;
+    double scale = (double)in_size / out_size, filterscale = scale;
+    if (filterscale < 1.0) filterscale = 1.0;
+    const double support = 2.0 * filterscale;
+    const int ksize = (int)ceil(support) * 2 + 1;
+    double *pre = calloc((size_t)out_size * ksize, sizeof(*pre));
+    int *bounds = malloc((size_t)out_size * 2 * sizeof(*bounds));
+    int32_t *weights = malloc((size_t)out_size * ksize * sizeof(*weights));
+    if (!pre || !bounds || !weights) { free(pre); free(bounds); free(weights); return 0; }
+    for (int xx = 0; xx < out_size; xx++) {
+        const double center = (xx + 0.5) * scale, ss = 1.0 / filterscale;
+        double ww = 0.0;
+        int xmin = (int)(center - support + 0.5);
+        if (xmin < 0) xmin = 0;
+        int xmax = (int)(center + support + 0.5);
+        if (xmax > in_size) xmax = in_size;
+        xmax -= xmin;
+        int x;
+        for (x = 0; x < xmax; x++) {
+            double w = p36_pillow_bicubic((x + xmin - center + 0.5) * ss);
+            pre[(size_t)xx * ksize + x] = w;
+            ww += w;
+        }
+        for (x = 0; x < xmax; x++) if (ww != 0.0) pre[(size_t)xx * ksize + x] /= ww;
+        bounds[xx * 2] = xmin;
+        bounds[xx * 2 + 1] = xmax;
+    }
+    const double fxp = ldexp(1.0, precision_bits);
+    for (size_t i = 0; i < (size_t)out_size * ksize; i++) {
+        const double r = pre[i] * fxp + (pre[i] < 0 ? -0.5 : 0.5);
+        weights[i] = (int32_t)r;
+    }
+    free(pre);
+    *bounds_out = bounds;
+    *weights_out = weights;
+    return ksize;
+}
+
+static uint8_t p36_clip8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
+
+/* dst (tw x th x 3 u8) = src (sw x sh) resized; returns 0 on allocation failure */
+static int p36_resize_pillow_u8(const uint8_t *src, int sw, int sh, uint8_t *dst, int tw, int th) {
+    const int pb = 32 - 8 - 2;
+    if (tw == sw && th == sh) { memcpy(dst, src, (size_t)sw * sh * 3u); return 1; }
+    int *bh = NULL, *bv = NULL; int32_t *kh = NULL, *kv = NULL;
+    int ksh = 0, ksv = 0;
+    if (tw != sw && !(ksh = p36_pillow_weights(sw, tw, &bh, &kh))) return 0;
+    if (th != sh && !(ksv = p36_pillow_weights(sh, th, &bv, &kv))) { free(bh); free(kh); return 0; }
+    const uint8_t *cur = src;
+    uint8_t *tmp = NULL;
+    int cw = sw;
+    if (tw != sw) {   /* horizontal pass first, as Pillow */
+        uint8_t *o = (th != sh) ? (tmp = malloc((size_t)tw * sh * 3u)) : dst;
+        if (!o) { free(bh); free(kh); free(bv); free(kv); return 0; }
+        for (int yy = 0; yy < sh; yy++) {
+            const uint8_t *row = src + (size_t)yy * sw * 3u;
+            for (int xx = 0; xx < tw; xx++) {
+                const int xmin = bh[xx * 2], xcnt = bh[xx * 2 + 1];
+                const int32_t *k = kh + (size_t)xx * ksh;
+                const uint8_t *q = row + (size_t)xmin * 3u;
+                int32_t s0 = 1 << (pb - 1), s1 = 1 << (pb - 1), s2 = 1 << (pb - 1);
+                for (int x = 0; x < xcnt; x++) { s0 += q[0] * k[x]; s1 += q[1] * k[x]; s2 += q[2] * k[x]; q += 3; }
+                uint8_t *d = o + ((size_t)yy * tw + xx) * 3u;
+                d[0] = p36_clip8(s0 >> pb); d[1] = p36_clip8(s1 >> pb); d[2] = p36_clip8(s2 >> pb);
+            }
+        }
+        cur = o; cw = tw;
+    }
+    if (th != sh) {
+        const size_t re = (size_t)cw * 3u;
+        int32_t *acc = malloc(re * sizeof(*acc));
+        if (!acc) { free(tmp); free(bh); free(kh); free(bv); free(kv); return 0; }
+        for (int yy = 0; yy < th; yy++) {
+            const int ymin = bv[yy * 2], ycnt = bv[yy * 2 + 1];
+            const int32_t *k = kv + (size_t)yy * ksv;
+            for (size_t i = 0; i < re; i++) acc[i] = 1 << (pb - 1);
+            for (int y = 0; y < ycnt; y++) {
+                const uint8_t *row = cur + (size_t)(ymin + y) * re;
+                for (size_t i = 0; i < re; i++) acc[i] += row[i] * k[y];
+            }
+            uint8_t *d = dst + (size_t)yy * re;
+            for (size_t i = 0; i < re; i++) d[i] = p36_clip8(acc[i] >> pb);
+        }
+        free(acc);
+    }
+    free(tmp); free(bh); free(kh); free(bv); free(kv);
+    return 1;
+}
+
 int p36_image_preprocess_qwen3vl(
         p36_image_patches *out,
         const p36_image *image,
@@ -419,32 +524,44 @@ int p36_image_preprocess_qwen3vl(
         return 0;
     }
 
-    /* nearbyint rounds half to even, as Python round() and the reference do. */
-    uint32_t width = (uint32_t)nearbyint((double)image->width / factor) * factor;
-    uint32_t height = (uint32_t)nearbyint((double)image->height / factor) * factor;
+    /* Float arithmetic in the order of mtmd img_tool::calc_size_preserved_ratio,
+     * so the grid is the reference grid also where float and double round
+     * differently.  nearbyintf rounds half to even, as Python round() and the
+     * reference (round_half_even) do. */
+    const float ff = (float)factor;
+    const float iw = (float)image->width, ih = (float)image->height;
+    uint32_t width = (uint32_t)nearbyintf(iw / ff) * factor;
+    uint32_t height = (uint32_t)nearbyintf(ih / ff) * factor;
     if (width < factor) width = factor;
     if (height < factor) height = factor;
     if ((uint64_t)width * height > max_pixels) {
-        double beta = sqrt((double)image->width * image->height / (double)max_pixels);
-        width = (uint32_t)floor((double)image->width / beta / factor) * factor;
-        height = (uint32_t)floor((double)image->height / beta / factor) * factor;
+        const float beta = sqrtf(ih * iw / (float)max_pixels);
+        height = (uint32_t)floorf(ih / beta / ff) * factor;
+        width = (uint32_t)floorf(iw / beta / ff) * factor;
         if (width < factor) width = factor;
         if (height < factor) height = factor;
     } else if ((uint64_t)width * height < min_pixels) {
-        double beta = sqrt((double)min_pixels / ((double)image->width * image->height));
-        width = (uint32_t)ceil((double)image->width * beta / factor) * factor;
-        height = (uint32_t)ceil((double)image->height * beta / factor) * factor;
+        const float beta = sqrtf((float)min_pixels / (ih * iw));
+        height = (uint32_t)ceilf(ih * beta / ff) * factor;
+        width = (uint32_t)ceilf(iw * beta / ff) * factor;
     }
 
     size_t canvas_values = (size_t)width * height * 3u;
     float *canvas = malloc(canvas_values * sizeof(*canvas));
-    if (!canvas) {
+    uint8_t *resized = malloc(canvas_values);
+    if (!canvas || !resized ||
+        !p36_resize_pillow_u8(image->rgb, (int)image->width, (int)image->height,
+                              resized, (int)width, (int)height)) {
+        free(canvas);
+        free(resized);
         p36_image_error(error, error_cap, "unable to allocate resized image");
         return 0;
     }
-    p36_resize_rgb_bicubic(image->rgb, image->width, image->height,
-                           canvas, width, height, width);
-    for (size_t i = 0; i < canvas_values; i++) canvas[i] = canvas[i] / 127.5f - 1.0f;
+    /* (x / 255 - mean) / std with mean = std = 0.5, the preprocessor_config.json
+     * values, in the reference's operation order. */
+    for (size_t i = 0; i < canvas_values; i++)
+        canvas[i] = ((float)resized[i] / 255.0f - 0.5f) / 0.5f;
+    free(resized);
 
     uint32_t grid_width = width / 16u;
     uint32_t grid_height = height / 16u;

@@ -3,6 +3,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef P36_WAVE32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_wg_reduce.glsl"
+#endif
 
 /* Zero-barrier wave64 q8_K activation quantization on GPU.
  * One workgroup (64 threads = 1 wave64) handles one 256-wide block from one token row:
@@ -49,14 +53,24 @@ void main(void) {
     vec4 v = xv[xbase4 + lid];
     vec4 av = abs(v);
     float max_a = max(max(av.x, av.y), max(av.z, av.w));
+#ifdef P36_WAVE32
+    float gmax_a = p36_wg_max(max_a);
+#else
     float gmax_a = subgroupMax(max_a);
+#endif
 
     float iscale = 0.0f;
     float d = 0.0f;
     if (gmax_a > 0.0f) {
         float cand_v = (av.x == gmax_a) ? v.x : ((av.y == gmax_a) ? v.y : ((av.z == gmax_a) ? v.z : v.w));
+#ifdef P36_WAVE32
+        /* gmax_a is workgroup-uniform here, so this branch is uniform. */
+        uint win_lane = p36_wg_min((max_a == gmax_a) ? lid : 64u);
+        float maxv = p36_wg_bcast(cand_v, win_lane);
+#else
         uint win_lane = subgroupMin((max_a == gmax_a) ? lid : 64u);
         float maxv = subgroupShuffle(cand_v, win_lane);
+#endif
         iscale = -127.0f / maxv;
         d = 1.0f / iscale;
     }

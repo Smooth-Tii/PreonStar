@@ -215,6 +215,60 @@ static int p36_vk_quantize_q8_k_dispatch(p36_gpu_tensor *q8,
     return ok;
 }
 
+#include "p36_q8k_stage.h"
+
+static p36_gpu_tensor *p36_gpu_tensor_root(const p36_gpu_tensor *tensor, uint64_t *offset);
+
+/* Number of host q8_K fallbacks that went through a staging buffer.  The
+ * first one also prints one stderr line, so a log shows if the path ran. */
+static uint64_t p36_vk_q8k_staged_calls;
+
+/* Host q8_K quantizer for an x and/or out without a host mapping (stage is
+ * a P36_Q8K_STAGE_* mask).  x is copied to a host-visible buffer by the
+ * GPU, quantized on the host into a host-visible buffer, and that buffer
+ * is copied to out by the GPU.  The copy into out is recorded in the open
+ * batch, so later GPU readers of out see it in order. */
+static int p36_vk_quantize_q8_k_host_staged(p36_gpu_tensor *out,
+                                            const p36_gpu_tensor *x,
+                                            uint64_t in_dim,
+                                            uint64_t n_tok,
+                                            uint64_t x_bytes,
+                                            uint64_t q8_bytes,
+                                            unsigned stage) {
+    p36_gpu_tensor *x_stage = NULL;
+    p36_gpu_tensor *q_stage = NULL;
+    const p36_gpu_tensor *x_src = x;
+    p36_gpu_tensor *q_dst = out;
+    int ok = 0;
+
+    if (p36_vk_q8k_staged_calls++ == 0)
+        fprintf(stderr, "p36: q8_K host fallback through a host-visible staging buffer (stage x=%d out=%d)\n",
+                (stage & P36_Q8K_STAGE_X) != 0, (stage & P36_Q8K_STAGE_OUT) != 0);
+    if (stage & P36_Q8K_STAGE_X) {
+        x_stage = p36_gpu_tensor_alloc_uninitialized(x_bytes);
+        if (!x_stage || !p36_gpu_tensor_copy(x_stage, 0, x, 0, x_bytes)) goto done;
+        x_src = x_stage;
+    }
+    if (stage & P36_Q8K_STAGE_OUT) {
+        q_stage = p36_gpu_tensor_alloc_uninitialized(q8_bytes);
+        if (!q_stage) goto done;
+        q_dst = q_stage;
+    }
+    {
+        const float *x_host = p36_vk_tensor_contents_labeled((p36_gpu_tensor *)x_src, "submit_wait_q8k_quant_x");
+        p36_vk_block_q8_K *q8_host = p36_vk_tensor_contents_labeled(q_dst, "submit_wait_q8k_quant_out");
+        if (!x_host || !q8_host) goto done;
+        p36_vk_quantize_q8_k_host(q8_host, x_host, n_tok, in_dim);
+    }
+    if (q_stage && !p36_gpu_tensor_copy(out, 0, q_stage, 0, q8_bytes)) goto done;
+    ok = 1;
+done:
+    /* Release defers the free until the GPU copies that use them complete. */
+    p36_gpu_tensor_free(x_stage);
+    p36_gpu_tensor_free(q_stage);
+    return ok;
+}
+
 int p36_gpu_quantize_q8_k_tensor(p36_gpu_tensor *out,
                                  const p36_gpu_tensor *x,
                                  uint64_t in_dim,
@@ -248,6 +302,20 @@ int p36_gpu_quantize_q8_k_tensor(p36_gpu_tensor *out,
         return 1;
     }
 
+    /* Host fallback.  It needs a host mapping of x and of out.  A tensor in
+     * private DEVICE_LOCAL scratch (not HOST_VISIBLE, root->data == NULL)
+     * has none: before this change the call returned 0 there.  Condition
+     * for the staging path: the root buffer of x or of out has no host
+     * mapping.  See p36_q8k_stage.h.  On the BC-250 the GPU quantizer above
+     * returns first in the default config, so this point is not reached. */
+    {
+        const p36_gpu_tensor *x_root = p36_gpu_tensor_root(x, NULL);
+        const p36_gpu_tensor *out_root = p36_gpu_tensor_root(out, NULL);
+        unsigned stage = p36_q8k_stage_mask(x_root && x_root->data != NULL,
+                                            out_root && out_root->data != NULL);
+        if (stage) return p36_vk_quantize_q8_k_host_staged(out, x, in_dim, n_tok,
+                                                           x_bytes, q8_bytes, stage);
+    }
     const float *x_host = p36_vk_tensor_contents_labeled((p36_gpu_tensor *)x, "submit_wait_q8k_quant_x");
     p36_vk_block_q8_K *q8_host = p36_vk_tensor_contents_labeled(out, "submit_wait_q8k_quant_out");
     if (!x_host || !q8_host) return 0;
@@ -334,7 +402,39 @@ static void p36_vk_kernel_destroy(p36_vk_kernel *k) {
     k->ready = false;
 }
 
+static void *p36_read_file_at(const char *path, size_t *len_out);
+
+/* Wave32 SPIR-V set.  When the device reports subgroupSize == 32 (for
+ * example NVIDIA), a shader "vulkan/X.spv" is first looked up as
+ * "vulkan_w32/X.spv", with the same search order as below.  Only shaders
+ * whose wave64 build reduces a 64-lane workgroup with one subgroup op have
+ * a vulkan_w32/ copy (Makefile VULKAN_W32_SHADERS, built with -DP36_WAVE32).
+ * Any other subgroup size, the BC-250 (64) included, never looks there. */
 static void *p36_read_file(const char *path, size_t *len_out) {
+    if (p36_vk.subgroup_size == 32u && path && strncmp(path, "vulkan/", 7) == 0) {
+        static int w32_checked = 0;
+        char w32[PATH_MAX];
+        if (!w32_checked) {
+            size_t probe_len = 0;
+            void *probe = p36_read_file_at("vulkan_w32/quantize_q8_k.spv", &probe_len);
+            if (!probe)
+                fprintf(stderr, "p36: WARNING subgroup 32 but no vulkan_w32/ SPIR-V set found: "
+                                "K-quant decode and the q8_K quantizer give wrong results\n");
+            free(probe);
+            w32_checked = 1;
+        }
+        if (snprintf(w32, sizeof(w32), "vulkan_w32/%s", path + 7) < (int)sizeof(w32)) {
+            void *buf = p36_read_file_at(w32, len_out);
+            if (buf) {
+                if (getenv("P36_VK_SHADER_TRACE")) fprintf(stderr, "p36: shader %s from vulkan_w32/\n", path);
+                return buf;
+            }
+        }
+    }
+    return p36_read_file_at(path, len_out);
+}
+
+static void *p36_read_file_at(const char *path, size_t *len_out) {
     char rooted[PATH_MAX];
     FILE *fp = NULL;
     const char *env_dir = getenv("P36_SHADER_DIR");

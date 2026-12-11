@@ -172,6 +172,8 @@ typedef struct {
     p36_vk_kernel vision_attention;
     p36_vk_kernel vision_attention_hd64;
     p36_vk_kernel vision_attention_hd72;
+    p36_vk_kernel vision_attention_tiled_hd72;      /* card #274 */
+    p36_vk_kernel vision_attention_tiled_hd72_f32;  /* card #274, P36_VIS_ATTN_F32=1 */
     p36_vk_kernel vision_ops;
     p36_vk_kernel matmul_f32;
     p36_vk_kernel matmul_f32_fast;
@@ -377,6 +379,7 @@ typedef struct {
     uint64_t *arena_plan_sizes;
     uint32_t arena_plan_count;
     uint32_t arena_plan_next;
+    bool arena_tail_exact;
     p36_gpu_tensor *iq_tables;
     p36_gpu_tensor *attn_part;
     uint64_t attn_part_bytes;
@@ -547,6 +550,7 @@ enum {
     P36_VK_POOL_CAP = 256,
     P36_VK_POOL_MAX_BYTES = 1u << 20,
     P36_VK_PRIVATE_POOL_CAP = 64,
+    /* device-local scratch budget, process-wide (P36_VK_PRIVATE_LIMIT_MB overrides) */
     P36_VK_PRIVATE_LIMIT = 512u << 20,
     P36_VK_MAX_THREADS = 32,
 };
@@ -609,6 +613,10 @@ static uint32_t p36_vk_retired_n;
  * submission order).  A root whose last_use_seq is <= completed_seq has
  * no pending GPU references and can retire without draining anything. */
 static uint64_t p36_vk_submit_seq;
+/* Source of write generations: every recorded write takes the next value, so a generation is never reused,
+ * not even by a different tensor struct that malloc places at a freed root's address (the b16 panel cache
+ * keys on root pointer + generation and returned a stale panel on such an ABA match). */
+static uint64_t p36_vk_write_gen_next;
 static uint64_t p36_vk_completed_seq;
 
 /* P36_VK_PROF=1 wall-clock accounting: where a forward pass actually waits.

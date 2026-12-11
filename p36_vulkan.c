@@ -16,6 +16,7 @@
 #include "vk_04_arena_plan_unlocked.inc"
 #include "vk_05_stream_weight_tensor_unlocke.inc"
 #include "vk_06_prof_report.inc"
+#include "p36_vis_attn_tiled.h"   /* card #274: pure helpers for the tiled vision attention dispatch in vk_07 */
 #include "vk_07_gpu_set_dense_model.inc"
 #include "vk_08_q8_0_quant_wait_name.inc"
 #include "vk_09_predequant_b16_unlocked.inc"

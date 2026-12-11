@@ -5,6 +5,10 @@
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef P36_WAVE32
+#extension GL_GOOGLE_include_directive : require
+#include "p36_wg_reduce.glsl"
+#endif
 #ifdef P36_Q2_0_ONLY
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
@@ -122,7 +126,11 @@ void main(void) {
     }
 
     [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+#ifdef P36_WAVE32
+        float total = p36_wg_add(acc[r]);
+#else
         float total = subgroupAdd(acc[r]);
+#endif
         uint row = first_row + r;
         if (lid == 0u && row < pc.out_dim) y[row] = total * pc.scale;
     }
@@ -414,7 +422,11 @@ void main(void) {
     }
 
     for (uint r = 0u; r < ROWS; r++) {
+#ifdef P36_WAVE32
+        float total = p36_wg_add(acc[r]);
+#else
         float total = subgroupAdd(acc[r]);
+#endif
         uint row = first_row + r;
         if (lid == 0u && row < pc.out_dim) y[row] = total * pc.scale;
     }

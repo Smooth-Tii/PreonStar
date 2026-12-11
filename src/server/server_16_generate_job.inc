@@ -54,11 +54,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
     char *disk_cache_path = NULL;
-    /* Inkling-2 reuses only an exact token prefix.  The text-prefix match
-     * strips the reasoning block of the last turn and then keeps its sampled
-     * tokens in the KV, so the reply reads reasoning that the prompt does not
-     * have (for example after a tool result). */
-    const bool text_reuse = !p36_engine_is_inkling2(s->engine);
+    /* Text-prefix reuse strips the reasoning block of the last turn and keeps its sampled tokens in the KV.
+     * Inkling-2: the reply would read reasoning the prompt does not have (for example after a tool result).
+     * Qwen4: a text-prefix match can keep sampled tokens whose split differs from the prompt's canonical
+     * tokenization. Both reuse only the exact token prefix or a snapshot rollback to it. */
+    const bool text_reuse = !p36_engine_is_inkling2(s->engine) && !j->req.qwen4;
     if (cached == 0 && !j->req.cache_prompt_off && text_reuse) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
