@@ -45,6 +45,8 @@ VULKAN_SHADERS := \
 	vulkan/vision_attention.spv \
 	vulkan/vision_attention_hd64.spv \
 	vulkan/vision_attention_hd72.spv \
+	vulkan/vision_attention_tiled_hd72.spv \
+	vulkan/vision_attention_tiled_hd72_f32.spv \
 	vulkan/vision_ops.spv \
 	vulkan/matmul_f32.spv \
 	vulkan/matmul_f32_fast.spv \
@@ -614,6 +616,13 @@ vulkan/vision_attention_hd64.spv: vulkan/vision_attention_hd64.comp
 
 vulkan/vision_attention_hd72.spv: vulkan/vision_attention_hd72.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+# card #274: tiled flash vision attention, head_dim 72. K/V in LDS as f32 (default) or f16 (P36_VIS_ATTN_F32=0).
+# The same source builds head_dim 64 with -DHD=64 (not wired yet).
+vulkan/vision_attention_tiled_hd72.spv: vulkan/vision_attention_tiled.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DHD=72 -o $@ $<
+
+vulkan/vision_attention_tiled_hd72_f32.spv: vulkan/vision_attention_tiled.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DHD=72 -DKV_F32=1 -o $@ $<
 
 vulkan/vision_ops.spv: vulkan/vision_ops.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -1419,6 +1428,14 @@ tests/test_ckpt_stage.o: tests/test_ckpt_stage.c p36.h
 tests/test_ckpt_stage: tests/test_ckpt_stage.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
+# Qwen4 batched decode gate (model-backed, not part of check):
+# P36_TEST_MODEL=<qwen4 dir> P36_TEST_KV=q8_0,q8_0 ./tests/test_qwen4_batched_decode --np 2,3,4
+tests/test_qwen4_batched_decode.o: tests/test_qwen4_batched_decode.c p36.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+tests/test_qwen4_batched_decode: tests/test_qwen4_batched_decode.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
 tests/test_moe_down.o: tests/test_moe_down.c p36_gpu.h p36_cli_args.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
@@ -1477,7 +1494,7 @@ cpu: p36_cli_cpu.o linenoise_cpu.o p36_server_cpu.o rax_cpu.o p36_bench_cpu.o p3
 p36_gpu_core.o: p36.c p36.h p36_image.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
 	$(CC) $(GPU_CFLAGS) -c -o $@ p36.c
 
-p36_vulkan.o: p36_vulkan.c p36_gpu.h p36_quant.h p36_iq2_tables_vulkan.inc p36_iq_tables.h p36_iq3s_grid_values.inc $(VULKAN_SHADERS) $(VK_INCS)
+p36_vulkan.o: p36_vulkan.c p36_gpu.h p36_quant.h p36_iq2_tables_vulkan.inc p36_iq_tables.h p36_iq3s_grid_values.inc $(VULKAN_SHADERS) $(VK_INCS) src/vulkan/p36_q8k_stage.h
 	$(CC) $(GPU_CFLAGS) $(VULKAN_CFLAGS) -c -o $@ p36_vulkan.c
 
 p36_cli.o: p36_prompt_prefix.h p36_cli.c p36.h p36_cli_args.h p36_ssd.h linenoise.h
@@ -1554,10 +1571,16 @@ tests/test_qs_pick: tests/test_qs_pick.c p36_qstage_pick.h
 tests/test_qs_sample: tests/test_qs_sample.c p36_qstage_proto.h p36_qstage_sample.h p36_qstage_pick.h p36_rpc.o p36_rpc.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_qs_sample.c p36_rpc.o $(LDLIBS)
 
+tests/test_q8k_stage: tests/test_q8k_stage.c src/vulkan/p36_q8k_stage.h
+	$(CC) $(CPU_CFLAGS) -o $@ tests/test_q8k_stage.c $(LDLIBS)
+
+test-q8k-stage: tests/test_q8k_stage
+	./tests/test_q8k_stage
+
 tests/test_json_mode: tests/test_json_mode.c p36_json_mode.h
 	$(CC) $(CPU_CFLAGS) -o $@ tests/test_json_mode.c
 
-p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
+p36_test.o: tests/p36_test.c tests/p36_tool_repair_test.inc p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
 gguf-tools/quality-testing/score_openrouter.o: gguf-tools/quality-testing/score_openrouter.c p36.h p36_cli_args.h p36_ssd.h p36_prompt_prefix.h
@@ -1577,6 +1600,61 @@ vulkan/hadamard_prepare.spv: vulkan/hadamard_prepare.comp
 
 vulkan/quantize_q8_k.spv: vulkan/quantize_q8_k.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+# --- wave32 SPIR-V set (32-lane devices, for example NVIDIA) ---
+# Same sources and the same per-target defines as the vulkan/ rules above,
+# plus -DP36_WAVE32, which swaps each whole-workgroup subgroup reduce for the
+# p36_wg_* helpers in vulkan/p36_wg_reduce.glsl. Output goes to vulkan_w32/.
+# The vulkan/ blobs do not change. At runtime p36_read_file() tries
+# vulkan_w32/ first only when the device reports subgroupSize == 32.
+# W32_DEFS must stay equal to the defines of the matching vulkan/ rule.
+W32_EXTRA := dense_extra_decode dense_extra_decode_q2_0 dense_extra_decode_pq2_0 \
+	dense_extra_decode_iq2s dense_extra_decode_iq2xxs dense_extra_decode_iq2xs
+W32_KQUANT := dense_kquant_decode dense_q4k_decode dense_q4k_decode_r1 dense_q2k_decode \
+	dense_q3k_decode dense_q6k_decode dense_q5k_decode \
+	dense_q3k_rows dense_q3k_rows2 dense_q3k_rows3 dense_q4k_rows dense_q4k_rows2 dense_q4k_rows3 \
+	dense_q5k_rows dense_q5k_rows2 dense_q5k_rows3 dense_q6k_rows dense_q6k_rows2 dense_q6k_rows3
+VULKAN_W32_SHADERS := $(patsubst %,vulkan_w32/%.spv,$(W32_EXTRA) $(W32_KQUANT) quantize_q8_k)
+
+vulkan_w32/dense_extra_decode_q2_0.spv: W32_DEFS := -DP36_Q2_0_ONLY=1
+vulkan_w32/dense_extra_decode_pq2_0.spv: W32_DEFS := -DP36_Q2_0_ONLY=1 -DP36_PQ2_0=1
+vulkan_w32/dense_extra_decode_iq2s.spv: W32_DEFS := -DP36_IQ2S_ONLY=1
+vulkan_w32/dense_extra_decode_iq2xxs.spv: W32_DEFS := -DP36_IQ2XXS_ONLY=1
+vulkan_w32/dense_extra_decode_iq2xs.spv: W32_DEFS := -DP36_IQ2XS_ONLY=1
+vulkan_w32/dense_q4k_decode.spv: W32_DEFS := -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0
+vulkan_w32/dense_q4k_decode_r1.spv: W32_DEFS := -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS=1u
+vulkan_w32/dense_q2k_decode.spv: W32_DEFS := -DP36_Q2K_ONLY=1
+vulkan_w32/dense_q3k_decode.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0
+vulkan_w32/dense_q6k_decode.spv: W32_DEFS := -DP36_Q6K_ONLY=1
+vulkan_w32/dense_q5k_decode.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0
+vulkan_w32/dense_q3k_rows.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=4
+vulkan_w32/dense_q3k_rows2.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=2
+vulkan_w32/dense_q3k_rows3.spv: W32_DEFS := -DP36_Q3K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=3
+vulkan_w32/dense_q4k_rows.spv: W32_DEFS := -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=4
+vulkan_w32/dense_q4k_rows2.spv: W32_DEFS := -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=2
+vulkan_w32/dense_q4k_rows3.spv: W32_DEFS := -DP36_Q4K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=3
+vulkan_w32/dense_q5k_rows.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=4
+vulkan_w32/dense_q5k_rows2.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=2
+vulkan_w32/dense_q5k_rows3.spv: W32_DEFS := -DP36_Q5K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=3
+vulkan_w32/dense_q6k_rows.spv: W32_DEFS := -DP36_Q6K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=4
+vulkan_w32/dense_q6k_rows2.spv: W32_DEFS := -DP36_Q6K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=2
+vulkan_w32/dense_q6k_rows3.spv: W32_DEFS := -DP36_Q6K_ONLY=1 -DP36_BOUNDS=0 -DP36_ROWS_TOK=3
+
+$(patsubst %,vulkan_w32/%.spv,$(W32_EXTRA)): vulkan_w32/%.spv: vulkan/dense_extra_decode.comp vulkan/p36_wg_reduce.glsl
+	@mkdir -p vulkan_w32
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_WAVE32 $(W32_DEFS) -o $@ $<
+
+$(patsubst %,vulkan_w32/%.spv,$(W32_KQUANT)): vulkan_w32/%.spv: vulkan/dense_kquant_decode.comp vulkan/p36_wg_reduce.glsl
+	@mkdir -p vulkan_w32
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_WAVE32 $(W32_DEFS) -o $@ $<
+
+vulkan_w32/quantize_q8_k.spv: vulkan/quantize_q8_k.comp vulkan/p36_wg_reduce.glsl
+	@mkdir -p vulkan_w32
+	$(GLSLC) -O --target-env=vulkan1.1 -DP36_WAVE32 $(W32_DEFS) -o $@ $<
+
+# Extra prerequisites of the default goal. A separate line, because the
+# "all:" rule is read before VULKAN_W32_SHADERS is defined.
+all: $(VULKAN_W32_SHADERS)
 
 vulkan/router_topk.spv: vulkan/router_topk.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
@@ -1652,7 +1730,7 @@ p36_web_cpu.o: p36_web.c p36_web.h
 p36_remote_cpu.o: p36_remote.c p36_remote.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_remote.c
 
-p36_test_cpu.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_tool_text.h $(SERVER_INCS)
+p36_test_cpu.o: tests/p36_test.c tests/p36_tool_repair_test.inc p36_server.c p36.h p36_cli_args.h rax.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(CPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
 p36_sampling_test_core.o: p36.c p36.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
@@ -1692,7 +1770,7 @@ test: all p36_agent_test $(WEB_STATE_TEST) $(SAMPLING_TEST) $(TOPK8_TEST) test-q
 	python3 tests/test_agent_workspace_jail.py ./p36-agent
 	./tests/test_sampling
 	./$(TOPK8_TEST)
-	./p36_test --quant-primitives --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --server
+	./p36_test --quant-primitives --ssd-cache-shrink --qwen-tool-call-format --tool-repair --vector-fixtures --qwen3vl-image-preprocess --server
 
 test-quick: test
 
@@ -1702,7 +1780,14 @@ test-unit: test
 # model nor a Vulkan device, so a red run means the tree is broken rather than
 # the machine is bare.  This is what .github/workflows/ci.yml runs; the
 # model-backed suites in "test" stay on a workstation.
-check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST)
+# tiled vision flash attention (head_dim 72): host helpers + CPU emulation of the shader tiling vs a
+# double reference
+tests/test_vis_attn_tiled: tests/test_vis_attn_tiled.c p36_vis_attn_tiled.h
+	$(CC) $(CPU_CFLAGS) -I. -o $@ tests/test_vis_attn_tiled.c -lm
+
+check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST) tests/test_vis_attn_tiled tests/test_q8k_stage
+	./tests/test_vis_attn_tiled
+	./tests/test_q8k_stage
 	./$(WEB_STATE_TEST)
 	./tests/test_json_mode
 	./$(POWER_HINT_TEST)
@@ -1710,8 +1795,10 @@ check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST)
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
+	./p36_test --tool-repair
 	./p36_test --vector-fixtures
 	$(MAKE) test-distributed
+	./p36_test --qwen3vl-image-preprocess
 	./p36_test --server
 	@echo "check: ok"
 
@@ -1837,11 +1924,15 @@ test-long: p36_test
 		-o $@ tests/test-vectors/llama_qwen_logprobs_capture.c \
 		$(LLAMA_LIBS) $(LDLIBS) $(LLAMA_LDLIBS)
 
-p36_llama_test.o: tests/p36_test.c p36_server.c p36.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
+p36_llama_test.o: tests/p36_test.c tests/p36_tool_repair_test.inc p36_server.c p36.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(CPU_CFLAGS) $(LLAMA_INCLUDE) -DP36_WITH_LLAMA -Wno-unused-function -c -o $@ tests/p36_test.c
 
 p36_llama_test: p36_llama_test.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS)
 	$(CC) $(CPU_CFLAGS) -o $@ p36_llama_test.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LLAMA_LIBS) $(LDLIBS) $(LLAMA_LDLIBS)
+
+# render a chat body with the server's prompt renderer (Qwen4 vs the built-in Qwen path), CPU build.
+tests/qwen4_render_dump: tests/qwen4_render_dump.c p36_server.c p36.h p36_tool_text.h $(SERVER_INCS) rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS)
+	$(CC) $(CPU_CFLAGS) -Wno-unused-function -o $@ tests/qwen4_render_dump.c rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 
 p36_reference_test: p36_test_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS)
 	$(CC) $(CPU_CFLAGS) -o $@ p36_test_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
@@ -1853,7 +1944,7 @@ p36_agent_test: p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_p
 	$(CC) $(GPU_CFLAGS) -o $@ p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_prefix.o p36_web.o p36_remote.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 clean:
-	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 
 p36_prompt_prefix.o: p36_prompt_prefix.c p36_prompt_prefix.h p36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_prompt_prefix.c

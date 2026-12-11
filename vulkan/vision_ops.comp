@@ -33,6 +33,13 @@
  *          coordinate comes from the 2x2 merge-order decode of r.
  *          rows = patch rows, width = embd, param0 = n_per_side, param1 = grid_w.
  *          Dispatch: ((rows * width + 255) / 256, 1, 1)
+ * op == 10: GELU_TANH + optional Bias (in-place on A), the tanh approximation
+ *          the Qwen-VL vision config names (hidden_act gelu_pytorch_tanh):
+ *          v = A[i] + (param0 != 0 ? C[i % width] : 0.0)
+ *          A[i] = 0.5 * v * (1 + tanh(sqrt(2/pi) * (v + 0.044715 * v^3)))
+ *          tanh(z) is evaluated as 1 - 2 / (exp(2z) + 1), as ggml-vulkan
+ *          gelu.comp does, so a large |v| saturates instead of giving inf/inf.
+ *          Dispatch: ((rows * width + 255) / 256, 1, 1)
  */
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -156,6 +163,15 @@ void main() {
         float v = A[gid];
         if (pc.param0 != 0u) v += C[gid % pc.width];
         A[gid] = 0.5 * v * (1.0 + fast_erf(v * 0.7071067811865475));
+    } else if (pc.op == 10u) {
+        /* GELU_TANH + optional Bias */
+        uint gid = gl_GlobalInvocationID.x;
+        uint total = pc.rows * pc.width;
+        if (gid >= total) return;
+        float v = A[gid];
+        if (pc.param0 != 0u) v += C[gid % pc.width];
+        float z = 0.7978845608028654 * v * (1.0 + 0.044715 * v * v);
+        A[gid] = 0.5 * v * (2.0 - 2.0 / (exp(2.0 * z) + 1.0));
     } else if (pc.op == 4u) {
         /* Spatial merge (skip CLS row 0): B[1 + py*grid_w + px, d] -> A[by*gw_m + bx, sub*D + d]
          * rows = gh_m * gw_m, width = merge * merge * D, param0 = grid_w, param1 = merge, param2 = D */

@@ -19,6 +19,7 @@ layout(push_constant) uniform Push {
     uint rows;
     uint n_heads;
     float scale;
+    uint row0;   /* card #274: first query row of this dispatch (row chunking, one submit per chunk) */
 } pc;
 
 shared float sK[32][72];
@@ -27,7 +28,7 @@ shared float sV[32][72];
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint wy = gl_LocalInvocationID.y;
-    uint r0 = gl_WorkGroupID.x * 16u + wy * 4u;
+    uint r0 = pc.row0 + gl_WorkGroupID.x * 16u + wy * 4u;
     uint head = gl_WorkGroupID.y;
     uint embd = pc.n_heads * 72u;
     uint stride = embd * 3u;

@@ -213,7 +213,7 @@ void p36_gpu_print_memory_report(const char *label) {
             arena_max_slack,
             p36_vk_private_bytes,
             p36_vk_private_peak,
-            (uint64_t)P36_VK_PRIVATE_LIMIT,
+            (uint64_t)p36_vk_private_limit(),
             p36_gpu_model_fd,
             p36_gpu_quality ? "high" : "fast",
             p36_vk_stream.enabled ? "on" : "off",
@@ -577,7 +577,44 @@ int p36_gpu_vision_attention_ex(p36_gpu_tensor *out,
     const p36_gpu_tensor *bindings[2] = {qkv, out};
     pthread_mutex_lock(&p36_vk_mu);
     int ok;
-    if (head_dim == 64u && p36_vk.subgroup_size == 64u && p36_vk.have_f16) {
+    /* card #274: tiled flash kernel for head_dim 72 (Qwen4 / Gyro-S ViT). P36_VIS_ATTN_TILED=0 restores the scalar
+     * per-row kernel below. K/V tiles sit in LDS as f32 by default. P36_VIS_ATTN_F32=0 selects f16 K/V (needs
+     * shaderFloat16): the CPU emulation (tests/test_vis_attn_tiled.c) puts f16 K/V at about 3e-4 relL2 per attention
+     * layer, which is a large share of the 1e-3 end-to-end encoder gate over 27 blocks, so f16 stays opt-in until the
+     * node gate passes it. Row-major QKV [rows, 3, n_heads, 72], the layout every head_dim-72 caller passes. Query rows
+     * go in chunks of P36_VIS_ATTN_CHUNK_PAIRS (query x key rows, default 32M) per queue submit so each GPU job stays
+     * short. */
+    p36_vk_kernel *tiled = NULL;
+    if (head_dim == 72u && p36_vis_attn_env_flag(getenv("P36_VIS_ATTN_TILED"), 1)) {
+        /* card #274 R187: f16 K/V (as llama.cpp FA) is the default: A4 encode 24.7 s vs 42.2 s with f32 K/V, output vs the
+         * staged path relL2 0.0112 vs 0.0111. P36_VIS_ATTN_F32=1 restores f32 K/V. */
+        const int want_f32 = p36_vis_attn_env_flag(getenv("P36_VIS_ATTN_F32"), 0) || !p36_vk.have_f16;
+        tiled = want_f32 ? &p36_vk.vision_attention_tiled_hd72_f32 : &p36_vk.vision_attention_tiled_hd72;
+        if (!p36_vk_kernel_init(tiled)) {
+            fprintf(stderr, "p36: vision attention tiled kernel unavailable, scalar fallback\n");
+            tiled = NULL;
+        }
+        static int logged;
+        if (tiled && !logged) {
+            logged = 1;
+            fprintf(stderr, "p36: vision attention tiled hd72 (%s K/V in LDS), %u rows, chunk %u rows\n",
+                    want_f32 ? "f32" : "f16", rows,
+                    p36_vis_attn_chunk_rows(rows, p36_vis_attn_env_budget(getenv("P36_VIS_ATTN_CHUNK_PAIRS"))));
+        }
+    }
+    if (tiled) {
+        p36_vis_attn_push push = p36_vis_attn_push_rowmajor(rows, n_heads, head_dim, 1.0f / sqrtf((float)head_dim));
+        const uint32_t chunk = p36_vis_attn_chunk_rows(rows, p36_vis_attn_env_budget(getenv("P36_VIS_ATTN_CHUNK_PAIRS")));
+        ok = 1;
+        for (uint32_t r0 = 0; ok && r0 < rows; r0 += chunk) {
+            const uint32_t n = rows - r0 < chunk ? rows - r0 : chunk;
+            push.row0 = r0;
+            ok = p36_vk_run_unlocked("vision_attention_tiled", tiled, bindings, &push, sizeof(push),
+                                     (n + P36_VIS_ATTN_TILE_Q - 1u) / P36_VIS_ATTN_TILE_Q, n_heads, 1u);
+            if (ok && chunk < rows && p36_vk_batch_recording && p36_vk_batch_count > 0)
+                ok = p36_vk_submit_eager_unlocked();
+        }
+    } else if (head_dim == 64u && p36_vk.subgroup_size == 64u && p36_vk.have_f16) {
         struct {
             uint32_t rows;
             uint32_t n_heads;
@@ -590,9 +627,25 @@ int p36_gpu_vision_attention_ex(p36_gpu_tensor *out,
             uint32_t rows;
             uint32_t n_heads;
             float scale;
-        } push = {rows, n_heads, 1.0f / sqrtf(72.0f)};
-        ok = p36_vk_run_unlocked("vision_attention_hd72", &p36_vk.vision_attention_hd72,
-                                 bindings, &push, sizeof(push), (rows + 15u) / 16u, n_heads, 1u);
+            uint32_t row0;
+        } push = {rows, n_heads, 1.0f / sqrtf(72.0f), 0u};
+        /* card #274: an A4 page (16112 rows) in one dispatch ran past the amdgpu job timeout on node3 (R177, ring
+         * gfx_0.0.0 timeout). Above 4096 rows the query rows go in 2048-row chunks (multiple of 16), each its own
+         * queue submission. Same arithmetic per row. P36_VIS_ATTN_CHUNK overrides the chunk (0 = one dispatch). */
+        uint32_t chunk = rows > 4096u ? 2048u : rows;
+        {
+            const char *ce = getenv("P36_VIS_ATTN_CHUNK");
+            if (ce && ce[0]) { uint32_t c = (uint32_t)strtoul(ce, NULL, 10); chunk = c ? ((c + 15u) / 16u) * 16u : rows; }
+        }
+        ok = 1;
+        for (uint32_t r0 = 0; ok && r0 < rows; r0 += chunk) {
+            const uint32_t n = rows - r0 < chunk ? rows - r0 : chunk;
+            push.row0 = r0;
+            ok = p36_vk_run_unlocked("vision_attention_hd72", &p36_vk.vision_attention_hd72,
+                                     bindings, &push, sizeof(push), (n + 15u) / 16u, n_heads, 1u);
+            if (ok && chunk < rows && p36_vk_batch_recording && p36_vk_batch_count > 0)
+                ok = p36_vk_submit_eager_unlocked();
+        }
     } else {
         struct {
             uint32_t rows;

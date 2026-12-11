@@ -48,6 +48,7 @@ TODO.md
 /tests/test_norm_rope_kv
 /tests/test_attn_fa
 /tests/test_pq2_small
+/tests/qwen4_render_dump
 /tests/test_matmul_q8
 /tests/test_moe_gate_up
 /tests/test_moe_down
@@ -134,3 +135,6 @@ __pycache__/
 /tests/test_qwen4_stage_split
 /tests/test_qs_pick
 /tests/test_qs_sample
+/tests/test_q8k_stage
+/tests/test_vis_attn_tiled
+/tests/test_qwen4_batched_decode

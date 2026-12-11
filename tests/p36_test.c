@@ -3,6 +3,7 @@
 #include "../p36_server.c"
 #include "../p36_mmq_contract.h"
 #include "../p36_quant.h"
+#include "../p36_image.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
@@ -4735,6 +4736,59 @@ static void test_vulkan_swiglu_add(void) {
 #endif
 }
 
+/* vision_ops GELU + bias: op 3 (erf, Inkling-2 and P36_VISION_GELU_TANH=0)
+ * and op 10 (tanh, Qwen-VL) against the HF formulas on the CPU, including
+ * |v| = 30 where a naive tanh(z) = sinh / cosh overflows. */
+static void test_vulkan_vision_gelu(void) {
+#ifdef P36_NO_GPU
+    test_skip("vulkan-kernels", "CPU-only build");
+    return;
+#else
+    const uint32_t rows = 3u, width = 343u, n = rows * width;
+    const uint64_t bytes = (uint64_t)n * sizeof(float);
+    p36_gpu_tensor *a = p36_gpu_tensor_alloc(bytes);
+    p36_gpu_tensor *bias = p36_gpu_tensor_alloc((uint64_t)width * sizeof(float));
+    float *x = malloc((size_t)bytes);
+    float *b = malloc((size_t)width * sizeof(float));
+    float *got = malloc((size_t)bytes);
+    TEST_ASSERT(a != NULL && bias != NULL && x != NULL && b != NULL && got != NULL);
+    if (!a || !bias || !x || !b || !got) {
+        free(got); free(b); free(x);
+        p36_gpu_tensor_free(bias); p36_gpu_tensor_free(a);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) x[i] = (float)((int)((i * 29u) % 97u) - 48) / 8.0f;
+    x[0] = 30.0f;
+    x[1] = -30.0f;
+    for (uint32_t i = 0; i < width; i++) b[i] = (float)((int)((i * 13u) % 23u) - 11) / 16.0f;
+    TEST_ASSERT(p36_gpu_tensor_write(bias, 0, b, (uint64_t)width * sizeof(float)) != 0);
+    const uint32_t gx = (n + 255u) / 256u;
+    for (int tanh_mode = 0; tanh_mode < 2; tanh_mode++) {
+        TEST_ASSERT(p36_gpu_tensor_write(a, 0, x, bytes) != 0);
+        TEST_ASSERT(p36_gpu_vision_op(tanh_mode ? 10u : 3u, a, NULL, bias, NULL, rows, width,
+                                      1u, 0u, 0u, 0.0f, gx) != 0);
+        TEST_ASSERT(p36_gpu_tensor_read(a, 0, got, bytes) != 0);
+        double max_err = 0.0;
+        int finite = 1;
+        for (uint32_t i = 0; i < n; i++) {
+            const double v = (double)x[i] + (double)b[i % width];
+            const double ref = tanh_mode
+                ? 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+                : 0.5 * v * (1.0 + erf(v * 0.7071067811865475));
+            if (!isfinite(got[i])) finite = 0;
+            const double err = fabs((double)got[i] - ref) / (1.0 + fabs(ref));
+            if (err > max_err) max_err = err;
+        }
+        TEST_ASSERT(finite);
+        TEST_ASSERT(max_err < 2.0e-6);
+        if (max_err >= 2.0e-6)
+            fprintf(stderr, "vision gelu op %u: max rel err %.3g\n", tanh_mode ? 10u : 3u, max_err);
+    }
+    free(got); free(b); free(x);
+    p36_gpu_tensor_free(bias); p36_gpu_tensor_free(a);
+#endif
+}
+
 static void test_vulkan_directional_steering(void) {
 #ifdef P36_NO_GPU
     test_skip("vulkan-kernels", "CPU-only build");
@@ -5056,6 +5110,7 @@ static void test_vulkan_kernels(void) {
     test_vulkan_moe_q4();
     test_vulkan_moe_gemm_case();
     test_vulkan_swiglu_add();
+    test_vulkan_vision_gelu();
     test_vulkan_directional_steering();
     test_vulkan_attn_decode_fused();
 }
@@ -8012,6 +8067,8 @@ static void test_vulkan_queue_parity(void) {
 }
 #endif
 
+#include "p36_tool_repair_test.inc"
+
 static void test_qwen_tool_call_format(void) {
     tool_calls calls = {0};
     tool_call tc = {0};
@@ -8634,6 +8691,139 @@ static void test_inkling2_strided_views(void) {
 #endif
 }
 
+/* Qwen-VL preprocessing (p36_image_preprocess_qwen3vl): smart_resize grid and
+ * the Pillow-compatible bicubic.  The expected sizes are HF smart_resize
+ * (factor 32, round half to even, 8-token floor, max_tokens * 1024 ceiling)
+ * computed by hand for inputs away from a rounding boundary.  The pixel
+ * checks are properties that the 22-bit fixed-point Pillow filter keeps
+ * exactly: a flat image stays flat at any scale, the aligned size copies
+ * the pixels, and 0 / 255 normalize to -1 / +1. */
+static int test_qwen3vl_preprocess_one(uint32_t w, uint32_t h, uint32_t max_tokens,
+                                       const uint8_t *rgb, p36_image_patches *out) {
+    p36_image img = {0};
+    char err[128] = {0};
+    img.width = w;
+    img.height = h;
+    img.rgb = (uint8_t *)rgb;
+    int ok = p36_image_preprocess_qwen3vl(out, &img, max_tokens, err, sizeof(err));
+    if (!ok) fprintf(stderr, "qwen3vl preprocess %ux%u: %s\n", w, h, err);
+    return ok;
+}
+
+/* Same u8 source value: one u8 step is 2/255 = 0.0078 after normalization;
+ * 1e-6 absorbs the last-ulp difference -ffast-math allows in x / 255. */
+static int test_qwen3vl_same_u8(float got, float want) {
+    return fabsf(got - want) <= 1.0e-6f;
+}
+
+/* canvas value (x, y, c) from the merge-ordered patch layout */
+static float test_qwen3vl_patch_value(const p36_image_patches *pt, uint32_t x, uint32_t y, uint32_t c) {
+    const uint32_t px = x / 16u, py = y / 16u;
+    const uint32_t group = (py / 2u) * (pt->grid_width / 2u) + px / 2u;
+    const uint32_t patch = group * 4u + (py % 2u) * 2u + px % 2u;
+    return pt->patches[(size_t)patch * 768u + c * 256u + (y % 16u) * 16u + x % 16u];
+}
+
+static void test_qwen3vl_image_preprocess(void) {
+    static const struct { uint32_t w, h, max_tokens, ow, oh; } sizes[] = {
+        {400u, 300u, 4096u, 384u, 288u},   /* 12.5 rounds half to even: 12, not 13 */
+        {4000u, 3000u, 256u, 576u, 416u},  /* above the ceiling: floor(x / beta / 32) */
+        {30u, 10u, 4096u, 160u, 64u},      /* below the 8-token floor: ceil(x * beta / 32) */
+        {96u, 96u, 4096u, 96u, 96u},       /* aligned, 9 tokens: no resize */
+    };
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const uint32_t w = sizes[s].w, h = sizes[s].h;
+        uint8_t *rgb = malloc((size_t)w * h * 3u);
+        TEST_ASSERT(rgb != NULL);
+        if (!rgb) return;
+        memset(rgb, 200, (size_t)w * h * 3u);
+        p36_image_patches pt = {0};
+        TEST_ASSERT(test_qwen3vl_preprocess_one(w, h, sizes[s].max_tokens, rgb, &pt));
+        TEST_ASSERT(pt.content_width == sizes[s].ow);
+        TEST_ASSERT(pt.content_height == sizes[s].oh);
+        TEST_ASSERT(pt.grid_width == sizes[s].ow / 16u);
+        TEST_ASSERT(pt.grid_height == sizes[s].oh / 16u);
+        TEST_ASSERT(pt.patch_count == pt.grid_width * pt.grid_height);
+        TEST_ASSERT(pt.image_token_count == pt.patch_count / 4u);
+        TEST_ASSERT(pt.image_token_count <= sizes[s].max_tokens);
+        const float want = ((float)200 / 255.0f - 0.5f) / 0.5f;
+        size_t bad = 0;
+        for (size_t i = 0; pt.patches && i < (size_t)pt.patch_count * 768u; i++)
+            if (!test_qwen3vl_same_u8(pt.patches[i], want)) bad++;
+        TEST_ASSERT(pt.patches != NULL && bad == 0);
+        p36_image_patches_free(&pt);
+        free(rgb);
+    }
+
+    /* 96 x 96 needs no resize: patch values are the source pixels in merge
+     * order.  Pixel (x, y) channel c = (x + 2y + 85c) & 255, which covers 0
+     * and 255. */
+    {
+        const uint32_t n = 96u;
+        uint8_t *rgb = malloc((size_t)n * n * 3u);
+        TEST_ASSERT(rgb != NULL);
+        if (!rgb) return;
+        for (uint32_t y = 0; y < n; y++)
+            for (uint32_t x = 0; x < n; x++)
+                for (uint32_t c = 0; c < 3u; c++)
+                    rgb[((size_t)y * n + x) * 3u + c] = (uint8_t)((x + 2u * y + 85u * c) & 255u);
+        p36_image_patches pt = {0};
+        TEST_ASSERT(test_qwen3vl_preprocess_one(n, n, 4096u, rgb, &pt));
+        size_t bad = 0, idx = 0;
+        int saw_lo = 0, saw_hi = 0;
+        for (uint32_t by = 0; pt.patches && by < pt.grid_height / 2u; by++)
+            for (uint32_t bx = 0; bx < pt.grid_width / 2u; bx++)
+                for (uint32_t my = 0; my < 2u; my++)
+                    for (uint32_t mx = 0; mx < 2u; mx++)
+                        for (uint32_t c = 0; c < 3u; c++)
+                            for (uint32_t y = 0; y < 16u; y++)
+                                for (uint32_t x = 0; x < 16u; x++) {
+                                    const uint32_t px = (bx * 2u + mx) * 16u + x;
+                                    const uint32_t py = (by * 2u + my) * 16u + y;
+                                    const uint8_t v = rgb[((size_t)py * n + px) * 3u + c];
+                                    const float got = pt.patches[idx++];
+                                    if (!test_qwen3vl_same_u8(got, ((float)v / 255.0f - 0.5f) / 0.5f)) bad++;
+                                    if (v == 0u) { saw_lo = 1; if (!test_qwen3vl_same_u8(got, -1.0f)) bad++; }
+                                    if (v == 255u) { saw_hi = 1; if (!test_qwen3vl_same_u8(got, 1.0f)) bad++; }
+                                }
+        TEST_ASSERT(idx == (size_t)n * n * 3u);
+        TEST_ASSERT(bad == 0 && saw_lo && saw_hi);
+        p36_image_patches_free(&pt);
+
+        free(rgb);
+    }
+
+    /* A vertical step edge, 100 x 96 -> 96 x 96 (horizontal pass only):
+     * every row stays identical, both flat ends keep their source value, and
+     * the bicubic overshoot next to the edge is clipped to u8, never
+     * outside [-1, 1]. */
+    {
+        const uint32_t sw = 100u, sh = 96u;
+        uint8_t *edge = malloc((size_t)sw * sh * 3u);
+        TEST_ASSERT(edge != NULL);
+        if (!edge) return;
+        for (uint32_t y = 0; y < sh; y++)
+            for (uint32_t x = 0; x < sw; x++)
+                memset(edge + ((size_t)y * sw + x) * 3u, x < sw / 2u ? 10 : 240, 3u);
+        p36_image_patches pt = {0};
+        TEST_ASSERT(test_qwen3vl_preprocess_one(sw, sh, 4096u, edge, &pt));
+        TEST_ASSERT(pt.content_width == 96u && pt.content_height == 96u);
+        size_t bad = 0;
+        for (uint32_t y = 0; pt.patches && y < 96u; y++)
+            for (uint32_t x = 0; x < 96u; x++)
+                for (uint32_t c = 0; c < 3u; c++) {
+                    const float v = test_qwen3vl_patch_value(&pt, x, y, c);
+                    if (v != test_qwen3vl_patch_value(&pt, x, 0u, 0u)) bad++;
+                    if (v < -1.0f || v > 1.0f) bad++;
+                }
+        TEST_ASSERT(pt.patches != NULL && bad == 0);
+        TEST_ASSERT(test_qwen3vl_same_u8(test_qwen3vl_patch_value(&pt, 0u, 0u, 0u), ((float)10 / 255.0f - 0.5f) / 0.5f));
+        TEST_ASSERT(test_qwen3vl_same_u8(test_qwen3vl_patch_value(&pt, 95u, 0u, 0u), ((float)240 / 255.0f - 0.5f) / 0.5f));
+        p36_image_patches_free(&pt);
+        free(edge);
+    }
+}
+
 static void test_server_unit_group(void) {
     p36_server_unit_tests_run();
 }
@@ -8666,6 +8856,7 @@ static const p36_test_entry test_entries[] = {
     {"--vulkan-fusion-parity", "vulkan-fusion-parity", "fused Vulkan path against complete feature fallbacks", test_vulkan_fusion_parity},
     {"--vulkan-queue-parity", "vulkan-queue-parity", "ACE and graphics queues produce bit-identical logits", test_vulkan_queue_parity},
     {"--mtp-verifier", "mtp-verifier", "MTP commits replay through plain target decode", test_mtp_verifier_replay},
+    {"--tool-repair", "tool-repair", "dialect repair for malformed tool calls", test_tool_repair},
     {"--qwen-tool-call-format", "qwen-tool-call-format", "Qwen tool-call rendering format unit test", test_qwen_tool_call_format},
     {"--kat-model-support", "kat-model-support", "KAT model identity and special tokenizer tokens", test_kat_model_support},
     {"--vector-fixtures", "vector-fixtures", "llama.cpp fixture consistency check", test_vector_fixtures},
@@ -8682,6 +8873,7 @@ static const p36_test_entry test_entries[] = {
     {"--pq2-0-native-128", "pq2-0-native-128", "independent per-128 PQ2_0 scales: GPU decode+MMQ vs f16 contract", test_pq2_0_native_128},
     {"--ptq1-0-layout-oracle", "ptq1-0-layout-oracle", "PTQ1_0 block layout against hand-built blocks", test_ptq1_0_layout_oracle},
     {"--inkling2-strided-views", "inkling2-strided-views", "Inkling-2 strided multi-slice descriptor bounds & parity", test_inkling2_strided_views},
+    {"--qwen3vl-image-preprocess", "qwen3vl-image-preprocess", "Qwen-VL smart_resize grid and Pillow bicubic resize", test_qwen3vl_image_preprocess},
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
 
