@@ -2283,6 +2283,8 @@ static bool p36_sessions_eval_batch_vulkan(p36_decode_item *items, int count) {
     uint32_t rows = (uint32_t)count;
     int tokens[8];
 
+    /* qwen35 layout only: a model without per-layer attn_norm (Qwen4) must never get here. */
+    if (!e->weights.layer[0].attn_norm || !e->weights.output_norm) return false;
     for (int i = 0; i < count; i++) tokens[i] = items[i].token;
     p36_gpu_stream_expert_cache_note_tokens(rows);
     if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd,

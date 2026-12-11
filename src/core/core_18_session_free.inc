@@ -855,6 +855,10 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
      * rt->hidden == NULL. Inkling has its own driver and its own support check. */
     if (e->variant == P36_VARIANT_INKLING2_LOOP)
         return p36_inkling2_sessions_batch_supported(items, count, e);
+    /* Qwen4 has no per-layer attn_norm (HC residual mixers replace it): the qwen35 driver
+     * below dereferences layer[0].attn_norm == NULL.  Decode Qwen4 sessions one by one. */
+    if (e->variant == P36_VARIANT_QWEN4EXP)
+        return false;
     for (int i = 0; i < count; i++) {
         p36_session *s = items[i].session;
         if (s && s->vision_state) return false;
