@@ -716,7 +716,7 @@ static bool p36_vulkan_prepare_attn_heads(p36_gpu_tensor *dst,
                                                        pos0, n_tok,
                                                        P36_RMS_EPS) != 0;
     }
-    if (dst != src && !p36_gpu_extract_full_attn_q_tensor(dst, src, n_tok)) return false;
+    if (dst != src && !p36_gpu_extract_full_attn_q_tensor_ex(dst, src, n_tok, n_head)) return false;
     if (!p36_gpu_rms_norm_weight_rows_tensor(dst, dst,
                                              m->map, m->size, norm->abs_offset,
                                              P36_N_HEAD_DIM, n_tok * n_head,
