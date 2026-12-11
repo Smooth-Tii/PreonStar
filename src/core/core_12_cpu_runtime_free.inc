@@ -423,6 +423,24 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     free(rt);
 }
 
+/* GDN recurrent-state precision: f16 by default for every variant. P36_VK_RECURRENT_STATE_F16=0 keeps the
+ * state in f32 (the llama.cpp type_s), =1 forces f16. quality, ssd streaming and P36_VK_STRICT_PARITY always
+ * select f32. The default is a function of the variant so that one line decides it per model (Qwen4 is the
+ * candidate for f32: an f16 state is rounded once per forward call, so the output depends on the prefill chunk). */
+static bool p36_recur_state_f16_default(p36_variant variant) {
+    switch (variant) {
+    case P36_VARIANT_QWEN4EXP: return true;
+    default: return true;
+    }
+}
+
+static bool p36_recur_state_f16_select(p36_variant variant, bool quality, bool ssd_streaming,
+                                       bool strict_parity, const char *env) {
+    if (quality || ssd_streaming || strict_parity) return false;
+    if (env && env[0]) return env[0] != '0';
+    return p36_recur_state_f16_default(variant);
+}
+
 static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
                                                      uint32_t prefill_cap,
                                                      bool enable_mtp,
@@ -471,9 +489,10 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     }
     {
         const char *env = getenv("P36_VK_RECURRENT_STATE_F16");
-        rt->recur_state_f16 = !quality && !ssd_streaming &&
-                              !getenv("P36_VK_STRICT_PARITY") &&
-                              (!env || !env[0] || env[0] != '0');
+        rt->recur_state_f16 = p36_recur_state_f16_select(g_p36_shape.variant, quality, ssd_streaming,
+                                                         getenv("P36_VK_STRICT_PARITY") != NULL, env);
+        fprintf(stderr, "p36: GDN recurrent state %s (%s)\n", rt->recur_state_f16 ? "f16" : "f32",
+                (env && env[0]) ? "env" : "default");
     }
     state_dim = (uint64_t)P36_N_SSM_STATE * P36_N_SSM_STATE * P36_N_SSM_DT_RANK;
     hist_rows = P36_N_SSM_CONV - 1u;
