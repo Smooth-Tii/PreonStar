@@ -893,6 +893,7 @@ typedef struct {
     bool stream_include_usage;
     bool ignore_eos;
     bool cache_prompt_off;     /* "cache_prompt": false: no prefix reuse, same answer whatever ran before */
+    int json_mode;             /* response_format: 0 text, 1 json_object, 2 json_schema (not enforced) */
     p36_think_mode think_mode;
     int thinking_budget;
     /* Agent-control extensions (chat only, all off by default). */
@@ -907,6 +908,8 @@ typedef struct {
     bool kat_coder;
     bool qwen38;
     bool inkling2;
+    bool qwen4;                    /* Qwen4 (qwen4exp): official encoder prompt */
+    char *tools_raw;               /* the request's "tools" array as sent, owned */
     const char *chat_template;
     p36_jinja_kwarg *tmpl_kwargs;  /* unrecognized chat_template_kwargs, owned */
     size_t tmpl_kwarg_count;
@@ -1060,6 +1063,7 @@ static void request_set_model_profile(request *r, p36_engine *e) {
     r->kat_coder = p36_engine_is_kat_coder(e);
     r->qwen38 = p36_engine_is_qwen38(e);
     r->inkling2 = p36_engine_is_inkling2(e);
+    r->qwen4 = p36_engine_is_qwen4(e);
     r->chat_template = p36_engine_chat_template(e);
     if (r->kat_coder) r->presence_penalty = 1.5f;
 }

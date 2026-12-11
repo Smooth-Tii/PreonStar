@@ -152,6 +152,7 @@ These flags cover most use. The rest are in [configuration.md](docs/configuratio
 | `--ssd-streaming` | Stream experts from disk instead of keeping them resident |
 | `-ctk` / `-ctv` | Qwen KV cache types: `f16`, `q8_0`, `q4_0` (GPU default `q8_0` / `q4_0`). Inkling-2 defaults to affine `Q4_1` KV (`P36_INK_KV_Q8=1` or `P36_INK_KV_F16=1` to override) |
 | `--backend` | `vulkan` or `cpu` |
+| `P36_POWER_HINT` (env) | BC-250 CPU power hint, `auto` (default), `off`, `listener` or `sysfs`. `listener` sends UDP `ACTIVE <inst> <seq>` / `IDLE <inst>` to 127.0.0.1:47800 (`P36_POWER_HINT_PORT`). `sysfs` sets the cpufreq governor to `performance` while busy and restores it after `P36_POWER_HINT_IDLE_S` (default 60) seconds idle. `auto` uses the listener if one is bound, else does nothing; governors are only written with an explicit `sysfs` |
 | `--kv-disk-dir DIR` | Persist the KV cache so restarts skip prefill |
 
 Hardware-specific flags (prefill chunk width, cache sizing, CU occupancy hints)

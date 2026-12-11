@@ -14,6 +14,7 @@ static void request_free(request *r) {
     free(r->bias_ids);
     free(r->bias_vals);
     free(r->tool_schema_key);
+    free(r->tools_raw);
     tool_schema_orders_free(&r->tool_orders);
     for (size_t i = 0; i < r->tmpl_kwarg_count; i++) {
         free((char *)r->tmpl_kwargs[i].name);
@@ -430,6 +431,94 @@ static bool parse_stream_options(const char **p, bool *include_usage) {
     }
     if (**p != '}') return false;
     (*p)++;
+    return true;
+}
+
+/* Reads json_schema.strict out of a response_format "json_schema" object; every other key is skipped. */
+static bool parse_json_schema_strict(const char **p, bool *strict) {
+    json_ws(p);
+    if (**p != '{') return json_skip_value(p);
+    (*p)++;
+    json_ws(p);
+    while (**p && **p != '}') {
+        char *key = NULL;
+        if (!json_string(p, &key)) return false;
+        json_ws(p);
+        if (**p != ':') {
+            free(key);
+            return false;
+        }
+        (*p)++;
+        const bool ok = !strcmp(key, "strict") ? json_bool(p, strict) : json_skip_value(p);
+        free(key);
+        if (!ok) return false;
+        json_ws(p);
+        if (**p == ',') (*p)++;
+        json_ws(p);
+    }
+    if (**p != '}') return false;
+    (*p)++;
+    return true;
+}
+
+/* OpenAI response_format: {"type":"text"|"json_object"|"json_schema","json_schema":{...}}, or null.
+ * mode: 0 text (no change), 1 json_object, 2 json_schema (enforced as json_object, schema NOT enforced),
+ * P36_JSON_MODE_STRICT_SCHEMA json_schema with "strict":true: the caller refuses it, because a strict
+ * schema is a promise this server cannot keep and a silent downgrade would break that client. */
+#define P36_JSON_MODE_STRICT_SCHEMA 3
+#define P36_JSON_STRICT_SCHEMA_ERR \
+    "response_format json_schema with \"strict\": true is not supported (the schema is not enforced); " \
+    "use {\"type\":\"json_object\"} or a non-strict json_schema"
+static bool parse_response_format(const char **p, int *mode) {
+    json_ws(p);
+    if (!strncmp(*p, "null", 4)) { *p += 4; *mode = 0; return true; }
+    if (**p != '{') return false;
+    (*p)++;
+    json_ws(p);
+    int m = 0;
+    bool strict = false;
+    while (**p && **p != '}') {
+        char *key = NULL;
+        if (!json_string(p, &key)) return false;
+        json_ws(p);
+        if (**p != ':') {
+            free(key);
+            return false;
+        }
+        (*p)++;
+        if (!strcmp(key, "type")) {
+            char *t = NULL;
+            json_ws(p);
+            if (!json_string(p, &t)) {
+                free(key);
+                return false;
+            }
+            if (!strcmp(t, "text")) m = 0;
+            else if (!strcmp(t, "json_object")) m = 1;
+            else if (!strcmp(t, "json_schema")) m = 2;
+            else {
+                free(t);
+                free(key);
+                return false;
+            }
+            free(t);
+        } else if (!strcmp(key, "json_schema")) {
+            if (!parse_json_schema_strict(p, &strict)) {
+                free(key);
+                return false;
+            }
+        } else if (!json_skip_value(p)) {
+            free(key);
+            return false;
+        }
+        free(key);
+        json_ws(p);
+        if (**p == ',') (*p)++;
+        json_ws(p);
+    }
+    if (**p != '}') return false;
+    (*p)++;
+    *mode = (m == 2 && strict) ? P36_JSON_MODE_STRICT_SCHEMA : m;
     return true;
 }
 

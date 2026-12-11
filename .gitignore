@@ -41,12 +41,14 @@ TODO.md
 
 /tests/test_prompt_prefix
 /tests/test_quality_api
+/tests/test_json_mode
 /tests/test_topk8
 /tests/test_attn_decode
 /tests/test_attn_prefill_qtile2
 /tests/test_norm_rope_kv
 /tests/test_attn_fa
 /tests/test_pq2_small
+/tests/qwen4_render_dump
 /tests/test_matmul_q8
 /tests/test_moe_gate_up
 /tests/test_moe_down
@@ -120,6 +122,9 @@ __pycache__/
 /tests/test_dense_iq1m_mmq
 /tests/test_web_state
 /tests/test_state_machine
+/tests/test_power_hint
 /tests/test_vk_state
 /tests/test_web_state
 /tests/test_q8k_stage
+/tests/test_vis_attn_tiled
+/tests/test_qwen4_batched_decode
