@@ -43,6 +43,8 @@
 #define QS_SPEC_COMMIT 43u   /* qs_spec_ctl (n = commit_n) -> RESULT int32: 0, or -errno (-EIO: replay the accepted rows) */
 #define QS_SPEC_REWIND 44u   /* qs_spec_ctl (n = keep_n)   -> RESULT int32: 0, or -errno */
 #define QS_SPEC_ABORT 45u    /* RESERVED for pooled MTP (needs p36_qwen4_stage_abort_verify). Refused in v5. */
+/* 46: RESERVED for a future batched decode step (one STEP for 2-4 sessions). Not served: not in qs_msg_id_known, so a
+ * worker answers an ERROR frame (unknown id) and stops. The coordinator sends it only to a worker that announced it. */
 
 /* ---- STEP flags ---- */
 #define QS_F_NEED_HIDDEN 1u      /* non-last worker: reply body = the outgoing boundary message */
@@ -66,6 +68,8 @@ typedef struct { uint32_t slot, ctx; } qs_create;
 /* config_hash = p36_qwen4_stage_config_hash of the slot's new session. The coordinator
  * compares it with the hash of its own slot session and refuses the slot on a difference. 0 = not a Qwen4 session. */
 typedef struct { int32_t status; uint32_t pad; uint64_t config_hash; } qs_create_res;
+/* qs_create_res.pad capability bit 1 (value 2): RESERVED for a future batched decode step (2-4 sessions per STEP).
+ * A worker sends it as 0. */
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* commit: n = commit_n; rewind: n = keep_n. start = position of the verify's first row (the session position before
  * the verify). verify_n = rows of that verify. The worker keeps the verify tokens from the STEP, none travel here. */
