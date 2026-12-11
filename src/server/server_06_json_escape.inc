@@ -415,6 +415,353 @@ static bool recover_truncated_tool_with_orders(const char *text, bool thinking,
     return true;
 }
 
+/* ---- Dialect repair for malformed tool calls ----------------
+ * Models sometimes emit a tool call the strict parser rejects:
+ *   (a) a well-formed <tool_call>/<function=> block the strict path did not
+ *       turn into a call (missing </function>, bare <function=> with no
+ *       <tool_call> wrapper), left in the content field,
+ *   (b) Python-style literals in the arguments (True/False/None, 'single'
+ *       quoted strings, trailing commas).
+ * This extends the recovery in parse_generated_message_for_response_with_orders.
+ * It runs ONLY after the strict parser found no call, or a call whose
+ * arguments are not valid JSON.  Output the strict path accepts is never
+ * touched.  If a repair does not yield valid JSON the original is kept. */
+#define TOOLFIX_A 1
+#define TOOLFIX_B 2
+
+static void server_log(p36_log_type type, const char *fmt, ...);
+
+static bool toolfix_valid_json(const char *s) {
+    return json_raw_value_is_complete(s) && s && *s;
+}
+
+static void toolfix_put_ctl(buf *o, unsigned char d) {
+    if (d == '\n') buf_puts(o, "\\n");
+    else if (d == '\r') buf_puts(o, "\\r");
+    else if (d == '\t') buf_puts(o, "\\t");
+    else buf_printf(o, "\\u%04x", (unsigned)d);
+}
+
+/* Returns a malloc'd VALID JSON text, or NULL when repair is not possible. */
+static char *toolfix_repair_json(const char *s) {
+    if (!s) return NULL;
+    buf o = {0};
+    const char *p = s;
+    bool bad = false;
+    while (*p && !bad) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') {
+            buf_putc(&o, '"');
+            p++;
+            while (*p && *p != '"') {
+                unsigned char d = (unsigned char)*p;
+                if (d == '\\' && p[1]) { buf_putc(&o, '\\'); buf_putc(&o, p[1]); p += 2; continue; }
+                if (d < 0x20) toolfix_put_ctl(&o, d); else buf_putc(&o, (char)d);
+                p++;
+            }
+            if (!*p) { bad = true; break; }
+            buf_putc(&o, '"');
+            p++;
+        } else if (c == '\'') {
+            buf_putc(&o, '"');
+            p++;
+            while (*p && *p != '\'') {
+                unsigned char d = (unsigned char)*p;
+                if (d == '\\' && p[1]) {
+                    char e = p[1];
+                    p += 2;
+                    if (e == '\'') buf_putc(&o, '\'');
+                    else if (e == '"') buf_puts(&o, "\\\"");
+                    else if (e == '\\' || e == 'n' || e == 'r' || e == 't' ||
+                             e == 'b' || e == 'f' || e == '/') { buf_putc(&o, '\\'); buf_putc(&o, e); }
+                    else if (e == 'u') buf_puts(&o, "\\u");
+                    else if (e == 'x' && isxdigit((unsigned char)p[0]) && isxdigit((unsigned char)p[1])) {
+                        buf_puts(&o, "\\u00"); buf_putc(&o, p[0]); buf_putc(&o, p[1]); p += 2;
+                    } else { buf_puts(&o, "\\\\"); buf_putc(&o, e); }
+                    continue;
+                }
+                if (d == '"') buf_puts(&o, "\\\"");
+                else if (d < 0x20) toolfix_put_ctl(&o, d);
+                else buf_putc(&o, (char)d);
+                p++;
+            }
+            if (!*p) { bad = true; break; }
+            buf_putc(&o, '"');
+            p++;
+        } else if (isalpha(c) || c == '_') {
+            const char *q = p;
+            while (isalnum((unsigned char)*q) || *q == '_') q++;
+            size_t n = (size_t)(q - p);
+            if (n == 4 && !strncmp(p, "True", 4)) buf_puts(&o, "true");
+            else if (n == 5 && !strncmp(p, "False", 5)) buf_puts(&o, "false");
+            else if (n == 4 && !strncmp(p, "None", 4)) buf_puts(&o, "null");
+            else buf_append(&o, p, n);
+            p = q;
+        } else if (c == ',') {
+            const char *q = p + 1;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q != '}' && *q != ']') buf_putc(&o, ',');
+            p++;
+        } else {
+            buf_putc(&o, (char)c);
+            p++;
+        }
+    }
+    char *out = bad ? NULL : buf_take(&o);
+    if (bad) buf_free(&o);
+    if (out && !toolfix_valid_json(out)) { free(out); out = NULL; }
+    return out;
+}
+
+/* Repair the arguments of one call in place.  True when changed. */
+static bool toolfix_repair_call_args(tool_call *tc) {
+    if (!tc || !tc->arguments || toolfix_valid_json(tc->arguments)) return false;
+    const char *a = tc->arguments;
+    while (*a && isspace((unsigned char)*a)) a++;
+    if (*a != '{') return false;
+    char *fixed = toolfix_repair_json(tc->arguments);
+    if (!fixed) return false;
+    char *min = json_minify_raw_value(fixed);
+    free(fixed);
+    free(tc->arguments);
+    tc->arguments = min;
+    return true;
+}
+
+static bool toolfix_name_ok(const char *s, size_t n) {
+    if (!n) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '.' || c == ':' || c == '-')) return false;
+    }
+    return true;
+}
+
+/* Reads "NAME>" at text+pos (after a "<function=" or "<parameter=" prefix).
+ * NAME is a restricted identifier; a missing '>' rejects the block. */
+static char *toolfix_read_name(const char *text, size_t len, size_t pos, size_t *after) {
+    size_t i = pos;
+    while (i < len && text[i] != '>' && text[i] != '<' && text[i] != '\n') i++;
+    if (i >= len || text[i] != '>') return NULL;
+    size_t e = i;
+    while (e > pos && isspace((unsigned char)text[e - 1])) e--;
+    if (!toolfix_name_ok(text + pos, e - pos)) return NULL;
+    *after = i + 1;
+    return xstrndup(text + pos, e - pos);
+}
+
+static void toolfix_append_value(buf *out, const char *value, size_t len,
+                                 bool force_string, bool *argfix) {
+    if (len && value[0] == '\n') { value++; len--; }
+    if (len && value[len - 1] == '\n') len--;
+    char *raw = xstrndup(value, len);
+    p36_tool_text_unescape(raw, P36_PARAM_END);
+    if (!force_string && json_raw_value_is_complete(raw)) {
+        char *minified = json_minify_raw_value(raw);
+        buf_puts(out, minified);
+        free(minified);
+        free(raw);
+        return;
+    }
+    if (!force_string) {
+        const char *t = raw;
+        while (*t && isspace((unsigned char)*t)) t++;
+        size_t tl = strlen(t);
+        while (tl && isspace((unsigned char)t[tl - 1])) tl--;
+        bool lit = (tl == 4 && (!strncmp(t, "True", 4) || !strncmp(t, "None", 4))) ||
+                   (tl == 5 && !strncmp(t, "False", 5));
+        if (lit || *t == '{' || *t == '[') {
+            char *fixed = toolfix_repair_json(raw);
+            if (fixed) {
+                char *minified = json_minify_raw_value(fixed);
+                buf_puts(out, minified);
+                free(minified);
+                free(fixed);
+                free(raw);
+                *argfix = true;
+                return;
+            }
+        }
+    }
+    json_escape(out, raw);
+    free(raw);
+}
+
+/* <function=NAME> params </function>; pos is at "<function=".  The closing
+ * tag may be replaced by the enclosing </tool_call>. */
+static bool toolfix_parse_function(const char *text, size_t len, size_t pos,
+                                   const tool_schema_orders *orders,
+                                   tool_call *tc, size_t *end, bool *argfix) {
+    size_t after = 0;
+    char *name = toolfix_read_name(text, len, pos + strlen(P36_INVOKE_START), &after);
+    if (!name) return false;
+    tc->name = name;
+    pos = after;
+    buf args = {0};
+    buf_putc(&args, '{');
+    bool wrote = false;
+    for (;;) {
+        pos = raw_skip_ascii_ws(text, len, pos);
+        if (raw_full_lit(text, len, pos, P36_INVOKE_END)) { pos += strlen(P36_INVOKE_END); break; }
+        if (raw_full_lit(text, len, pos, P36_TOOL_CALLS_END) || pos >= len) {
+            if (!wrote) goto bad;      /* a bare name with no close is not a block */
+            break;
+        }
+        if (!raw_full_lit(text, len, pos, P36_PARAM_START)) goto bad;
+        char *pname = toolfix_read_name(text, len, pos + strlen(P36_PARAM_START), &after);
+        if (!pname) goto bad;
+        const char *pend = find_lit_bounded(text + after, len - after, P36_PARAM_END);
+        if (!pend) { free(pname); goto bad; }
+        if (wrote) buf_putc(&args, ',');
+        json_escape(&args, pname);
+        buf_putc(&args, ':');
+        toolfix_append_value(&args, text + after, (size_t)(pend - (text + after)),
+                             tool_schema_param_is_string(orders, name, pname), argfix);
+        free(pname);
+        wrote = true;
+        pos = (size_t)(pend - text) + strlen(P36_PARAM_END);
+    }
+    buf_putc(&args, '}');
+    tc->arguments = buf_take(&args);
+    *end = pos;
+    return true;
+bad:
+    buf_free(&args);
+    return false;
+}
+
+/* <tool_call>{json-ish}</tool_call>; pos is just after "<tool_call>". */
+static bool toolfix_parse_json_body(const char *text, size_t len, size_t pos,
+                                    tool_call *tc, size_t *end, bool *argfix) {
+    const char *close = find_lit_bounded(text + pos, len - pos, P36_TOOL_CALLS_END);
+    if (!close) return false;
+    char *body = xstrndup(text + pos, (size_t)(close - (text + pos)));
+    char *fixed = NULL;
+    const char *src = body;
+    if (!toolfix_valid_json(body)) {
+        fixed = toolfix_repair_json(body);
+        if (!fixed) { free(body); return false; }
+        src = fixed;
+        *argfix = true;
+    }
+    const char *p = src;
+    bool ok = parse_json_tool_call(&p, tc);
+    free(body);
+    free(fixed);
+    if (!ok) return false;
+    *end = (size_t)(close - text) + strlen(P36_TOOL_CALLS_END);
+    return true;
+}
+
+/* Scan BODY for recoverable blocks.  Everything that is not a recovered block
+ * goes to RESIDUE.  Returns the number of calls recovered. */
+static int toolfix_recover_blocks(const char *body, const tool_schema_orders *orders,
+                                  tool_calls *calls, buf *residue, buf *fixed_flags) {
+    size_t len = strlen(body);
+    size_t pos = 0;
+    while (pos < len) {
+        const char *tc_at = find_lit_bounded(body + pos, len - pos, P36_TOOL_CALLS_START);
+        const char *fn_at = find_lit_bounded(body + pos, len - pos, P36_INVOKE_START);
+        const char *at = tc_at && fn_at ? (tc_at < fn_at ? tc_at : fn_at) : (tc_at ? tc_at : fn_at);
+        if (!at) break;
+        size_t apos = (size_t)(at - body);
+        buf_append(residue, body + pos, apos - pos);
+        tool_call tc = {0};
+        size_t end = 0;
+        bool argfix = false, ok = false;
+        if (at == tc_at) {
+            size_t q = raw_skip_ascii_ws(body, len, apos + strlen(P36_TOOL_CALLS_START));
+            if (raw_full_lit(body, len, q, P36_INVOKE_START)) {
+                ok = toolfix_parse_function(body, len, q, orders, &tc, &end, &argfix);
+                if (ok) {
+                    end = raw_skip_ascii_ws(body, len, end);
+                    if (raw_full_lit(body, len, end, P36_TOOL_CALLS_END)) end += strlen(P36_TOOL_CALLS_END);
+                }
+            } else if (q < len && body[q] == '{') {
+                ok = toolfix_parse_json_body(body, len, q, &tc, &end, &argfix);
+            }
+        } else {
+            ok = toolfix_parse_function(body, len, apos, orders, &tc, &end, &argfix);
+        }
+        if (ok && tc.name && tc.name[0]) {
+            if (!tc.arguments || !tc.arguments[0]) { free(tc.arguments); tc.arguments = xstrdup("{}"); }
+            tool_calls_push(calls, tc);
+            buf_putc(fixed_flags, argfix ? 1 : 0);   /* per call: were the arguments repaired */
+            pos = end;
+        } else {
+            tool_call_free(&tc);
+            buf_putc(residue, '<');
+            pos = apos + 1;
+        }
+    }
+    if (pos < len) buf_append(residue, body + pos, len - pos);
+    return calls->len;
+}
+
+/* Entry point.  Returns TOOLFIX_A / TOOLFIX_B bits (0 = nothing changed).
+ * TEXT is the full generated text.  CONTENT/REASONING/CALLS are the strict
+ * parser's results and are replaced only when a repair succeeds. */
+static int tool_repair_apply(const char *text, bool thinking,
+                             const tool_schema_orders *orders,
+                             char **content_out, char **reasoning_out,
+                             tool_calls *calls) {
+    int kinds = 0;
+    text = text ? text : "";
+    if (calls->len == 0 &&
+        (strstr(text, P36_TOOL_CALLS_START) || strstr(text, P36_INVOKE_START))) {
+        const char *body = text;
+        bool usable = true;
+        if (thinking) {
+            const char *te = find_tool_structural_text(text, "</think>", true);
+            if (te) body = te + strlen("</think>"); else usable = false;
+        }
+        if (usable) {
+            tool_calls got = {0};
+            buf residue = {0};
+            buf flags = {0};
+            if (toolfix_recover_blocks(body, orders, &got, &residue, &flags) > 0) {
+                char *head = xstrndup(text, (size_t)(body - text));
+                buf nt = {0};
+                buf_puts(&nt, head);
+                free(head);
+                buf_puts(&nt, residue.ptr ? residue.ptr : "");
+                size_t n = nt.len;
+                while (n && isspace((unsigned char)nt.ptr[n - 1])) n--;
+                char *c = NULL, *r = NULL;
+                split_reasoning_content(nt.ptr, n, &c, &r);
+                free(*content_out); free(*reasoning_out);
+                *content_out = c; *reasoning_out = r;
+                blank_if_whitespace(*content_out);
+                buf_free(&nt);
+                tool_calls_free(calls);
+                *calls = got;
+                kinds |= TOOLFIX_A;
+                for (int i = 0; i < calls->len; i++) {
+                    bool fixed = flags.ptr && flags.ptr[i] != 0;
+                    server_log(P36_LOG_TOOL, "p36-server: tool-call repair kind=a tool=%s",
+                               calls->v[i].name);
+                    if (fixed) {
+                        kinds |= TOOLFIX_B;
+                        server_log(P36_LOG_TOOL, "p36-server: tool-call repair kind=b tool=%s",
+                                   calls->v[i].name);
+                    }
+                }
+            }
+            buf_free(&residue);
+            buf_free(&flags);
+        }
+    } else {
+        for (int i = 0; i < calls->len; i++) {
+            if (toolfix_repair_call_args(&calls->v[i])) {
+                kinds |= TOOLFIX_B;
+                server_log(P36_LOG_TOOL, "p36-server: tool-call repair kind=b tool=%s",
+                           calls->v[i].name ? calls->v[i].name : "");
+            }
+        }
+    }
+    return kinds;
+}
+
 static bool parse_generated_message_for_response_with_orders(const char *text,
                                                              bool thinking,
                                                              bool has_tools,
@@ -446,6 +793,27 @@ static bool parse_generated_message_for_response_with_orders(const char *text,
             parsed_ok = true;
         } else {
             *content_out = NULL; *reasoning_out = NULL;
+        }
+    }
+    if (has_tools && strcmp(fin, "error") != 0) {
+        /* Dialect repair.  After a successful strict parse it only
+         * fixes non-JSON arguments of the calls already found.  After a failed
+         * parse it runs only when the truncation recovery found nothing to keep
+         * (no <tool_call> start, or a closed but malformed block); a cut-off
+         * call with a partial tail stays on the truncation path. */
+        bool partial_tail = incomplete_tool_out && *incomplete_tool_out;
+        if (parsed_ok && !partial_tail) {
+            tool_repair_apply(text ? text : "", thinking, orders, content_out, reasoning_out, calls);
+        } else if (!parsed_ok) {
+            char *c = xstrdup(text ? text : ""), *r = NULL;
+            tool_calls got = {0};
+            if (tool_repair_apply(text ? text : "", thinking, orders, &c, &r, &got) & TOOLFIX_A) {
+                *content_out = c; *reasoning_out = r; *calls = got;
+                parsed_ok = true;
+                if (cut) *finish_io = "stop";
+            } else {
+                free(c); free(r); tool_calls_free(&got);
+            }
         }
     }
     if (parsed_ok) {

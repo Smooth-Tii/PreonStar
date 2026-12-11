@@ -8067,6 +8067,8 @@ static void test_vulkan_queue_parity(void) {
 }
 #endif
 
+#include "p36_tool_repair_test.inc"
+
 static void test_qwen_tool_call_format(void) {
     tool_calls calls = {0};
     tool_call tc = {0};
@@ -8854,6 +8856,7 @@ static const p36_test_entry test_entries[] = {
     {"--vulkan-fusion-parity", "vulkan-fusion-parity", "fused Vulkan path against complete feature fallbacks", test_vulkan_fusion_parity},
     {"--vulkan-queue-parity", "vulkan-queue-parity", "ACE and graphics queues produce bit-identical logits", test_vulkan_queue_parity},
     {"--mtp-verifier", "mtp-verifier", "MTP commits replay through plain target decode", test_mtp_verifier_replay},
+    {"--tool-repair", "tool-repair", "dialect repair for malformed tool calls", test_tool_repair},
     {"--qwen-tool-call-format", "qwen-tool-call-format", "Qwen tool-call rendering format unit test", test_qwen_tool_call_format},
     {"--kat-model-support", "kat-model-support", "KAT model identity and special tokenizer tokens", test_kat_model_support},
     {"--vector-fixtures", "vector-fixtures", "llama.cpp fixture consistency check", test_vector_fixtures},
