@@ -641,6 +641,12 @@ typedef struct {
 /* json_ok: the last stage ran the pick (json set, no think-close rank); json_st is then the state after the token and
  * json_how p36_json_pick's *how (3 = nothing continues the object: the token is EOS). */
 typedef struct { int token, close_rank; uint64_t rng_after; bool json_ok; int json_how; p36_json_state json_st; } p36_remote_sample_result;
+/* Two JSON validator states are the same state (the literal compared by its text, not its pointer). */
+static inline bool p36_json_state_eq(const p36_json_state *a, const p36_json_state *b) {
+    return a->st == b->st && a->depth == b->depth && a->uni_left == b->uni_left && a->str_is_key == b->str_is_key &&
+           a->lit_len == b->lit_len && a->lit_pos == b->lit_pos && a->is_obj == b->is_obj &&
+           ((a->lit == NULL && b->lit == NULL) || (a->lit && b->lit && !strcmp(a->lit, b->lit)));
+}
 bool p36_pool_head_remote(p36_engine *e);
 /* NEW. True when the last stage serves JSON mode (its CREATE reply carried QS_CAP_JSON). */
 bool p36_pool_json_supported(p36_engine *e);

@@ -10,7 +10,8 @@
 
 _Static_assert(sizeof(qs_json_wire) == 24, "qs_json_wire is 24 bytes on the wire");
 _Static_assert(QS_SF_JSON == 8u && (QS_SF_JSON & (QS_SF_IGNORE_EOS | QS_SF_USE_BIAS | QS_SF_BIAS_SET)) == 0u, "QS_SF_JSON is its own bit");
-_Static_assert((QS_CAP_JSON & (QS_CAP_MTP | QS_CAP_BATCH | 0xff00u)) == 0u, "QS_CAP_JSON shares no bit with the other capabilities");
+_Static_assert(QS_CAP_JSON == 8u, "QS_CAP_JSON is CREATE caps bit 3 (bit 2 = QS_CAP_BATCH_MTP, reserved)");
+_Static_assert((QS_CAP_JSON & (QS_CAP_MTP | QS_CAP_BATCH | 4u | 0xff00u)) == 0u, "QS_CAP_JSON shares no bit with the other capabilities");
 
 static int fails, total;
 #define CHECK(c, msg) do { total++; if (!(c)) { fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); fails++; } } while (0)
@@ -155,7 +156,13 @@ int main(void) {
         /* reserved bytes and a request-side how */
         qs_json_wire b2 = in; b2.pad1 = 7u;
         len = frame(&h, &r, bid, bv, &b2, toks);
-        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "a state with reserved bytes set is refused");
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "a state with pad1 (reserved) set is refused");
+        b2 = in; b2.pad0 = 1u;
+        len = frame(&h, &r, bid, bv, &b2, toks);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "a state with pad0 (reserved) set is refused");
+        b2 = in; b2.str_is_key = 2u;
+        len = frame(&h, &r, bid, bv, &b2, toks);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "a state with str_is_key > 1 is refused");
         b2 = in; b2.how = 1u;
         len = frame(&h, &r, bid, bv, &b2, toks);
         CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "a request state with how != 0 is refused");
@@ -191,6 +198,7 @@ int main(void) {
     CHECK(qs_reply_body_len_j(QS_F_SAMPLE | QS_F_DRAFT, 1u, NV, 1) == sizeof(qs_spec_res), "a DRAFT reply never carries a state");
     CHECK(qs_caps_json(QS_CAP_JSON) && !qs_caps_json(QS_CAP_MTP | QS_CAP_BATCH | (4u << 8)), "QS_CAP_JSON reads only its bit");
     CHECK(!qs_caps_json(0u), "an older worker (caps 0) does not serve JSON mode");
+    CHECK(!qs_caps_json(4u), "QS_CAP_BATCH_MTP (bit 2, reserved) does not read as JSON mode");
     CHECK(qs_caps_mtp(QS_CAP_MTP | QS_CAP_JSON | (4u << 8)) && qs_caps_batch(QS_CAP_BATCH | QS_CAP_JSON), "QS_CAP_JSON leaves the MTP / batch bits readable");
 
     /* ---- pool pick == single-node pick, token by token ----
@@ -213,15 +221,25 @@ int main(void) {
             { T_OPEN, T_OPEN, 2 },          /* after the close only whitespace */
         };
         p36_json_state sl, sp; p36_json_init(&sl); p36_json_init(&sp);
-        int same = 1, n = (int)(sizeof(script) / sizeof(script[0]));
+        int same = 1, srv_same = 1, n = (int)(sizeof(script) / sizeof(script[0]));
+        p36_json_state saved[16]; int saved_tok[16];
         for (int i = 0; i < n; i++) {
             fake_head hd;
             for (uint32_t q = 0; q < NV; q++) hd.lg[q] = -(float)q;
             hd.lg[script[i].best] = 10.0f;
             if (script[i].second >= 0) hd.lg[script[i].second] = 9.0f;
             int hl = -1, hp = -1, ok = 0;
+            saved[i] = sp;
+            const p36_json_state before = sp;
             const int tl = local_select(&hd, script[i].sampled, &sl, &hl);
             const int tp = pool_select(&hd, script[i].sampled, 0, &sp, &hp, &ok);
+            saved_tok[i] = tp;
+            /* the server owns the state: its own advance over the returned token's text equals the worker's state */
+            if (tp >= 0 && tp != T_EOS) {
+                p36_json_state mine;
+                if (!p36_json_try(&before, VOC[tp], strlen(VOC[tp]), &mine) || mine.st != sp.st || mine.depth != sp.depth ||
+                    mine.is_obj != sp.is_obj || mine.lit_pos != sp.lit_pos || mine.uni_left != sp.uni_left) srv_same = 0;
+            }
             if (tl != tp || hl != hp || !ok || memcmp(&sl.st, &sp.st, sizeof(sl.st)) || sl.depth != sp.depth ||
                 sl.is_obj != sp.is_obj || sl.lit_pos != sp.lit_pos || (sl.lit != NULL) != (sp.lit != NULL) ||
                 (sl.lit && strcmp(sl.lit, sp.lit))) {
@@ -231,6 +249,20 @@ int main(void) {
             if (i == 11) CHECK(p36_json_complete(&sp), "the scripted object completes on the pool path");
         }
         CHECK(same, "pool pick == single-node pick on every scripted token (token, how, state)");
+        CHECK(srv_same, "the server's own advance over each returned token == the worker's returned state");
+        /* Stateless worker: after a rollback (or a worker restart) the server resends an OLDER state. Replaying the script
+         * from step 3 with the saved states gives the same tokens: the worker carries nothing from the later steps. */
+        int replay_ok = 1;
+        for (int i = 3; i < n; i++) {
+            fake_head hd;
+            for (uint32_t q = 0; q < NV; q++) hd.lg[q] = -(float)q;
+            hd.lg[script[i].best] = 10.0f;
+            if (script[i].second >= 0) hd.lg[script[i].second] = 9.0f;
+            p36_json_state st = saved[i];
+            int hp = -1, ok = 0;
+            if (pool_select(&hd, script[i].sampled, 0, &st, &hp, &ok) != saved_tok[i] || !ok) replay_ok = 0;
+        }
+        CHECK(replay_ok, "replay from an older state (rollback / reconnect) gives the same tokens: the worker is stateless");
     }
     /* no token continues the object: both paths end with EOS, how 3, the state unchanged (the server reports "error") */
     {

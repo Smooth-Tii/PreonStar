@@ -838,7 +838,9 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
              * P36_QSTAGE_BATCH=0 (A/B) */
             const char *qb = getenv("P36_QSTAGE_BATCH");
             r.pad |= qs_caps_batch_bit(mtp_sessions, qb && qb[0] == '0');
-            if (W->last) r.pad |= QS_CAP_JSON;   /* response_format: QS_SF_JSON on a sample STEP */
+            /* response_format: QS_SF_JSON on a sample STEP. P36_QSTAGE_NO_JSON=1 (gate only) plays an older worker */
+            const char *nj = getenv("P36_QSTAGE_NO_JSON");
+            if (W->last && !(nj && nj[0] == '1')) r.pad |= QS_CAP_JSON;
         }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }

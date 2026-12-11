@@ -93,9 +93,17 @@ static inline int qs_caps_batch(uint32_t caps) { return (caps & QS_CAP_BATCH) !=
 static inline uint32_t qs_caps_batch_bit(int mtp_sessions, int disabled) {
     return (mtp_sessions || disabled) ? 0u : QS_CAP_BATCH;
 }
-/* JSON mode: bit 2 = this last stage serves QS_SF_JSON on a QS_F_SAMPLE STEP (p36_qstage_sample.h). An older worker sends
- * 0 and refuses the flag; the coordinator then keeps refusing response_format with --qpool. Bits 3..7 stay reserved: 0. */
-#define QS_CAP_JSON 4u
+/* Bit 2 (4u) is reserved for a batched MTP step (QS_CAP_BATCH_MTP): not used here, never reuse it.
+ * JSON mode: bit 3 = this last stage serves QS_SF_JSON on a QS_F_SAMPLE STEP (p36_qstage_sample.h). An older worker sends
+ * 0 and refuses the flag; the coordinator then keeps refusing response_format with --qpool. Bits 4..7 stay reserved: 0. */
+#define QS_CAP_BATCH_MTP_RESERVED 4u
+#define QS_CAP_JSON 8u
+#define QS_CAP_MTP_DRAFT_MASK 0xff00u   /* bits 8..15: mtp_draft_tokens (qs_caps_make) */
+/* every capability bit is its own: OR == sum means no two share a bit (as the STEP flag check) */
+_Static_assert((QS_CAP_MTP | QS_CAP_BATCH | QS_CAP_BATCH_MTP_RESERVED | QS_CAP_JSON | QS_CAP_MTP_DRAFT_MASK) ==
+               (QS_CAP_MTP + QS_CAP_BATCH + QS_CAP_BATCH_MTP_RESERVED + QS_CAP_JSON + QS_CAP_MTP_DRAFT_MASK),
+               "QS_CAP_* bits are disjoint");
+_Static_assert(QS_CAP_BATCH_MTP_RESERVED == 4u && QS_CAP_JSON == 8u, "caps bit 2 = BATCH_MTP (reserved), bit 3 = JSON");
 static inline int qs_caps_json(uint32_t caps) { return (caps & QS_CAP_JSON) != 0u; }
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* QS_STEP_BATCH header and row. magic tells a batch reply from a STEP reply (a STEP echo starts with its slot, which is

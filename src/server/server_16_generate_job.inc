@@ -112,6 +112,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         /* response_format picks every token with the JSON constraint, so it never speculates (the single-node path skips
          * spec under json_mode as well): no MTP rows, no MTP KV fill for this request */
         if (req_mtp && j->req.json_mode) req_mtp = false;
+        if (j->req.json_mode && p36_pool_head_remote(s->engine) && !p36_pool_json_supported(s->engine)) {
+            /* the last stage did not report QS_CAP_JSON (an older worker): refuse before any prefill or stream header,
+             * with the reason in the response body (HTTP 400), instead of answering unconstrained */
+            const char *msg = "response_format with --qpool needs a last-stage worker that serves JSON mode (QS_CAP_JSON)";
+            server_log(P36_LOG_GENERATION, "p36-server: %s", msg);
+            http_error(j->fd, 400, msg);
+            p36_tokens_free(&effective_prompt);
+            free(disk_cache_path);
+            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, now_sec());
+            return;
+        }
         p36_pool_session_set_mtp(slot->session, req_mtp);
         telemetry_set_mtp(s, slot, req_mtp ? MTP_STATE_ON : MTP_STATE_OFF);
     }
@@ -516,7 +527,26 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 if (jres.json_how != 0)
                     trace_event(s, trace_id, "json mode: sampler token rejected, picked %d (%s)", token,
                                 jres.json_how == 1 ? "top64" : jres.json_how == 2 ? "full scan" : "end of answer");
-                json_st = jres.json_st;
+                /* The server owns the JSON state: it advances its own copy over the returned token's text and checks it
+                 * against the worker's. The worker keeps no JSON state (the state rides in every STEP), so a rollback or
+                 * a reconnect needs no worker-side restore. EOS (how 3) leaves the state as it was, as on a single node. */
+                if (jres.json_how != 3) {
+                    p36_json_state mine;
+                    size_t tn = 0;
+                    char *tt = p36_token_text(s->engine, token, &tn);
+                    const bool ok = tt && p36_json_try(&json_st, tt, tn, &mine) && p36_json_state_eq(&mine, &jres.json_st);
+                    free(tt);
+                    if (!ok) {
+                        finish = "error";
+                        snprintf(err, sizeof(err), "json mode: the last stage's JSON state disagrees with token %d", token);
+                        break;
+                    }
+                    json_st = mine;
+                } else if (!p36_json_state_eq(&json_st, &jres.json_st)) {
+                    finish = "error";
+                    snprintf(err, sizeof(err), "json mode: the last stage changed the JSON state on EOS");
+                    break;
+                }
                 if (p36_json_complete(&json_st)) json_done = true;
             }
         } else {
