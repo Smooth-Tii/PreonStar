@@ -711,9 +711,13 @@ p36_acc_moe = $(foreach e,$(3),\
     $(eval $(call p36_acc_rule,$(1)$(call p36_acc_sfx,$(e))_t16,$(2),vulkan1.1,$(call p36_acc_def,$(e)) -DP36_SLOT_TILE=16u,)))
 P36_ACC_SPV :=
 $(call p36_acc_moe,moe_gate_up_gemm,moe_gate_up_gemm,.:- _iq2s:P36_MOE_IQ2S _iq3xxs:P36_MOE_IQ3XXS \
-    _iq3s:P36_MOE_IQ3S _q3k:P36_MOE_Q3K _iq2s_iq2xxs:P36_MOE_MIX_IQ2S_IQ2XXS)
+    _iq3s:P36_MOE_IQ3S _q3k:P36_MOE_Q3K _iq2s_iq2xxs:P36_MOE_MIX_IQ2S_IQ2XXS \
+    _iq1s:P36_MOE_IQ1S _iq2xs:P36_MOE_IQ2XS _q2k:P36_MOE_Q2K _q4k:P36_MOE_Q4K _q5k:P36_MOE_Q5K \
+    _q6k:P36_MOE_Q6K _q80:P36_MOE_Q80 _iq4xs:P36_MOE_IQ4XS _iq4nl:P36_MOE_IQ4NL)
 $(call p36_acc_moe,moe_down_gemm,moe_down_gemm,.:- _iq2s:P36_MOE_IQ2S _iq3s:P36_MOE_IQ3S \
-    _iq3xxs:P36_MOE_IQ3XXS _q3k:P36_MOE_Q3K)
+    _iq3xxs:P36_MOE_IQ3XXS _q3k:P36_MOE_Q3K \
+    _iq1s:P36_MOE_IQ1S _iq2xs:P36_MOE_IQ2XS _q4k:P36_MOE_Q4K _q5k:P36_MOE_Q5K \
+    _q6k:P36_MOE_Q6K _q80:P36_MOE_Q80 _iq4xs:P36_MOE_IQ4XS _iq4nl:P36_MOE_IQ4NL)
 $(eval $(call p36_acc_rule,dense_q6k_mmq,dense_q6k_mmq,vulkan1.1,,))
 $(eval $(call p36_acc_rule,matmul_q8_0_mm_f16,matmul_q8_0_mm_f16,vulkan1.1,,))
 $(eval $(call p36_acc_rule,dense_kquant_mmq,dense_kquant_mmq,vulkan1.1,,))
