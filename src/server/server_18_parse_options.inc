@@ -680,9 +680,14 @@ int main(int argc, char **argv) {
         g_stop_pipe_wr = stop_pipe[1];
     }
     const int max_clients = 64;
+    p36_power_hint_init("p36-server");
     server_log(P36_LOG_DEFAULT, "p36-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
+        pthread_mutex_lock(&s.mu);
+        bool srv_busy = s.clients > 0 || s.model_busy || s.decode_pending > 0;
+        pthread_mutex_unlock(&s.mu);
+        p36_power_hint_busy(srv_busy);
         if (stop_pipe[0] >= 0) {
             struct pollfd pfds[2] = {
                 {.fd = lfd, .events = POLLIN},
@@ -773,6 +778,7 @@ int main(int argc, char **argv) {
         server_kv_store_current(&s, slot, "shutdown");
     }
     server_close_resources(&s);
+    p36_power_hint_shutdown();
     return 0;
 }
 #else
@@ -2931,6 +2937,51 @@ static void test_chat_agent_budget_fields_parse(void) {
         "{\"messages\":[],\"action_budget\":\"x\"}", 128, 4096, &r, err, sizeof(err)));
     TEST_ASSERT(!parse_chat_request(NULL, NULL,
         "{\"messages\":[],\"stop_after_tool_call\":3}", 128, 4096, &r, err, sizeof(err)));
+}
+
+/* response_format shapes.  The full parsers tokenize on success and need an engine, so the accept path
+ * of parse_response_format is tested directly and the full parsers only on their reject path (which proves the
+ * key is now parsed, not skipped). */
+static void test_response_format_parse(void) {
+    request r;
+    char err[160];
+    const char *shapes[] = {
+        "{\"type\":\"text\"}",
+        "{\"type\":\"json_object\"}",
+        "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"strict\":true,"
+        "\"schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":[\"string\",\"null\"]}}}}}",
+        "{\"json_schema\":{\"name\":\"a\"},\"type\":\"json_schema\"}",
+        "{\"type\":\"json_schema\",\"json_schema\":{\"strict\":false,\"name\":\"a\"}}",
+        "null",
+        "{}",
+    };
+    const int want[] = {0, 1, P36_JSON_MODE_STRICT_SCHEMA, 2, 2, 0, 0};
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        const char *p = shapes[i];
+        int mode = -1;
+        TEST_ASSERT(parse_response_format(&p, &mode));
+        TEST_ASSERT(mode == want[i]);
+        TEST_ASSERT(*p == '\0');
+    }
+    const char *bad[] = {"{\"type\":\"xml\"}", "3", "\"json_object\"", "{\"type\":3}", "{\"type\":\"json_object\""};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        const char *p = bad[i];
+        int mode = 0;
+        TEST_ASSERT(!parse_response_format(&p, &mode));
+    }
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[],\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(!parse_completion_request(NULL, NULL,
+        "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
+    /* strict json_schema is refused with its own message, not downgraded or reported as bad JSON */
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"strict\":true}}}",
+        128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "strict") != NULL);
+    TEST_ASSERT(!parse_completion_request(NULL, NULL,
+        "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"strict\":true}}}",
+        128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "strict") != NULL);
 }
 
 static void test_api_parsers_reject_nonfinite_numbers(void) {
@@ -5143,6 +5194,68 @@ static void test_batched_slot_scoring(void) {
     TEST_ASSERT(job_slot_score_values(true, false, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, true, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, false, 0, 0) == 0);
+    /* An empty slot is taken before a live slot is evicted ... */
+    TEST_ASSERT(job_slot_score_values(false, false, 0, 0) >
+                job_slot_score_values(false, false, 0, 80));
+    /* ... also when the live slot shares only a template header */
+    TEST_ASSERT(job_slot_score_values(false, false, 0, 0) >
+                job_slot_score_values(false, false, 15, 80));
+    /* A real shared prefix still beats an empty slot */
+    TEST_ASSERT(job_slot_score_values(false, false, 16, 80) >
+                job_slot_score_values(false, false, 0, 0));
+    /* A short live slot that the prompt fully extends still wins */
+    TEST_ASSERT(job_slot_score_values(false, false, 8, 8) >
+                job_slot_score_values(false, false, 0, 0));
+    /* With no empty slot, the live slot with the least state is evicted */
+    TEST_ASSERT(job_slot_score_values(false, false, 0, 50) >
+                job_slot_score_values(false, false, 0, 800));
+    TEST_ASSERT(job_slot_score_values(false, false, 4, 50) >
+                job_slot_score_values(false, false, 4, 800));
+}
+
+static void test_batched_wait_for_finishing_slot(void) {
+    int prev_v[40], next_v[60], other_v[60];
+    for (int i = 0; i < 40; i++) prev_v[i] = 1000 + i;
+    for (int i = 0; i < 60; i++) {
+        next_v[i] = 1000 + i;                  /* extends prev_v */
+        other_v[i] = i < 4 ? 1000 + i : 7;     /* shares a 4-token header */
+    }
+    p36_tokens prev = {.v = prev_v, .len = 40, .cap = 40};
+    p36_tokens next = {.v = next_v, .len = 60, .cap = 60};
+    p36_tokens other = {.v = other_v, .len = 60, .cap = 60};
+    TEST_ASSERT(tokens_common_prefix(&prev, &next) == 40);
+    TEST_ASSERT(tokens_common_prefix(&prev, &other) == 4);
+    TEST_ASSERT(tokens_common_prefix(NULL, &next) == 0);
+
+    TEST_ASSERT(job_wait_for_finishing_slot(40, 0));
+    TEST_ASSERT(!job_wait_for_finishing_slot(40, 30));
+    TEST_ASSERT(!job_wait_for_finishing_slot(4, 0));
+    TEST_ASSERT(!job_wait_for_finishing_slot(40, INT_MAX));
+    /* A free slot that the prompt fully extends is never passed over */
+    TEST_ASSERT(!job_wait_for_finishing_slot(1 << 20, INT_MAX / 2 + 40));
+    TEST_ASSERT(job_wait_for_finishing_slot(40, INT_MIN));
+
+    server s = {0};
+    server_slot slots[2] = {0};
+    s.slots = slots;
+    s.slot_count = 2;
+    job j = {0};
+    j.req.prompt = next;
+    slots[0].busy = true;
+    slots[0].active_prompt = &prev;
+    /* Still generating: do not wait, it may run for a long time */
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 0));
+    /* Answer sent, canonicalizing: wait instead of taking the empty slot */
+    slots[0].finishing = true;
+    TEST_ASSERT(job_finishing_slot_holds_locked(&s, &j, 0));
+    /* A free slot that already shares as much: no wait */
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 40));
+    /* An unrelated conversation does not wait */
+    j.req.prompt = other;
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 0));
+    slots[0].active_prompt = NULL;
+    j.req.prompt = next;
+    TEST_ASSERT(!job_finishing_slot_holds_locked(&s, &j, 0));
 }
 
 static void test_batched_decode_cancellation(void) {
@@ -5728,6 +5841,37 @@ static void test_inkling2_prompt_and_tool_round(void) {
     TEST_ASSERT(strstr(stripped.ptr, "<|content_thinking|>") == NULL);
     TEST_ASSERT(strstr(stripped.ptr, "<|content_invoke_tool_json|>") != NULL);
 
+    /* A cancelled or max_tokens-cut Inkling-2 turn (no <|end_message|>) is
+     * kept, so the live text no longer matches a prompt without that turn.
+     * A closed reasoning block before it is still stripped. */
+    {
+        static const char head[] = "<|message_user|><|content_text|>hi<|end_message|>";
+        static const char done[] = "<|message_model|><|content_thinking|>ok<|end_message|>"
+                                   "<|message_model|><|content_text|>hello<|end_message|>"
+                                   "<|message_user|><|content_text|>again<|end_message|>";
+        static const char cut[] = "<|message_model|><|content_thinking|>The user asks";
+        buf in = {0};
+        buf_append(&in, head, strlen(head));
+        buf_append(&in, cut, strlen(cut));
+        buf kept = {0};
+        strip_assistant_reasoning_blocks(&kept, in.ptr, in.len);
+        TEST_ASSERT(kept.ptr && kept.len == in.len && !memcmp(kept.ptr, in.ptr, in.len));
+        buf_free(&kept);
+
+        in.len = 0;
+        buf_append(&in, head, strlen(head));
+        buf_append(&in, done, strlen(done));
+        buf_append(&in, cut, strlen(cut));
+        buf mixed = {0};
+        strip_assistant_reasoning_blocks(&mixed, in.ptr, in.len);
+        TEST_ASSERT(mixed.ptr && strstr(mixed.ptr, "<|content_thinking|>ok") == NULL);
+        TEST_ASSERT(mixed.ptr && strstr(mixed.ptr, "<|content_text|>hello") != NULL);
+        TEST_ASSERT(mixed.ptr && mixed.len >= strlen(cut) &&
+                    !memcmp(mixed.ptr + mixed.len - strlen(cut), cut, strlen(cut)));
+        buf_free(&mixed);
+        buf_free(&in);
+    }
+
     /* Default server thinking_budget reserve scales with max_tokens and caps reserve at 4096 */
     TEST_ASSERT(server_default_thinking_budget(16) == 0);
     TEST_ASSERT(server_default_thinking_budget(64) == 43);
@@ -5850,6 +5994,7 @@ static void test_server_audit_regressions(void) {
 }
 
 static void p36_server_unit_tests_run(void) {
+    test_response_format_parse();
     test_inkling2_prompt_and_tool_round();
     test_anthropic_live_stream_normal_golden();
     test_anthropic_live_stream_incomplete_tool_in_thinking_terminates();
@@ -5868,6 +6013,7 @@ static void p36_server_unit_tests_run(void) {
     test_qpool_slicing_and_globals();
     test_qpool_slots_mtp_json();
     test_batched_slot_scoring();
+    test_batched_wait_for_finishing_slot();
     test_batched_decode_cancellation();
     test_batched_eval_stop_withdraws_pending_decode();
     test_read_http_request_rejects_chunked_body();

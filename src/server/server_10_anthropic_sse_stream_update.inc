@@ -535,7 +535,9 @@ struct server_slot {
     char *pending_tools;
     int continued_last_store_tokens;
     job *assigned;
+    const p36_tokens *active_prompt;   /* prompt of the running job, under srv->mu */
     bool busy;
+    bool finishing;   /* answer sent, checkpoint canonicalization still running */
     bool prefill_waiting;
     bool decode_pending;
     bool decode_in_flight;

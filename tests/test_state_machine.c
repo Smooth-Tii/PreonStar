@@ -163,6 +163,21 @@ static void test_hotlist_long_line(void) {
     unlink(path);
 }
 
+/* GDN recurrent-state precision selection: f16 by default, f32 on request (Qwen4 included). */
+static void test_recur_state_precision(void) {
+    p36_variant qwen4 = P36_VARIANT_QWEN4EXP, moe = P36_VARIANT_35B_A3B;
+    CHECK(p36_recur_state_f16_select(qwen4, false, false, false, NULL));
+    CHECK(p36_recur_state_f16_select(qwen4, false, false, false, ""));
+    CHECK(p36_recur_state_f16_select(moe, false, false, false, NULL));
+    CHECK(!p36_recur_state_f16_select(qwen4, false, false, false, "0"));
+    CHECK(!p36_recur_state_f16_select(moe, false, false, false, "0"));
+    CHECK(p36_recur_state_f16_select(qwen4, false, false, false, "1"));
+    /* quality, ssd streaming and strict parity win over the env override. */
+    CHECK(!p36_recur_state_f16_select(qwen4, true, false, false, "1"));
+    CHECK(!p36_recur_state_f16_select(qwen4, false, true, false, NULL));
+    CHECK(!p36_recur_state_f16_select(qwen4, false, false, true, "1"));
+}
+
 int main(void) {
     test_rewrite_from_common();
     test_invariants();
@@ -170,6 +185,7 @@ int main(void) {
     test_payload_refuses_stale_logits();
     test_jinja_state();
     test_hotlist_long_line();
+    test_recur_state_precision();
     if (failures) {
         fprintf(stderr, "state-machine tests: %d failure(s)\n", failures);
         return 1;

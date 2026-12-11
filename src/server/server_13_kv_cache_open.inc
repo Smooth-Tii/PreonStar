@@ -410,6 +410,18 @@ static void kv_cache_note_store(server_slot *slot, int tokens) {
 
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     kv_disk_cache *kc = &s->kv;
+    /* Check first, without the locks, whether a store is due.  This runs once
+     * per generated token.  A concurrent prefill holds inference_mu for each
+     * chunk and takes it again at once, so taking it here on every token
+     * starved the generating slots.  Only this slot's thread changes its
+     * session while it runs this (a batched decode of the slot is complete
+     * when it returns), and the target function is pure. */
+    {
+        const p36_tokens *t0 = p36_session_tokens(slot->session);
+        if (!t0 || kv_cache_continued_store_target_for(
+                kc, slot->continued_last_store_tokens, t0->len) == 0)
+            return;
+    }
     pthread_mutex_lock(&s->inference_mu);
     pthread_mutex_lock(&s->kv_mu);
     const p36_tokens *tokens = p36_session_tokens(slot->session);
@@ -686,7 +698,16 @@ static void strip_assistant_reasoning_blocks(buf *out, const char *text, size_t 
             const char *body = ink_block + sizeof(ink_open) - 1;
             const char *close_at = memmem(body, (size_t)(end - body),
                                           ink_close, sizeof(ink_close) - 1);
-            p = close_at ? close_at + sizeof(ink_close) - 1 : end;
+            if (!close_at) {
+                /* No <|end_message|>: the turn was cancelled or cut by
+                 * max_tokens.  It is not history that a client resends, so
+                 * keep it.  Stripped, the live text matched a prompt without
+                 * this turn while its sampled tokens stayed in the KV. */
+                buf_append(out, ink_block, (size_t)(end - ink_block));
+                p = end;
+                break;
+            }
+            p = close_at + sizeof(ink_close) - 1;
             continue;
         }
         const char *block = qwen_block;

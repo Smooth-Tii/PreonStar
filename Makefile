@@ -1238,8 +1238,8 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 
 # Vulkan is the default backend. CORE_OBJS holds the GPU engine; CPU_CORE_OBJS
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
-CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o
-CPU_CORE_OBJS := p36_cpu.o p36_image.o
+CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o
+CPU_CORE_OBJS := p36_cpu.o p36_image.o p36_power_hint.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
 # translation unit that #includes it; without them an incremental build silently
@@ -1283,6 +1283,9 @@ vulkan-generic:
 
 vulkan-bc250:
 	$(MAKE) -B all VULKAN_CFLAGS=-DP36_VULKAN_REQUIRE_BC250
+
+p36_power_hint.o: p36_power_hint.c p36_power_hint.h
+	$(CC) $(CFLAGS) -c -o $@ p36_power_hint.c
 
 p36: p36_cli.o p36_ssd.o p36_prompt_prefix.o linenoise.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_cli.o p36_ssd.o p36_prompt_prefix.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
@@ -1551,6 +1554,9 @@ tests/test_qs_pick: tests/test_qs_pick.c p36_qstage_pick.h
 tests/test_qs_sample: tests/test_qs_sample.c p36_qstage_proto.h p36_qstage_sample.h p36_qstage_pick.h p36_rpc.o p36_rpc.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_qs_sample.c p36_rpc.o $(LDLIBS)
 
+tests/test_json_mode: tests/test_json_mode.c p36_json_mode.h
+	$(CC) $(CPU_CFLAGS) -o $@ tests/test_json_mode.c
+
 p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
@@ -1661,6 +1667,11 @@ $(SAMPLING_TEST): tests/test_sampling.o p36_sampling_test_core.o p36_ssd_cpu.o p
 $(WEB_STATE_TEST): tests/test_web_state.c p36_web.c p36_web.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -D_GNU_SOURCE -I. -o $@ $< $(LDLIBS)
 
+POWER_HINT_TEST := tests/test_power_hint
+
+$(POWER_HINT_TEST): tests/test_power_hint.c p36_power_hint.c p36_power_hint.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -I. -o $@ tests/test_power_hint.c p36_power_hint.c -lpthread
+
 linenoise_cpu.o: linenoise.c linenoise.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ linenoise.c
 
@@ -1691,8 +1702,11 @@ test-unit: test
 # model nor a Vulkan device, so a red run means the tree is broken rather than
 # the machine is bare.  This is what .github/workflows/ci.yml runs; the
 # model-backed suites in "test" stay on a workstation.
-check: all $(WEB_STATE_TEST)
+check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST)
 	./$(WEB_STATE_TEST)
+	./tests/test_json_mode
+	./$(POWER_HINT_TEST)
+	./$(POWER_HINT_TEST) off
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
@@ -1839,7 +1853,7 @@ p36_agent_test: p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_p
 	$(CC) $(GPU_CFLAGS) -o $@ p36_agent_test.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_prefix.o p36_web.o p36_remote.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 clean:
-	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
 p36_prompt_prefix.o: p36_prompt_prefix.c p36_prompt_prefix.h p36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_prompt_prefix.c
