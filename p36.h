@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "p36_ssd.h"
+#include "p36_json_mode.h"
 
 #define P36_DEFAULT_MODEL_FILE "Qwen3.6-35B-A3B-AntirezExperts-IQ2XXS-gateup-Q2K-down-Q8rest.gguf"
 #define P36_DEFAULT_MODEL_PATH "gguf/" P36_DEFAULT_MODEL_FILE
@@ -387,6 +388,9 @@ bool p36_session_in_think(p36_session *s);
 int p36_session_eos_to_think_close(p36_session *s, int token);
 int p36_session_think_reopen_to_text(p36_session *s, int token);
 int p36_session_token_rank(p36_session *s, int token, int max_rank);
+/* response_format JSON mode: keep `preferred` if it extends the JSON prefix in *st, else the best valid
+ * token (top 64, then the whole vocabulary, else EOS). Advances *st over the token. *how as p36_json_pick. */
+int p36_session_json_pick(p36_session *s, int preferred, p36_json_state *st, int *how);
 int p36_session_top_logprobs(p36_session *s, p36_token_score *out, int k);
 /* Teacher-forced scoring (perplexity): one batched prefill with logits for
  * every row.  For each p in [first, tokens->len), writes NLL of tokens[p]

@@ -338,6 +338,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker qwen_tool_tracker;
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
+    /* response_format. json_mode 0 leaves every line below on its old path. */
+    p36_json_state json_st;
+    p36_json_init(&json_st);
+    bool json_done = false;
+    if (j->req.json_mode)
+        server_log(P36_LOG_GENERATION, "p36-server: response_format %s%s", j->req.json_mode == 2 ? "json_schema" : "json_object",
+                   j->req.json_mode == 2 ? ": schema NOT enforced, constraining to a valid JSON object only" : "");
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            p36_session_pos(slot->session) < p36_session_ctx(slot->session)) {
@@ -399,6 +406,29 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 slot->session, temperature, top_k, top_p, min_p,
                 generated_tokens.v, generated_tokens.len,
                 presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
+        const bool json_active = j->req.json_mode && !p36_session_in_think(slot->session) && !hard_think_close &&
+                                 close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
+        if (json_active) {
+            int how = 0;
+            const int jt = p36_session_json_pick(slot->session, token, &json_st, &how);
+            if (jt < 0) {
+                finish = "error";
+                snprintf(err, sizeof(err), "json mode: no logits");
+                break;
+            }
+            if (how == 3 && !p36_json_complete(&json_st)) {
+                /* No token continues the object: ending here would hand the client a truncated object
+                 * with finish "stop", so report it as an error instead. */
+                finish = "error";
+                snprintf(err, sizeof(err), "json mode: no token continues the JSON object");
+                break;
+            }
+            if (how != 0)
+                trace_event(s, trace_id, "json mode: sampler token rejected, picked %d (%s)", jt,
+                            how == 1 ? "top64" : how == 2 ? "full scan" : "end of answer");
+            token = jt;
+            if (p36_json_complete(&json_st)) json_done = true;
+        }
         if (hard_think_close && think_loop_close)
             trace_event(s, trace_id, "thinking loop close at thinking_tokens=%d",
                         thinking_tokens);
@@ -436,11 +466,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         /* Sampling, penalties and logit_bias are verified exactly inside the
          * speculative step (rejection sampling + GPU penalty/bias rows), so MTP
          * no longer needs plain greedy.  Without an MTP head only prompt lookup
-         * drafts, and that is greedy-only: sample plainly then. */
+         * drafts, and that is greedy-only: sample plainly then.  JSON mode picks
+         * every token on the host (p36_session_json_pick), so it never speculates. */
         const bool plain_greedy = temperature <= 0.0f &&
             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
             repeat_penalty == 1.0f && bias.n == 0;
-        if (!multimodal && !s->batched_mode &&
+        if (!multimodal && !s->batched_mode && !j->req.json_mode &&
             (plain_greedy || p36_engine_has_mtp(s->engine)) &&
             p36_engine_spec_enabled(s->engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL)
@@ -748,6 +779,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
              * ones).  Cutting it would need p36_session_rewind, which re-prefills the
              * entire context (the recurrent state cannot be truncated): ~4 s at 3k
              * tokens, 0.3 s/token of tool-call decode in practice. */
+        }
+        if (json_done && kept > 0 && strcmp(finish, "error")) {   /* the top-level object closed: end the answer */
+            finish = "stop";
+            stop_decode = true;
         }
         if (kept < ntok && !text_stop && strcmp(finish, "error")) {
             pthread_mutex_lock(&s->inference_mu);
