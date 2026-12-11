@@ -617,6 +617,7 @@ int p36_gpu_tensor_fill_zero(p36_gpu_tensor *dst, uint64_t dst_offset, uint64_t 
             }
             if (ok) {
                 vkCmdFillBuffer(cmd, dst_root->buffer, root_dst_offset, bytes, 0u);
+                dst_root->write_gen = ++p36_vk_write_gen_next;   /* a fill is a write too: derived caches must miss */
                 p36_vk_hazard_transfer = true;
                 dst_root->last_use_seq = p36_vk_submit_seq + 1;
                 dst_root->gpu_written = true;

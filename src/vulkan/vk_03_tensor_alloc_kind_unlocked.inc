@@ -689,7 +689,7 @@ static bool p36_vk_weight_cache_evict_one_unlocked(void) {
         tensor->bytes = 0;
         tensor->gpu_written = false;
         tensor->last_use_seq = 0;
-        tensor->write_gen = 0;
+        tensor->write_gen = ++p36_vk_write_gen_next;   /* never 0: a recycled struct must not match a cache entry of its previous life */
         tensor->recycled_next = p36_vk_dense_recycled;
         p36_vk_dense_recycled = tensor;
     } else {
@@ -723,7 +723,7 @@ static p36_gpu_tensor *p36_vk_dense_stream_alloc_unlocked(uint64_t bytes) {
         best->offset = 0;
         best->gpu_written = false;
         best->last_use_seq = 0;
-        best->write_gen = 0;
+        best->write_gen = ++p36_vk_write_gen_next;   /* never 0: a recycled struct must not match a cache entry of its previous life */
         p36_gpu_live_bytes += bytes;
         if (p36_gpu_live_bytes > p36_gpu_peak_bytes) p36_gpu_peak_bytes = p36_gpu_live_bytes;
         return best;
