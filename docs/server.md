@@ -207,6 +207,31 @@ route except `OPTIONS` and `/health` require `Authorization: Bearer KEY` or
 `X-Api-Key: KEY`; otherwise the server answers 401 `authentication_error`. Same
 spelling as llama-server; see [llama-compat.md](llama-compat.md).
 
+### Console log
+
+By default every request gets two lines, tagged with a request number, plus
+warnings:
+
+```text
+20:17:56 #1 ← chat 953 ctx, +953 new (0 cached), 1 img, tools, think=high
+20:18:00 #1 → tool_calls: read | prefill 953 tok 1.12s (853 t/s) | gen 200 tok 2.58s (77.5 t/s, 120 thinking) | 3.70s
+```
+
+On a terminal, prefill and decode progress show in one status row that is
+rewritten in place; pipes and journald get finished lines only. Warnings
+(`WARN`) mark events that cost time or changed the reply: a vision context
+replayed from token 0, failed checkpoint canonicalization, recovered or invalid
+tool calls, failed streams.
+
+- `-v` / `--verbose`: also a progress line per prefill chunk and per 50
+  generated tokens, image cache hits and checkpoint canonicalizations. Prefill
+  chunk rates are GPU submit times (a chunk without logits returns before its
+  GPU work ends); the done line's totals are exact.
+- `--debug`: everything in `-v`, request parameters on the start line, one line
+  per generated token (index, id, time since the previous token, phase, text),
+  and, unless `--trace FILE` is given, the full trace on stderr: raw request
+  JSON, rendered prompt, cache diagnostics and every trace event.
+
 ### Telemetry flags
 
 `--metrics` enables the Prometheus-compatible `GET /metrics` endpoint; it is

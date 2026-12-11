@@ -1076,7 +1076,7 @@ static void log_context_memory(p36_backend backend, int ctx_size,
 
 static void server_close_resources(server *s) {
     if (s->trace) {
-        fclose(s->trace);
+        if (s->trace != stderr) fclose(s->trace);
         s->trace = NULL;
     }
     server_image_cache_clear(&s->image_cache);
@@ -1233,6 +1233,11 @@ static void usage(FILE *fp) {
         "      Bind port. Default: 8000\n"
         "  --trace FILE\n"
         "      Write a human-readable session trace: prompts, cache decisions, output, tool calls.\n"
+        "  -v, --verbose\n"
+        "      Also log prefill/decode progress lines and image cache hits.\n"
+        "  --debug\n"
+        "      Log everything: -v, one line per generated token, and (without --trace) the\n"
+        "      full trace on stderr: raw request JSON, rendered prompt, cache decisions.\n"
         "  --batched-session N\n"
         "      Keep N resident sessions and batch decode-ready GPU requests.\n"
         "  --mixed-prefill-quantum N\n"

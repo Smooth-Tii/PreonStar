@@ -1,14 +1,20 @@
 static void trace_event(server *s, uint64_t id, const char *fmt, ...) {
     if (!s->trace || !id) return;
-    pthread_mutex_lock(&s->trace_mu);
-    fputs("\n\n--- trace: ", s->trace);
+    trace_lock(s);
+    const bool console = s->trace == stderr;
+    if (console) {
+        log_timestamp_locked();
+        fprintf(stderr, "trace %llu: ", (unsigned long long)id);
+    } else {
+        fputs("\n\n--- trace: ", s->trace);
+    }
     va_list ap;
     va_start(ap, fmt);
     vfprintf(s->trace, fmt, ap);
     va_end(ap);
-    fputs(" ---\n\n", s->trace);
+    fputs(console ? "\n" : " ---\n\n", s->trace);
     fflush(s->trace);
-    pthread_mutex_unlock(&s->trace_mu);
+    trace_unlock(s);
 }
 
 static void trace_finish(
@@ -25,7 +31,7 @@ static void trace_finish(
         double elapsed) {
     if (!s->trace || !id) return;
 
-    pthread_mutex_lock(&s->trace_mu);
+    trace_lock(s);
     fprintf(s->trace,
             "\n\n--- parsed message ---\nfinish: %s\ngenerated_tokens: %d\nqwen_tool_start: %d\nqwen_tool_end: %d\nelapsed_sec: %.3f\n",
             final_finish,
@@ -55,7 +61,7 @@ static void trace_finish(
     }
     fprintf(s->trace, "\n===== end request %llu =====\n", (unsigned long long)id);
     fflush(s->trace);
-    pthread_mutex_unlock(&s->trace_mu);
+    trace_unlock(s);
 }
 
 typedef struct {
@@ -64,38 +70,87 @@ typedef struct {
     req_kind kind;
     int prompt_tokens;
     int cached_tokens;
-    char ctx[48];
-    bool has_tools;
+    char tag[16];
     double t0;
     double last_t;
     int last_current;
     bool seen;
 } server_prefill_progress;
 
-static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
-    int suffix = prompt - cached;
-    if (suffix < 0) suffix = 0;
-    snprintf(buf, len, "%d..%d:%d", cached, prompt, suffix);
+/* "912", "20.2K": token counts a person reads at a glance. */
+static const char *log_tok(char *buf, size_t len, int n) {
+    if (n < 10000) snprintf(buf, len, "%d", n);
+    else snprintf(buf, len, "%.1fK", (double)n / 1000.0);
+    return buf;
 }
 
-static void log_flags(char *buf, size_t len, bool tools, bool thinking,
-                      bool qwen_tool_start, bool qwen_tool_end) {
+/* First of the two lines every request gets: what came in. */
+static void log_request_start(const char *tag, const request *r, int prompt_tokens, int cached) {
+    char a[16], b[16], c[16], extra[256] = "";
     size_t used = 0;
-    buf[0] = '\0';
-#define ADD_FLAG(name) do { \
-    int n = snprintf(buf + used, used < len ? len - used : 0, "%s%s", used ? " " : "", name); \
-    if (n > 0) used += (size_t)n; \
+#define EXTRA(...) do { \
+    int n_ = snprintf(extra + used, used < sizeof(extra) ? sizeof(extra) - used : 0, __VA_ARGS__); \
+    if (n_ > 0) used += (size_t)n_; \
 } while (0)
-    if (tools) ADD_FLAG("TOOLS");
-    if (thinking) ADD_FLAG("THINKING");
-    if (qwen_tool_start) ADD_FLAG("QWEN_TOOL_START");
-    if (qwen_tool_end) ADD_FLAG("QWEN_TOOL_END");
-#undef ADD_FLAG
+    if (r->image_count) EXTRA(", %zu img%s", r->image_count, r->image_count == 1 ? "" : "s");
+    if (r->has_tools) EXTRA(", tools");
+    if (p36_think_mode_enabled(r->think_mode)) EXTRA(", think=%s", p36_think_mode_name(r->think_mode));
+    if (g_log_level >= 2)
+        EXTRA(" | model=%s stream=%d max=%d temp=%.2f top_k=%d top_p=%.2f min_p=%.2f seed=%llu",
+              r->model ? r->model : "-", r->stream ? 1 : 0, r->max_tokens, r->temperature,
+              r->top_k, r->top_p, r->min_p, (unsigned long long)r->seed);
+#undef EXTRA
+    server_log(P36_LOG_PREFILL, "%s ← %s %s ctx, +%s new (%s cached)%s",
+               tag, r->kind == REQ_CHAT ? "chat" : "completion",
+               log_tok(a, sizeof(a), prompt_tokens),
+               log_tok(b, sizeof(b), prompt_tokens - cached),
+               log_tok(c, sizeof(c), cached), extra);
 }
 
-static void log_decode_progress(req_kind kind, const char *ctx, int completion,
-                                bool tools, bool thinking,
-                                bool qwen_tool_start, bool qwen_tool_end,
+/* Second line: how it ended and where the time went.  Times are request
+ * totals, which are exact (per-chunk progress times are submit times). */
+static void log_request_done(const char *tag, const char *finish, const char *err,
+                             const tool_calls *calls, int new_tokens, double prefill_s,
+                             int completion, int thinking_tokens, double decode_s,
+                             double total_s) {
+    const bool failed = !strcmp(finish, "error");
+    buf what = {0};
+    buf_puts(&what, finish);
+    if (calls && calls->len) {
+        buf_puts(&what, ": ");
+        for (int i = 0; i < calls->len; i++) {
+            if (i) buf_putc(&what, ',');
+            buf_puts(&what, calls->v[i].name ? calls->v[i].name : "?");
+        }
+    }
+    if (failed && err && err[0]) buf_printf(&what, " \"%s\"", err);
+    char think[48] = "";
+    if (thinking_tokens > 0) snprintf(think, sizeof(think), ", %d thinking", thinking_tokens);
+    server_log(failed ? P36_LOG_ERROR : P36_LOG_OK,
+               "%s %s %s | prefill %d tok %.2fs (%.0f t/s) | gen %d tok %.2fs (%.1f t/s%s) | %.2fs",
+               tag, failed ? "✗" : "→", what.ptr ? what.ptr : finish,
+               new_tokens, prefill_s, prefill_s > 0.0 ? new_tokens / prefill_s : 0.0,
+               completion, decode_s, decode_s > 0.0 ? completion / decode_s : 0.0, think,
+               total_s);
+    buf_free(&what);
+}
+
+/* --debug: one line per generated token. */
+static void log_debug_token(const char *tag, int n, int token, const char *piece,
+                            size_t len, double dt_ms, const char *phase) {
+    flockfile(stderr);
+    log_status_clear_locked();
+    log_timestamp_locked();
+    fprintf(stderr, "%s tok %d id=%d +%.1fms %s ", tag, n, token, dt_ms, phase);
+    trace_write_escaped_bytes(stderr, piece, len);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+}
+
+/* Decode progress.  -v: a line every 50 tokens; default: the TTY status row.
+ * The phase says what the model is writing, in words a reader knows. */
+static void log_decode_progress(const char *tag, int completion,
+                                bool thinking, bool in_tool_call,
                                 double decode_t0,
                                 double *last_t, int *last_completion) {
     const double now = now_sec();
@@ -104,18 +159,12 @@ static void log_decode_progress(req_kind kind, const char *ctx, int completion,
     const int interval_tokens = completion - *last_completion;
     const double chunk_tps = interval_s > 0.0 ? (double)interval_tokens / interval_s : 0.0;
     const double avg_tps = elapsed > 0.0 ? (double)completion / elapsed : 0.0;
-    char flags[80];
-    log_flags(flags, sizeof(flags), tools, thinking, qwen_tool_start, qwen_tool_end);
-    server_log(P36_LOG_GENERATION,
-               "p36-server: %s ctx=%s gen=%d%s%s decoding chunk=%.2f t/s avg=%.2f t/s %.3fs",
-               kind == REQ_CHAT ? "chat" : "completion",
-               ctx,
-               completion,
-               flags[0] ? " " : "",
-               flags,
-               chunk_tps,
-               avg_tps,
-               elapsed);
+    const char *phase = in_tool_call ? "tool call" : thinking ? "thinking" : "text";
+    if (g_log_level >= 1)
+        server_log(P36_LOG_GENERATION, "%s gen %d tok (%s) %.1f t/s, last %d at %.1f t/s, %.1fs",
+                   tag, completion, phase, avg_tps, interval_tokens, chunk_tps, elapsed);
+    else
+        server_status("%s gen %d tok (%s) %.1f t/s %.1fs", tag, completion, phase, avg_tps, elapsed);
     *last_t = now;
     *last_completion = completion;
 }
@@ -194,21 +243,6 @@ static bool should_canonicalize_thinking_checkpoint(const request *r,
                    !strcmp(finish, "action_budget"))) return false;
     if (thinking && thinking->inside) return false;
     return true;
-}
-
-static void log_tool_calls_summary(const char *ctx, const tool_calls *calls) {
-    if (!calls || calls->len == 0) return;
-    buf names = {0};
-    for (int i = 0; i < calls->len; i++) {
-        if (i) buf_putc(&names, ',');
-        buf_puts(&names, calls->v[i].name ? calls->v[i].name : "?");
-    }
-    server_log(P36_LOG_TOOL,
-               "p36-server: tool calls ctx=%s n=%d names=[%s]",
-               ctx,
-               calls->len,
-               names.ptr ? names.ptr : "");
-    buf_free(&names);
 }
 
 /* ---- --qpool scheduler (ported from an earlier pool server) ----
@@ -438,10 +472,18 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->inference_mu);
     /* Recurrent state cannot rewind: this replays the whole context.  Say so,
      * or a long rebuild after a tool call looks like a frozen server. */
-    if (live > 0 && done == 0)
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: vision checkpoint rebuild from token 0 (live=%d common=%d prompt=%d)",
-                   live, common, prompt->len);
+    /* Only a rebuild that throws away a mostly shared prefix is news; a new
+     * conversation replacing an unrelated one is an ordinary cold prefill. */
+    const bool rebuild = live > 0 && done == 0 && common * 2 >= prompt->len;
+    const double rebuild_t0 = now_sec();
+    if (rebuild)
+        server_log(P36_LOG_WARNING,
+                   "WARN vision: live KV shares %d of %d prompt tokens but cannot be reused (live=%d); "
+                   "re-prefilling all %d from 0",
+                   common, prompt->len, live, prompt->len);
+    else if (live > 0 && done == 0 && g_log_level >= 1)
+        server_log(P36_LOG_KVCACHE, "vision: new prompt (shares %d of %d tokens with live=%d); prefilling from 0",
+                   common, prompt->len, live);
     bool called = false;
     while (!g_stop_requested && (!called || done < prompt->len)) {
         int quantum = s->batched_mode ? server_prefill_quantum(s) : prompt->len;
@@ -468,6 +510,9 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
             return 1;
         }
     }
+    if (rebuild && !g_stop_requested)
+        server_log(P36_LOG_WARNING, "WARN vision: rebuild done, %d tokens in %.1fs",
+                   prompt->len, now_sec() - rebuild_t0);
     return g_stop_requested ? P36_SESSION_SYNC_INTERRUPTED : 0;
 }
 
@@ -1003,20 +1048,20 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     p->last_current = current;
     p->last_t = now;
     p->seen = true;
-    char flags[64];
-    log_flags(flags, sizeof(flags), p->has_tools, false, false, false);
-    server_log(P36_LOG_PREFILL,
-               "p36-server: %s ctx=%s%s%s prefill chunk %d/%d (%.1f%%) chunk=%.2f t/s avg=%.2f t/s %.3fs",
-               p->kind == REQ_CHAT ? "chat" : "completion",
-               p->ctx,
-               flags[0] ? " " : "",
-               flags,
-               display_current,
-               display_total,
-               pct,
-               chunk_tps,
-               avg_tps,
-               elapsed);
+    /* The callback fires when a chunk is SUBMITTED.  A chunk without logits
+     * (e.g. an image block) returns with GPU work still queued, so its rate
+     * reads high and the next chunk, which waits, reads low.  Only the
+     * request's total prefill time (on its done line) is exact. */
+    if (g_log_level >= 1) {
+        char last[64] = "";
+        if (interval_tokens > 0)
+            snprintf(last, sizeof(last), ", last %d at %.0f t/s (submit)", interval_tokens, chunk_tps);
+        server_log(P36_LOG_PREFILL, "%s prefill %d/%d (%.0f%%) %.0f t/s%s, %.2fs",
+                   p->tag, display_current, display_total, pct, avg_tps, last, elapsed);
+    }
+    else
+        server_status("%s prefill %d/%d (%.0f%%) %.0f t/s %.1fs",
+                      p->tag, display_current, display_total, pct, avg_tps, elapsed);
     if (p->srv && p->slot && current > p->cached_tokens)
         kv_cache_maybe_store_continued(p->srv, p->slot);
 }
@@ -1147,15 +1192,15 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
                                         err, sizeof(err));
     pthread_mutex_unlock(&s->inference_mu);
     if (rr == P36_SESSION_REWRITE_OK) {
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: thinking checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d",
+        if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                   "%s thinking checkpoint canonicalized common=%d live=%d canonical=%d",
                    ctx, common, live_len, canonical.len);
         trace_event(s, trace_id,
                     "thinking checkpoint canonicalized: common=%d live=%d canonical=%d",
                     common, live_len, canonical.len);
     } else if (rr == P36_SESSION_REWRITE_REBUILD_NEEDED) {
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: thinking checkpoint canonicalization needs rebuild ctx=%s common=%d live=%d canonical=%d reason=\"%s\"",
+        server_log(P36_LOG_WARNING,
+                   "%s WARN thinking checkpoint canonicalization needs rebuild common=%d live=%d canonical=%d reason=\"%s\"",
                    ctx, common, live_len, canonical.len, err);
         char *path = NULL;
         p36_tokens effective = {0};
@@ -1171,31 +1216,31 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
         const p36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
         if (server_session_sync(s, slot, sync_prompt, sync_err, sizeof(sync_err)) == 0) {
             if (loaded > 0) {
-                server_log(P36_LOG_KVCACHE,
-                           "p36-server: thinking checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=disk cached=%d",
+                if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                           "%s thinking checkpoint canonicalized common=%d live=%d canonical=%d via=disk cached=%d",
                            ctx, common, live_len, canonical.len, loaded);
                 trace_event(s, trace_id,
                             "thinking checkpoint canonicalized via disk: common=%d live=%d canonical=%d cached=%d file=%s",
                             common, live_len, canonical.len, loaded, path ? path : "");
             } else {
-                server_log(P36_LOG_KVCACHE,
-                           "p36-server: thinking checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=rebuild",
+                if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                           "%s thinking checkpoint canonicalized common=%d live=%d canonical=%d via=rebuild",
                            ctx, common, live_len, canonical.len);
                 trace_event(s, trace_id,
                             "thinking checkpoint canonicalized via rebuild: common=%d live=%d canonical=%d reason=%s",
                             common, live_len, canonical.len, err);
             }
         } else {
-            server_log(P36_LOG_KVCACHE,
-                       "p36-server: thinking checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
+            server_log(P36_LOG_WARNING,
+                       "%s WARN thinking checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                        ctx, common, live_len, canonical.len, sync_err);
             trace_event(s, trace_id, "thinking checkpoint canonicalization failed after rebuild request: %s", sync_err);
         }
         p36_tokens_free(&effective);
         free(path);
     } else {
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: thinking checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
+        server_log(P36_LOG_WARNING,
+                   "%s WARN thinking checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                    ctx, common, live_len, canonical.len, err);
         trace_event(s, trace_id, "thinking checkpoint canonicalization failed: %s", err);
     }
@@ -1320,15 +1365,15 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                     s, slot, &extended, j->req.images, j->req.image_count,
                     append_err, sizeof(append_err));
                 if (rc == 0) {
-                    server_log(P36_LOG_KVCACHE,
-                               "p36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=append",
+                    if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                               "%s tool checkpoint canonicalized common=%d live=%d canonical=%d via=append",
                                ctx, live_len, live_len, extended.len);
                     trace_event(s, trace_id,
                                 "tool checkpoint canonicalized via append: live=%d canonical=%d",
                                 live_len, extended.len);
                 } else {
-                    server_log(P36_LOG_KVCACHE,
-                               "p36-server: tool checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
+                    server_log(P36_LOG_WARNING,
+                               "%s WARN tool checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                                ctx, live_len, live_len, extended.len, append_err);
                     trace_event(s, trace_id, "tool checkpoint suffix append failed: %s", append_err);
                 }
@@ -1375,8 +1420,8 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                                         err, sizeof(err));
     pthread_mutex_unlock(&s->inference_mu);
     if (rr == P36_SESSION_REWRITE_OK) {
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d",
+        if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                   "%s tool checkpoint canonicalized common=%d live=%d canonical=%d",
                    ctx, common, live_len, canonical.len);
         trace_event(s, trace_id,
                     "tool checkpoint canonicalized: common=%d live=%d canonical=%d",
@@ -1386,8 +1431,8 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          * but the generated tail is too large to overwrite safely inside the
          * live raw-window ring.  Prefer an older disk checkpoint over replaying
          * a very long conversation from token zero. */
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: tool checkpoint canonicalization needs rebuild ctx=%s common=%d live=%d canonical=%d reason=\"%s\"",
+        server_log(P36_LOG_WARNING,
+                   "%s WARN tool checkpoint canonicalization needs rebuild common=%d live=%d canonical=%d reason=\"%s\"",
                    ctx, common, live_len, canonical.len, err);
         char *path = NULL;
         p36_tokens effective = {0};
@@ -1403,31 +1448,31 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         const p36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
         if (server_session_sync(s, slot, sync_prompt, sync_err, sizeof(sync_err)) == 0) {
             if (loaded > 0) {
-                server_log(P36_LOG_KVCACHE,
-                           "p36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=disk cached=%d",
+                if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                           "%s tool checkpoint canonicalized common=%d live=%d canonical=%d via=disk cached=%d",
                            ctx, common, live_len, canonical.len, loaded);
                 trace_event(s, trace_id,
                             "tool checkpoint canonicalized via disk: common=%d live=%d canonical=%d cached=%d file=%s",
                             common, live_len, canonical.len, loaded, path ? path : "");
             } else {
-                server_log(P36_LOG_KVCACHE,
-                           "p36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=rebuild",
+                if (g_log_level >= 1) server_log(P36_LOG_KVCACHE,
+                           "%s tool checkpoint canonicalized common=%d live=%d canonical=%d via=rebuild",
                            ctx, common, live_len, canonical.len);
                 trace_event(s, trace_id,
                             "tool checkpoint canonicalized via rebuild: common=%d live=%d canonical=%d reason=%s",
                             common, live_len, canonical.len, err);
             }
         } else {
-            server_log(P36_LOG_KVCACHE,
-                       "p36-server: tool checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
+            server_log(P36_LOG_WARNING,
+                       "%s WARN tool checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                        ctx, common, live_len, canonical.len, sync_err);
             trace_event(s, trace_id, "tool checkpoint canonicalization failed after rebuild request: %s", sync_err);
         }
         p36_tokens_free(&effective);
         free(path);
     } else {
-        server_log(P36_LOG_KVCACHE,
-                   "p36-server: tool checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
+        server_log(P36_LOG_WARNING,
+                   "%s WARN tool checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                    ctx, common, live_len, canonical.len, err);
         trace_event(s, trace_id, "tool checkpoint canonicalization failed: %s", err);
     }

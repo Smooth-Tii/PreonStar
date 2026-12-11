@@ -181,13 +181,32 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static void server_log(p36_log_type type, const char *fmt, ...) {
+/* Console log level.  0: one line when a request starts, one when it ends,
+ * plus warnings.  1 (-v): also prefill/decode progress lines and per-image
+ * cache hits.  2 (--debug): also one line per generated token and, unless
+ * --trace names a file, the full trace (raw request JSON, rendered prompt,
+ * cache diagnostics, every trace event, parsed reply) on stderr. */
+static int g_log_level;
+/* A live "\r" status line is on stderr (TTY only); erase it before printing
+ * a real line so the two never share a row.  Callers hold the stderr lock. */
+static bool g_log_status;
+
+static void log_status_clear_locked(void) {
+    if (!g_log_status) return;
+    fputs("\r\x1b[K", stderr);
+    g_log_status = false;
+}
+
+static void log_timestamp_locked(void) {
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
     char ts[16];
-    strftime(ts, sizeof(ts), "%m%d %H:%M:%S", &tm);
+    strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+    fprintf(stderr, "%s ", ts);
+}
 
+static void server_log(p36_log_type type, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     va_list copy;
@@ -196,18 +215,37 @@ static void server_log(p36_log_type type, const char *fmt, ...) {
     va_end(copy);
 
     flockfile(stderr);
-    fprintf(stderr, "%s ", ts);
+    log_status_clear_locked();
+    log_timestamp_locked();
     if (n < 0) {
         p36_log(stderr, type, "%s", fmt);
     } else {
         char *line = xmalloc((size_t)n + 1);
         vsnprintf(line, (size_t)n + 1, fmt, ap);
-        p36_log(stderr, type, "%s", line);
+        /* Every call site names the process; the console does not need it. */
+        const char *msg = strncmp(line, "p36-server: ", 12) ? line : line + 12;
+        p36_log(stderr, type, "%s", msg);
         free(line);
     }
     va_end(ap);
     fputc('\n', stderr);
     funlockfile(stderr);
+}
+
+/* Transient progress on a TTY: one row rewritten in place, never a scroll of
+ * lines.  Off for pipes/journald, where only finished lines belong.
+ * ponytail: concurrent slots overwrite each other's row; show the last writer. */
+static void server_status(const char *fmt, ...) {
+    if (!p36_log_is_tty(stderr)) return;
+    va_list ap;
+    va_start(ap, fmt);
+    flockfile(stderr);
+    fputs("\r\x1b[K", stderr);
+    vfprintf(stderr, fmt, ap);
+    fflush(stderr);
+    g_log_status = true;
+    funlockfile(stderr);
+    va_end(ap);
 }
 
 typedef struct job job;
@@ -502,7 +540,7 @@ static bool server_encode_image(server *s, const server_image_input *input,
                                 p36_vision_embedding *out,
                                 char *err, size_t errlen) {
     if (server_image_cache_get(&s->image_cache, input, out)) {
-        server_log(P36_LOG_KVCACHE, "p36-server: vision embedding cache hit");
+        if (g_log_level >= 1) server_log(P36_LOG_KVCACHE, "p36-server: vision embedding cache hit");
         return true;
     }
     /* P36_VISION_TIME: diagnostic switch that isolates the ViT+merger encode
@@ -524,8 +562,9 @@ static bool server_encode_image(server *s, const server_image_input *input,
     server_image_cache_put(&s->image_cache, input, out,
                             (uint32_t)p36_engine_embd_dim(s->engine),
                             SERVER_IMAGE_CACHE_BYTES);
-    server_log(P36_LOG_KVCACHE, "p36-server: vision embedding encoded; cache=%zu bytes",
-               s->image_cache.bytes);
+    server_log(P36_LOG_KVCACHE, "vision: encoded image, %u tokens (%ux%u grid); cache %.1f MB",
+               out->token_count, out->grid_width, out->grid_height,
+               (double)s->image_cache.bytes / (1024.0 * 1024.0));
     return true;
 }
 

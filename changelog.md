@@ -2,6 +2,14 @@
 
 ## 2026-12-11
 
+### `p36-server` log and vision sessions
+
+- **Readable `p36-server` log:** two lines per request (`#N ←` start, `#N →`
+  finish with tool names, prefill/decode totals and thinking tokens) instead of
+  a line per 50 tokens; live progress as one rewritten row on a terminal;
+  `WARN` for costly events. `-v` brings back progress lines, `--debug` adds a
+  line per token and the full trace on stderr. See [docs/server.md](docs/server.md).
+
 ### llama.cpp drop-in, `/health`, API keys
 
 - **`compat/llama-server` (optional, `make llama-compat`):** a launcher for UIs
