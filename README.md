@@ -36,14 +36,14 @@ has no Python and no framework, and `make` is the whole build system.
 ## Speed on one BC-250
 
 Measured on one AMD BC-250 (16 GB UMA, RADV, GPU governor active) with
-`p36-bench` (2048-token prefill, greedy decode; Qwen4-35B-A3B BCQ measured
-2026-12-07 with default `chunk=1024`, Sage from 2026-11-24, Inkling-2-Mini
+`p36-bench` (2048-token prefill, greedy decode; Qwen4-35B-A3B BCQ v3.0 decode
+measured 2026-12-10, its prefill 2026-12-07 with default `chunk=1024`, Sage from 2026-11-24, Inkling-2-Mini
 refreshed 2026-12-02 with default `Q4_1` KV; `chunk=2048` uses
 `P36_VK_PREFILL_CHUNK_UNSAFE=1`):
 
 | Model | Prefill (`chunk=1024` / `2048`) | Decode (1-slot) | Decode (MTP / 4× concurrent) |
 |---|---:|---:|---:|
-| **Qwen4-35B-A3B, BCQ (`short-v3`)** | **1,222 t/s** *(961 @ 31K)* | **93–103 t/s** | **135–143 t/s** *(MTP 1-slot; 117–134 @ 24K–31K)* |
+| **Qwen4-35B-A3B, BCQ v3.0** | **1,222 t/s** *(961 @ 31K)* | **94.2 t/s** | **143.6 t/s** *(MTP 1-slot, 2K; 117–134 @ 24K–31K on v1.0)* |
 | Sage-A1.5 (Qwen3.6-35B-A3B finetune), APEX-I-NanoPlus | ~1,000 t/s | 118 t/s | — |
 | Inkling-2-Mini, APEX-I-NanoPlus | 799 / **827 t/s** | **85.4 t/s** | **126–127 t/s** *(4× concurrent)* |
 | Inkling-2-Mini, APEX-I-MiniPlus | 775 / **848 t/s** | **83.2 t/s** | — |
@@ -185,9 +185,20 @@ decode-kernel sprint. Every step was bit-identical (ROADMAP.md; kernel ledger in
 **BCQ** (BC-250 quantization) is a mixed-codec weight format built for this
 board, not a GGUF mix. PreonStar runs it with dedicated Vulkan shaders
 (`vulkan/bcq_*.comp`, `src/vulkan/vk_16_bcq.inc`). The first model is
-[**Qwen4-35B-A3B-BCQ**](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ)
-(`short-v3`); the quantizer, its decisions and receipts are in
+[**Qwen4-35B-A3B-BCQ**](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ), now at
+**v3.0** (build `v4a-cal4a-u8-hb995ml995`, needs this repo at `4882b3d`+ / tag
+`bcq-v3.0`; `--revision v2.0` and `v1.0` stay available for older builds). The
+quantizer, its decisions and receipts are in
 [**bcq-quant**](https://github.com/Trecto34/bcq-quant).
+
+| Release | Build | GPU weights | eval6 assistant KL (`p36`) | Decode 2K, MTP off / on |
+|---|---|---:|---:|---:|
+| v1.0 | `short-v3` (fp16 expert scales) | 11.97 GiB | 0.0685 | 93–103 / 135–143 t/s |
+| v2.0 | `v4a-cal4a-u8` (u8 expert scales, cal4a calibration) | 11.98 GiB | 0.0655 | 90.1 / 133.4 t/s |
+| **v3.0** | `…-u8-hb995ml995` (frequency-bucketed `lm_head`) | **11.80 GiB** | **0.0655** | **94.2 / 143.6 t/s** |
+
+The v2.0 and v3.0 decode numbers are one interleaved A/B on the same binary and day. The v1.0 range comes from
+earlier runs, so compare it loosely.
 
 Each MoE expert gets a codec by routing importance: cold and warm experts use
 2D pair vector quantization (`pv2` 2.125 bpw, `pv25` 2.625 bpw, decoded straight
@@ -195,25 +206,34 @@ into `f16vec2`), hot experts use `nf4b` (4.125 bpw), and the sensitive trunk
 stays at `q6r` (6.125 bpw, GatedDeltaNet) and `q8r` (8.125 bpw, attention,
 router, shared expert). Experts are Walsh-Hadamard rotated and GPTQ-calibrated,
 and a knapsack allocator spends the bit budget where it lowers KL divergence
-most (routed experts average ~2.7 bpw). Weights are stored in a directory
-(`manifest.json` + `.bin` payloads) in the wave-coalesced XCOAL layout, next to
-a CPU-`mmap`'d 10.13 GiB Q4 per-layer n-gram embedding (PLE) table, a FlashHead
-output projection and an optional MTP speculative draft head (`11.97 GiB` GPU
-resident without MTP, `12.23 GiB` with MTP, plus `586 MiB` for
-`mmproj-Qwen4-35B-A3B-Q8_0.gguf` vision).
+most (routed experts average ~2.7 bpw, u8 group scales with an f16 row
+super-scale since v2.0). Weights are stored in a directory (`bcq.json` manifest +
+`safetensors` payloads) in the wave-coalesced XCOAL layout, next to a
+CPU-`mmap`'d 10.13 GiB Q4 per-layer n-gram embedding (PLE) table and an optional
+MTP speculative draft head (`11.80 GiB` GPU resident without MTP, `~12.05 GiB`
+with MTP, plus `586 MiB` for `mmproj-Qwen4-35B-A3B-Q8_0.gguf` vision).
 
-It is not lossless: against BF16 logits the top-1 token matches 86.9% of the
-time overall (89.2% excluding chat, KLD `0.203` / `0.118`).
+Since v3.0 the output head is **frequency-bucketed**: the 72,700 vocab rows that carry 99.5 % of the
+probability mass on English/code (eval6) and on a 20-language calibration set stay `q8r`, and the other
+175,620 rows are `nf4b`. That cuts the head from 492.6 to 322.0 MiB (−171 MiB), adding +4.5 % to decode
+and +7.7 % with MTP. It does not change eval6 KL. On held-out text in seven languages (pt/es/zh/ja/ru/ar/ko),
+KL vs v2.0 is 0.0021, with 99.2 % top-1 agreement. To keep more rows at 8-bit for heavy CJK use, rebuild
+the head with `gguf-tools/bcq_pack_head_bucket.py` (about 2 minutes; see
+[roadmap/bcq-quant.md](roadmap/bcq-quant.md) §8.2).
 
-Quality vs `Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3` GGUF (~12.0 GiB) at the same
+It is not lossless. On eval6 (six domains, BF16 teacher, top-4096), v3.0's assistant-turn tokens score
+**KL 0.0655, top-1 92.81 %, top-5 99.75 %** in the `p36` runtime. Over all raw text (code, prose and tool
+schemas included), they score KL 0.320 and top-1 86.6 %.
+
+v1.0 (`short-v3`) vs `Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3` GGUF (~12.0 GiB) at the same
 GPU footprint:
 - **WikiText-2 PPL:** **6.9547** vs 7.4121 (**-6.2%** better)
 - **`p36-eval --suite hard-smoke`:** **7/12** vs 5/12
 - **Long-context needle retrieval:** verbatim PASS at **31K** (MTP off & on),
   **41K**, and **123K**
 
-Measured 2026-12-07 on one BC-250 (default `prefill_chunk=1024`, `Q8_0`/`Q4_0`
-KV, governor active; full ledger in [roadmap/bcq-quant.md](roadmap/bcq-quant.md)
+Measured 2026-12-07 on v1.0 (`short-v3`) on one BC-250 (default `prefill_chunk=1024`, `Q8_0`/`Q4_0`
+KV, governor active). v3.0 decodes faster at 2K (table above); its longer contexts were not re-measured. Full ledger in [roadmap/bcq-quant.md](roadmap/bcq-quant.md)
 and [tests/bcq_bench/RESULTS.md](tests/bcq_bench/RESULTS.md)):
 
 | Workload | Prefill | Decode (MTP off) | Decode (MTP `--mtp-draft 5 --mtp-margin 1.0`) |
@@ -302,14 +322,17 @@ if using `chunk=2048` on Inkling):
 
 | Model | GPU Weights | 1-slot safe max | 1-slot hard ceiling | Notes / 4-slot safe max |
 |---|---:|---:|---:|---|
-| Qwen4-35B-A3B BCQ (`short-v3`, MTP off, `Q8`/`Q4` KV) | 11.97 GiB | **~128K** *(123K needle PASS)* | ~192K *(alloc PASS)* | `Q4`/`Q4` KV (`-ctk q4_0 -ctv q4_0`): ~180K safe / ~280K max |
-| Qwen4-35B-A3B BCQ (`short-v3`, MTP on, `Q8`/`Q4` KV) | 12.23 GiB | **~80K–96K** | ~150K–160K | `Q4`/`Q4` KV: ~120K–140K safe / ~215K–230K max |
-| Qwen4-35B-A3B BCQ (`short-v3`, MTP + Vision, `Q8`/`Q4` KV) | 12.88 GiB | **~32K–48K** | ~96K–110K | `Q4`/`Q4` KV: ~48K–64K safe / ~140K–155K max |
+| Qwen4-35B-A3B BCQ (v3.0, MTP off, `Q8`/`Q4` KV) | 11.80 GiB | **~128K** *(123K needle PASS)* | ~192K *(alloc PASS)* | `Q4`/`Q4` KV (`-ctk q4_0 -ctv q4_0`): ~180K safe / ~280K max |
+| Qwen4-35B-A3B BCQ (v3.0, MTP on, `Q8`/`Q4` KV) | ~12.05 GiB | **~80K–96K** | ~150K–160K | `Q4`/`Q4` KV: ~120K–140K safe / ~215K–230K max |
+| Qwen4-35B-A3B BCQ (v3.0, MTP + Vision, `Q8`/`Q4` KV) | ~12.71 GiB | **~32K–48K** | ~96K–110K | `Q4`/`Q4` KV: ~48K–64K safe / ~140K–155K max |
 | Inkling-2-Mini `NanoPlus-V2.1` (`Q4_1` KV) | 10.23 GiB | **~320K** *(~13.6 GiB total)* | ~380K | `--batched-session 4`: **~64K–80K** per slot |
 | Inkling-2-Mini `MiniPlus-R2` (`Q4_1` KV) | 12.39 GiB | **~128K** *(~13.9 GiB total; 64K tested)* | ~160K | `--batched-session 4`: **~16K–24K** per slot |
 | Inkling-2-Mini `MiniPlus-V2.1` (`Q4_1` KV) | 12.09 GiB | **~128K–144K** | ~176K | `--batched-session 4`: **~24K–32K** per slot |
 | Sage-A1.5 / Qwen3.6 `NanoPlus` (`Q8_0`/`Q4_0` KV) | ~10.5 GiB | **~128K–160K** | ~192K | `--batched-session 4`: **~32K** per slot |
 | Any model w/ `--ssd-streaming` | streamed | **256K** *(Qwen3.6)* / **1M** *(Inkling)* | `ctx_train` | depends on stream cache |
+
+The Qwen4 BCQ context limits were measured on v1.0 (`short-v3`). v3.0 frees another 171 MiB, so treat
+them as conservative.
 
 Overriding Inkling-2-Mini KV to `P36_INK_KV_Q8=1` (`17 KiB/tok` + `85 MiB` SWA)
 or `P36_INK_KV_F16=1` (`32 KiB/tok` + `160 MiB` SWA) reduces `MiniPlus-R2`
@@ -319,7 +342,7 @@ lazily from `2048` rows as prompts get longer; `--ctx` sets the upper bound.
 Recommended `p36-server` launches on a 16 GB BC-250:
 
 ```sh
-# 1. Fastest single-slot Qwen4-35B-A3B BCQ (1,222 t/s prefill, 117-143 t/s MTP decode)
+# 1. Fastest single-slot Qwen4-35B-A3B BCQ v3.0 (1,222 t/s prefill, ~144 t/s MTP decode at 2K)
 ./p36-server --vulkan \
   -m models/Qwen4-35B-A3B-BCQ \
   --ctx 65536 --mtp-draft 5 --mtp-margin 1.0 \
