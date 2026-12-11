@@ -548,11 +548,8 @@ enum {
     P36_VK_POOL_CAP = 256,
     P36_VK_POOL_MAX_BYTES = 1u << 20,
     P36_VK_PRIVATE_POOL_CAP = 64,
-    /* device-local scratch budget, process-wide (P36_VK_PRIVATE_LIMIT_MB overrides; 512 restores the old value).
-     * 512 MiB was used up by 4 resident server sessions, each with its own prefill-sized scratch: the rest fell
-     * back to host-cached memory and single-stream decode lost speed with a wide spread. On UMA both memory types
-     * are GTT, so the budget only moves where scratch lives. */
-    P36_VK_PRIVATE_LIMIT = 2048u << 20,
+    /* device-local scratch budget, process-wide (P36_VK_PRIVATE_LIMIT_MB overrides) */
+    P36_VK_PRIVATE_LIMIT = 512u << 20,
     P36_VK_MAX_THREADS = 32,
 };
 static p36_gpu_tensor *p36_vk_pool[P36_VK_POOL_CAP];
