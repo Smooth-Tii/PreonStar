@@ -1504,7 +1504,7 @@ p36_remote.o: p36_remote.c p36_remote.h
 tests/test_json_mode: tests/test_json_mode.c p36_json_mode.h
 	$(CC) $(CPU_CFLAGS) -o $@ tests/test_json_mode.c
 
-p36_test.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
+p36_test.o: tests/p36_test.c tests/p36_tool_repair_test.inc p36_server.c p36.h p36_cli_args.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
 gguf-tools/quality-testing/score_openrouter.o: gguf-tools/quality-testing/score_openrouter.c p36.h p36_cli_args.h p36_ssd.h p36_prompt_prefix.h
@@ -1599,7 +1599,7 @@ p36_web_cpu.o: p36_web.c p36_web.h
 p36_remote_cpu.o: p36_remote.c p36_remote.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_remote.c
 
-p36_test_cpu.o: tests/p36_test.c p36_server.c p36.h p36_cli_args.h rax.h p36_tool_text.h $(SERVER_INCS)
+p36_test_cpu.o: tests/p36_test.c tests/p36_tool_repair_test.inc p36_server.c p36.h p36_cli_args.h rax.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(CPU_CFLAGS) -Wno-unused-function -c -o $@ tests/p36_test.c
 
 p36_sampling_test_core.o: p36.c p36.h p36_gpu.h p36_quant.h p36_ssd.h p36_iq_tables.h p36_iq3s_grid_values.inc p36_streaming_hotlist.inc $(CORE_INCS)
@@ -1639,7 +1639,7 @@ test: all p36_agent_test $(WEB_STATE_TEST) $(SAMPLING_TEST) $(TOPK8_TEST) test-q
 	python3 tests/test_agent_workspace_jail.py ./p36-agent
 	./tests/test_sampling
 	./$(TOPK8_TEST)
-	./p36_test --quant-primitives --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --qwen3vl-image-preprocess --server
+	./p36_test --quant-primitives --ssd-cache-shrink --qwen-tool-call-format --tool-repair --vector-fixtures --qwen3vl-image-preprocess --server
 
 test-quick: test
 
@@ -1663,6 +1663,7 @@ check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST) tests/test_
 	./p36_test --quant-primitives
 	./p36_test --ssd-cache-shrink
 	./p36_test --qwen-tool-call-format
+	./p36_test --tool-repair
 	./p36_test --vector-fixtures
 	./p36_test --qwen3vl-image-preprocess
 	./p36_test --server
@@ -1790,11 +1791,15 @@ test-long: p36_test
 		-o $@ tests/test-vectors/llama_qwen_logprobs_capture.c \
 		$(LLAMA_LIBS) $(LDLIBS) $(LLAMA_LDLIBS)
 
-p36_llama_test.o: tests/p36_test.c p36_server.c p36.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
+p36_llama_test.o: tests/p36_test.c tests/p36_tool_repair_test.inc p36_server.c p36.h rax.h p36_gpu.h p36_tool_text.h $(SERVER_INCS)
 	$(CC) $(CPU_CFLAGS) $(LLAMA_INCLUDE) -DP36_WITH_LLAMA -Wno-unused-function -c -o $@ tests/p36_test.c
 
 p36_llama_test: p36_llama_test.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS)
 	$(CC) $(CPU_CFLAGS) -o $@ p36_llama_test.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LLAMA_LIBS) $(LDLIBS) $(LLAMA_LDLIBS)
+
+# render a chat body with the server's prompt renderer (Qwen4 vs the built-in Qwen path), CPU build.
+tests/qwen4_render_dump: tests/qwen4_render_dump.c p36_server.c p36.h p36_tool_text.h $(SERVER_INCS) rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS)
+	$(CC) $(CPU_CFLAGS) -Wno-unused-function -o $@ tests/qwen4_render_dump.c rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 
 p36_reference_test: p36_test_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS)
 	$(CC) $(CPU_CFLAGS) -o $@ p36_test_cpu.o rax_cpu.o p36_ssd_cpu.o p36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
