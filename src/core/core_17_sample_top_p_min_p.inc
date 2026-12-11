@@ -1753,6 +1753,8 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
 #ifdef P36_NO_GPU
         s->runtime = NULL;
 #else
+        uint32_t layer_lo = 0, layer_hi = 0;
+        p36_qwen4_engine_range(e, &layer_lo, &layer_hi);
         s->runtime = p36_vulkan_runtime_create(ctx_size,
                                                p36_engine_gpu_prefill_cap(e),
                                                e->mtp_ready,
@@ -1760,7 +1762,8 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
                                                e->quality,
                                                e->ssd_streaming,
                                                e->cache_type_k,
-                                               e->cache_type_v);
+                                               e->cache_type_v,
+                                               layer_lo, layer_hi);
         if (s->runtime) {
             ((p36_vulkan_runtime *)s->runtime)->clover_block_size =
                 e->clover_block_size ? e->clover_block_size : 32u;

@@ -1742,6 +1742,20 @@ void p36_session_payload_file_free(p36_session_payload_file *payload) {
     memset(payload, 0, sizeof(*payload));
 }
 
+/* A Qwen4 pipeline-stage session holds state for its own layers only.  The payload format covers every
+ * layer, so save and load refuse such a session (per-stage checkpoints are separate work). */
+static bool p36_session_is_qwen4_stage(const p36_session *s) {
+#ifndef P36_NO_GPU
+    const p36_vulkan_runtime *rt = s && s->engine && s->engine->variant == P36_VARIANT_QWEN4EXP &&
+                                   p36_engine_uses_vulkan_runtime(s->engine)
+        ? (const p36_vulkan_runtime *)s->runtime : NULL;
+    return rt && (rt->layer_lo != 0u || rt->layer_hi != P36_N_LAYER);
+#else
+    (void)s;
+    return false;
+#endif
+}
+
 int p36_session_stage_payload(p36_session *s, p36_session_payload_file *out,
                               char *err, size_t errlen) {
     if (!out) {
@@ -1749,6 +1763,10 @@ int p36_session_stage_payload(p36_session *s, p36_session_payload_file *out,
         return 1;
     }
     memset(out, 0, sizeof(*out));
+    if (p36_session_is_qwen4_stage(s)) {
+        p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
+        return 1;
+    }
     if (!s || !s->checkpoint_valid || s->vision_state) {
         p36_payload_set_err(err, errlen, "session has no valid checkpoint to stage");
         return 1;
@@ -1812,6 +1830,10 @@ int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen)
     }
     if (!s->checkpoint_valid) {
         p36_payload_set_err(err, errlen, "session has no valid checkpoint to save");
+        return 1;
+    }
+    if (p36_session_is_qwen4_stage(s)) {
+        p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
         return 1;
     }
     if (s->vision_state) {
@@ -2156,6 +2178,10 @@ static int p36_session_load_payload_impl(p36_session *s, FILE *fp, uint64_t payl
 }
 
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    if (p36_session_is_qwen4_stage(s)) {
+        p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
+        return 1;
+    }
     int rc = p36_session_load_payload_impl(s, fp, payload_bytes, err, errlen);
     /* A load that fails after pushing tokens leaves valid=false with len>0
      * (BROKEN); make that an explicit empty session instead. */

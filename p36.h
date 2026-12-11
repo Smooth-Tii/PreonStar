@@ -460,6 +460,53 @@ int p36_inkling2_stage_prefill_f(p36_engine *e, p36_session *s, const int *token
                                  const void *in_boundary, size_t in_bytes,
                                  void *out_boundary, size_t out_cap, size_t *out_bytes,
                                  float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* ---- Qwen4 BCQ pipeline stages (src/core/core_qwen4_stage.inc) ----
+ * Layers [il_start, il_end) of the Qwen4 forward (40 layers).  The boundary is the 4-stream residual,
+ * P36_QWEN4_BOUNDARY_DIM floats per token, in a p36_rpc_boundary v2 FP32 message with no blocks.
+ * il_start == 0 embeds the tokens; il_end == 40 runs the MTP KV fill, the output mixer and the LM head.
+ * Each stage owns its own session and every stage session advances by the same tokens (the PLE layer and
+ * rewinds read the token history).  Run the same row chunks as the full forward (rows <= prefill cap), or
+ * the logits are not bit-identical.  Token input only: vision rows are refused.  Same return convention as
+ * the Inkling stage calls: 0, or a negative errno with a message in err.
+ * P36_STAGE_VERIFY (stage_prefill_f): the n_tok rows (<= 16) are a speculative verify.  Each stage takes a
+ *   snapshot of its layers and runs the verify kernels; the last stage writes n_tok * n_vocab logits (or
+ *   2 * n_tok int32 with P36_STAGE_TOP2).  The session does not advance: p36_qwen4_stage_commit does.
+ * P36_STAGE_CLOVER (stage_prefill_f): clover preview block (bidirectional), all-row logits, no advance.
+ * Both modes travel on the boundary flags and a stage refuses a message whose mode differs from its call. */
+#define P36_QWEN4_BOUNDARY_DIM 8192u
+#define P36_STAGE_VERIFY    8u
+#define P36_STAGE_CLOVER    16u
+int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                              uint32_t il_start, uint32_t il_end,
+                              const void *in_boundary, size_t in_bytes,
+                              void *out_boundary, size_t out_cap, size_t *out_bytes,
+                              float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Decode step of 1 to 4 sessions, one token each.  Each row runs as its own single-session forward.
+ * flags: 0 or P36_STAGE_TOP2. */
+int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows, const int *tokens,
+                          uint32_t il_start, uint32_t il_end,
+                          const void *in_boundary, size_t in_bytes,
+                          void *out_boundary, size_t out_cap, size_t *out_bytes,
+                          float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Accept the first commit_n rows of the pending verify on this stage's layers (no boundary traffic).
+ * A failed partial replay restores the snapshot and returns -EIO: the caller replays the accepted rows
+ * through every stage or invalidates the session. */
+int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           const int *verify, uint32_t verify_n, uint32_t commit_n, char *err, size_t errlen);
+/* Cheap rewind into the last committed verify: keep keep_n of its rows (0 = back to the snapshot). */
+int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           uint32_t keep_n, char *err, size_t errlen);
+/* Hash of the settings that change kernels or numerics (KV types, GDN state precision, conv path, QSA,
+ * context, quality).  All stages of one pipeline must agree.  0 for a non-Qwen4 session. */
+uint64_t p36_qwen4_stage_config_hash(const p36_session *s);
+/* Test hooks for the stage gate: the production single-engine verify and commit. */
+int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
+                          char *err, size_t errlen);
+int p36_test_qwen4_commit(p36_session *s, const int *verify, int verify_n, int commit_n,
+                          char *err, size_t errlen);
+int p36_test_qwen4_last_h(p36_session *s, float *out);
+int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margin);
+
 /* Frees the prefill slab of a stage session after its prefill is done (no-op if it has none). */
 void p36_inkling2_stage_release_prefill(p36_session *s);
 int p36_sessions_eval_batch(p36_decode_item *items, int count,

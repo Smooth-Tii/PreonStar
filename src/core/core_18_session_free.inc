@@ -888,6 +888,8 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
             rt->prefill_cap < (uint32_t)count) {
             return false;
         }
+        /* A Qwen4 pipeline stage holds only its own layers: the batched driver walks all of them. */
+        if (rt->layer_lo != 0u || rt->layer_hi != P36_N_LAYER) return false;
         for (uint32_t il = 0; il < P36_N_LAYER; il++) {
             if (!p36_layer_is_full_attention(il)) continue;
             p36_vulkan_full_attn_cache *cache = &rt->full[il];

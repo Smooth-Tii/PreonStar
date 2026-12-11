@@ -19,6 +19,8 @@
 #define P36_RPC_F_ROWS       (1u << 2)
 #define P36_RPC_F_MICRO_HALF (1u << 3)
 #define P36_RPC_F_PREFILL    (1u << 4) /* one session, n_tok tokens, n_rows == 1 */
+#define P36_RPC_F_VERIFY     (1u << 5) /* Qwen4: the PREFILL rows are a speculative verify (snapshot, split-K QSA, all-row logits) */
+#define P36_RPC_F_CLOVER     (1u << 6) /* Qwen4: clover preview mode (bidirectional block attention) */
 
 typedef struct {
     uint32_t magic;            /* P36_RPC_MAGIC */

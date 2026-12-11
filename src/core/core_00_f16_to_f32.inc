@@ -1100,6 +1100,10 @@ typedef struct {
     p36_gpu_tensor *mtp_head;
     p36_gpu_tensor *mtp_logits;
     bool mtp_enabled;
+    /* Layers [layer_lo, layer_hi) hold per-layer state (KV, GDN, QSA, spec copies).  0 and
+     * P36_N_LAYER unless the engine is a Qwen4 BCQ pipeline stage (p36_qwen4_engine_range). */
+    uint32_t layer_lo;
+    uint32_t layer_hi;
     void *ink;
     /* qwen4exp only (NULL otherwise).  q4_x is the 4-stream residual
      * [cap][4][n_embd]; xn/gate are the mixer's normalised streams and

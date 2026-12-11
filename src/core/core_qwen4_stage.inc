@@ -1,0 +1,572 @@
+/* Qwen4 BCQ pipeline stages: run layers [il_start, il_end) of the Qwen4
+ * forward on one engine, with the 4-stream residual q4_x as the boundary between stages.
+ *
+ * Boundary: p36_rpc_boundary v2, FP32, n_blocks 0, dim P36_QWEN4_BOUNDARY_DIM (4 x 2048).
+ * Layout per row = rt->q4_x row: [stream][2048] f32.  32 KiB per token.
+ *
+ * Bit-identity with the full forward rests on these rules:
+ *  - Row chunks: the caller runs the same row chunks as the full forward (prefill_cap rows per call).
+ *  - Modes: verify and clover modes travel on the boundary (P36_RPC_F_VERIFY / _CLOVER) and every
+ *        stage sets the same mode flags around its forward as the full path does.
+ *  - MTP embed: the last stage embeds the tokens for the MTP KV fill itself (p36_qwen4_stage_rows).
+ *  - FP32: the boundary is FP32 only.
+ * Vision input (embeddings, M-RoPE positions) is out of scope here: the API takes token ids only.
+ * The multi-session batched decode (p36_sessions_eval_batch_vulkan) is never used: stage_run_f
+ * runs each row as its own single-session forward. */
+
+#include "p36_rpc_boundary.h"
+
+#ifndef P36_NO_GPU
+
+#define Q4S_FAIL(code, ...) \
+    do { if (err && errlen) snprintf(err, errlen, __VA_ARGS__); ret = (code); goto done; } while (0)
+
+enum { Q4S_MODE_NORMAL = 0, Q4S_MODE_VERIFY = 1, Q4S_MODE_CLOVER = 2 };
+
+/* Common checks of every stage call.  Fills *rt_out. */
+static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
+    if (!e || e->variant != P36_VARIANT_QWEN4EXP || !p36_engine_uses_vulkan_runtime(e)) {
+        if (err && errlen) snprintf(err, errlen, "qwen4 stage: needs a Qwen4 engine on the Vulkan backend");
+        return -EINVAL;
+    }
+    if (!s || s->engine != e || !s->runtime) {
+        if (err && errlen) snprintf(err, errlen, "qwen4 stage: session does not belong to this engine");
+        return -EINVAL;
+    }
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    uint32_t elo = 0, ehi = 0;
+    p36_qwen4_engine_range(e, &elo, &ehi);
+    if (il_start >= il_end || il_end > P36_N_LAYER || il_start < rt->layer_lo || il_end > rt->layer_hi ||
+        il_start < elo || il_end > ehi) {
+        if (err && errlen)
+            snprintf(err, errlen, "qwen4 stage: layers [%u,%u) are not inside the loaded range [%u,%u) / runtime [%u,%u)",
+                     il_start, il_end, elo, ehi, rt->layer_lo, rt->layer_hi);
+        return -EINVAL;
+    }
+    if (s->vision_state) {
+        if (err && errlen) snprintf(err, errlen, "qwen4 stage: vision sessions are not supported in stage mode");
+        return -ENOTSUP;
+    }
+    *rt_out = rt;
+    return 0;
+}
+
+/* One stage forward of n_tok rows of one session at pos0.  in_x (il_start > 0) and out_x
+ * (il_end < P36_N_LAYER) are host rows of the boundary.  logits_dev: last stage only. */
+static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
+                        uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
+                        int mode, p36_gpu_tensor *logits_dev) {
+    const uint64_t bytes = (uint64_t)n_tok * P36_QWEN4_BOUNDARY_DIM * sizeof(float);
+    p36_gpu_tensor *io = (lo > 0u || hi < P36_N_LAYER) ? p36_ink_stage_io_get(bytes) : NULL;
+    if ((lo > 0u || hi < P36_N_LAYER) && !io) return false;
+    if (lo > 0u) {
+        /* Host rows go to a staging tensor, then a recorded device copy into q4_x.  q4_x is
+         * read first by the HC mix kernel (into q4_xn), never directly by a BCQ dense or MoE
+         * call, so the BCQ x16 activation cache cannot serve a stale copy. */
+        if (!p36_gpu_tensor_write(io, 0, in_x, bytes) || !p36_gpu_tensor_copy(rt->q4_x, 0, io, 0, bytes))
+            return false;
+    }
+    if (mode == Q4S_MODE_VERIFY) {
+        if (!p36_vulkan_spec_frontier_snapshot_range(rt, lo, hi)) return false;
+        p36_gpu_set_micro_batch(true);
+        rt->qsa_split_verify = true;   /* as p36_vulkan_verify_suffix_forward */
+    } else if (mode == Q4S_MODE_CLOVER) {
+        rt->clover_preview = true;     /* as p36_clover_preview_draft */
+        p36_gpu_set_micro_batch(true);
+    }
+    const bool all_rows = mode != Q4S_MODE_NORMAL;
+    bool ok = p36_forward_tokens_vulkan_into_range(s, tokens, NULL, NULL, n_tok, pos0,
+                                                   hi == P36_N_LAYER ? logits_dev : NULL, all_rows, lo, hi);
+    if (mode == Q4S_MODE_VERIFY) {
+        rt->qsa_split_verify = false;
+        p36_gpu_set_micro_batch(false);
+    } else if (mode == Q4S_MODE_CLOVER) {
+        p36_gpu_set_micro_batch(false);
+        rt->clover_preview = false;
+    }
+    if (!ok) return false;
+    if (hi < P36_N_LAYER) {
+        return p36_gpu_tensor_copy(io, 0, rt->q4_x, 0, bytes) && p36_gpu_tensor_read(io, 0, out_x, bytes);
+    }
+    /* last stage, plain forward: same last_h update as p36_forward_tokens_vulkan */
+    if (mode == Q4S_MODE_NORMAL && !p36_vulkan_update_last_h(rt, n_tok - 1u)) return false;
+    return true;
+}
+
+/* Last stage: hand back the logits of a plain forward (last row) from rt->logits. */
+static bool q4s_read_logits(p36_session *s, p36_vulkan_runtime *rt, float *logits_out, uint32_t flags) {
+    s->gpu_top2_valid = false;
+    s->logits_host_valid = false;
+    s->spec_bonus_valid = false;
+    if (!logits_out) return true;
+    if (flags & P36_STAGE_TOP2) {
+        p36_gpu_tensor *top2 = rt->top2[rt->top2_flip & 1u];
+        s->gpu_top2_slot = (uint8_t)(rt->top2_flip & 1u);
+        rt->top2_flip ^= 1u;
+        int32_t ids[2] = {-1, -1};
+        if (!p36_gpu_top2_tensor(top2, rt->logits, P36_N_VOCAB) || !p36_gpu_tensor_read(top2, 0, ids, sizeof(ids)))
+            return false;
+        s->gpu_top2[0] = ids[0];
+        s->gpu_top2[1] = ids[1];
+        s->gpu_top2_valid = ids[0] >= 0 && ids[1] >= 0;
+        memcpy(logits_out, ids, sizeof(ids));
+        return true;
+    }
+    if (!p36_gpu_tensor_read(rt->logits, 0, s->logits, (uint64_t)P36_N_VOCAB * sizeof(float))) return false;
+    s->logits_host_valid = true;
+    memcpy(logits_out, s->logits, (size_t)P36_N_VOCAB * sizeof(float));
+    return true;
+}
+
+/* Last stage: all-row logits of a verify or clover forward from rt->spec_logits. */
+static bool q4s_read_rows(p36_session *s, p36_vulkan_runtime *rt, uint32_t n_tok, float *logits_out,
+                          uint32_t flags) {
+    s->spec_bonus_valid = false;
+    if (flags & P36_STAGE_TOP2) {
+        int32_t tops[2 * P36_MTP_MAX_DRAFT];
+        if (!p36_gpu_spec_verify_tops(rt->logits, rt->spec_tops, rt->spec_logits, n_tok, P36_N_VOCAB) ||
+            !p36_gpu_tensor_read(rt->spec_tops, 0, tops, (uint64_t)n_tok * 2u * sizeof(int32_t)))
+            return false;
+        s->gpu_top2[0] = tops[2u * (n_tok - 1u)];
+        s->gpu_top2[1] = tops[2u * (n_tok - 1u) + 1u];
+        s->gpu_top2_valid = s->gpu_top2[0] >= 0 && s->gpu_top2[1] >= 0;
+        s->spec_tail_tops_raw = true;
+        s->logits_host_valid = false;
+        if (logits_out) memcpy(logits_out, tops, (size_t)n_tok * 2u * sizeof(int32_t));
+        return true;
+    }
+    s->spec_tail_tops_raw = false;
+    s->gpu_top2_valid = false;
+    s->logits_host_valid = false;
+    if (!logits_out) return true;
+    if (!p36_gpu_tensor_read(rt->spec_logits, 0, logits_out, (uint64_t)n_tok * P36_N_VOCAB * sizeof(float)))
+        return false;
+    memcpy(s->logits, logits_out + (size_t)(n_tok - 1u) * P36_N_VOCAB, (size_t)P36_N_VOCAB * sizeof(float));
+    s->logits_host_valid = true;
+    return true;
+}
+
+static uint32_t q4s_mode_of(uint32_t flags) {
+    if (flags & P36_STAGE_VERIFY) return Q4S_MODE_VERIFY;
+    if (flags & P36_STAGE_CLOVER) return Q4S_MODE_CLOVER;
+    return Q4S_MODE_NORMAL;
+}
+
+int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                              uint32_t il_start, uint32_t il_end,
+                              const void *in_boundary, size_t in_bytes,
+                              void *out_boundary, size_t out_cap, size_t *out_bytes,
+                              float *logits_out, char *err, size_t errlen, uint32_t flags) {
+    int ret = 0;
+    bool fwd_started = false;
+    float *rows_h = NULL;
+    p36_vulkan_runtime *rt = NULL;
+    int mode = Q4S_MODE_NORMAL;
+    if (err && errlen) err[0] = '\0';
+    if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
+    const uint32_t known = P36_STAGE_TOP2 | P36_STAGE_VERIFY | P36_STAGE_CLOVER;
+    if ((flags & ~known) != 0u || ((flags & P36_STAGE_VERIFY) && (flags & P36_STAGE_CLOVER)))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: flags 0x%x are not supported", flags);
+    mode = (int)q4s_mode_of(flags);
+    const bool first = il_start == 0u, last = il_end == P36_N_LAYER;
+    if (!tokens || n_tok == 0u || n_tok > rt->prefill_cap || n_tok > P36_RPC_MAX_TOK ||
+        (mode != Q4S_MODE_NORMAL && n_tok > P36_MTP_MAX_DRAFT) || (!s->checkpoint_valid && s->checkpoint.len != 0))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: bad session state or n_tok=%u (cap %u)", n_tok, rt->prefill_cap);
+    if (mode == Q4S_MODE_VERIFY && (!rt->recur_conv_fused || (last && (!rt->spec_logits || !rt->spec_tops))))
+        Q4S_FAIL(-ENOTSUP, "qwen4 stage_prefill: this runtime has no verify scratch");
+    if (mode == Q4S_MODE_CLOVER && last && (!rt->spec_logits || !rt->spec_tops))
+        Q4S_FAIL(-ENOTSUP, "qwen4 stage_prefill: this runtime has no clover scratch");
+    if (!first && (!in_boundary || in_bytes == 0))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: il_start=%u needs an input boundary", il_start);
+    if (!last && (!out_boundary || !out_bytes))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: il_end=%u needs an output boundary buffer", il_end);
+    for (uint32_t t = 0; t < n_tok; t++)
+        if (tokens[t] < 0 || tokens[t] >= (int)P36_N_VOCAB)
+            Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: token %u is invalid", t);
+    const uint32_t pos0 = (uint32_t)s->checkpoint.len;
+    if (pos0 + n_tok > (uint32_t)s->ctx_size)
+        Q4S_FAIL(-ENOSPC, "qwen4 stage_prefill: chunk of %u tokens at %u exceeds the context", n_tok, pos0);
+    const uint32_t wire_mode = (mode == Q4S_MODE_VERIFY ? P36_RPC_F_VERIFY : 0u) |
+                               (mode == Q4S_MODE_CLOVER ? P36_RPC_F_CLOVER : 0u);
+    const size_t vec_floats = (size_t)n_tok * P36_QWEN4_BOUNDARY_DIM;
+    rows_h = (float *)malloc(vec_floats * sizeof(float));
+    if (!rows_h) Q4S_FAIL(-ENOMEM, "qwen4 stage_prefill: host rows allocation failed");
+    if (!first) {
+        p36_rpc_boundary_hdr hdr;
+        p36_rpc_row_desc rd[1];
+        if (p36_rpc_boundary_unpack_cap(in_boundary, in_bytes, &hdr, rd, 1u, rows_h, vec_floats, NULL, 0, 0,
+                                        P36_QWEN4_BOUNDARY_DIM) != 0)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary does not parse or does not fit");
+        if (hdr.dtype != P36_RPC_DTYPE_FP32 || hdr.n_blocks != 0u)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary must be FP32 with no blocks");
+        if (!(hdr.flags & P36_RPC_F_PREFILL) || hdr.n_rows != 1u || hdr.n_tok != n_tok || hdr.il != il_start)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary is not a %u-token message for layer %u", n_tok, il_start);
+        if ((hdr.flags & (P36_RPC_F_VERIFY | P36_RPC_F_CLOVER)) != wire_mode)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: boundary mode flags 0x%x do not match the call flags 0x%x",
+                     hdr.flags & (P36_RPC_F_VERIFY | P36_RPC_F_CLOVER), wire_mode);
+        if (rd[0].pos != pos0)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: boundary position %u != session position %u", rd[0].pos, pos0);
+    }
+    if (!last) {
+        p36_rpc_boundary_hdr eh;
+        memset(&eh, 0, sizeof(eh));
+        eh.n_rows = 1u; eh.n_tok = (uint16_t)n_tok; eh.dtype = P36_RPC_DTYPE_FP32; eh.flags = P36_RPC_F_PREFILL;
+        const size_t need = p36_rpc_boundary_bytes_v2(&eh, P36_QWEN4_BOUNDARY_DIM);
+        if (out_cap < need)
+            Q4S_FAIL(-ENOSPC, "qwen4 stage_prefill: outgoing boundary needs %zu bytes, buffer is %zu", need, out_cap);
+    }
+    if (!p36_session_reserve_kv(s, pos0 + n_tok, pos0))
+        Q4S_FAIL(-ENOMEM, "qwen4 stage_prefill: failed to grow the KV cache to %u", pos0 + n_tok);
+    if (mode == Q4S_MODE_NORMAL && pos0 == 0u) p36_gpu_stream_expert_cache_reset_route_hotness();
+    s->mtp_draft_valid = false;
+    fwd_started = true;
+    p36_gpu_tensor *ldev = !last ? NULL : (mode != Q4S_MODE_NORMAL ? rt->spec_logits : (logits_out ? rt->logits : NULL));
+    if (!q4s_forward(s, rt, tokens, n_tok, pos0, il_start, il_end, first ? NULL : rows_h, rows_h, mode, ldev))
+        Q4S_FAIL(-EIO, "qwen4 stage_prefill: forward failed for layers [%u,%u) at %u", il_start, il_end, pos0);
+    if (!last) {
+        p36_rpc_boundary_hdr hdr;
+        p36_rpc_row_desc rd[1];
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.il = (uint16_t)il_end;
+        hdr.pass = -1;
+        hdr.n_rows = 1u;
+        hdr.n_tok = (uint16_t)n_tok;
+        hdr.dtype = P36_RPC_DTYPE_FP32;
+        hdr.flags = P36_RPC_F_PREFILL | wire_mode;
+        rd[0].slot_id = 0; rd[0].pos = pos0;
+        /* n_blocks is 0: the block pointer is never read (non-NULL only to satisfy -Wnonnull) */
+        if (p36_rpc_boundary_pack(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h, (uint32_t)vec_floats,
+                                  P36_QWEN4_BOUNDARY_DIM) != 0)
+            Q4S_FAIL(-ENOSPC, "qwen4 stage_prefill: output boundary does not fit (cap %zu)", out_cap);
+    } else if (mode == Q4S_MODE_NORMAL) {
+        if (!q4s_read_logits(s, rt, logits_out, flags)) Q4S_FAIL(-EIO, "qwen4 stage_prefill: reading logits failed");
+    } else {
+        if (!q4s_read_rows(s, rt, n_tok, logits_out, flags)) Q4S_FAIL(-EIO, "qwen4 stage_prefill: reading row logits failed");
+    }
+    if (mode == Q4S_MODE_NORMAL) {
+        for (uint32_t t = 0; t < n_tok; t++) p36_tokens_push(&s->checkpoint, tokens[t]);
+        s->checkpoint_valid = true;
+    } else if (mode == Q4S_MODE_VERIFY) {
+        /* The verified rows are not committed yet: p36_qwen4_stage_commit pushes the accepted ones. */
+        s->spec_tail_valid = true;
+        s->spec_tail_start = pos0;
+        s->spec_tail_commit = 0;
+    }
+done:
+    if (ret != 0 && fwd_started) {
+        if (mode == Q4S_MODE_VERIFY && p36_vulkan_spec_frontier_restore_range(rt, il_start, il_end)) {
+            s->spec_tail_valid = false;   /* state is back at the snapshot */
+        } else {
+            s->checkpoint_valid = false;  /* state was already advanced */
+        }
+    }
+    free(rows_h);
+    return ret;
+}
+
+int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows, const int *tokens,
+                          uint32_t il_start, uint32_t il_end,
+                          const void *in_boundary, size_t in_bytes,
+                          void *out_boundary, size_t out_cap, size_t *out_bytes,
+                          float *logits_out, char *err, size_t errlen, uint32_t flags) {
+    int ret = 0;
+    uint32_t done_rows = 0;
+    float *rows_h = NULL;
+    p36_vulkan_runtime *rts[P36_RPC_MAX_ROWS] = {0};
+    p36_rpc_row_desc rd[P36_RPC_MAX_ROWS];
+    if (err && errlen) err[0] = '\0';
+    if (!sessions || !tokens || n_rows == 0u || n_rows > P36_RPC_MAX_ROWS)
+        Q4S_FAIL(-EINVAL, "qwen4 stage_run: n_rows=%u must be 1..%u", n_rows, P36_RPC_MAX_ROWS);
+    if ((flags & ~P36_STAGE_TOP2) != 0u)
+        Q4S_FAIL(-EINVAL, "qwen4 stage_run: flags 0x%x are not supported (verify runs through stage_prefill_f)", flags);
+    const bool first = il_start == 0u, last = il_end == P36_N_LAYER;
+    for (uint32_t r = 0; r < n_rows; r++) {
+        if ((ret = q4s_check(e, sessions[r], il_start, il_end, &rts[r], err, errlen)) != 0) goto done;
+        p36_session *s = sessions[r];
+        for (uint32_t q = 0; q < r; q++)
+            if (sessions[q] == s) Q4S_FAIL(-EINVAL, "qwen4 stage_run: session of row %u repeats row %u", r, q);
+        if (!s->checkpoint_valid || s->checkpoint.len >= s->ctx_size)
+            Q4S_FAIL(-EINVAL, "qwen4 stage_run: row %u has no valid checkpoint or a full context", r);
+        if (tokens[r] < 0 || tokens[r] >= (int)P36_N_VOCAB)
+            Q4S_FAIL(-EINVAL, "qwen4 stage_run: token of row %u is invalid", r);
+        rd[r].slot_id = r;
+        rd[r].pos = (uint32_t)s->checkpoint.len;
+    }
+    if (!first && (!in_boundary || in_bytes == 0))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_run: il_start=%u needs an input boundary", il_start);
+    if (!last && (!out_boundary || !out_bytes))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_run: il_end=%u needs an output boundary buffer", il_end);
+    const size_t vec_floats = (size_t)n_rows * P36_QWEN4_BOUNDARY_DIM;
+    rows_h = (float *)malloc(vec_floats * sizeof(float));
+    if (!rows_h) Q4S_FAIL(-ENOMEM, "qwen4 stage_run: host rows allocation failed");
+    if (!first) {
+        p36_rpc_boundary_hdr hdr;
+        p36_rpc_row_desc in_rd[P36_RPC_MAX_ROWS];
+        if (p36_rpc_boundary_unpack_cap(in_boundary, in_bytes, &hdr, in_rd, P36_RPC_MAX_ROWS, rows_h, vec_floats,
+                                        NULL, 0, 0, P36_QWEN4_BOUNDARY_DIM) != 0)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_run: input boundary does not parse or does not fit");
+        if (hdr.dtype != P36_RPC_DTYPE_FP32 || hdr.n_blocks != 0u || (hdr.flags & P36_RPC_F_PREFILL) ||
+            (hdr.flags & (P36_RPC_F_VERIFY | P36_RPC_F_CLOVER)) || hdr.n_rows != n_rows || hdr.il != il_start)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_run: input boundary is not a %u-row FP32 decode message for layer %u",
+                     n_rows, il_start);
+        for (uint32_t r = 0; r < n_rows; r++)
+            if (in_rd[r].pos != rd[r].pos)
+                Q4S_FAIL(-EBADMSG, "qwen4 stage_run: row %u boundary position %u != session position %u",
+                         r, in_rd[r].pos, rd[r].pos);
+    }
+    if (!last) {
+        const size_t need = p36_rpc_boundary_bytes(n_rows, 0u, P36_QWEN4_BOUNDARY_DIM, P36_RPC_DTYPE_FP32);
+        if (out_cap < need)
+            Q4S_FAIL(-ENOSPC, "qwen4 stage_run: outgoing boundary needs %zu bytes, buffer is %zu", need, out_cap);
+    }
+    const size_t out_stride = (flags & P36_STAGE_TOP2) ? 2u : (size_t)P36_N_VOCAB;   /* floats, or int32 pairs */
+    for (uint32_t r = 0; r < n_rows; r++) {
+        p36_session *s = sessions[r];
+        p36_vulkan_runtime *rt = rts[r];
+        const uint32_t pos = rd[r].pos;
+        float *row = rows_h + (size_t)r * P36_QWEN4_BOUNDARY_DIM;
+        if (!p36_session_reserve_kv(s, pos + 1u, pos))
+            Q4S_FAIL(-ENOMEM, "qwen4 stage_run: failed to grow the KV cache of row %u", r);
+        s->mtp_draft_valid = false;
+        s->spec_bonus_valid = false;
+        if (!q4s_forward(s, rt, &tokens[r], 1u, pos, il_start, il_end, first ? NULL : row, row,
+                         Q4S_MODE_NORMAL, last && logits_out ? rt->logits : NULL)) {
+            s->checkpoint_valid = false;
+            Q4S_FAIL(-EIO, "qwen4 stage_run: forward of row %u failed for layers [%u,%u)", r, il_start, il_end);
+        }
+        if (last && !q4s_read_logits(s, rt, logits_out ? logits_out + (size_t)r * out_stride : NULL, flags)) {
+            s->checkpoint_valid = false;
+            Q4S_FAIL(-EIO, "qwen4 stage_run: reading logits of row %u failed", r);
+        }
+        p36_tokens_push(&s->checkpoint, tokens[r]);
+        s->checkpoint_valid = true;
+        done_rows++;
+    }
+    if (!last) {
+        p36_rpc_boundary_hdr hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.il = (uint16_t)il_end;
+        hdr.pass = -1;
+        hdr.n_rows = (uint8_t)n_rows;
+        hdr.n_tok = (uint16_t)n_rows;
+        hdr.dtype = P36_RPC_DTYPE_FP32;
+        /* n_blocks is 0: the block pointer is never read (non-NULL only to satisfy -Wnonnull) */
+        if (p36_rpc_boundary_pack(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h, (uint32_t)vec_floats,
+                                  P36_QWEN4_BOUNDARY_DIM) != 0)
+            Q4S_FAIL(-ENOSPC, "qwen4 stage_run: output boundary does not fit (cap %zu)", out_cap);
+    }
+done:
+    (void)done_rows;
+    free(rows_h);
+    return ret;
+}
+
+int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           const int *verify, uint32_t verify_n, uint32_t commit_n, char *err, size_t errlen) {
+    int ret = 0;
+    p36_vulkan_runtime *rt = NULL;
+    if (err && errlen) err[0] = '\0';
+    if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
+    if (!verify || verify_n == 0u || verify_n > P36_MTP_MAX_DRAFT || commit_n == 0u || commit_n > verify_n)
+        Q4S_FAIL(-EINVAL, "qwen4 stage_commit: commit_n=%u verify_n=%u", commit_n, verify_n);
+    if (!s->spec_tail_valid || s->spec_tail_start != (uint32_t)s->checkpoint.len || s->spec_tail_commit != 0)
+        Q4S_FAIL(-ESTALE, "qwen4 stage_commit: no pending verify on this session");
+    const bool last = il_end == P36_N_LAYER;
+    const uint32_t start_pos = s->spec_tail_start;
+    if (commit_n == verify_n) {
+        /* every row was accepted: the verify already ran each token's forward */
+        if (last && !p36_vulkan_update_last_h(rt, verify_n - 1u)) {
+            p36_session_invalidate(s);
+            Q4S_FAIL(-EIO, "qwen4 stage_commit: frontier adopt failed at %u", start_pos);
+        }
+    } else if (!p36_vulkan_spec_commit_partial_range(s, commit_n, il_start, il_end)) {
+        /* Replay path: no stage can re-forward alone.  Restore the snapshot and let the coordinator replay
+         * the accepted rows through every stage, or invalidate the session. */
+        bool restored = p36_vulkan_spec_frontier_restore_range(rt, il_start, il_end);
+        s->spec_tail_valid = false;
+        if (!restored) p36_session_invalidate(s);
+        Q4S_FAIL(-EIO, "qwen4 stage_commit: partial replay failed at %u (%s); replay the accepted rows",
+                 start_pos, restored ? "state restored to the snapshot" : "session invalidated");
+    }
+    for (uint32_t i = 0; i < commit_n; i++) p36_tokens_push(&s->checkpoint, verify[i]);
+    s->checkpoint_valid = true;
+    s->spec_tail_commit = (int)commit_n;
+    if (last && g_p36_qwen4.mtp_bcq_ready && rt->mtp_enabled) {
+        /* MTP KV refresh, as p36_spec_commit_pending_n */
+        if (rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER]) {
+            (void)p36_gpu_tensor_copy(rt->qsa_kraw_tail[P36_N_LAYER], 0,
+                                      rt->qsa_spec_kraw_tail[P36_N_LAYER], 0, 4u * 128u * sizeof(float));
+        }
+        const char *ref_env = getenv("P36_MTP_REFRESH");
+        if (commit_n > 1u && (!ref_env || ref_env[0] != '0')) {
+            p36_gpu_tensor *h_slice = p36_gpu_tensor_view(
+                rt->q4_x, 0, (uint64_t)(commit_n - 1u) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
+            bool ok = h_slice && p36_qwen4_mtp_forward_slice(
+                s, verify + 1, h_slice, start_pos + 1u, commit_n - 1u, false, true, NULL, 0u);
+            p36_gpu_tensor_free(h_slice);
+            (void)ok;
+        }
+    }
+done:
+    return ret;
+}
+
+int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           uint32_t keep_n, char *err, size_t errlen) {
+    int ret = 0;
+    p36_vulkan_runtime *rt = NULL;
+    if (err && errlen) err[0] = '\0';
+    if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
+    if (!s->spec_tail_valid || s->spec_tail_commit <= 0 ||
+        s->checkpoint.len != (int)s->spec_tail_start + s->spec_tail_commit || keep_n >= (uint32_t)s->spec_tail_commit)
+        Q4S_FAIL(-ESTALE, "qwen4 stage_rewind: keep_n=%u is not inside the last committed verify", keep_n);
+    s->spec_tail_valid = false;
+    s->spec_bonus_valid = false;
+    bool ok;
+    if (keep_n > 0u) {
+        ok = p36_vulkan_spec_commit_partial_range(s, keep_n, il_start, il_end);
+    } else {
+        ok = p36_vulkan_spec_frontier_restore_range(rt, il_start, il_end);
+        s->gpu_top2_valid = false;
+        s->logits_host_valid = false;
+        s->logits_stale = true;
+    }
+    if (!ok) {
+        p36_session_invalidate(s);
+        Q4S_FAIL(-EIO, "qwen4 stage_rewind: replay failed, session invalidated");
+    }
+    s->checkpoint.len = (int)s->spec_tail_start + (int)keep_n;
+done:
+    return ret;
+}
+
+/* FNV-1a over the settings that change kernels or numerics.  Every stage of one pipeline must
+ * report the same value: a later handshake compares them. */
+uint64_t p36_qwen4_stage_config_hash(const p36_session *s) {
+    if (!s || !s->engine || !s->runtime || s->engine->variant != P36_VARIANT_QWEN4EXP) return 0;
+    const p36_engine *e = s->engine;
+    const p36_vulkan_runtime *rt = (const p36_vulkan_runtime *)s->runtime;
+    uint64_t v[10] = {
+        (uint64_t)e->cache_type_k, (uint64_t)e->cache_type_v,
+        (uint64_t)rt->recur_state_f16, (uint64_t)rt->recur_conv_fused,
+        (uint64_t)rt->qsa_max_blocks, (uint64_t)s->ctx_size,
+        (uint64_t)e->quality, (uint64_t)e->ssd_streaming,
+        (uint64_t)rt->prefill_cap, (uint64_t)P36_N_LAYER,
+    };
+    uint64_t h = 1469598103934665603ull;
+    const unsigned char *p = (const unsigned char *)v;
+    for (size_t i = 0; i < sizeof(v); i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+/* ---- test hooks: the production single-engine paths, for the stage gate ---- */
+
+/* Snapshot + p36_vulkan_verify_suffix_forward + all-row logits, as one MTP verify cycle. */
+int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
+                          char *err, size_t errlen) {
+    p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
+    if (!rt || !tokens || n == 0u || n > P36_MTP_MAX_DRAFT || !logits_out || !rt->spec_logits) {
+        if (err && errlen) snprintf(err, errlen, "test verify: bad arguments or no spec scratch");
+        return -EINVAL;
+    }
+    const uint32_t pos0 = (uint32_t)s->checkpoint.len;
+    if (!p36_session_reserve_kv(s, pos0 + n, pos0) || !p36_vulkan_spec_frontier_snapshot(rt) ||
+        !p36_vulkan_verify_suffix_forward(s, tokens, n, pos0) ||
+        !p36_gpu_tensor_read(rt->spec_logits, 0, logits_out, (uint64_t)n * P36_N_VOCAB * sizeof(float))) {
+        if (err && errlen) snprintf(err, errlen, "test verify: forward failed");
+        return -EIO;
+    }
+    s->spec_tail_tops_raw = false;
+    s->spec_tail_valid = true;
+    s->spec_tail_start = pos0;
+    s->spec_tail_commit = 0;
+    return 0;
+}
+
+/* p36_spec_commit_pending_n (the production commit, MTP refresh included). */
+int p36_test_qwen4_commit(p36_session *s, const int *verify, int verify_n, int commit_n,
+                          char *err, size_t errlen) {
+    int accepted[P36_MTP_MAX_DRAFT];
+    if (!s || !s->spec_tail_valid || verify_n <= 0 || verify_n > (int)P36_MTP_MAX_DRAFT) return -EINVAL;
+    int rc = p36_spec_commit_pending_n(s, verify, verify_n, commit_n, s->spec_tail_start, accepted, 0, 0,
+                                       err, errlen);
+    if (rc != commit_n) return -EIO;
+    s->spec_tail_commit = commit_n;
+    return 0;
+}
+
+/* q4_last_h (the MTP draft input), 4 x 2048 f32. */
+int p36_test_qwen4_last_h(p36_session *s, float *out) {
+    p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
+    if (!rt || !rt->q4_last_h || !out) return -EINVAL;
+    return p36_gpu_tensor_read(rt->q4_last_h, 0, out, (uint64_t)P36_QWEN4_BOUNDARY_DIM * sizeof(float)) ? 0 : -EIO;
+}
+
+/* One MTP draft from q4_last_h for `token` at the session position: top-1 id and margin.
+ * Writes the MTP KV row at that position, so call it last. */
+int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margin) {
+    p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
+    if (!rt || !draft || !rt->mtp_enabled || !g_p36_qwen4.mtp_bcq_ready) return -ENOTSUP;
+    if (!p36_qwen4_mtp_forward_slice(s, &token, rt->q4_last_h, (uint32_t)s->checkpoint.len, 1u, true, false,
+                                     NULL, 0u)) return -EIO;
+    float m = 0.0f;
+    *draft = p36_mtp_pick(s, &m);
+    if (margin) *margin = m;
+    return *draft >= 0 ? 0 : -EIO;
+}
+
+#undef Q4S_FAIL
+
+#else  /* P36_NO_GPU */
+
+int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                              uint32_t il_start, uint32_t il_end,
+                              const void *in_boundary, size_t in_bytes,
+                              void *out_boundary, size_t out_cap, size_t *out_bytes,
+                              float *logits_out, char *err, size_t errlen, uint32_t flags) {
+    (void)e; (void)s; (void)tokens; (void)n_tok; (void)il_start; (void)il_end; (void)in_boundary;
+    (void)in_bytes; (void)out_boundary; (void)out_cap; (void)out_bytes; (void)logits_out; (void)flags;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
+int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows, const int *tokens,
+                          uint32_t il_start, uint32_t il_end,
+                          const void *in_boundary, size_t in_bytes,
+                          void *out_boundary, size_t out_cap, size_t *out_bytes,
+                          float *logits_out, char *err, size_t errlen, uint32_t flags) {
+    (void)e; (void)sessions; (void)n_rows; (void)tokens; (void)il_start; (void)il_end; (void)in_boundary;
+    (void)in_bytes; (void)out_boundary; (void)out_cap; (void)out_bytes; (void)logits_out; (void)flags;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
+int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           const int *verify, uint32_t verify_n, uint32_t commit_n, char *err, size_t errlen) {
+    (void)e; (void)s; (void)il_start; (void)il_end; (void)verify; (void)verify_n; (void)commit_n;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
+int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                           uint32_t keep_n, char *err, size_t errlen) {
+    (void)e; (void)s; (void)il_start; (void)il_end; (void)keep_n;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
+uint64_t p36_qwen4_stage_config_hash(const p36_session *s) { (void)s; return 0; }
+int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
+                          char *err, size_t errlen) {
+    (void)s; (void)tokens; (void)n; (void)logits_out; (void)err; (void)errlen;
+    return -ENOSYS;
+}
+int p36_test_qwen4_commit(p36_session *s, const int *verify, int verify_n, int commit_n,
+                          char *err, size_t errlen) {
+    (void)s; (void)verify; (void)verify_n; (void)commit_n; (void)err; (void)errlen;
+    return -ENOSYS;
+}
+int p36_test_qwen4_last_h(p36_session *s, float *out) { (void)s; (void)out; return -ENOSYS; }
+int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margin) {
+    (void)s; (void)token; (void)draft; (void)margin;
+    return -ENOSYS;
+}
+
+#endif
