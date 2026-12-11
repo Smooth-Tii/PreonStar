@@ -42,6 +42,10 @@
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_stop_pipe_wr = -1;
 static bool g_enable_cors = false;
+/* --api-key / --api-key-file (llama-server spelling).  Empty = no auth. */
+#define P36_MAX_API_KEYS 16
+static char *g_api_keys[P36_MAX_API_KEYS];
+static int g_n_api_keys = 0;
 
 #define P36_SERVER_IO_TIMEOUT_SEC 10
 #define P36_SERVER_SEND_STALL_TIMEOUT_MS 2000
@@ -928,6 +932,7 @@ typedef struct {
     bool stop_after_tool_call;   /* end decode at the first complete tool call */
     int reasoning_tokens;        /* filled after decode, reported in usage */
     double prefill_s, decode_s;
+    int timing_prompt_tokens, timing_completion_tokens; /* set with prefill_s/decode_s */
     bool has_tools;
     bool kat_coder;
     bool qwen38;
@@ -1081,9 +1086,15 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
 /* Defined after struct server is complete; dereferences s->default_*_penalty*. */
 static void request_apply_default_penalties(request *r, server *s);
 
+static const char *g_model_alias;  /* --alias: model id reported to clients */
+
+static const char *server_model_id(p36_engine *e) {
+    return g_model_alias ? g_model_alias : p36_engine_model_name(e);
+}
+
 static void request_set_model_profile(request *r, p36_engine *e) {
     free(r->model);
-    r->model = xstrdup(p36_engine_model_name(e));
+    r->model = xstrdup(server_model_id(e));
     r->kat_coder = p36_engine_is_kat_coder(e);
     r->qwen38 = p36_engine_is_qwen38(e);
     r->inkling2 = p36_engine_is_inkling2(e);

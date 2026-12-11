@@ -228,6 +228,29 @@ static bool parse_chat_template_kwargs_ex(const char **p, bool *thinking_enabled
     return true;
 }
 
+/* Server-wide template defaults from llama-server flags, applied before the
+ * request body so anything the client sends wins:
+ *   --chat-template-kwargs JSON   default chat_template_kwargs
+ *   --reasoning-budget 0          thinking off unless the request enables it
+ *   --reasoning-budget N > 0      default thinking_budget (hard cap) */
+static const char *g_default_tmpl_kwargs;
+static bool g_default_thinking_off;
+static int g_default_thinking_budget;
+
+static void apply_server_template_defaults(request *r, bool *thinking_enabled,
+                                           bool *got_thinking, p36_think_mode *effort) {
+    if (g_default_thinking_off) *thinking_enabled = false;
+    if (g_default_thinking_budget > 0) {
+        r->thinking_budget = g_default_thinking_budget;
+        r->thinking_budget_hard = true;
+    }
+    if (g_default_tmpl_kwargs) {
+        const char *p = g_default_tmpl_kwargs;  /* validated at startup */
+        (void)parse_chat_template_kwargs_ex(&p, thinking_enabled, got_thinking,
+                                            &r->preserve_thinking, effort, r);
+    }
+}
+
 #ifdef P36_SERVER_TEST
 static bool parse_chat_template_kwargs(const char **p, bool *thinking_enabled,
                                        bool *got_thinking, bool *preserve_thinking) {

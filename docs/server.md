@@ -96,6 +96,7 @@ warm wall time by `18.5%` (`6.12 s` vs `7.51 s` ordered).
 
 Supported endpoints:
 
+- `GET /health` (also `/v1/health`; ready probe, no API key needed)
 - `GET /v1/models`
 - `GET /v1/models/<loaded-model-id>`
 - `GET /metrics` (requires `--metrics`)
@@ -187,6 +188,24 @@ structured `tool_use` blocks when the generated tool block is complete.
 Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
 default.
+
+### llama.cpp timings
+
+OpenAI chat and completion responses include llama-server's top-level `timings`
+object (`prompt_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`,
+`predicted_ms`, `predicted_per_second`, ...). When streaming, it's on the final
+chunk: the usage chunk if `stream_options.include_usage` is set, otherwise the
+`finish_reason` chunk. llama-server flag spellings (`--ctx-size`, `--mmproj`,
+`--jinja`, `--seed`, `--alias`, `-np`, `--chat-template-kwargs`,
+`--reasoning-budget`, ...) work with their llama.cpp meaning; see
+[llama-compat.md](llama-compat.md).
+
+### API keys
+
+`--api-key KEY[,KEY]` or `--api-key-file FILE` (one key per line) makes every
+route except `OPTIONS` and `/health` require `Authorization: Bearer KEY` or
+`X-Api-Key: KEY`; otherwise the server answers 401 `authentication_error`. Same
+spelling as llama-server; see [llama-compat.md](llama-compat.md).
 
 ### Telemetry flags
 

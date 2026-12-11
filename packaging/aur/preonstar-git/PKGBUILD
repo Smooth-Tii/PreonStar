@@ -1,6 +1,6 @@
 # Maintainer: PreonStar contributors
 pkgname=preonstar-git
-pkgver=r0
+pkgver=r799.b3a31dd
 pkgrel=1
 pkgdesc='PreonStar (p36): Vulkan LLM inference engine tuned for the AMD BC-250 (Qwen3.x/Qwen4, BCQ, Inkling-2)'
 arch=('x86_64')

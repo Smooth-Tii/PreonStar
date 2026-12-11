@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-11
+
+### llama.cpp drop-in, `/health`, API keys
+
+- **`compat/llama-server` (optional, `make llama-compat`):** a launcher for UIs
+  that run a llama.cpp folder. It translates llama.cpp flags, drops the ones
+  that don't apply, and refuses TLS, `-hf` and starting without `-m`. Tested
+  end to end with Unsloth Studio on an Inkling-2 GGUF and a Qwen4 BCQ. See
+  [docs/llama-compat.md](docs/llama-compat.md).
+- **BCQ pointer GGUFs:** `scripts/bcq_gguf_pointer.py DIR` writes a tensor-less
+  GGUF naming the BCQ directory, so UIs that only accept `.gguf` can load BCQ.
+- **`p36-server`:** `GET /health` ready probe; `--api-key` / `--api-key-file`
+  (Bearer or `X-Api-Key`, constant-time check, `/health` exempt).
+- **llama.cpp `timings` and flag spellings in `p36-server`:** chat and
+  completion responses carry llama-server's top-level `timings`, on the final
+  stream chunk, so llama.cpp UIs show tok/s (seen in Unsloth Studio's monitor).
+  `--ctx-size`, `--mmproj`, `--chat-template-file`, `--n-predict`, `-c 0`,
+  `-n -1` work. `--jinja` (the GGUF's embedded template), `--seed`, `--alias`,
+  `-np`/`--parallel` (batched sessions, `-c` split across slots),
+  `--chat-template-kwargs` and `--reasoning-budget` do what they do in
+  llama.cpp; device and batch-size flags are accepted and logged; other
+  unknown flags still fail.
+
 ## 2026-12-08
 
 ### Qwen4 disk KV checkpoints (GGUF + BCQ), deterministic QSA top-k, BCQ vision
