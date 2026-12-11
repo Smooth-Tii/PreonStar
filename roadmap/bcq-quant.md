@@ -700,6 +700,11 @@ Noise floor: assistant-only deltas under ~0.002 KL are not resolved (79 of 120 c
 
 ### 9.2 Size decision
 
+**Daily driver since 2026-12-10: `~/bcq-models/qwen4-35b-bcq-v4a-cal4a-u8-hb995ml995`** (v4a-cal4a, u8 scales,
+bucketed head per §8.2: −171 MiB, 94.2 / 143.6 t/s M=1 / MTP at 2K, eval6 KL unchanged). It holds only `bcq.json` and
+`head.safetensors`; every other file is a symlink into `…-u8`, so keep that pack. Need more CJK accuracy? Repack
+with a higher `--extra-hot` cut (`bcq_pack_head_bucket.py`, ~2 min); the 99.9 % cut was skipped (−37 MiB more head
+for ~0.002 KL on zh/ko).
 `v4a` (11.97 GiB) is the daily driver: it holds 64K interactive context; `v4b` (12.57 GiB) only for headless
 `p36` runs or short-context benchmarks. BC-250 validation of v4a-cal4a is done (§9.1), so the baseline (bcq-quant
 code + this ledger) is committed before the next step.

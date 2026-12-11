@@ -12,7 +12,7 @@ set -u
 CTX=${1:?usage: bcq_decode_ab.sh CTX REPS [CANDIDATE.spv ...]}
 REPS=${2:?usage: bcq_decode_ab.sh CTX REPS [CANDIDATE.spv ...]}
 shift 2
-MODEL=${MODEL:-/home/server/bcq-models/qwen4-35b-bcq-v4a-cal4a-u8}
+MODEL=${MODEL:-/home/server/bcq-models/qwen4-35b-bcq-v4a-cal4a-u8-hb995ml995}
 GEN=${GEN:-128}
 cd "$(dirname "$0")/.." || exit 1
 pgrep -x p36-bench >/dev/null 2>&1 && { echo "another p36-bench is running"; exit 2; }
