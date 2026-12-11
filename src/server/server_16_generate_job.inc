@@ -628,7 +628,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             pend = token;
             toks[0] = token;
             ntok = 1;
-        } else if (!multimodal && !s->batched_mode && !j->req.json_mode &&
+        } else if (!s->batched_mode && !j->req.json_mode &&   /* images too: a cut rewinds via the session mark */
             (plain_greedy || p36_engine_has_mtp(s->engine)) &&
             p36_engine_spec_enabled(s->engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL)

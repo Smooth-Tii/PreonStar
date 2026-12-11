@@ -138,6 +138,28 @@ int main(void) {
     }
     printf("rollback vs control: %d of %d logits rows bitwise equal\n", equal, N_STEP + 1);
 
+    /* p36_session_rewind on a vision session (the speculative-cut path): b is at PY+8 greedy tokens.  Rewinding to
+     * PY+3 must not drop the session; it rolls back to the P mark and replays Y+3 in one sync.  Control: a session
+     * that syncs P, then P+Y+3 in one call (the same row chunks). */
+    {
+        const int cut = PY.len + 3;
+        p36_tokens pc = {0};
+        for (int i = 0; i < cut; i++) p36_tokens_push(&pc, yb.v[i]);
+        p36_session_rewind(b, cut);
+        CHECK(p36_session_pos(b) == cut && p36_session_has_vision_state(b),
+              "rewind of a vision session: pos %d (want %d), vision state %d", p36_session_pos(b), cut,
+              p36_session_has_vision_state(b));
+        p36_session_invalidate(a);
+        if (sync(a, &P, &span) || sync(a, &pc, &span)) return 1;
+        int na = 0, nb = 0;
+        const float *la = p36_session_logits(a, &na);
+        const float *lb = p36_session_logits(b, &nb);
+        const bool same = la && lb && na == nv && nb == nv && !memcmp(la, lb, (size_t)nv * sizeof(float));
+        CHECK(same, "logits after rewind to %d differ from control", cut);
+        printf("rewind to %d: session kept, logits %s\n", cut, same ? "bitwise equal" : "DIFFER");
+        p36_tokens_free(&pc);
+    }
+
     /* A reset (every image-set change goes through one) voids the mark. */
     p36_session_invalidate(b);
     rc = p36_session_rollback_to_mark(b, PY.len, err, sizeof(err));

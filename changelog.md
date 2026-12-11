@@ -16,6 +16,12 @@
   `p36_session_rollback_to_mark`, two marks, 35.8 MB GPU each) and prefills
   only the rest. Seen as a 61 s stall at 20K context. Gate:
   `tests/test_qwen4_vision_rollback` (bitwise logits vs control).
+- **Speculative decoding with images:** `p36_session_rewind` keeps a vision
+  session (cheap spec-tail rewind, else the mark) instead of dropping it, so the
+  server no longer turns speculation off for requests with images. With
+  `--mtp-draft 3` an image request decodes at 97-101 t/s instead of 77-80.
+  Greedy text with speculation differs from plain decode at near-ties, as it
+  already did for text-only requests.
 
 ### llama.cpp drop-in, `/health`, API keys
 

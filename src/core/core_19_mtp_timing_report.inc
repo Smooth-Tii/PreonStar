@@ -1455,16 +1455,54 @@ void p36_session_invalidate(p36_session *s) {
     P36_SESSION_ASSERT(s, "invalidate");
 }
 
+/* Rewind a vision session to pos < its position without replaying image rows (see p36_session_rewind). */
+static bool rewind_vision(p36_session *s, int pos) {
+#ifndef P36_NO_GPU
+    s->spec_bonus_valid = false;
+    if (s->spec_tail_valid && !getenv("P36_REWIND_FULL") && p36_engine_uses_vulkan_runtime(s->engine) &&
+        s->checkpoint.len == (int)s->spec_tail_start + s->spec_tail_commit && pos >= (int)s->spec_tail_start) {
+        s->spec_tail_valid = false;
+        if (p36_vulkan_spec_rewind(s, (uint32_t)(pos - (int)s->spec_tail_start))) {
+            s->checkpoint.len = pos;
+            return true;
+        }
+        /* partial replay failed: the mark below restores a known state */
+    }
+    s->spec_tail_valid = false;
+    /* Copy first: the rollback shortens the token list and the vision sync reallocates the span array. */
+    p36_tokens prefix = {0};
+    for (int i = 0; i < pos; i++) p36_tokens_push(&prefix, s->checkpoint.v[i]);
+    const size_t count = s->vision_count;
+    p36_vision_span *spans = count ? malloc(count * sizeof(*spans)) : NULL;
+    bool ok = !count || spans;
+    if (ok && count) memcpy(spans, s->vision_spans, count * sizeof(*spans));
+    const int at = ok ? p36_session_rollback_to_mark(s, pos, NULL, 0) : -1;
+    ok = at >= 0 && (at == pos || p36_session_sync_vision(s, &prefix, spans, count, NULL, 0) == 0);
+    free(spans);
+    p36_tokens_free(&prefix);
+    return ok;
+#else
+    (void)s; (void)pos;
+    return false;
+#endif
+}
+
 void p36_session_rewind(p36_session *s, int pos) {
     p36_tokens prefix = {0};
     if (!s) return;
-    if (s->vision_state) {
-        p36_session_invalidate(s);
-        return;
-    }
     if (pos < 0) pos = 0;
     if (pos > s->checkpoint.len) pos = s->checkpoint.len;
     if (pos == s->checkpoint.len) return;
+    if (s->vision_state) {
+        /* The token-only resync below cannot replay image rows.  A cut inside
+         * the last speculative tail (rows after every image) rewinds in place;
+         * otherwise roll back to the session mark (taken after the last image)
+         * and replay the text from there.  Only when neither applies is the
+         * session dropped, and the next prompt prefills from token 0. */
+        if (rewind_vision(s, pos)) return;
+        p36_session_invalidate(s);
+        return;
+    }
     s->spec_bonus_valid = false;
 #ifndef P36_NO_GPU
     /* Qwen4 pool: a cut inside the last pooled spec cycle rewinds every stage cheaply. Any
