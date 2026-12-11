@@ -1310,7 +1310,7 @@ tests/test_payload_roundtrip: tests/test_payload_roundtrip.c p36_ssd.o p36_promp
 	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_payload_roundtrip.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 # Pipeline-stage worker and test coordinator (docs/distributed-inference.md).
-p36_stage.o: p36_stage.c p36.h p36_rpc.h p36_ckpt.h p36_ckpt_rep.h src/core/p36_rpc_boundary.h
+p36_stage.o: p36_stage.c p36_stage_qwen4.inc p36_qstage_proto.h p36_qstage_sample.h p36_qstage_pick.h p36.h p36_rpc.h p36_ckpt.h p36_ckpt_rep.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
 p36-stage: p36_stage.o p36_ckpt_rep.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
