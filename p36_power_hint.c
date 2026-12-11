@@ -235,12 +235,13 @@ static void ph_init_locked(const char *role) {
             want = PH_MODE_SYSFS;
         }
     } else {
-        /* auto */
-        if (listener_up) {
-            want = PH_MODE_LISTENER;
-        } else {
-            want = PH_MODE_SYSFS;
-        }
+        /* auto: only the listener, which just sends UDP to localhost. Writing the system-wide cpufreq
+         * governor changes the host for every process, so it needs the explicit P36_POWER_HINT=sysfs opt-in
+         * (as root, auto used to do it silently). */
+        want = listener_up ? PH_MODE_LISTENER : PH_MODE_OFF;
+        if (!listener_up)
+            fprintf(stderr, "p36: power hint off (auto: no listener on :%u; P36_POWER_HINT=sysfs manages cpufreq)\n",
+                    (unsigned)port);
     }
 
     if (want == PH_MODE_LISTENER) {
