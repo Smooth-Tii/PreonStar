@@ -5,7 +5,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     int id;
@@ -259,9 +262,57 @@ static void benchmark(const float *logits, float *scratch, uint32_t n,
            (unsigned long long)checksum);
 }
 
+/* The Vulkan prewarm drops host pages of staged tensors. A file mapping (GGUF) must read back unchanged afterwards; an
+ * anonymous host arena (the BCQ raw arena of norms and conv1d) must not be dropped at all, because MADV_DONTNEED
+ * zero-fills anonymous memory and a later re-upload from the host copy would read zeros. */
+static void test_prewarm_drop_host_pages(void) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t n = 64 * page;
+    unsigned char *want = malloc(n);
+    CHECK(want != NULL, "prewarm: pattern allocation");
+    if (!want) return;
+    for (size_t i = 0; i < n; i++) want[i] = (unsigned char)(i * 131u + 7u);
+
+    /* anonymous arena, as the BCQ raw arena */
+    unsigned char *anon = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(anon != MAP_FAILED, "prewarm: anonymous mapping");
+    if (anon != MAP_FAILED) {
+        memcpy(anon, want, n);
+        p36_test_prewarm_drop_host_pages(anon, false, 3, n - 3);
+        CHECK(memcmp(anon, want, n) == 0, "prewarm: an anonymous (BCQ raw) arena must keep its contents");
+#ifdef MADV_DONTNEED
+        /* why the guard exists: the same drop on anonymous memory loses the data */
+        p36_test_prewarm_drop_host_pages(anon, true, 0, n);
+        CHECK(memcmp(anon, want, n) != 0, "prewarm: MADV_DONTNEED on anonymous memory is expected to zero-fill it");
+#endif
+        munmap(anon, n);
+    }
+
+    /* file mapping, as a GGUF model */
+    const char *tmp = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof(path), "%.400s/p36_prewarm_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "prewarm: temporary file (set TMPDIR to a writable directory)");
+    if (fd >= 0) {
+        CHECK(write(fd, want, n) == (ssize_t)n, "prewarm: temporary file written");
+        const unsigned char *map = mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(map != MAP_FAILED, "prewarm: file mapping");
+        if (map != MAP_FAILED) {
+            p36_test_prewarm_drop_host_pages(map, true, 3, n - 3);
+            CHECK(memcmp(map, want, n) == 0, "prewarm: a file mapping reads back unchanged after the drop");
+            munmap((void *)map, n);
+        }
+        close(fd);
+        unlink(path);
+    }
+    free(want);
+}
+
 int main(int argc, char **argv) {
     int cli_rc = p36_cli_require_no_arguments(argc, argv, "test_sampling");
     if (cli_rc) return cli_rc;
+    test_prewarm_drop_host_pages();
     CHECK(p36_test_kv_next_cap(32768, 32769, 100000) == 40960,
           "KV growth after 32k should reserve 40k");
     CHECK(p36_test_kv_next_cap(40960, 40961, 100000) == 51200,

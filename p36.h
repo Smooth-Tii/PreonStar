@@ -402,6 +402,7 @@ int p36_test_spec_reject_step(const float *target_logits, uint32_t n_vocab,
                               float repeat_penalty, const p36_logit_bias *bias,
                               uint64_t *rng, int *out_bonus);
 uint32_t p36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
+void p36_test_prewarm_drop_host_pages(const void *map, bool file_backed, uint64_t offset, uint64_t bytes);
 #endif
 bool p36_session_in_think(p36_session *s);
 int p36_session_eos_to_think_close(p36_session *s, int token);
