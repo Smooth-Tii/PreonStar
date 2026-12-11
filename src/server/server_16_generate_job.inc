@@ -54,7 +54,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
     char *disk_cache_path = NULL;
-    if (cached == 0 && !j->req.cache_prompt_off) {
+    /* Inkling-2 reuses only an exact token prefix.  The text-prefix match
+     * strips the reasoning block of the last turn and then keeps its sampled
+     * tokens in the KV, so the reply reads reasoning that the prompt does not
+     * have (for example after a tool result). */
+    const bool text_reuse = !p36_engine_is_inkling2(s->engine);
+    if (cached == 0 && !j->req.cache_prompt_off && text_reuse) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
             cached = text_cached;
@@ -855,6 +860,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
     slot_remember_vision_tools(s, slot, &j->req, &parsed_calls);
 
+    /* From here the client has its answer and may send the next turn while
+     * this slot still canonicalizes its checkpoint.  dispatch_jobs_locked()
+     * waits for a finishing slot that holds that conversation. */
+    pthread_mutex_lock(&s->mu);
+    slot->finishing = true;
+    pthread_mutex_unlock(&s->mu);
+
     if (j->req.stream) {
         bool response_ok = true;
         if (j->req.api == API_RESPONSES) {
@@ -990,11 +1002,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_tokens_free(&effective_prompt);
 }
 
+/* A shared prefix shorter than this is a chat-template header, not shared
+ * conversation state: reusing the slot for it would evict a live
+ * conversation to save a few tokens of prefill. */
+#define SERVER_SLOT_MIN_REUSE 16
+
 static int job_slot_score_values(bool busy, bool assigned,
                                  int common, int live) {
     if (busy || assigned) return INT_MIN;
     if (common == live && live > 0) return INT_MAX / 2 + live;
-    return common;
+    if (common >= SERVER_SLOT_MIN_REUSE) return common;
+    /* No useful prefix: an empty slot first, then the live slot with the
+     * least state, so a new conversation does not evict a long one. */
+    return live == 0 ? 0 : common - SERVER_SLOT_MIN_REUSE - live;
 }
 
 static int job_slot_score(server_slot *slot, const job *j) {
@@ -1007,6 +1027,34 @@ static int job_slot_score(server_slot *slot, const job *j) {
     return job_slot_score_values(
             false, false, common,
             p36_session_pos(slot->session));
+}
+
+static int tokens_common_prefix(const p36_tokens *a, const p36_tokens *b) {
+    if (!a || !b) return 0;
+    const int n = a->len < b->len ? a->len : b->len;
+    int i = 0;
+    while (i < n && a->v[i] == b->v[i]) i++;
+    return i;
+}
+
+/* A busy slot that is finishing (its client has the answer, the slot still
+ * canonicalizes its checkpoint) will hold the conversation that the next
+ * turn extends.  Wait for it when its prompt shares clearly more with the
+ * job than the best free slot does.  Written so that it cannot overflow
+ * for the INT_MAX scores of job_slot_score(). */
+static bool job_wait_for_finishing_slot(int finishing_common, int best_score) {
+    return finishing_common - SERVER_SLOT_MIN_REUSE > best_score;
+}
+
+static bool job_finishing_slot_holds_locked(const server *s, const job *j, int best_score) {
+    for (int i = 0; i < s->slot_count; i++) {
+        const server_slot *o = &s->slots[i];
+        if (!o->busy || !o->finishing || !o->active_prompt) continue;
+        if (job_wait_for_finishing_slot(tokens_common_prefix(o->active_prompt, &j->req.prompt),
+                                        best_score))
+            return true;
+    }
+    return false;
 }
 
 static void dispatch_jobs_locked(server *s) {
@@ -1025,6 +1073,9 @@ static void dispatch_jobs_locked(server *s) {
                     best = &s->slots[i];
                 }
             }
+            /* The job stays queued; the finishing slot dispatches again
+             * when it is free. */
+            if (best && job_finishing_slot_holds_locked(s, j, best_score)) continue;
             if (best) {
                 chosen = j;
                 chosen_prev = prev;
@@ -1038,6 +1089,8 @@ static void dispatch_jobs_locked(server *s) {
         if (s->tail == chosen) s->tail = chosen_prev;
         chosen->next = NULL;
         chosen_slot->assigned = chosen;
+        chosen_slot->active_prompt = &chosen->req.prompt;
+        chosen_slot->finishing = false;
         chosen_slot->busy = true;
         s->active_requests++;
         telemetry_mark_processing(s, chosen_slot, &chosen->req);
@@ -1091,6 +1144,7 @@ static void *worker_main(void *arg) {
         generate_job(s, &s->slots[0], j);
         telemetry_finish_request(s, &s->slots[0]);
         pthread_mutex_lock(&s->mu);
+        s->slots[0].finishing = false;
         s->slots[0].busy = false;
         if (s->active_requests > 0) s->active_requests--;
         pthread_mutex_unlock(&s->mu);
@@ -1119,16 +1173,22 @@ static void *slot_worker_main(void *arg) {
 
         generate_job(s, slot, j);
         telemetry_finish_request(s, slot);
+        /* Free the slot before the job completes.  Completion lets the HTTP
+         * thread close the connection, and a client that sends its next turn
+         * at once must find this slot free, or it is given another slot and
+         * prefills the whole conversation again. */
+        pthread_mutex_lock(&s->mu);
+        if (s->active_requests > 0) s->active_requests--;
+        slot->active_prompt = NULL;   /* the job's request is freed after j->done */
+        slot->finishing = false;
+        slot->busy = false;
+        dispatch_jobs_locked(s);
+        pthread_mutex_unlock(&s->mu);
+
         pthread_mutex_lock(&j->mu);
         j->done = true;
         pthread_cond_signal(&j->cv);
         pthread_mutex_unlock(&j->mu);
-
-        pthread_mutex_lock(&s->mu);
-        if (s->active_requests > 0) s->active_requests--;
-        slot->busy = false;
-        dispatch_jobs_locked(s);
-        pthread_mutex_unlock(&s->mu);
     }
     return NULL;
 }
