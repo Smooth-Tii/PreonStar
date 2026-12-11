@@ -28,13 +28,21 @@
 
 extern char **environ;
 
+/* -ctk/-ctv (server semantics, p36_parse_kv_cache_type): set by q4_main, applied to every engine this process opens.
+ * Unset keeps the engine default (F16). Both stages and the --qpool server must agree (config-hash check). */
+static int g_sessions = 2;
+static bool g_kv_set_k, g_kv_set_v;
+static p36_kv_cache_type g_kv_k, g_kv_v;
+
 static p36_engine *q4_open_engine(const char *model, uint32_t lo, uint32_t hi, int ctx, int chunk, bool mtp) {
     p36_engine_options opt;
     memset(&opt, 0, sizeof(opt));
+    if (g_kv_set_k) opt.cache_type_k = g_kv_k;
+    if (g_kv_set_v) opt.cache_type_v = g_kv_v;
     opt.model_path = model;
     opt.backend = P36_BACKEND_VULKAN;
     opt.context_size = ctx;
-    opt.session_count = 2;              /* the live session plus one during a re-sync */
+    opt.session_count = g_sessions;     /* default 2: the live session plus one during a re-sync; a --qpool worker needs one per server slot */
     opt.prefill_chunk = chunk > 0 ? (uint32_t)chunk : 0u;
     opt.mtp_draft_tokens = mtp ? 4 : 0; /* as tests/test_qwen4_stage_split: every stage gets the verify scratch */
     opt.stage_il_start = lo;
@@ -899,6 +907,18 @@ static int q4_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--n-stages") && i + 1 < argc) n_stages = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stage-id") && i + 1 < argc) stage_id = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--auth-secret-file") && i + 1 < argc) auth_file = argv[++i];
+        else if ((!strcmp(argv[i], "-ctk") || !strcmp(argv[i], "--cache-type-k")) && i + 1 < argc) {
+            if (!p36_parse_kv_cache_type(argv[++i], &g_kv_k)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
+            g_kv_set_k = true;
+        }
+        else if ((!strcmp(argv[i], "-ctv") || !strcmp(argv[i], "--cache-type-v")) && i + 1 < argc) {
+            if (!p36_parse_kv_cache_type(argv[++i], &g_kv_v)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
+            g_kv_set_v = true;
+        }
+        else if (!strcmp(argv[i], "--sessions") && i + 1 < argc) {
+            g_sessions = atoi(argv[++i]);
+            if (g_sessions < 1 || g_sessions > (int)QS_MAX_SLOTS) { fprintf(stderr, "--sessions: 1..%u\n", QS_MAX_SLOTS); return 1; }
+        }
         else if (!strcmp(argv[i], "--no-mtp")) mtp = false;
         else if (!strcmp(argv[i], "--no-spec")) spec = false;
         else if (!strcmp(argv[i], "--parity")) parity = true;
@@ -917,6 +937,7 @@ static int q4_main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage: p36-stage --qwen4 --role worker --listen IP PORT -m BCQ_DIR --range LO HI [--ctx N] [--prefill-chunk N]\n"
                 "                 [--no-mtp] [--parity] [--mtp-fill request|always] [--n-stages N] [--stage-id K] [--auth-secret-file F]\n"
+                "                 [-ctk TYPE] [-ctv TYPE]   (KV cache type, as p36-server; default f16)  [--sessions N] (default 2)\n"
                 "       p36-stage --qwen4 --role coordinator --connect IP PORT -m BCQ_DIR --cut C --corpus FILE [--depth 1500]\n"
                 "                 [--steps 32] [--ctx 4096] [--prefill-chunk N] [--no-mtp] [--no-spec] [--dump PREFIX]\n"
                 "                 [--kill-at-step K --kill-cmd CMD] [--recover-budget-s 600] [--step-deadline-ms 120000]\n"
