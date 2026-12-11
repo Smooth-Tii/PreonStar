@@ -40,7 +40,9 @@ after a recovery and are dropped.
 ## Launch
 
 Both nodes need the same GGUF file (the handshake compares a file fingerprint,
-the dimensions and the layer ranges, and refuses a mismatch).
+the dimensions and the layer ranges, and refuses a mismatch). The fingerprint
+covers the file size, the whole GGUF header and tensor-info block and the last
+1 MiB of tensor data.
 
 Single cut (`WORKER_IP` is the worker's address on the link between the nodes):
 

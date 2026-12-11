@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -695,7 +696,116 @@ static void test_auth(void) {
     CHECK("secret file: missing file is an error", p36_rpc_load_secret(missing, sec, sizeof(sec)) < 0);
 }
 
+/* ---- model fingerprint ---- */
+typedef struct { unsigned char *p; size_t n, cap; } gbuf;
+static void gb_put(gbuf *b, const void *src, size_t n) {
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2; b->p = realloc(b->p, b->cap); }
+    if (src) memcpy(b->p + b->n, src, n); else memset(b->p + b->n, 0, n);
+    b->n += n;
+}
+static void gb_u32(gbuf *b, uint32_t v) { gb_put(b, &v, 4); }
+static void gb_u64(gbuf *b, uint64_t v) { gb_put(b, &v, 8); }
+static void gb_str(gbuf *b, const char *s) { gb_u64(b, strlen(s)); gb_put(b, s, strlen(s)); }
+
+/* A GGUF v3 file: a string, a u32 and a string array of n_vocab entries (the tokenizer list is what makes real headers
+ * many MiB), two tensors, then data_bytes of tensor data. */
+static gbuf make_gguf(const char *name, uint32_t tensor_type, uint32_t n_vocab, uint64_t data_bytes) {
+    gbuf b = {0};
+    gb_put(&b, "GGUF", 4); gb_u32(&b, 3);
+    gb_u64(&b, 2); gb_u64(&b, 3);
+    gb_str(&b, "general.name"); gb_u32(&b, 8); gb_str(&b, name);
+    gb_str(&b, "test.block_count"); gb_u32(&b, 4); gb_u32(&b, 46);
+    gb_str(&b, "tokenizer.ggml.tokens"); gb_u32(&b, 9); gb_u32(&b, 8); gb_u64(&b, n_vocab);
+    for (uint32_t i = 0; i < n_vocab; i++) { char t[32]; snprintf(t, sizeof(t), "tok%08u", i); gb_str(&b, t); }
+    gb_str(&b, "a.weight"); gb_u32(&b, 2); gb_u64(&b, 64); gb_u64(&b, 64); gb_u32(&b, tensor_type); gb_u64(&b, 0);
+    gb_str(&b, "b.weight"); gb_u32(&b, 1); gb_u64(&b, 64); gb_u32(&b, 0); gb_u64(&b, 16384);
+    while (b.n % 32) gb_put(&b, NULL, 1);
+    size_t d0 = b.n;
+    gb_put(&b, NULL, (size_t)data_bytes);
+    for (uint64_t i = 0; i < data_bytes; i++) b.p[d0 + i] = (unsigned char)(i * 131u + 7u);
+    return b;
+}
+
+static bool write_file(const char *path, const void *p, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(p, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static uint64_t fp_of(const char *path, const gbuf *b) {
+    if (!write_file(path, b->p, b->n)) return 0;
+    return p36_rpc_model_fingerprint(path);
+}
+
+static void test_model_fingerprint(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char dir[512], path[600];
+    snprintf(dir, sizeof(dir), "%.400s/p36_fp_test_XXXXXX", tmp);
+    CHECK("fingerprint: temporary directory created (set TMPDIR to a writable directory)", mkdtemp(dir) != NULL);
+    snprintf(path, sizeof(path), "%s/m.gguf", dir);
+
+    /* ~5.5 MiB header (past the 4 MiB the old fingerprint read), 2 MiB of data */
+    const uint32_t nv = 360000;
+    const uint64_t data = 2ull << 20;
+    gbuf base = make_gguf("modelA", 1, nv, data);
+    const uint64_t fa = fp_of(path, &base), fa2 = p36_rpc_model_fingerprint(path);
+    CHECK("fingerprint: GGUF file is fingerprinted", fa != 0);
+    CHECK("fingerprint: stable for the same file", fa == fa2);
+
+    gbuf g = make_gguf("modelB", 1, nv, data);
+    CHECK("fingerprint: a metadata value of the same length changes it", fp_of(path, &g) != fa);
+    free(g.p);
+
+    g = make_gguf("modelA", 8, nv, data);
+    CHECK("fingerprint: a tensor type in the tensor-info block changes it", fp_of(path, &g) != fa);
+    free(g.p);
+
+    g = make_gguf("modelA", 1, nv, data);
+    char want[32];
+    snprintf(want, sizeof(want), "tok%08u", nv - 1);   /* the last tokenizer entry */
+    size_t last_tok = 0;
+    for (size_t i = g.n - (size_t)data; i-- > 0;)
+        if (!memcmp(g.p + i, want, strlen(want))) { last_tok = i + strlen(want) - 1; break; }
+    CHECK("fingerprint: test header reaches past 4 MiB", last_tok > (4u << 20));
+    g.p[last_tok] ^= 1;
+    CHECK("fingerprint: a header byte past 4 MiB changes it", fp_of(path, &g) != fa);
+    free(g.p);
+
+    g = make_gguf("modelA", 1, nv, data);
+    g.p[g.n - 1] ^= 0xFF;
+    CHECK("fingerprint: the last tensor-data byte changes it", fp_of(path, &g) != fa);
+    free(g.p);
+
+    g = make_gguf("modelA", 1, nv, data);
+    g.p[g.n - (size_t)data + 4096] ^= 0xFF;
+    CHECK("fingerprint: tensor data outside the last 1 MiB is not read (cost stays a few MiB)", fp_of(path, &g) == fa);
+    free(g.p);
+
+    g = make_gguf("modelA", 1, nv, data);
+    gb_put(&g, "x", 1);
+    CHECK("fingerprint: the file size changes it", fp_of(path, &g) != fa);
+    free(g.p);
+
+    CHECK("fingerprint: header cut short is refused", write_file(path, base.p, 100000) && p36_rpc_model_fingerprint(path) == 0);
+    gbuf bad = make_gguf("modelA", 1, 4, 1024);
+    memcpy(bad.p, "GGUX", 4);
+    CHECK("fingerprint: wrong magic is refused", fp_of(path, &bad) == 0);
+    memcpy(bad.p, "GGUF", 4);
+    bad.p[4] = 1;
+    CHECK("fingerprint: GGUF v1 is refused", fp_of(path, &bad) == 0);
+    free(bad.p);
+    CHECK("fingerprint: a directory is refused (its st_size is no model identity)", p36_rpc_model_fingerprint(dir) == 0);
+    unlink(path);
+    CHECK("fingerprint: a missing file is refused", p36_rpc_model_fingerprint(path) == 0);
+    CHECK("fingerprint: NULL is refused", p36_rpc_model_fingerprint(NULL) == 0);
+    rmdir(dir);
+    free(base.p);
+}
+
 int main(void) {
+    test_model_fingerprint();
     test_auth();
     test_hello();
     test_roundtrip(18432);

@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -584,30 +585,98 @@ int p36_rpc_auth_connect(int fd, const uint8_t *secret, size_t slen, const p36_r
 
 /* ---- model file fingerprint ---- */
 #include <sys/stat.h>
-/* 64-bit FNV-1a over the file size, the first 4 MiB and the last 1 MiB. Returns 0 on read failure; main treats 0 as fatal. */
-uint64_t p36_rpc_model_fingerprint(const char *path) {
-    FILE *f = path ? fopen(path, "rb") : NULL;
-    if (!f) return 0;
-    struct stat st;
-    if (fstat(fileno(f), &st) != 0) { fclose(f); return 0; }
-    uint64_t h = 1469598103934665603ull;
-    uint64_t sz = (uint64_t)st.st_size;
-    for (int i = 0; i < 8; i++) { h ^= (sz >> (8 * i)) & 0xFFu; h *= 1099511628211ull; }
-    unsigned char buf[65536];
-    const uint64_t head = 4ull << 20, tail = 1ull << 20;
-    for (uint64_t off = 0; off < head && off < sz; ) {
-        size_t n = fread(buf, 1, sizeof(buf), f);
-        if (n == 0) break;
-        for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 1099511628211ull; }
-        off += n;
+/* A reader that hashes every byte it consumes (64-bit FNV-1a). */
+typedef struct {
+    FILE *f;
+    uint64_t h, pos, size;
+    bool bad;
+} fp_reader;
+
+static void fp_mix(uint64_t *h, const void *p, size_t n) {
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++) { *h ^= b[i]; *h *= 1099511628211ull; }
+}
+
+static void fp_read(fp_reader *r, void *dst, uint64_t n) {
+    unsigned char tmp[65536];
+    while (!r->bad && n > 0) {
+        if (n > r->size - r->pos) { r->bad = true; return; }     /* runs past the end of the file */
+        size_t want = n < sizeof(tmp) ? (size_t)n : sizeof(tmp);
+        unsigned char *out = dst ? (unsigned char *)dst : tmp;
+        size_t got = fread(out, 1, want, r->f);
+        if (got != want) { r->bad = true; return; }
+        fp_mix(&r->h, out, got);
+        r->pos += got;
+        n -= got;
+        if (dst) dst = out + got;
     }
-    if (sz > head + tail && fseeko(f, (off_t)(sz - tail), SEEK_SET) == 0) {
-        for (;;) {
-            size_t n = fread(buf, 1, sizeof(buf), f);
-            if (n == 0) break;
-            for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 1099511628211ull; }
-        }
+}
+
+static uint64_t fp_u64(fp_reader *r) { uint64_t v = 0; fp_read(r, &v, 8); return v; }   /* GGUF is little endian */
+static uint32_t fp_u32(fp_reader *r) { uint32_t v = 0; fp_read(r, &v, 4); return v; }
+
+/* Size in bytes of one scalar GGUF metadata value type; 0 for string, array and unknown types. */
+static uint64_t fp_gguf_scalar_size(uint32_t t) {
+    switch (t) {
+    case 0: case 1: case 7: return 1;          /* u8 i8 bool */
+    case 2: case 3: return 2;                  /* u16 i16 */
+    case 4: case 5: case 6: return 4;          /* u32 i32 f32 */
+    case 10: case 11: case 12: return 8;       /* u64 i64 f64 */
+    default: return 0;
+    }
+}
+
+static void fp_gguf_value(fp_reader *r, uint32_t type) {
+    if (type == 8) { fp_read(r, NULL, fp_u64(r)); return; }       /* string: u64 length + bytes */
+    if (type == 9) {                                               /* array: u32 element type, u64 count */
+        uint32_t et = fp_u32(r);
+        uint64_t n = fp_u64(r);
+        if (et == 9) { r->bad = true; return; }                    /* nested arrays: not used by GGUF writers */
+        if (et == 8) { for (uint64_t i = 0; i < n && !r->bad; i++) fp_read(r, NULL, fp_u64(r)); return; }
+        uint64_t es = fp_gguf_scalar_size(et);
+        if (es == 0 || n > (r->size - r->pos) / es) { r->bad = true; return; }
+        fp_read(r, NULL, n * es);
+        return;
+    }
+    uint64_t s = fp_gguf_scalar_size(type);
+    if (s == 0) { r->bad = true; return; }
+    fp_read(r, NULL, s);
+}
+
+/* Identity of a GGUF model: 64-bit FNV-1a over the file size, the whole header (metadata) and tensor-info block, and
+ * the last 1 MiB of tensor data. The header names every tensor with its type, shape and offset, so two different
+ * models (or quants) cannot collide unless both their metadata and their layout agree. The cost is a few MiB of reads
+ * whatever the model size. Returns 0 when the path is not a readable GGUF v2/v3 file (a directory included); the
+ * callers treat 0 as fatal. */
+uint64_t p36_rpc_model_fingerprint(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fp_reader r = { .f = f, .h = 1469598103934665603ull, .pos = 0, .size = (uint64_t)st.st_size, .bad = false };
+    const uint64_t sz = r.size;
+    fp_mix(&r.h, &sz, sizeof(sz));
+    char magic[4] = {0};
+    fp_read(&r, magic, 4);
+    const uint32_t version = fp_u32(&r);
+    if (r.bad || memcmp(magic, "GGUF", 4) != 0 || (version != 2 && version != 3)) { fclose(f); return 0; }
+    const uint64_t n_tensors = fp_u64(&r), n_kv = fp_u64(&r);
+    for (uint64_t i = 0; i < n_kv && !r.bad; i++) {
+        fp_read(&r, NULL, fp_u64(&r));                             /* key */
+        fp_gguf_value(&r, fp_u32(&r));
+    }
+    for (uint64_t i = 0; i < n_tensors && !r.bad; i++) {
+        fp_read(&r, NULL, fp_u64(&r));                             /* name */
+        const uint32_t n_dims = fp_u32(&r);
+        if (n_dims > 8) { r.bad = true; break; }
+        fp_read(&r, NULL, 8ull * n_dims + 4 + 8);                  /* dims, type, offset */
+    }
+    const uint64_t tail = 1ull << 20;
+    if (!r.bad && sz - r.pos > tail) {
+        if (fseeko(f, (off_t)(sz - tail), SEEK_SET) != 0) r.bad = true;
+        else { r.pos = sz - tail; fp_read(&r, NULL, tail); }
     }
     fclose(f);
-    return h;
+    if (r.bad) return 0;
+    return r.h ? r.h : 1;                                          /* 0 is reserved for "cannot fingerprint" */
 }

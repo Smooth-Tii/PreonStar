@@ -78,8 +78,8 @@ int p36_rpc_send(int fd, uint32_t type, const void *payload, size_t len, const p
  * On E_CAPACITY the payload is drained so the stream stays in sync. */
 int p36_rpc_recv(int fd, uint32_t *type, void *buf, size_t cap, size_t *len, const p36_rpc_opts *o);
 
-/* 64-bit FNV-1a over the file size, the first 4 MiB and the last 1 MiB of a model file; 0 if the file cannot be read.
- * Both sides of a pipeline compare it in HELLO. */
+/* 64-bit FNV-1a over the file size, the whole GGUF header and tensor-info block and the last 1 MiB of a GGUF model
+ * file; 0 if the path is not a readable GGUF v2/v3 file. Both sides of a pipeline compare it in HELLO. */
 uint64_t p36_rpc_model_fingerprint(const char *path);
 
 /* ---- HELLO ---- */
