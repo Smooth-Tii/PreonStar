@@ -815,10 +815,12 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
         else {
             r.config_hash = p36_qwen4_stage_config_hash(W->slot[c.slot].s);
             /* capability bits in the former pad (0 from an older worker = no MTP) */
-            r.pad = qs_caps_make(W->last && W->mtp_cap && p36_engine_has_mtp(W->e), p36_engine_mtp_draft_tokens(W->e));
-            /* pool batch: QS_STEP_BATCH served (P36_QSTAGE_BATCH=0 hides it, for an A/B) */
+            const int mtp_sessions = W->last && W->mtp_cap && p36_engine_has_mtp(W->e);
+            r.pad = qs_caps_make(mtp_sessions, p36_engine_mtp_draft_tokens(W->e));
+            /* pool batch: QS_STEP_BATCH will run batched. Not with MTP sessions (they would run row by row), not with
+             * P36_QSTAGE_BATCH=0 (A/B) */
             const char *qb = getenv("P36_QSTAGE_BATCH");
-            if (!qb || qb[0] != '0') r.pad |= QS_CAP_BATCH;
+            r.pad |= qs_caps_batch_bit(mtp_sessions, qb && qb[0] == '0');
         }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }

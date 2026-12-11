@@ -87,6 +87,12 @@ static inline int qs_caps_mtp_draft(uint32_t caps) { return (int)((caps >> 8) & 
  * An older worker sends 0 and gets one STEP per session. */
 #define QS_CAP_BATCH 2u
 static inline int qs_caps_batch(uint32_t caps) { return (caps & QS_CAP_BATCH) != 0u; }
+/* The bit a worker advertises. It means "batches WILL run as one forward": a worker whose sessions are MTP-enabled (last
+ * stage with an MTP head) would run every row serially (the rows driver refuses mtp_enabled), so it does not set it;
+ * disabled = P36_QSTAGE_BATCH=0. */
+static inline uint32_t qs_caps_batch_bit(int mtp_sessions, int disabled) {
+    return (mtp_sessions || disabled) ? 0u : QS_CAP_BATCH;
+}
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* QS_STEP_BATCH header and row. magic tells a batch reply from a STEP reply (a STEP echo starts with its slot, which is
  * < QS_MAX_SLOTS). seq: chosen by the coordinator, echoed, matches the reply to its ring entry. extra_len: bytes of this

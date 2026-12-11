@@ -161,6 +161,14 @@ int main(void) {
               "LOGITS_OUT needs --parity");
         b = base(2, QS_F_LOGITS); b.slots[1] = b.slots[0];
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_BATCH, "a repeated slot is refused");
+        b = base(2, QS_F_LOGITS);
+        {   /* qs_brow.pad is reserved: must be zero */
+            size_t len = bframe(&b);
+            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == 0, "pad 0 parses");
+            const uint32_t one = 1u;
+            memcpy(buf + sizeof(qs_bstep) + sizeof(qs_brow) + offsetof(qs_brow, pad), &one, 4);   /* row 1 pad */
+            CHECK(qs_bstep_parse(buf, len, 1, 0, &v) == QS_PE_BATCH, "a nonzero qs_brow.pad is refused");
+        }
         b = base(2, QS_F_LOGITS); b.slots[0] = QS_MAX_SLOTS;
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_BATCH, "a slot out of range is refused");
         b = base(3, QS_F_LOGITS); b.bpos_shift = 1;
@@ -195,6 +203,11 @@ int main(void) {
     CHECK(qs_caps_mtp(qs_caps_make(1, 5) | QS_CAP_BATCH) && qs_caps_mtp_draft(qs_caps_make(1, 5) | QS_CAP_BATCH) == 5,
           "the batch bit leaves the MTP bits alone");
     CHECK(!qs_caps_mtp(QS_CAP_BATCH), "batch without MTP is no MTP");
+    /* the bit means "batches will run": not with MTP sessions, not when disabled */
+    CHECK(qs_caps_batch_bit(0, 0) == QS_CAP_BATCH, "no-MTP worker advertises batching");
+    CHECK(qs_caps_batch_bit(1, 0) == 0u && !qs_caps_batch(qs_caps_make(1, 5) | qs_caps_batch_bit(1, 0)),
+          "an MTP worker does not advertise batching");
+    CHECK(qs_caps_batch_bit(0, 1) == 0u, "P36_QSTAGE_BATCH=0 hides it");
     /* group size: ceil(R / S) clamped */
     CHECK(qs_batch_group(1, 2, 4) == 1 && qs_batch_group(2, 2, 4) == 1, "np1, np2: singles");
     CHECK(qs_batch_group(3, 2, 4) == 2 && qs_batch_group(4, 2, 4) == 2, "np3, np4: groups of 2");
