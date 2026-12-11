@@ -477,6 +477,27 @@ those bytes: **−3.3 ms/cycle ⇒ 144 → ~164 t/s MTP**, *and* the same change
 (*93 → ~101 t/s*) and frees ~300 MiB for the 64K margin. The small-`M` expert dedup is worth ~1.5–2.0 ms/cycle
 for a much larger kernel. Do the head first.
 
+**Head bucketing quality gate: PASS (2026-12-10, `main` @ `8bb1a63`, fused MoE down path).** Hot rows = the
+28,456 vocab rows (11.46 %) that carry 99.5 % of the teacher's top-4096 mass on eval6, kept `q8r`. The other
+88.5 % are rounded to uniform 4-bit and written back into the same `q8r` container (pack
+`qwen4-35b-bcq-v4a-cal4a-u8-head4`, no loader or shader change). This simulates the real cold codec, `nf4b`,
+pessimistically. Full eval6, 120 chunks (`~/bcq-eval6/head4gate/`):
+
+| pack | assistant KL | top-1 | raw KL | PPL |
+|---|---:|---:|---:|---:|
+| base `v4a-cal4a-u8` | 0.0655 | 92.81 % | 0.3202 | 11.204 |
+| bucketed head | 0.0656 | 92.81 % | 0.3204 | 11.207 |
+
+The `ci.py` paired difference is +0.0001 assistant KL, 95 % CI [0.0000, 0.0001]. It is statistically real but
+10× under the +0.001 bar, so 99.5 % is the cut; 99.0 % (17,108 hot rows, −226 MiB) was not tested. Freed bytes:
+−215 MiB. Next step: the real layout. Hot and cold rows go in contiguous row ranges with a per-entry `perm`, cold
+rows are emitted as `nf4b` by the packer, and the runtime gets the existing `OUT_PERM` `q8r` path plus an `nf4b`
+perm variant. Then an interleaved A/B, M=1 and MTP.
+The first attempt at this gate (17:25) ran on the broken slot-split path (raw KL ≈ 2.95) and is void. Its rerun
+was also needed because the u8 pack's `ple_ngram.bin` symlink pointed at the deleted `short-v3` directory. That
+dropped the PLE table silently (KL 4.0). Before any eval6, check that the log says
+`PLE n-gram table mapped (q4): 160003584 rows`.
+
 ### 8.3 Prefill levers — **SW ceiling reached (2026-12-07: `1,222 t/s` @ 2K, `961–1,018 t/s` @ 4K–31K)**
 
 ISA inspection proved all 4 dominant prefill GEMMs already emitted `v_pk_fma_f16` / `v_pk_fmac_f16`; the actual limiters were uncoalesced XCOAL weight loads, serialized VMEM/barrier stalls, un-tiled BM=8 MoE GEMV loops, and default `chunk=512`.
