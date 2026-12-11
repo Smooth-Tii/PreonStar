@@ -294,8 +294,9 @@ int main(int argc, char **argv) {
                             sp += p; sq += exp(lq);
                         }
                         const double pt = 1.0 - sp;
-                        double qt = 1.0 - sq;
-                        if (qt < 1e-30) qt = 1e-30;
+                        /* fmax, not `if (qt < 1e-30)`: -ffast-math reassociates that to `sq > 1 - 1e-30` == `sq > 1`,
+                         * so sq rounding to exactly 1 left qt = 0 and KL = inf. */
+                        const double qt = fmax(1.0 - sq, 1e-30);
                         if (pt > 1e-12) kl += pt * log(pt / qt);
                         /* student top-5 */
                         for (int a = 0; a < 5; a++) top_ids[a] = -1;
