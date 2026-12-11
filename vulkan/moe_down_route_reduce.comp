@@ -7,7 +7,15 @@
  * order with the same software fma32 the fused per-row kernel used, so the
  * result is bit-identical to it. */
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+/* Review: with 256 lanes per workgroup, out_dim 2048 gave 8 workgroups per
+ * token on 40 CUs. Default build: 64 lanes (32 workgroups), same per-row code: bit-identical (real weights,
+ * stage 20-40 dump byte compare). -DP36_RR_LOCAL=256 builds the previous kernel (moe_down_route_reduce_f64.spv,
+ * P36_VK_MOE_RR_OLD=1) for A/B. fma32() stays: GLSL fma() (no NoContraction in the SPIR-V) changed the stage
+ * output on RADV, and the f64 work is 8 fma per output element, not the cost here. */
+#ifndef P36_RR_LOCAL
+#define P36_RR_LOCAL 64
+#endif
+layout(local_size_x = P36_RR_LOCAL, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer Part { float part[]; };
 layout(set = 0, binding = 1) readonly buffer RouteWeights { float route[]; };

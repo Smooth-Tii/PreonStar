@@ -1397,8 +1397,11 @@ static bool p36_layer_is_full_attention(uint32_t il) {
 
 static bool tensor_type_is_routed_gate_up(uint32_t type) {
     return type == P36_TENSOR_Q4_K || type == P36_TENSOR_Q3_K ||
+           type == P36_TENSOR_Q5_K || type == P36_TENSOR_Q6_K ||
+           type == P36_TENSOR_Q2_K || type == P36_TENSOR_IQ4_NL ||
+           type == P36_TENSOR_IQ2_XS || type == P36_TENSOR_IQ1_S ||
            type == P36_TENSOR_IQ2_XXS || type == P36_TENSOR_IQ2_S || type == P36_TENSOR_IQ3_XXS ||
-           type == P36_TENSOR_IQ3_S ||
+           type == P36_TENSOR_IQ3_S || type == P36_TENSOR_IQ4_XS ||
            type == P36_TENSOR_Q8_0;
 }
 
@@ -1407,7 +1410,9 @@ static bool tensor_type_is_routed_down(uint32_t type) {
            type == P36_TENSOR_Q4_K ||
            type == P36_TENSOR_Q5_K || type == P36_TENSOR_Q6_K ||
            type == P36_TENSOR_IQ2_S || type == P36_TENSOR_IQ3_S ||
-           type == P36_TENSOR_IQ3_XXS ||
+           type == P36_TENSOR_IQ3_XXS || type == P36_TENSOR_IQ4_XS ||
+           type == P36_TENSOR_IQ4_NL || type == P36_TENSOR_IQ2_XS ||
+           type == P36_TENSOR_IQ1_S ||
            type == P36_TENSOR_Q8_0;
 }
 

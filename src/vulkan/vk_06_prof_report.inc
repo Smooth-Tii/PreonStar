@@ -165,6 +165,8 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_reduce);
     p36_vk_kernel_destroy(&p36_vk.moe_down_route_reduce);
     p36_vk_kernel_destroy(&p36_vk.moe_down_route_reduce_tail);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_route_reduce_f64);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_route_reduce_tail_f64);
     p36_vk_kernel_destroy(&p36_vk.dense_iq3_s_mmq);
     p36_vk_kernel_destroy(&p36_vk.dense_iq3_s_bm64_mmq);
     p36_vk_kernel_destroy(&p36_vk.dense_iq1_m);
@@ -189,18 +191,24 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.dense_iq4_xs_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_iq4_xs);
     p36_vk_kernel_destroy(&p36_vk.dense_kquant_mmq);
+    p36_vk_kernel_destroy(&p36_vk.dense_q4k_mmq);
+    p36_vk_kernel_destroy(&p36_vk.dense_q5k_mmq);
     p36_vk_kernel_destroy(&p36_vk.dense_q6k_mmq);
     p36_vk_kernel_destroy(&p36_vk.predequant_b16);
     p36_vk_kernel_destroy(&p36_vk.dense_kquant_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_r1);
     p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode);
+    p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode_fast);
+    p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode_fast_r1);
     p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_kquant_decode_f16act);
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_f16act);
     p36_vk_kernel_destroy(&p36_vk.dense_q4k_decode_r1_f16act);
     p36_vk_kernel_destroy(&p36_vk.dense_q5k_decode_f16act);
     p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode_f16act);
+    p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode_fast);
+    p36_vk_kernel_destroy(&p36_vk.dense_q6k_decode_fast_r1);
     p36_vk_kernel_destroy(&p36_vk.dense_q3k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q2k_decode);
     p36_vk_kernel_destroy(&p36_vk.dense_q3k_rows);
@@ -248,6 +256,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s_r4);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq3xxs);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq3s);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq3xxs_r4);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_q3k);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s_iq2xxs);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_decode_iq2s_iq2xxs_r4);
@@ -256,13 +265,62 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_iq2s);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_iq3s);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_iq3s_r4);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_iq3xxs);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_iq3xxs4);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_iq3xxs4r4);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_q3k);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q2k_sum_decode_q3kr4);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_q4k_f32b);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_q4k_f32b_r4);
     p36_vk_kernel_destroy(&p36_vk.moe_down_q4k_sum_decode);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_q4k_sum_decode_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q2k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q2k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q2k);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q2k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq4nl);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq4nl_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq4nl);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq4nl_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq4nl);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq4nl);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2xs_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq2xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq2xs_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq2xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq2xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq1s);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq1s_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq1s);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq1s_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq1s);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq1s);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq3s);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q5k);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q5k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q6k);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q6k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq4xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq4xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq3s_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q5k_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q5k_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q6k_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q6k_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q5k_r4_l16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q5k_split_r4_l16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq4xs_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq4xs_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_q2k_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_q2k_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq4nl_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq4nl_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq2xs_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq2xs_split_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_f32b_iq1s_r4);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_sum_decode_iq1s_split_r4);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq2s);
     p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq3xxs);
@@ -285,6 +343,26 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq3s_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq3xxs_t16);
     p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q3k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q4k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q4k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q4k);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q4k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q5k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q5k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q5k);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q5k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q6k);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q6k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q6k);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q6k_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq4xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_iq4xs_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq4xs);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_iq4xs_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q80);
+    p36_vk_kernel_destroy(&p36_vk.moe_gate_up_gemm_q80_t16);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q80);
+    p36_vk_kernel_destroy(&p36_vk.moe_down_gemm_q80_t16);
     p36_vk_kernel_destroy(&p36_vk.attn_decode_fused);
     p36_vk_kernel_destroy(&p36_vk.attn_decode_split);
     p36_vk_kernel_destroy(&p36_vk.attn_prefill_qtile);
@@ -796,6 +874,8 @@ static void p36_vk_prepare_dense_kernels(void) {
         &p36_vk.dense_iq3_xxs_mmq,
         &p36_vk.dense_iq3_xxs_mmq_pair,
         &p36_vk.dense_kquant_mmq,
+        &p36_vk.dense_q4k_mmq,
+        &p36_vk.dense_q5k_mmq,
         &p36_vk.dense_q6k_mmq,
         &p36_vk.predequant_b16,
         &p36_vk.dense_iq3_s_decode,
@@ -805,7 +885,11 @@ static void p36_vk_prepare_dense_kernels(void) {
         &p36_vk.dense_q4k_decode,
         &p36_vk.dense_q4k_decode_r1,
         &p36_vk.dense_kquant_decode,
+        &p36_vk.dense_q5k_decode_fast,
+        &p36_vk.dense_q5k_decode_fast_r1,
         &p36_vk.dense_q6k_decode,
+        &p36_vk.dense_q6k_decode_fast,
+        &p36_vk.dense_q6k_decode_fast_r1,
         &p36_vk.dense_extra_decode_iq2s,
         &p36_vk.dense_extra_decode_iq2xxs,
         &p36_vk.dense_extra_decode_iq2xs,

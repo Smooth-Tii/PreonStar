@@ -1106,6 +1106,9 @@ static uint64_t p36_vk_iq_block_bytes(uint32_t type) {
     case P36_VK_TENSOR_Q4_K: return 144;
     case P36_VK_TENSOR_Q5_K: return 176;
     case P36_VK_TENSOR_Q6_K: return 210;
+    /* Routed Q8_0 experts: eight 34-byte blocks per 256 values.  The dense
+     * IQ dispatcher, the other user of this table, rejects Q8_0 by type. */
+    case P36_VK_TENSOR_Q8_0: return 272;
     case P36_VK_TENSOR_IQ2_XXS: return 66;
     case P36_VK_TENSOR_IQ2_XS: return 74;
     case P36_VK_TENSOR_IQ3_XXS: return 98;

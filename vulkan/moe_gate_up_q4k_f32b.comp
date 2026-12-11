@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 /* Decode-only routed Q4_K gate/up/SwiGLU against raw f32 activations.
  * The router selection binds directly as a one-slot-per-pair schedule
@@ -61,11 +62,16 @@ void u_scale_min(uint base, uint j, out float sc, out float mn) {
     }
 }
 
-shared float sh_red[2][4];
+#ifndef P36_GU_ROWS
+#define P36_GU_ROWS 1u
+#endif
+const uint GR = P36_GU_ROWS;
+
+shared float sh_red[2][4u * P36_GU_ROWS];
 
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x;
+    uint row0 = gl_WorkGroupID.x * GR;
     uint slot = gl_WorkGroupID.y;
     uint expert = selected[slot];
     uint x4 = (slot / pc.n_used) * pc.blocks * 64u;
@@ -78,61 +84,79 @@ void main(void) {
     uint shift = (sb & 1u) * 4u;
 
     uint row_bytes = pc.blocks * Q4K_BYTES;
-    uint base = (expert * pc.mid_dim + row) * row_bytes;
 
-    float lg = 0.0, lu = 0.0, mg = 0.0, mu = 0.0;
-
-    for (uint i = ix; i < pc.blocks; i += 4u) {
-        uint bb = base + i * Q4K_BYTES;
-        vec2 gdm = unpackHalf2x16(gw[bb >> 2]);
-        vec2 udm = unpackHalf2x16(uw[bb >> 2]);
-        float gsc, gmn, usc, umn;
-        g_scale_min(bb, sb, gsc, gmn);
-        u_scale_min(bb, sb, usc, umn);
-
-        uint qb = (bb + qoff) >> 2u;
-        uint xb = x4 + i * 64u + itid * 4u;
-        float gq = 0.0, uq = 0.0, xs = 0.0;
-        for (uint j = 0u; j < 4u; j++) {
-            vec4 b = xv[xb + j];
-            uint gwv = (gw[qb + j] >> shift) & 0x0F0F0F0Fu;
-            uint uwv = (uw[qb + j] >> shift) & 0x0F0F0F0Fu;
-            gq += dot(b, vec4(unpack8(gwv)));
-            uq += dot(b, vec4(unpack8(uwv)));
-            xs += b.x + b.y + b.z + b.w;
-        }
-        lg = fma(gdm.x * gsc, gq, lg);
-        mg = fma(gdm.y * gmn, xs, mg);
-        lu = fma(udm.x * usc, uq, lu);
-        mu = fma(udm.y * umn, xs, mu);
+    float lg[GR], lu[GR], mg[GR], mu[GR];
+    [[unroll]] for (uint r = 0u; r < GR; r++) {
+        lg[r] = 0.0; lu[r] = 0.0; mg[r] = 0.0; mu[r] = 0.0;
     }
 
-    lg = subgroupAdd(lg);
-    lu = subgroupAdd(lu);
-    mg = subgroupAdd(mg);
-    mu = subgroupAdd(mu);
+    for (uint i = ix; i < pc.blocks; i += 4u) {
+        uint xb = x4 + i * 64u + itid * 4u;
+        vec4 b0 = xv[xb + 0u], b1 = xv[xb + 1u], b2 = xv[xb + 2u], b3 = xv[xb + 3u];
+        float xs = (b0.x + b0.y + b0.z + b0.w) + (b1.x + b1.y + b1.z + b1.w) +
+                   (b2.x + b2.y + b2.z + b2.w) + (b3.x + b3.y + b3.z + b3.w);
+        [[unroll]] for (uint r = 0u; r < GR; r++) {
+            uint bb = (expert * pc.mid_dim + row0 + r) * row_bytes + i * Q4K_BYTES;
+            vec2 gdm = unpackHalf2x16(gw[bb >> 2]);
+            vec2 udm = unpackHalf2x16(uw[bb >> 2]);
+            float gsc, gmn, usc, umn;
+            g_scale_min(bb, sb, gsc, gmn);
+            u_scale_min(bb, sb, usc, umn);
+
+            uint qb = (bb + qoff) >> 2u;
+            uint gw0 = (gw[qb + 0u] >> shift) & 0x0F0F0F0Fu;
+            uint gw1 = (gw[qb + 1u] >> shift) & 0x0F0F0F0Fu;
+            uint gw2 = (gw[qb + 2u] >> shift) & 0x0F0F0F0Fu;
+            uint gw3 = (gw[qb + 3u] >> shift) & 0x0F0F0F0Fu;
+            float gq = dot(b0, vec4(unpack8(gw0))) + dot(b1, vec4(unpack8(gw1))) +
+                       dot(b2, vec4(unpack8(gw2))) + dot(b3, vec4(unpack8(gw3)));
+            uint uw0 = (uw[qb + 0u] >> shift) & 0x0F0F0F0Fu;
+            uint uw1 = (uw[qb + 1u] >> shift) & 0x0F0F0F0Fu;
+            uint uw2 = (uw[qb + 2u] >> shift) & 0x0F0F0F0Fu;
+            uint uw3 = (uw[qb + 3u] >> shift) & 0x0F0F0F0Fu;
+            float uq = dot(b0, vec4(unpack8(uw0))) + dot(b1, vec4(unpack8(uw1))) +
+                       dot(b2, vec4(unpack8(uw2))) + dot(b3, vec4(unpack8(uw3)));
+            lg[r] = fma(gdm.x * gsc, gq, lg[r]);
+            mg[r] = fma(gdm.y * gmn, xs, mg[r]);
+            lu[r] = fma(udm.x * usc, uq, lu[r]);
+            mu[r] = fma(udm.y * umn, xs, mu[r]);
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < GR; r++) {
+        lg[r] = subgroupAdd(lg[r]);
+        lu[r] = subgroupAdd(lu[r]);
+        mg[r] = subgroupAdd(mg[r]);
+        mu[r] = subgroupAdd(mu[r]);
+    }
     if (gl_NumSubgroups > 1u) {
         if (subgroupElect()) {
-            sh_red[gl_SubgroupID][0] = lg;
-            sh_red[gl_SubgroupID][1] = lu;
-            sh_red[gl_SubgroupID][2] = mg;
-            sh_red[gl_SubgroupID][3] = mu;
+            [[unroll]] for (uint r = 0u; r < GR; r++) {
+                sh_red[gl_SubgroupID][4u * r + 0u] = lg[r];
+                sh_red[gl_SubgroupID][4u * r + 1u] = lu[r];
+                sh_red[gl_SubgroupID][4u * r + 2u] = mg[r];
+                sh_red[gl_SubgroupID][4u * r + 3u] = mu[r];
+            }
         }
         barrier();
         if (tid == 0u) {
             for (uint i = 1u; i < gl_NumSubgroups; i++) {
-                lg += sh_red[i][0];
-                lu += sh_red[i][1];
-                mg += sh_red[i][2];
-                mu += sh_red[i][3];
+                [[unroll]] for (uint r = 0u; r < GR; r++) {
+                    lg[r] += sh_red[i][4u * r + 0u];
+                    lu[r] += sh_red[i][4u * r + 1u];
+                    mg[r] += sh_red[i][4u * r + 2u];
+                    mu[r] += sh_red[i][4u * r + 3u];
+                }
             }
         }
     }
     if (tid == 0u) {
         float gsc = pc.has_gate_scales != 0u ? gate_scales[expert] : 1.0;
         float usc = pc.has_up_scales != 0u ? up_scales[expert] : 1.0;
-        float g = (lg - mg) * gsc;
-        float v = (lu - mu) * usc;
-        y[slot * pc.mid_dim + row] = (g / (1.0f + exp(-g))) * v;
+        [[unroll]] for (uint r = 0u; r < GR; r++) {
+            float g = (lg[r] - mg[r]) * gsc;
+            float v = (lu[r] - mu[r]) * usc;
+            y[slot * pc.mid_dim + row0 + r] = (g / (1.0f + exp(-g))) * v;
+        }
     }
 }

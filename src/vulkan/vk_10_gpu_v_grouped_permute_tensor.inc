@@ -657,6 +657,7 @@ int p36_gpu_embed_row_tensor(p36_gpu_tensor *dst,
     } push;
     if (type == 8u) row_bytes = (uint64_t)(n_embd / 32u) * 34u;        /* Q8_0 */
     else if (type == 12u) row_bytes = (uint64_t)(n_embd / 256u) * 144u; /* Q4_K */
+    else if (type == 20u) row_bytes = (uint64_t)(n_embd / 32u) * 18u;   /* IQ4_NL */
     else return 0;
     if (n_embd == 0 || table_bytes == 0) return 0;
     push.n_embd = n_embd;

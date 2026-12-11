@@ -4,8 +4,8 @@
 
 /* Dequantize one embedding row straight out of the quantized table.  The row
  * id can come from device memory (the top-2 buffer), so the next token can be
- * recorded before the host knows it.  Q8_0 and Q4_K cover the tables these
- * models actually ship; anything else falls back to the host path. */
+ * recorded before the host knows it.  Q8_0, Q4_K and IQ4_NL (Qwen4 unsloth
+ * UD quants) are served here; anything else falls back to the host path. */
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -32,6 +32,11 @@ layout(push_constant) uniform Push {
 
 const uint Q8_0 = 8u;
 const uint Q4_K = 12u;
+const uint IQ4_NL = 20u;
+
+/* kvalues_iq4nl (ggml-common.h). */
+const float KV_IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+                                     1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
 
 uint load_u8(uint off) {
     return (ww[off >> 2u] >> ((off & 3u) * 8u)) & 255u;
@@ -72,6 +77,13 @@ void main(void) {
         int q = int(load_u8(base + 2u + (i & 31u)));
         q = (q ^ 0x80) - 0x80;
         v = float(q) * load_f16(base);
+    } else if (pc.type == IQ4_NL) {
+        /* 18-byte blocks [d f16][16 qs]: element j < 16 is the low nibble
+         * of qs[j], element 16 + j the high nibble. */
+        uint base = row_base + (i >> 5u) * 18u;
+        uint j = i & 31u;
+        uint q = load_u8(base + 2u + (j & 15u));
+        v = KV_IQ4NL[j < 16u ? (q & 15u) : (q >> 4u)] * load_f16(base);
     } else {
         uint base = row_base + (i >> 8u) * 144u;
         uint idx = i & 255u;

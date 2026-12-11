@@ -2950,6 +2950,9 @@ static void test_vulkan_kquant_one(uint32_t type, uint64_t row_bytes) {
         float err = fabsf(out_host[o] - ref);
         if (err > max_abs) max_abs = err;
     }
+    if (!(max_abs < 2.0e-3f))
+        fprintf(stderr, "p36-test: kquant_matvec FAIL type=%u (Q%u_K) input=f32 max_abs=%g\n",
+                (unsigned)type, (unsigned)type - 8u, (double)max_abs);
     TEST_ASSERT(max_abs < 2.0e-3f);
 
     memset(out_host, 0, (size_t)out_dim * sizeof(float));
@@ -2971,6 +2974,9 @@ static void test_vulkan_kquant_one(uint32_t type, uint64_t row_bytes) {
             if (err > max_abs) max_abs = err;
         }
     }
+    if (!(max_abs < 2.0e-3f))
+        fprintf(stderr, "p36-test: kquant_matvec FAIL type=%u (Q%u_K) input=q8 max_abs=%g\n",
+                (unsigned)type, (unsigned)type - 8u, (double)max_abs);
     TEST_ASSERT(max_abs < 2.0e-3f);
 
     memset(out_host, 0, (size_t)out_dim * sizeof(float));

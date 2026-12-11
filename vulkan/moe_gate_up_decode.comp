@@ -100,13 +100,26 @@ const uint TAB_KSIGNS = 512u;
 const uint TAB_IQ3XXS_GRID = 3104u;
 #endif
 
+/* LDS grid only where a build reads it (review RISK item: it was declared, and without P36_GU_ROWS filled, for every
+ * build). Readers: the IQ2_XXS grid tables[0..511] in the IQ2_S/IQ2_XXS mix (both layouts) and in the plain IQ2_XXS
+ * per-row build; the 256-word IQ3_XXS grid in the IQ3_XXS row build. */
+#if defined(P36_GU_ROWS)
+#if defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+#define P36_GU_GRID512 1
 shared uint sh_grid[512];
+#elif defined(P36_MOE_IQ3XXS)
+shared uint sh_grid[256];
+#endif
+#elif !defined(P36_MOE_IQ2S) && !defined(P36_MOE_IQ3XXS) && !defined(P36_MOE_Q3K)
+#define P36_GU_GRID512 1
+shared uint sh_grid[512];
+#endif
 shared float sh_gate[2];
 shared float sh_up[2];
 
 #ifdef P36_GU_ROWS
-#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_MIX_IQ2S_IQ2XXS)
-#error "P36_GU_ROWS covers the IQ2_S and IQ2_S/IQ2_XXS builds only"
+#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_MIX_IQ2S_IQ2XXS) && !defined(P36_MOE_IQ3XXS)
+#error "P36_GU_ROWS covers the IQ2_S, IQ2_S/IQ2_XXS and IQ3_XXS builds only"
 #endif
 /* P36_GU_ROWS rows of one routed pair per workgroup: the IQ2_XXS grid fill
  * into LDS and the lane's 16 activations per block (4 vec4) are paid once
@@ -131,6 +144,12 @@ void main(void) {
 
 #if defined(P36_MOE_MIX_IQ2S_IQ2XXS)
     for (uint w = tid; w < 512u; w += 64u) sh_grid[w] = tables[w];
+    barrier();
+#elif defined(P36_MOE_IQ3XXS)
+    /* IQ3_XXS grid (256 words) into LDS once per workgroup: each lane then
+     * does 64 grid lookups from LDS instead of the IQ tables buffer.  Same
+     * words, same values (bit-identical). */
+    for (uint w = tid; w < 256u; w += 64u) sh_grid[w] = tables[TAB_IQ3XXS_GRID + w];
     barrier();
 #endif
 
@@ -194,6 +213,48 @@ void main(void) {
                 up_acc[r] = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc[r]);
             }
 #endif
+#elif defined(P36_MOE_IQ3XXS)
+            uint row_bytes = pc.blocks * IQ3XXS_BYTES;
+            uint base_bytes = expert * pc.expert_stride + row * row_bytes;
+            uint bb = base_bytes + i * IQ3XXS_BYTES;
+            uint g32 = itid >> 1u;
+            uint half16 = itid & 1u;
+            /* The aux word (bytes 66+4*g32..) and the lane's 4 grid-index bytes
+             * (2+8*g32+4*half16..) sit at even offsets (98-byte blocks), so
+             * each is read as two 16-bit words instead of four byte reads:
+             * same bytes, same values, same fma order (bit-identical). */
+            uint ao = (bb + 66u + 4u * g32) >> 1u;
+            uint gaux = uint(gw[ao]) | (uint(gw[ao + 1u]) << 16u);
+            uint uaux = uint(uw[ao]) | (uint(uw[ao + 1u]) << 16u);
+            uint eo = (bb + 2u + 8u * g32 + 4u * half16) >> 1u;
+            uint gent4 = uint(gw[eo]) | (uint(gw[eo + 1u]) << 16u);
+            uint uent4 = uint(uw[eo]) | (uint(uw[eo + 1u]) << 16u);
+            float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x * 0.25 * float(2u * (gaux >> 28u) + 1u);
+            float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x * 0.25 * float(2u * (uaux >> 28u) + 1u);
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                uint k = 4u * half16 + l;
+                uint gentry = (gent4 >> (8u * l)) & 255u;
+                uint uentry = (uent4 >> (8u * l)) & 255u;
+                uint gsi = (gaux >> (7u * (k >> 1u))) & 127u;
+                uint usi = (uaux >> (7u * (k >> 1u))) & 127u;
+                /* ksigns_iq2xs[i] = i | (parity(i) << 7): computed, not looked up. */
+                uint gsign = gsi | ((uint(bitCount(gsi)) & 1u) << 7u);
+                uint usign = usi | ((uint(bitCount(usi)) & 1u) << 7u);
+                vec4 gv = vec4(unpack8(sh_grid[gentry]));
+                vec4 uv = vec4(unpack8(sh_grid[uentry]));
+                uint ss = 4u * (k & 1u);
+                gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
+                                        ((gsign >> (ss + 1u)) & 1u) != 0u,
+                                        ((gsign >> (ss + 2u)) & 1u) != 0u,
+                                        ((gsign >> (ss + 3u)) & 1u) != 0u));
+                uv = mix(uv, -uv, bvec4(((usign >> (ss + 0u)) & 1u) != 0u,
+                                        ((usign >> (ss + 1u)) & 1u) != 0u,
+                                        ((usign >> (ss + 2u)) & 1u) != 0u,
+                                        ((usign >> (ss + 3u)) & 1u) != 0u));
+                vec4 bv = a[l];
+                gate_acc[r] = fma(gd, dot(bv, gv), gate_acc[r]);
+                up_acc[r] = fma(ud, dot(bv, uv), up_acc[r]);
+            }
 #else
             uint row_bytes = pc.blocks * IQ2S_BYTES;
             uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
@@ -288,8 +349,10 @@ void main(void) {
     uint itid = tid & 15u;
     uint ix = tid >> 4u;
 
+#ifdef P36_GU_GRID512
     for (uint w = tid; w < 512u; w += 64u) sh_grid[w] = tables[w];
     barrier();
+#endif
 
 #if defined(P36_MOE_IQ2S)
     uint row_bytes = pc.blocks * IQ2S_BYTES;

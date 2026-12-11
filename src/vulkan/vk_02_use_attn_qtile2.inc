@@ -248,6 +248,18 @@ static p36_gpu_tensor *p36_gpu_tensor_root(const p36_gpu_tensor *tensor, uint64_
  * first one also prints one stderr line, so a log shows if the path ran. */
 static uint64_t p36_vk_q8k_staged_calls;
 
+/* The host quantizer writes q8_K bytes through the host mapping.  Like
+ * p36_gpu_tensor_write, that write must take a new write generation, or the
+ * b16 panel cache (keyed on root + write_gen) can return the panel of the
+ * previous contents of a reused scratch buffer. */
+static void p36_vk_q8k_host_written(p36_gpu_tensor *t) {
+    p36_gpu_tensor *root = p36_gpu_tensor_root(t, NULL);
+    if (!root) return;
+    pthread_mutex_lock(&p36_vk_mu);
+    root->write_gen = ++p36_vk_write_gen_next;
+    pthread_mutex_unlock(&p36_vk_mu);
+}
+
 /* Host q8_K quantizer for an x and/or out without a host mapping (stage is
  * a P36_Q8K_STAGE_* mask).  x is copied to a host-visible buffer by the
  * GPU, quantized on the host into a host-visible buffer, and that buffer
@@ -284,6 +296,7 @@ static int p36_vk_quantize_q8_k_host_staged(p36_gpu_tensor *out,
         p36_vk_block_q8_K *q8_host = p36_vk_tensor_contents_labeled(q_dst, "submit_wait_q8k_quant_out");
         if (!x_host || !q8_host) goto done;
         p36_vk_quantize_q8_k_host(q8_host, x_host, n_tok, in_dim);
+        p36_vk_q8k_host_written(q_dst);
     }
     if (q_stage && !p36_gpu_tensor_copy(out, 0, q_stage, 0, q8_bytes)) goto done;
     ok = 1;
@@ -345,6 +358,7 @@ int p36_gpu_quantize_q8_k_tensor(p36_gpu_tensor *out,
     p36_vk_block_q8_K *q8_host = p36_vk_tensor_contents_labeled(out, "submit_wait_q8k_quant_out");
     if (!x_host || !q8_host) return 0;
     p36_vk_quantize_q8_k_host(q8_host, x_host, n_tok, in_dim);
+    p36_vk_q8k_host_written(out);
     return 1;
 }
 
@@ -659,10 +673,17 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
      * subgroupAdd per expert.  At wave64 half of every wave is inactive, which
      * is exactly the shape this kernel shows in the profile: 2048 workgroups,
      * 32 threads each, 56 GB/s against 132 GB/s for its 64-thread sibling
-     * moe_gate_up_decode on the same access pattern.  Env-gated until the
-     * measurement and the logits md5 both clear. */
-    if (!force_wave32 && getenv("P36_VK_WAVE32_MOE_DOWN") &&
-        strstr(k->path, "moe_down_q2k_sum_decode"))
+     * moe_gate_up_decode on the same access pattern.
+     * Default ON since the dispatch audit: every routed decode down kernel
+     * (moe_down_q2k_sum_decode*, moe_down_q4k_sum_decode*, moe_down_sum_decode_* from moe_down_kq_sum_decode) is
+     * local_size_x = 32 with one subgroupAdd and no subgroup-size-dependent index, and ran as half-empty wave64.
+     * P36_VK_WAVE32_MOE_DOWN=0 restores wave64 for A/B. */
+    /* Only these three families (all local_size_x = 32): a broader name match also caught QFN's 64-lane TQ down
+     * kernels (moe_down_tq2t/tqk6/tqk7_sum_decode, rpc/qfn-integration), whose wave-agnostic per-subgroup combine
+     * would change its reduction tree, and so its numerics, at wave32. */
+    if (!force_wave32 && p36_vk_env_default_on("P36_VK_WAVE32_MOE_DOWN") &&
+        (strstr(k->path, "moe_down_q2k_sum_decode") || strstr(k->path, "moe_down_q4k_sum_decode") ||
+         strstr(k->path, "moe_down_sum_decode_")))
         force_wave32 = true;
     /* dense_extra_decode_ptq1_0 is the mirror-image trap: it partitions all
      * 128 weights of a PTQ1_0 block across every lane of the 64-wide

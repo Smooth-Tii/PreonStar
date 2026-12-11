@@ -4,6 +4,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
 
 /* Decode-only Q4_K down projection and routing-weighted sum. One
  * workgroup owns one output row and visits the eight experts in order. */
@@ -61,13 +62,59 @@ float fma32(float a, float b, float c) {
 
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x;
     uint itid = tid & 15u;
     uint ix = tid >> 4u;
     uint sb = itid >> 1u;
     uint qoff = 16u + (sb >> 1u) * 32u + 16u * (itid & 1u);
     uint shift = (sb & 1u) * 4u;
     uint row_bytes = pc.blocks * Q4K_BYTES;
+
+#ifdef P36_DOWN_SPLIT
+#ifndef P36_DOWN_ROWS
+#define P36_DOWN_ROWS 1u
+#endif
+    const uint DR = P36_DOWN_ROWS;
+    uint row0 = gl_WorkGroupID.x * DR;
+    uint slot = gl_WorkGroupID.y;
+    uint expert = selected[slot];
+    uint m4 = slot * (pc.in_dim / 4u);
+    float acc[DR], macc[DR];
+    [[unroll]] for (uint r = 0u; r < DR; r++) {
+        acc[r] = 0.0;
+        macc[r] = 0.0;
+    }
+
+    for (uint i = ix; i < pc.blocks; i += 2u) {
+        uint xb = m4 + i * 64u + itid * 4u;
+        vec4 b0 = mid[xb + 0u], b1 = mid[xb + 1u], b2 = mid[xb + 2u], b3 = mid[xb + 3u];
+        float xs = (b0.x + b0.y + b0.z + b0.w) + (b1.x + b1.y + b1.z + b1.w) +
+                   (b2.x + b2.y + b2.z + b2.w) + (b3.x + b3.y + b3.z + b3.w);
+        [[unroll]] for (uint r = 0u; r < DR; r++) {
+            uint bb = (expert * pc.out_dim + row0 + r) * row_bytes + i * Q4K_BYTES;
+            vec2 dm = unpackHalf2x16(wb[bb >> 2]);
+            float sc, mn;
+            w_scale_min(bb, sb, sc, mn);
+
+            uint qb = (bb + qoff) >> 2u;
+            uint w0 = (wb[qb + 0u] >> shift) & 0x0F0F0F0Fu;
+            uint w1 = (wb[qb + 1u] >> shift) & 0x0F0F0F0Fu;
+            uint w2 = (wb[qb + 2u] >> shift) & 0x0F0F0F0Fu;
+            uint w3 = (wb[qb + 3u] >> shift) & 0x0F0F0F0Fu;
+            float qs = dot(b0, vec4(unpack8(w0))) + dot(b1, vec4(unpack8(w1))) +
+                       dot(b2, vec4(unpack8(w2))) + dot(b3, vec4(unpack8(w3)));
+            acc[r] = fma(dm.x * sc, qs, acc[r]);
+            macc[r] = fma(dm.y * mn, xs, macc[r]);
+        }
+    }
+
+    float sc = pc.has_scales != 0u ? scales[expert] : 1.0;
+    [[unroll]] for (uint r = 0u; r < DR; r++) {
+        float a = subgroupAdd(acc[r]);
+        float ma = subgroupAdd(macc[r]);
+        if (tid == 0u) y[slot * pc.out_dim + row0 + r] = (a - ma) * sc;
+    }
+#else
+    uint row = gl_WorkGroupID.x;
     float sum = 0.0;
 
     for (uint u = 0u; u < pc.n_used; u++) {
@@ -103,4 +150,5 @@ void main(void) {
         }
     }
     if (tid == 0u) y[row] = sum;
+#endif
 }

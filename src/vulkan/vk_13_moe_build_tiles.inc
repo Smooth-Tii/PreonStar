@@ -1283,6 +1283,139 @@ int p36_gpu_moe_ffn_q8_tensor(p36_gpu_tensor *out,
  * per lane, vec4 activations): -29.6% kernel time, +4.70% Axion decode, logits
  * reordered only (frontier NLL median +0.0000, top-1 25/25).  Default on;
  * P36_VK_MOE_DOWN_IQ3XXS4=0 restores the 2-weight-stride kernel for parity. */
+/* Routed expert types served by the K-quant / IQ4_XS / IQ3_S / Q8_0 tiled
+ * prefill GEMMs (moe_gate_up_gemm.comp / moe_down_gemm.comp built with
+ * -DP36_MOE_<T>).  IQ3_S down already has its own GEMM (down_iq3s). */
+static bool p36_vk_moe_kq_down_type(uint32_t type) {
+    return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
+           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
+           type == P36_VK_TENSOR_Q8_0 || type == P36_VK_TENSOR_IQ4_NL ||
+           type == P36_VK_TENSOR_IQ2_XS || type == P36_VK_TENSOR_IQ1_S;
+}
+
+/* IQ3_S gate/up is not in this list: it takes the existing IQ3_S gate/up GEMM
+ * (moe_gate_up_gemm_iq3s, slab-stride aware) through gu_iq3s below. */
+static bool p36_vk_moe_kq_gu_type(uint32_t type) {
+    /* Q2_K down keeps the original moe_down_gemm (its default build). */
+    return p36_vk_moe_kq_down_type(type) || type == P36_VK_TENSOR_Q2_K;
+}
+
+static p36_vk_kernel *p36_vk_moe_kq_gate_up_gemm(uint32_t type, bool t16) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return t16 ? &p36_vk.moe_gate_up_gemm_q4k_t16 : &p36_vk.moe_gate_up_gemm_q4k;
+    case P36_VK_TENSOR_Q5_K: return t16 ? &p36_vk.moe_gate_up_gemm_q5k_t16 : &p36_vk.moe_gate_up_gemm_q5k;
+    case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_gate_up_gemm_q6k_t16 : &p36_vk.moe_gate_up_gemm_q6k;
+    case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_gate_up_gemm_iq4xs_t16 : &p36_vk.moe_gate_up_gemm_iq4xs;
+    case P36_VK_TENSOR_Q8_0: return t16 ? &p36_vk.moe_gate_up_gemm_q80_t16 : &p36_vk.moe_gate_up_gemm_q80;
+    case P36_VK_TENSOR_Q2_K: return t16 ? &p36_vk.moe_gate_up_gemm_q2k_t16 : &p36_vk.moe_gate_up_gemm_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return t16 ? &p36_vk.moe_gate_up_gemm_iq4nl_t16 : &p36_vk.moe_gate_up_gemm_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return t16 ? &p36_vk.moe_gate_up_gemm_iq2xs_t16 : &p36_vk.moe_gate_up_gemm_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return t16 ? &p36_vk.moe_gate_up_gemm_iq1s_t16 : &p36_vk.moe_gate_up_gemm_iq1s;
+    default: return NULL;
+    }
+}
+
+static p36_vk_kernel *p36_vk_moe_kq_down_gemm(uint32_t type, bool t16) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return t16 ? &p36_vk.moe_down_gemm_q4k_t16 : &p36_vk.moe_down_gemm_q4k;
+    case P36_VK_TENSOR_Q5_K: return t16 ? &p36_vk.moe_down_gemm_q5k_t16 : &p36_vk.moe_down_gemm_q5k;
+    case P36_VK_TENSOR_Q6_K: return t16 ? &p36_vk.moe_down_gemm_q6k_t16 : &p36_vk.moe_down_gemm_q6k;
+    case P36_VK_TENSOR_IQ4_XS: return t16 ? &p36_vk.moe_down_gemm_iq4xs_t16 : &p36_vk.moe_down_gemm_iq4xs;
+    case P36_VK_TENSOR_Q8_0: return t16 ? &p36_vk.moe_down_gemm_q80_t16 : &p36_vk.moe_down_gemm_q80;
+    case P36_VK_TENSOR_IQ4_NL: return t16 ? &p36_vk.moe_down_gemm_iq4nl_t16 : &p36_vk.moe_down_gemm_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return t16 ? &p36_vk.moe_down_gemm_iq2xs_t16 : &p36_vk.moe_down_gemm_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return t16 ? &p36_vk.moe_down_gemm_iq1s_t16 : &p36_vk.moe_down_gemm_iq1s;
+    default: return NULL;
+    }
+}
+
+static const char *p36_vk_moe_kq_name(uint32_t type, bool gate_up) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return gate_up ? "moe_q4k_gate_up_gemm" : "moe_q4k_down_gemm";
+    case P36_VK_TENSOR_Q5_K: return gate_up ? "moe_q5k_gate_up_gemm" : "moe_q5k_down_gemm";
+    case P36_VK_TENSOR_Q6_K: return gate_up ? "moe_q6k_gate_up_gemm" : "moe_q6k_down_gemm";
+    case P36_VK_TENSOR_Q8_0: return gate_up ? "moe_q80_gate_up_gemm" : "moe_q80_down_gemm";
+    case P36_VK_TENSOR_Q2_K: return "moe_q2k_gate_up_gemm";
+    case P36_VK_TENSOR_IQ4_NL: return gate_up ? "moe_iq4nl_gate_up_gemm" : "moe_iq4nl_down_gemm";
+    case P36_VK_TENSOR_IQ2_XS: return gate_up ? "moe_iq2xs_gate_up_gemm" : "moe_iq2xs_down_gemm";
+    case P36_VK_TENSOR_IQ1_S: return gate_up ? "moe_iq1s_gate_up_gemm" : "moe_iq1s_down_gemm";
+    default: return gate_up ? "moe_iq4xs_gate_up_gemm" : "moe_iq4xs_down_gemm";
+    }
+}
+
+/* Fused f32 decode pair (n_tok == 1): Q4_K has its own kernels, the
+ * other K-quant-like types the moe_*_kq_* builds. */
+static bool p36_vk_moe_rr_old(void) {
+    static int cached = -1;
+    if (cached < 0) { const char *e = getenv("P36_VK_MOE_RR_OLD"); cached = e && e[0] == '1'; }
+    return cached != 0;
+}
+
+/* P36_VK_MOE_KQ_LANE16 (default ON since the A/B of 2026-12-06; =0 restores the old builds): Q5_K routed decode
+ * gate/up (r4) and down (split r4) with merged 32-bit weight loads, bit-identical to the old builds (hidden-state
+ * dumps byte-identical on UD-Q4_K_M and UD-Q5_K_M slices; Q5_K kernels 172.7 -> 281.2 GB/s). Q6_K is not included:
+ * the same change made Q6_K down slower (2-aligned 210-B blocks, smoke test: 19.9 -> 23.4 ms). */
+static bool p36_vk_moe_kq_lane16(void) {
+    static int cached = -1;
+    if (cached < 0) cached = p36_vk_env_default_on("P36_VK_MOE_KQ_LANE16");
+    return cached == 1;
+}
+
+static bool p36_vk_moe_dec_type(uint32_t type) {
+    return type == P36_VK_TENSOR_Q4_K || type == P36_VK_TENSOR_Q5_K ||
+           type == P36_VK_TENSOR_Q6_K || type == P36_VK_TENSOR_IQ4_XS ||
+           type == P36_VK_TENSOR_Q2_K || type == P36_VK_TENSOR_IQ4_NL ||
+           type == P36_VK_TENSOR_IQ2_XS || type == P36_VK_TENSOR_IQ1_S;
+}
+
+static uint32_t p36_vk_moe_gu_rows_env(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("P36_VK_MOE_GU_ROWS");
+        cached = e && e[0] == '1' ? 1 : 4;
+    }
+    return (uint32_t)cached;
+}
+
+static uint32_t p36_vk_moe_down_rows_env(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("P36_VK_MOE_DOWN_ROWS");
+        cached = e && e[0] == '1' ? 1 : 4;
+    }
+    return (uint32_t)cached;
+}
+
+static p36_vk_kernel *p36_vk_moe_dec_gate_up(uint32_t type, bool r4) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return r4 ? &p36_vk.moe_gate_up_q4k_f32b_r4 : &p36_vk.moe_gate_up_q4k_f32b;
+    case P36_VK_TENSOR_Q5_K: return r4 ? (p36_vk_moe_kq_lane16() ? &p36_vk.moe_gate_up_f32b_q5k_r4_l16 : &p36_vk.moe_gate_up_f32b_q5k_r4)
+                                       : &p36_vk.moe_gate_up_f32b_q5k;
+    case P36_VK_TENSOR_Q6_K: return r4 ? &p36_vk.moe_gate_up_f32b_q6k_r4 : &p36_vk.moe_gate_up_f32b_q6k;
+    case P36_VK_TENSOR_IQ3_S: return r4 ? &p36_vk.moe_gate_up_f32b_iq3s_r4 : &p36_vk.moe_gate_up_f32b_iq3s;
+    case P36_VK_TENSOR_Q2_K: return r4 ? &p36_vk.moe_gate_up_f32b_q2k_r4 : &p36_vk.moe_gate_up_f32b_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return r4 ? &p36_vk.moe_gate_up_f32b_iq4nl_r4 : &p36_vk.moe_gate_up_f32b_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return r4 ? &p36_vk.moe_gate_up_f32b_iq2xs_r4 : &p36_vk.moe_gate_up_f32b_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return r4 ? &p36_vk.moe_gate_up_f32b_iq1s_r4 : &p36_vk.moe_gate_up_f32b_iq1s;
+    default: return r4 ? &p36_vk.moe_gate_up_f32b_iq4xs_r4 : &p36_vk.moe_gate_up_f32b_iq4xs;
+    }
+}
+
+static p36_vk_kernel *p36_vk_moe_dec_down(uint32_t type, bool split_r4) {
+    switch (type) {
+    case P36_VK_TENSOR_Q4_K: return split_r4 ? &p36_vk.moe_down_q4k_sum_decode_split_r4 : &p36_vk.moe_down_q4k_sum_decode;
+    case P36_VK_TENSOR_Q5_K: return split_r4 ? (p36_vk_moe_kq_lane16() ? &p36_vk.moe_down_sum_decode_q5k_split_r4_l16
+                                                                     : &p36_vk.moe_down_sum_decode_q5k_split_r4)
+                                             : &p36_vk.moe_down_sum_decode_q5k;
+    case P36_VK_TENSOR_Q6_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q6k_split_r4 : &p36_vk.moe_down_sum_decode_q6k;
+    case P36_VK_TENSOR_Q2_K: return split_r4 ? &p36_vk.moe_down_sum_decode_q2k_split_r4 : &p36_vk.moe_down_sum_decode_q2k;
+    case P36_VK_TENSOR_IQ4_NL: return split_r4 ? &p36_vk.moe_down_sum_decode_iq4nl_split_r4 : &p36_vk.moe_down_sum_decode_iq4nl;
+    case P36_VK_TENSOR_IQ2_XS: return split_r4 ? &p36_vk.moe_down_sum_decode_iq2xs_split_r4 : &p36_vk.moe_down_sum_decode_iq2xs;
+    case P36_VK_TENSOR_IQ1_S: return split_r4 ? &p36_vk.moe_down_sum_decode_iq1s_split_r4 : &p36_vk.moe_down_sum_decode_iq1s;
+    default: return split_r4 ? &p36_vk.moe_down_sum_decode_iq4xs_split_r4 : &p36_vk.moe_down_sum_decode_iq4xs;
+    }
+}
+
 static bool p36_vk_moe_down_iq3xxs4(void) {
     static int cached = -1;
     if (cached < 0) cached = p36_vk_env_default_on("P36_VK_MOE_DOWN_IQ3XXS4") ? 1 : 0;
@@ -1333,6 +1466,31 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool down_q3k = down->type == P36_VK_TENSOR_Q3_K;
     bool down_q2k = down->type == P36_VK_TENSOR_Q2_K;
     bool iq2s = gu_iq2s && (down_iq2s || down_iq3s);
+    /* K-quant / IQ4_XS experts (Qwen4 unsloth UD quants, Ornith Q4_K/Q5_K
+     * layers): prefill batches take the tiled GEMMs whenever either side is
+     * one of these types and the other side has a GEMM kernel too.  Decode
+     * and small batches keep their existing routes (Q4_K f32 decode pair,
+     * otherwise the q8 matvec), so no existing recipe changes below the
+     * GEMM threshold.  P36_VK_MOE_KQ_GEMM=0 restores the q8 prefill route. */
+    const bool gu_kq = gate->type == up->type && p36_vk_moe_kq_gu_type(gate->type);
+    const bool down_kq = p36_vk_moe_kq_down_type(down->type);
+    const bool gu_gemm_ok = gu_kq || gu_iq2s || gu_iq3xxs || gu_iq3s || gu_q3k || gu_iq2s_iq2xxs || gu_iq2xxs;
+    const bool down_gemm_ok = down_kq || down_q2k || down_iq2s || down_iq3s || down_iq3xxs || down_q3k;
+    const bool kq_gemm = (gu_kq || down_kq) && gu_gemm_ok && down_gemm_ok && n_tok > 1u &&
+                         p36_vk_env_default_on("P36_VK_MOE_KQ_GEMM");
+    /* The Q4_K f32 pair is decode-only (n_tok == 1); a Q4_K batch is a GEMM. */
+    if (kq_gemm) q4k = false;
+    /* Decode of the other K-quant-like recipes (Q5_K/Q6_K/IQ4_XS on either
+     * side, Q4_K mixed with them): the same identity-schedule f32 pair as
+     * all-Q4_K, with per-type kernels.  Same guards as the Q4_K pair;
+     * P36_VK_MOE_KQ_F32B=0 restores the q8 matvec decode. */
+    const bool kq_dec = !q4k && n_tok == 1u && gate->type == up->type &&
+                        (p36_vk_moe_dec_type(gate->type) || gate->type == P36_VK_TENSOR_IQ3_S) &&
+                        p36_vk_moe_dec_type(down->type) &&
+                        !(p36_vk_stream.enabled && layer >= p36_vk_stream.full_layers) &&
+                        p36_vk_use_moe_down_sum_decode() &&
+                        p36_vk_env_default_on("P36_VK_MOE_KQ_F32B");
+    const bool f32dec = q4k || kq_dec;
     bool apex_iq3xxs_q3k = gu_iq3xxs && down_q3k &&
                            p36_vk_env_default_on("P36_VK_MOE_APEX_IQ3XXS_Q3K");
     bool apex_iq2s_iq3xxs = gu_iq2s && down_iq3xxs &&
@@ -1380,8 +1538,16 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool apex_q3k = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
                     gu_q3k && down_q3k &&
                     p36_vk_env_default_on("P36_VK_MOE_APEX_Q3K");
+    /* IQ3_XXS gate/up over an IQ3_S down (Qwen4 unsloth UD-IQ3_XXS layers
+     * 0-23): every kernel already exists (IQ3_XXS gate/up GEMM and identity
+     * decode, IQ3_S down GEMM and sum-decode from the IQ2_M recipe); only the
+     * pairing was missing, so these layers ran the q8 route.  Same schedule
+     * as apex_iq3xxs.  P36_VK_MOE_APEX_IQ3XXS_IQ3S=0 restores the q8 route. */
+    bool apex_iq3xxs_iq3s = (apex_prefill || ((n_tok == 1u || multi_rows) && p36_vk_moe_pair_decode())) &&
+                            gu_iq3xxs && down_iq3s &&
+                            p36_vk_env_default_on("P36_VK_MOE_APEX_IQ3XXS_IQ3S");
     bool apex = apex_iq3xxs_q3k || apex_iq2s_iq3xxs || apex_iq2s_iq2xxs_iq3xxs ||
-                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs || apex_iq3s;
+                apex_iq2s_iq2xxs_iq2s || apex_q3k || apex_iq3xxs || apex_iq3s || apex_iq3xxs_iq3s;
     /* A 2..4-row verifier is too small for the q8 pair tile to amortize the
      * expert weights.  The identity pair kernels already beat it per row, so
      * run them once per row.  Default on: the logit dump showed the only
@@ -1391,7 +1557,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool row_pair = selected && weights && p36_vk_moe_pair_decode() &&
         ((gu_q3k && down_q3k) || (gu_iq3xxs && down_iq3xxs) || (gu_iq3s && down_iq3s) ||
          (gu_iq3xxs && down_q3k) || (gu_iq2s && down_iq3xxs) ||
-         (gu_iq2s_iq2xxs && down_iq3xxs) || (gu_iq2xxs && down_q2k));
+         (gu_iq2s_iq2xxs && down_iq3xxs) || (gu_iq2xxs && down_q2k) ||
+         (gu_iq3xxs && down_iq3s));
     if (row_pair && rows_on && p36_vk_micro_batch && n_tok > 1u && n_tok <= 4u && !multi_rows) {
         p36_gpu_tensor *vx[4] = {0}, *vs[4] = {0}, *vw[4] = {0}, *vo[4] = {0};
         p36_gpu_tensor *vsh[4] = {0}, *vsc[4] = {0};
@@ -1440,10 +1607,15 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     uint32_t up_block_bytes = q4k ? 144u : up->type == P36_VK_TENSOR_IQ2_S ? 82u :
                               up->type == P36_VK_TENSOR_IQ3_XXS ? 98u :
                               up->type == P36_VK_TENSOR_IQ3_S || up->type == P36_VK_TENSOR_Q3_K ? 110u : 66u;
+    if (kq_gemm || kq_dec) {
+        gate_block_bytes = (uint32_t)p36_vk_iq_block_bytes(gate->type);
+        up_block_bytes = (uint32_t)p36_vk_iq_block_bytes(up->type);
+    }
     uint64_t gate_stride = (uint64_t)(in_dim / P36_VK_QK_K) * gate_block_bytes * mid_dim;
     uint64_t up_stride = (uint64_t)(in_dim / P36_VK_QK_K) * up_block_bytes * mid_dim;
     uint64_t down_stride = (uint64_t)(mid_dim / P36_VK_QK_K) *
-                           (q4k ? 144u : down_iq2s ? 82u : down_iq3s || down_q3k ? 110u :
+                           (kq_gemm || kq_dec ? (uint32_t)p36_vk_iq_block_bytes(down->type) :
+                            q4k ? 144u : down_iq2s ? 82u : down_iq3s || down_q3k ? 110u :
                             down_iq3xxs ? 98u : 84u) * out_dim;
     uint64_t scale_bytes = (uint64_t)n_expert * sizeof(float);
     uint64_t n_slot = (uint64_t)n_tok * n_used;
@@ -1459,7 +1631,9 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
     bool overflow = false;
     bool streamed = p36_vk_stream.enabled && layer >= p36_vk_stream.full_layers;
     /* Kernels that read the expert slot stride from a push constant. */
-    const bool gate_aware = gu_iq3xxs || gu_iq3s;
+    /* The fused K-quant decode pair (kq_dec, IQ3_S gate/up over a K-quant
+     * down) has a 24-byte push and runs resident layers only. */
+    const bool gate_aware = (gu_iq3xxs || gu_iq3s) && !kq_dec;
     const bool down_aware = down_iq3xxs || down_iq3s;
     int ok = 0;
 
@@ -1467,7 +1641,7 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         n_tok == 0 || n_used == 0 || n_used > 8u || n_slot > 8192u) return 0;
     if (!p36_vk_env_default_on("P36_VK_MOE_F32B")) return 0;
     if (!streamed && !p36_vk_moe_bank_cache) return 0;
-    if (!q4k && !iq2s && !apex &&
+    if (!q4k && !iq2s && !apex && !kq_gemm && !kq_dec &&
         (gate->type != P36_VK_TENSOR_IQ2_XXS || up->type != P36_VK_TENSOR_IQ2_XXS ||
          down->type != P36_VK_TENSOR_Q2_K)) return 0;
     /* Q4_K rides the same identity-schedule decode kernels; batches and
@@ -1582,6 +1756,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
      * routed batches retain the generic path until their f32 pair kernels
      * are selected below as well. */
     if (apex && !(gemm || (identity && down_sum_decode))) return 0;
+    /* K-quant / IQ4_XS sides only have GEMM kernels here. */
+    if (kq_gemm && !gemm) return 0;
     /* Short GEMM batches (<= 64 tokens: chunk tails, short turns) give an
      * expert a few slots, so they use 16-slot expert tiles (*_t16 builds):
      * +1.7% at chunk 64; full 256-token chunks keep 32-slot tiles, where the
@@ -1596,9 +1772,12 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         tile_count = p36_vk_moe_tile_bound((uint32_t)n_slot, n_expert, pair_tile);
     }
     mid8 = p36_gpu_tensor_alloc_scratch(n_slot * mid_dim * sizeof(float));
-    /* The down sum (every type but Q4_K) writes one partial row per routed
-     * slot into down8 and reduces it per token afterwards. */
-    bool down_split = down_sum_decode && !q4k;
+    /* The down sum writes one partial row per routed slot into down8 and
+     * reduces it per token afterwards when split mode is active. */
+    bool f32dec_split = f32dec && (out_dim % 4u) == 0u &&
+                        p36_vk_moe_down_rows_env() == 4u &&
+                        p36_vk_env_default_on("P36_VK_MOE_F32DEC_SPLIT");
+    bool down_split = down_sum_decode && (!f32dec || f32dec_split);
     if (!down_sum_decode || down_split)
         down8 = p36_gpu_tensor_alloc_scratch(n_slot * out_dim * sizeof(float));
     if (!mid8 || ((!down_sum_decode || down_split) && !down8)) goto done;
@@ -1675,30 +1854,36 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                 up_scales ? up_scales : up_bank,
                 mid8, tables,
             };
-            if (q4k) {
-                const p36_gpu_tensor *qgb[7] = {
+            if (f32dec) {
+                /* Binding 7 (IQ tables) is read by the IQ3_S build only;
+                 * the 7-binding kernels ignore it. */
+                const p36_gpu_tensor *qgb[8] = {
                     gate_bank, up_bank, x, sel_slots ? sel_slots : selected,
                     gate_scales ? gate_scales : gate_bank,
                     up_scales ? up_scales : up_bank,
-                    mid8,
+                    mid8, tables,
                 };
-                ok = p36_vk_run_unlocked("moe_q4k_gate_up", &p36_vk.moe_gate_up_q4k_f32b, qgb, &gpush, gpush_bytes,
-                                         mid_dim, wave_tile_count, 1);
+                if (p36_vk.prof_kernel)
+                    p36_vk_prof_next_bytes = (gate_stride + up_stride) * n_used;
+                const uint32_t gu_rows = (mid_dim % p36_vk_moe_gu_rows_env()) == 0u ? p36_vk_moe_gu_rows_env() : 1u;
+                ok = p36_vk_run_unlocked(q4k ? "moe_q4k_gate_up" : "moe_kq_gate_up_f32b",
+                                         p36_vk_moe_dec_gate_up(gate->type, gu_rows == 4u),
+                                         qgb, &gpush, gpush_bytes,
+                                         mid_dim / gu_rows, wave_tile_count, 1);
             } else {
-                /* Identity decode, IQ2 gate/up: 4 rows of one pair per workgroup share the
-                 * IQ2_XXS grid fill and the lane's activations: kernel 1.247 -> 1.062
-                 * ms/token on Axion, bit-identical (2 rows 1.13).  P36_VK_MOE_GU_ROWS=1
+                /* Identity decode: 4 rows of one pair per workgroup share the
+                 * grid fill and the lane's activations.  P36_VK_MOE_GU_ROWS=1
                  * restores one row per workgroup. */
-                static int gu_rows_env = -1;
-                if (gu_rows_env < 0) {
-                    const char *e = getenv("P36_VK_MOE_GU_ROWS");
-                    gu_rows_env = e && e[0] == '1' ? 1 : 4;
-                }
-                const uint32_t gu_rows = !gemm && identity && (gu_iq2s_iq2xxs || gu_iq2s) &&
-                                         (mid_dim % (uint32_t)gu_rows_env) == 0u ? (uint32_t)gu_rows_env : 1u;
+                const uint32_t gu_rows_env = p36_vk_moe_gu_rows_env();
+                const uint32_t gu_rows = !gemm && identity && (gu_iq2s_iq2xxs || gu_iq2s || gu_iq3xxs) &&
+                                         (mid_dim % gu_rows_env) == 0u ? gu_rows_env : 1u;
                 if (p36_vk.prof_kernel)
                     p36_vk_prof_next_bytes = (gate_stride + up_stride) * (gemm ? unique : n_used);
-                ok = gemm ? p36_vk_run_unlocked(gu_q3k ? "moe_q3k_gate_up_gemm" :
+                p36_vk_kernel *kq_gu = gemm && gu_kq ? p36_vk_moe_kq_gate_up_gemm(gate->type, t16) : NULL;
+                ok = kq_gu ? p36_vk_run_unlocked(p36_vk_moe_kq_name(gate->type, true), kq_gu,
+                                                 gb, &gpush, gpush_bytes,
+                                                 (mid_dim + 63u) / 64u, wave_tile_count, 1) :
+                     gemm ? p36_vk_run_unlocked(gu_q3k ? "moe_q3k_gate_up_gemm" :
                                                 gu_iq3xxs ? "moe_iq3xxs_gate_up_gemm" :
                                                 gu_iq3s ? "moe_iq3s_gate_up_gemm" :
                                                 (gu_iq2s_iq2xxs ? "moe_iq2s_iq2xxs_gate_up_gemm" :
@@ -1722,7 +1907,8 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                                                 (gu_iq2s ? "moe_iq2s_gate_up_decode" : "moe_iq2_gate_up_decode")))
                                                          : (gu_iq2s ? "moe_iq2s_gate_up_f32b" : "moe_iq2_gate_up"),
                                                 identity ? (gu_q3k ? &p36_vk.moe_gate_up_decode_q3k :
-                                                            gu_iq3xxs ? &p36_vk.moe_gate_up_decode_iq3xxs :
+                                                            gu_iq3xxs ? (gu_rows == 4u ? &p36_vk.moe_gate_up_decode_iq3xxs_r4
+                                                                                       : &p36_vk.moe_gate_up_decode_iq3xxs) :
                                                             gu_iq3s ? &p36_vk.moe_gate_up_decode_iq3s :
                                                             (gu_iq2s_iq2xxs ? (gu_rows == 4u ? &p36_vk.moe_gate_up_decode_iq2s_iq2xxs_r4
                                                                                              : &p36_vk.moe_gate_up_decode_iq2s_iq2xxs) :
@@ -1759,27 +1945,26 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                  * Axion, bit-identical to the 1-row build (2 rows 0.73, 8 rows
                  * 0.70).  Q3_K does the same with its 8 activation pairs.
                  * P36_VK_MOE_DOWN_ROWS=1 restores one row per group. */
-                static int rows_env = -1;
-                if (rows_env < 0) {
-                    const char *e = getenv("P36_VK_MOE_DOWN_ROWS");
-                    rows_env = e && e[0] == '1' ? 1 : 4;
-                }
-                const uint32_t down_rows = !q4k && (down_q3k || (down_iq3xxs && p36_vk_moe_down_iq3xxs4())) &&
-                                           (out_dim % (uint32_t)rows_env) == 0u ? (uint32_t)rows_env : 1u;
+                const uint32_t rows_env = p36_vk_moe_down_rows_env();
+                const uint32_t down_rows = (f32dec ? f32dec_split :
+                                            (down_q3k || down_iq3s || (down_iq3xxs && p36_vk_moe_down_iq3xxs4()))) &&
+                                           (out_dim % rows_env) == 0u ? rows_env : 1u;
                 const char *dname = q4k ? "moe_q4k_down_sum_decode" :
+                                    kq_dec ? "moe_kq_down_sum_decode" :
                                     down_q3k ? "moe_q3k_down_sum_decode" :
                                     down_iq3xxs ? (p36_vk_moe_down_iq3xxs4() ? "moe_iq3xxs4_down_sum_decode"
                                                                            : "moe_iq3xxs_down_sum_decode") :
                                     down_iq3s ? "moe_iq3s_down_sum_decode" :
                                     down_iq2s ? "moe_iq2s_down_sum_decode" : "moe_q2k_down_sum_decode";
-                p36_vk_kernel *dkernel = q4k ? &p36_vk.moe_down_q4k_sum_decode :
+                p36_vk_kernel *dkernel = (q4k || kq_dec) ? p36_vk_moe_dec_down(down->type, down_split && down_rows == 4u) :
                                           down_q3k ? (down_rows == 4u ? &p36_vk.moe_down_q2k_sum_decode_q3kr4
                                                                       : &p36_vk.moe_down_q2k_sum_decode_q3k) :
                                           down_iq3xxs ? (p36_vk_moe_down_iq3xxs4()
                                                          ? (down_rows == 4u ? &p36_vk.moe_down_q2k_sum_decode_iq3xxs4r4
                                                                             : &p36_vk.moe_down_q2k_sum_decode_iq3xxs4)
                                                          : &p36_vk.moe_down_q2k_sum_decode_iq3xxs) :
-                                          down_iq3s ? &p36_vk.moe_down_q2k_sum_decode_iq3s :
+                                          down_iq3s ? (down_rows == 4u ? &p36_vk.moe_down_q2k_sum_decode_iq3s_r4
+                                                                       : &p36_vk.moe_down_q2k_sum_decode_iq3s) :
                                           down_iq2s ? &p36_vk.moe_down_q2k_sum_decode_iq2s :
                                                        &p36_vk.moe_down_q2k_sum_decode;
                 if (p36_vk.prof_kernel)
@@ -1799,17 +1984,22 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                            p36_vk_moe_route_tail_fuse() &&
                                            p36_gpu_tensor_range_ok(shared, 0, (uint64_t)out_dim * n_tok * sizeof(float)) &&
                                            p36_gpu_tensor_range_ok(scalar, 0, (uint64_t)n_tok * sizeof(float));
+                    /* 64-lane build, hardware fma (review: 8 workgroups on 40 CUs); P36_VK_MOE_RR_OLD=1 = previous build */
+                    const bool rr_old = p36_vk_moe_rr_old();
+                    const uint32_t rr_lanes = rr_old ? 256u : 64u;
                     if (fuse_tail) {
                         const p36_gpu_tensor *rb[5] = { down8, weights, out, shared, scalar };
-                        ok = p36_vk_run_unlocked("moe_down_route_reduce_tail", &p36_vk.moe_down_route_reduce_tail,
+                        ok = p36_vk_run_unlocked("moe_down_route_reduce_tail",
+                                                 rr_old ? &p36_vk.moe_down_route_reduce_tail_f64 : &p36_vk.moe_down_route_reduce_tail,
                                                  rb, &rpush, sizeof(rpush),
-                                                 (out_dim + 255u) / 256u, (uint32_t)n_tok, 1);
+                                                 (out_dim + rr_lanes - 1u) / rr_lanes, (uint32_t)n_tok, 1);
                         if (ok) *tail_done = true;
                     } else {
                         const p36_gpu_tensor *rb[3] = { down8, weights, out };
-                        ok = p36_vk_run_unlocked("moe_down_route_reduce", &p36_vk.moe_down_route_reduce,
+                        ok = p36_vk_run_unlocked("moe_down_route_reduce",
+                                                 rr_old ? &p36_vk.moe_down_route_reduce_f64 : &p36_vk.moe_down_route_reduce,
                                                  rb, &rpush, sizeof(rpush),
-                                                 (out_dim + 255u) / 256u, (uint32_t)n_tok, 1);
+                                                 (out_dim + rr_lanes - 1u) / rr_lanes, (uint32_t)n_tok, 1);
                     }
                 }
             } else {
@@ -1831,6 +2021,10 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
                                           down_iq3xxs ? &p36_vk.moe_down_gemm_iq3xxs :
                                           down_iq3s ? &p36_vk.moe_down_gemm_iq3s :
                                           down_iq2s ? &p36_vk.moe_down_gemm_iq2s : &p36_vk.moe_down_gemm;
+                if (gemm && down_kq) {
+                    dname = p36_vk_moe_kq_name(down->type, false);
+                    dkernel = p36_vk_moe_kq_down_gemm(down->type, t16);
+                }
                 ok = gemm ? p36_vk_run_unlocked(dname, dkernel, db, &dpush, dpush_bytes,
                                                 (out_dim + 127u) / 128u, wave_tile_count, 1)
                           : p36_vk_run_unlocked(down_iq2s ? "moe_iq2s_down_f32b" : "moe_q2k_down",
@@ -1844,6 +2038,49 @@ int p36_gpu_moe_ffn_f32_tail_tensor(p36_gpu_tensor *out,
         if (overflow) p36_gpu_tensor_free(wave_tiles);
         wave += wave_experts;
     } while (ok && overflow && wave < unique);
+
+    /* Debug: magnitude of what the f16-staged routed GEMMs see (f16 max is
+     * 65504).  x feeds gate/up, mid (SwiGLU output) feeds down, down8 is the
+     * per-slot down output before routing weights.  Host sync per layer, so
+     * diagnostic only: P36_VK_MOE_ACT_STATS=1. */
+    if (ok && gemm && down8 && getenv("P36_VK_MOE_ACT_STATS") &&
+        getenv("P36_VK_MOE_ACT_STATS")[0] == '1') {
+        /* The scratch tensors are private device memory: stage each one
+         * through a host-visible tensor with a GPU copy, then read it. */
+        const p36_gpu_tensor *srcs[3] = { x, mid8, down8 };
+        const uint64_t lens[3] = { (uint64_t)n_tok * in_dim * sizeof(float),
+                                   n_slot * mid_dim * sizeof(float),
+                                   n_slot * out_dim * sizeof(float) };
+        float *host[3] = { NULL, NULL, NULL };
+        for (int i = 0; i < 3; i++) {
+            p36_gpu_tensor *st = p36_gpu_tensor_alloc(lens[i]);
+            host[i] = malloc((size_t)lens[i]);
+            if (!st || !host[i] || !p36_gpu_tensor_copy(st, 0, srcs[i], 0, lens[i]) ||
+                !p36_gpu_tensor_read(st, 0, host[i], lens[i])) {
+                free(host[i]);
+                host[i] = NULL;
+            }
+            p36_gpu_tensor_free(st);
+        }
+        float *hx = host[0], *hm = host[1], *hd = host[2];
+        float mx = 0.0f, mm = 0.0f, md = 0.0f;
+        uint64_t nonfinite = 0;
+        for (uint64_t i = 0; hx && i < (uint64_t)n_tok * in_dim; i++) mx = fmaxf(mx, fabsf(hx[i]));
+        for (uint64_t i = 0; hm && i < n_slot * mid_dim; i++) {
+            if (!isfinite(hm[i])) nonfinite++;
+            else mm = fmaxf(mm, fabsf(hm[i]));
+        }
+        for (uint64_t i = 0; hd && i < n_slot * out_dim; i++) {
+            if (!isfinite(hd[i])) nonfinite++;
+            else md = fmaxf(md, fabsf(hd[i]));
+        }
+        fprintf(stderr, "p36: moe_act_stats layer=%u n_tok=%u gate=%u up=%u down=%u max|x|=%.4g max|mid|=%.4g max|down|=%.4g nonfinite=%" PRIu64 "\n",
+                layer, n_tok, gate->type, up->type, down->type, (double)mx, (double)mm, (double)md, nonfinite);
+        if (!hx || !hm || !hd) fprintf(stderr, "p36: moe_act_stats layer=%u read failed\n", layer);
+        free(hx);
+        free(hm);
+        free(hd);
+    }
 
     if (ok && !down_sum_decode) {
         struct {

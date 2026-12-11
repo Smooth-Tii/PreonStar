@@ -152,6 +152,97 @@ void main(void) {
         if (tid == 0u) y[slot * pc.out_dim + row0 + r] = total * sc;
     }
 }
+#elif defined(P36_DOWN_ROWS) && defined(P36_MOE_IQ3S)
+/* IQ3_S with P36_DOWN_ROWS output rows of one routed slot per workgroup. */
+const uint DR = P36_DOWN_ROWS;
+void main(void) {
+    uint tid = gl_LocalInvocationID.x;
+    uint itid = tid & 15u;
+    uint ix = tid >> 4u;
+    uint v_im = itid >> 3u;
+    uint l0 = 2u * (itid & 7u);
+    uint y_off = 128u * v_im + l0;
+    uint row0 = gl_WorkGroupID.x * DR;
+    uint slot = gl_WorkGroupID.y;
+    uint expert = selected[slot];
+    uint row_bytes = pc.blocks * IQ3S_BYTES;
+    uint m2 = slot * pc.in_dim / 2u;
+    float acc[DR];
+    [[unroll]] for (uint r = 0u; r < DR; r++) acc[r] = 0.0;
+    for (uint i = ix; i < pc.blocks; i += 2u) {
+        uint y2 = m2 + ((i * 256u + y_off) >> 1u);
+        vec2 a[8];
+        [[unroll]] for (uint p = 0u; p < 8u; p++) a[p] = mid[y2 + 8u * p];
+        [[unroll]] for (uint r = 0u; r < DR; r++) {
+            uint bb = expert * pc.expert_stride + (row0 + r) * row_bytes + i * IQ3S_BYTES;
+            float d = unpackHalf2x16(uint(wb[bb >> 1u])).x;
+#ifdef P36_IQ3S_DOWN_BYTEWISE
+            for (uint p = 0u; p < 8u; p++) {
+                uint n = y_off + 16u * p;
+                uint g32 = n >> 5u;
+                uint sub = (n & 31u) >> 3u;
+                uint m = n & 7u;
+                uint qh = wb_u8(bb + 66u + g32);
+                uint qb = wb_u8(bb + 2u + 8u * g32 + 2u * sub + (m < 4u ? 0u : 1u));
+                uint entry = qb | (((qh >> (2u * sub + (m < 4u ? 0u : 1u))) & 1u) << 8u);
+                uint word = tables[TAB_IQ3S_GRID + entry];
+                uint sgn = wb_u8(bb + 74u + 4u * g32 + sub);
+                uint scb = wb_u8(bb + 106u + (g32 >> 1u));
+                uint nib = (g32 & 1u) != 0u ? (scb >> 4u) : (scb & 15u);
+                float wsc = d * float(2u * nib + 1u);
+                vec2 gv = vec2(float((word >> (8u * (m & 3u))) & 255u),
+                               float((word >> (8u * ((m & 3u) + 1u))) & 255u));
+                vec2 gsg = mix(vec2(1.0), vec2(-1.0),
+                               bvec2(((sgn >> m) & 1u) != 0u,
+                                     ((sgn >> (m + 1u)) & 1u) != 0u));
+                acc[r] = fma(wsc, dot(gv * gsg, a[p]), acc[r]);
+            }
+#else
+            /* Same lane map, same extracted values, same fma order as the
+             * per-byte loop above (kept under P36_IQ3S_DOWN_BYTEWISE), so the
+             * result is bit-identical; only the loads change.  For step p the
+             * lane's group is g32 = 4*v_im + (p>>1), sub = s0 + 2*(p&1) and
+             * m = l0 & 7 is fixed, so its 4 qh bytes, 16 sign bytes and 2
+             * scale bytes are read once per row-block as 16-bit words (11
+             * loads instead of 24); the 8 qs bytes stay one load each. */
+            const uint s0 = l0 >> 3u;
+            const uint m = l0 & 7u;
+            const uint hb = m < 4u ? 0u : 1u;
+            uint qo = (bb + 66u + 4u * v_im) >> 1u;
+            uint qh4 = uint(wb[qo]) | (uint(wb[qo + 1u]) << 16u);
+            uint so = (bb + 74u + 16u * v_im) >> 1u;
+            uint sg4[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                sg4[j] = uint(wb[so + 2u * j]) | (uint(wb[so + 2u * j + 1u]) << 16u);
+            uint scw = uint(wb[(bb + 106u + 2u * v_im) >> 1u]);
+            uint qbase = (bb + 2u + 32u * v_im + 2u * s0) >> 1u;   /* bb, 2 and 2*s0 are even */
+            [[unroll]] for (uint p = 0u; p < 8u; p++) {
+                const uint j = p >> 1u;
+                const uint sub = s0 + 2u * (p & 1u);
+                uint qh = (qh4 >> (8u * j)) & 255u;
+                uint qb = (uint(wb[qbase + 4u * j + 2u * (p & 1u)]) >> (8u * hb)) & 255u;
+                uint entry = qb | (((qh >> (2u * sub + hb)) & 1u) << 8u);
+                uint word = tables[TAB_IQ3S_GRID + entry];
+                uint sgn = (sg4[j] >> (8u * sub)) & 255u;
+                uint scb = (scw >> (8u * (j >> 1u))) & 255u;
+                uint nib = (j & 1u) != 0u ? (scb >> 4u) : (scb & 15u);
+                float wsc = d * float(2u * nib + 1u);
+                vec2 gv = vec2(float((word >> (8u * (m & 3u))) & 255u),
+                               float((word >> (8u * ((m & 3u) + 1u))) & 255u));
+                vec2 gsg = mix(vec2(1.0), vec2(-1.0),
+                               bvec2(((sgn >> m) & 1u) != 0u,
+                                     ((sgn >> (m + 1u)) & 1u) != 0u));
+                acc[r] = fma(wsc, dot(gv * gsg, a[p]), acc[r]);
+            }
+#endif
+        }
+    }
+    float sc = pc.has_scales != 0u ? scales[expert] : 1.0;
+    [[unroll]] for (uint r = 0u; r < DR; r++) {
+        float total = subgroupAdd(acc[r]);
+        if (tid == 0u) y[slot * pc.out_dim + row0 + r] = total * sc;
+    }
+}
 #elif defined(P36_DOWN_ROWS)
 /* IQ3_XXS4 with P36_DOWN_ROWS output rows of the same routed slot per workgroup: the
  * lane's 16 activations (half of its loads) are read once per block and

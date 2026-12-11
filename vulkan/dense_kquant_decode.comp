@@ -11,7 +11,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY)
+#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY) || defined(P36_Q6K_FAST)
 layout(set = 0, binding = 0) readonly buffer Weights { uint ww[]; };
 #ifdef P36_ABLATE_MATH
 #define WW_LOAD(i) ((i) ^ gl_LocalInvocationID.x)
@@ -76,7 +76,7 @@ const uint Q8K_WORDS = 74u;
 #endif
 
 uint load_u8(uint off) {
-#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY)
+#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY) || defined(P36_Q6K_FAST)
     return (WW_LOAD(off >> 2u) >> ((off & 3u) * 8u)) & 255u;
 #else
     return (WH_LOAD(off >> 1u) >> ((off & 1u) * 8u)) & 255u;
@@ -84,7 +84,7 @@ uint load_u8(uint off) {
 }
 
 uint load_u32(uint off) {
-#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY)
+#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY) || defined(P36_Q6K_FAST)
     return WW_LOAD(off >> 2u);
 #else
     uint i = off >> 1u;
@@ -97,7 +97,7 @@ int load_i8(uint off) {
 }
 
 float load_f16(uint off) {
-#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY)
+#if defined(P36_Q4K_ONLY) || defined(P36_Q5K_ONLY) || defined(P36_Q3K_ONLY) || defined(P36_Q2K_ONLY) || defined(P36_Q6K_FAST)
     return unpackHalf2x16(WW_LOAD(off >> 2u) >> ((off & 2u) * 8u)).x;
 #else
     return unpackHalf2x16(WH_LOAD(off >> 1u)).x;
@@ -222,10 +222,11 @@ vec4 dequant_word(uint row, uint block, uint word) {
            float(load_i8(base + 192u + (idx >> 4u))) * qv;
 }
 
-#ifdef P36_Q3K_ONLY
-/* A Q3_K block is 110 bytes, so odd blocks start 2 bytes off a word boundary.
- * Fetch the 16 bytes at even offset `off` as four aligned words, funnel-shifted
- * when misaligned: 4-5 word loads instead of eight 16-bit ones. */
+#if defined(P36_Q3K_ONLY) || defined(P36_Q6K_FAST)
+/* A Q3_K (110 B) or Q6_K (210 B) block is 2-byte aligned, so odd blocks start
+ * 2 bytes off a word boundary. Fetch the 16 bytes at even offset `off` as four
+ * aligned words, funnel-shifted when misaligned: 4-5 word loads instead of
+ * eight 16-bit ones. */
 uvec4 load_16b(uint off) {
     uint w = off >> 2u;
     uvec4 r = uvec4(ww[w], ww[w + 1u], ww[w + 2u], ww[w + 3u]);
@@ -361,6 +362,145 @@ void main(void) {
                 acc[r][t] = fma(yd[t], part, acc[r][t]);
             }
 #endif
+        }
+    }
+#elif defined(P36_Q5K_ONLY) && defined(P36_Q5K_FAST)
+    /* Fast Q5_K decode: precomputed q8_K bsums, unpackHalf2x16 d/dmin,
+     * aligned 32-bit scale/min/qh/qs loads, and streamed q8 for ROWS==1.
+     * Bit-identical to the generic Q5_K path. */
+    uint group = itid >> 1u;
+    uint nshift = (group & 1u) * 4u;
+    uint qh_off = 4u + (itid & 1u) * 4u;
+    uint qs_off = 12u + (group >> 1u) * 8u + (itid & 1u) * 4u;
+    uint bsum_off = 66u + (itid >> 1u);
+    int bsum_bit = int((itid & 1u) * 16u);
+    for (uint b = lid >> 4u; b < pc.blocks; b += 4u) {
+        float qsum[TOK];
+        float yd[TOK];
+        uint qbase_t[TOK];
+        uint qword[TOK][4];
+        for (uint t = 0u; t < TOK; t++) {
+            uint qrow = b + (tok0 + min(t, ntok - 1u)) * pc.blocks;
+            uint qbase = qrow * Q8K_WORDS;
+            qbase_t[t] = qbase;
+            yd[t] = uintBitsToFloat(q8[qbase]);
+            uint bw = q8[qbase + bsum_off];
+            qsum[t] = float(bitfieldExtract(int(bw), bsum_bit, 16));
+            if (ROWS > 1u) {
+                for (uint i = 0u; i < 4u; i++)
+                    qword[t][i] = q8[qbase + 2u + 4u * itid + i];
+            }
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            uint row = first_row + r;
+#if P36_BOUNDS
+            if (row >= pc.out_dim) continue;
+#endif
+            uint w0 = (row * pc.row_bytes + 176u * b) >> 2u;
+            vec2 d2 = unpackHalf2x16(WW_LOAD(w0));
+            uint s0 = WW_LOAD(w0 + 1u);
+            uint s1 = WW_LOAD(w0 + 2u);
+            uint sc;
+            uint mn;
+            if (group < 4u) {
+                uint sh = group * 8u;
+                sc = (s0 >> sh) & 63u;
+                mn = (s1 >> sh) & 63u;
+            } else {
+                uint sh = (group - 4u) * 8u;
+                uint s2 = WW_LOAD(w0 + 3u);
+                sc = ((s2 >> sh) & 15u) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+                mn = ((s2 >> (sh + 4u)) & 15u) | (((s1 >> (sh + 6u)) & 3u) << 4u);
+            }
+            uint qh_w = w0 + qh_off;
+            uint qs_w = w0 + qs_off;
+            float qdot[TOK];
+            for (uint t = 0u; t < TOK; t++) qdot[t] = 0.0;
+            for (uint i = 0u; i < 4u; i++) {
+                uint ql = (WW_LOAD(qs_w + i) >> nshift) & 0x0f0f0f0fu;
+                uint qh = WW_LOAD(qh_w + i);
+                uint packed = ql | (((qh >> group) & 0x01010101u) << 4u);
+                vec4 wv = vec4(float(packed & 255u), float((packed >> 8u) & 255u),
+                               float((packed >> 16u) & 255u), float(packed >> 24u));
+                for (uint t = 0u; t < TOK; t++) {
+                    uint qv = ROWS > 1u ? qword[t][i] : q8[qbase_t[t] + 2u + 4u * itid + i];
+                    vec4 av = vec4(float(bitfieldExtract(int(qv), 0, 8)),
+                                   float(bitfieldExtract(int(qv), 8, 8)),
+                                   float(bitfieldExtract(int(qv), 16, 8)),
+                                   float(bitfieldExtract(int(qv), 24, 8)));
+                    qdot[t] += dot(wv, av);
+                }
+            }
+            for (uint t = 0u; t < TOK; t++) {
+                float part = d2.x * float(sc) * qdot[t] -
+                             d2.y * float(mn) * qsum[t];
+                acc[r][t] = fma(yd[t], part, acc[r][t]);
+            }
+        }
+    }
+#elif defined(P36_Q6K_ONLY) && defined(P36_Q6K_FAST)
+    /* Fast Q6_K decode: 32-bit load_16b() instead of uint16_t wh[] scalar loads,
+     * precomputed q8_K bsums, and streamed q8 for ROWS==1.
+     * Bit-identical to P36_Q6K_ONLY. */
+    uint half_block = itid >> 3u;
+    uint sel = (itid >> 1u) & 3u;
+    uint l0 = (itid & 1u) * 16u;
+    uint ql_byte = half_block * 64u + ((sel & 1u) != 0u ? 32u : 0u) + l0;
+    uint qh_byte = 128u + half_block * 32u + l0;
+    uint ql_shift = (sel >= 2u) ? 4u : 0u;
+    uint qh_shift = 2u * sel;
+    uint sc_byte = 192u + itid;
+    uint bsum_off = 66u + (itid >> 1u);
+    int bsum_bit = int((itid & 1u) * 16u);
+    for (uint b = lid >> 4u; b < pc.blocks; b += 4u) {
+        float qsum[TOK];
+        float yd[TOK];
+        uint qbase_t[TOK];
+        uint qword[TOK][4];
+        for (uint t = 0u; t < TOK; t++) {
+            uint qrow = b + (tok0 + min(t, ntok - 1u)) * pc.blocks;
+            uint qbase = qrow * Q8K_WORDS;
+            qbase_t[t] = qbase;
+            yd[t] = uintBitsToFloat(q8[qbase]);
+            qsum[t] = float(bitfieldExtract(int(q8[qbase + bsum_off]), bsum_bit, 16));
+            if (ROWS > 1u) {
+                [[unroll]] for (uint i = 0u; i < 4u; i++)
+                    qword[t][i] = q8[qbase + 2u + 4u * itid + i];
+            }
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            uint row = first_row + r;
+#if P36_BOUNDS
+            if (row >= pc.out_dim) continue;
+#endif
+            uint base = row * pc.row_bytes + 210u * b;
+            uvec4 ql4 = load_16b(base + ql_byte);
+            uvec4 qh4 = load_16b(base + qh_byte);
+            float qdot[TOK];
+            for (uint t = 0u; t < TOK; t++) qdot[t] = 0.0;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                uint low = (ql4[i] >> ql_shift) & 0x0f0f0f0fu;
+                uint packed = low | (((qh4[i] >> qh_shift) & 0x03030303u) << 4u);
+                vec4 wv = vec4(float(packed & 255u),
+                               float((packed >> 8u) & 255u),
+                               float((packed >> 16u) & 255u),
+                               float(packed >> 24u));
+                for (uint t = 0u; t < TOK; t++) {
+                    uint qv = ROWS > 1u ? qword[t][i] : q8[qbase_t[t] + 2u + 4u * itid + i];
+                    vec4 av = vec4(float(bitfieldExtract(int(qv), 0, 8)),
+                                   float(bitfieldExtract(int(qv), 8, 8)),
+                                   float(bitfieldExtract(int(qv), 16, 8)),
+                                   float(bitfieldExtract(int(qv), 24, 8)));
+                    qdot[t] += dot(wv, av);
+                }
+            }
+            float d = load_f16(base + 208u);
+            int sc = load_i8(base + sc_byte);
+            float dsc = d * float(sc);
+            for (uint t = 0u; t < TOK; t++) {
+                float part = dsc * (qdot[t] - 32.0 * qsum[t]);
+                acc[r][t] = fma(yd[t], part, acc[r][t]);
+            }
         }
     }
 #elif defined(P36_Q6K_ONLY)

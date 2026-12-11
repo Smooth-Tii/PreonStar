@@ -64,7 +64,8 @@ static bool p36_gpu_embed_tokens(const p36_model *m, const p36_tensor *t,
      * about to read.  Prefill batches and the hadamard-inverse variant
      * keep the host path. */
     if (!t->hadamard_inverse &&
-        (t->type == P36_TENSOR_Q8_0 || t->type == P36_TENSOR_Q4_K)) {
+        (t->type == P36_TENSOR_Q8_0 || t->type == P36_TENSOR_Q4_K ||
+         t->type == P36_TENSOR_IQ4_NL)) {
         p36_gpu_embed_table_prepare(m->map, m->size, t->abs_offset, t->bytes);
     }
     if (n_tok == 1 && !t->hadamard_inverse &&

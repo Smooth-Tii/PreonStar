@@ -2,7 +2,7 @@
 #extension GL_ARB_gpu_shader_int64 : require
 
 /* K-quant matvec against q8_K activations, bit-exact replica of the ggml
- * AVX2 vec_dot kernels the CPU engine links (ggml_vec_dot_q{2,4,5,6}_K_q8_K
+ * AVX2 vec_dot kernels the CPU engine links (ggml_vec_dot_q{2,3,4,5,6}_K_q8_K
  * in ggml-cpu/arch/x86/quants.c).  The CPU target (Zen 2 on the BC-250) is
  * AVX2, so this is the reference numerics.
  *
@@ -45,6 +45,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint Q2_K = 10u;
+const uint Q3_K = 11u;
 const uint Q4_K = 12u;
 const uint Q5_K = 13u;
 const uint Q6_K = 14u;
@@ -93,6 +94,24 @@ uint q2_value(uint base, uint idx) {
     uint in_idx = idx & 127u;
     uint qoff = base + 16u + (idx >> 7u) * 32u + (in_idx & 31u);
     return (load_u8(qoff) >> ((in_idx >> 5u) * 2u)) & 3u;
+}
+
+/* Q3_K block (110 bytes): hmask[32] @0, qs[64] @32, scales[12] @96, d @108.
+ * Signed 6-bit scale of 16-element group 0..15 (already minus 32). */
+int q3_scale(uint base, uint group16) {
+    uint lo = load_u8(base + 96u + (group16 & 7u));
+    lo = group16 < 8u ? (lo & 15u) : (lo >> 4);
+    uint hi = (load_u8(base + 104u + (group16 & 3u)) >> (2u * (group16 >> 2))) & 3u;
+    return int(lo | (hi << 4)) - 32;
+}
+
+/* Signed q3 value of element idx: low 2 bits minus 4 when the hmask bit is clear. */
+int q3_value(uint base, uint idx) {
+    uint half_id = idx >> 7;
+    uint chunk = (idx & 127u) >> 5;
+    uint lo = (load_u8(base + 32u + half_id * 32u + (idx & 31u)) >> (2u * chunk)) & 3u;
+    uint m = 1u << (half_id * 4u + chunk);
+    return int(lo) - ((load_u8(base + (idx & 31u)) & m) != 0u ? 0 : 4);
 }
 
 uint q2_scale(uint base, uint group16) {
@@ -233,6 +252,33 @@ void main(void) {
                                    + qv3 * q8_i8(u, e + 3u);
                             lk[u] += wsc * s4;
                         }
+                    }
+                }
+                for (uint u = 0u; u < TOK_TILE; u++) {
+                    if (tok_live[u]) lane[u] = fma32(yd[u] * wd, float(lk[u]), lane[u]);
+                }
+            } else if (pc.type == Q3_K) {
+                /* ggml_vec_dot_q3_K_q8_K (AVX2): lane k of each 32-element
+                 * chunk c holds elements 32c+4k..+3, scale group 2c (k < 4)
+                 * or 2c+1 (k >= 4).  Exact integer sum per block, then one
+                 * fma with d = y.d * x.d, like _mm256_fmadd_ps. */
+                uint base = row_base + b * 110u;
+                float wd = load_f16(base + 108u);
+                int lk[4] = { 0, 0, 0, 0 };
+                for (uint c = 0u; c < 8u; c++) {
+                    uint e = 32u * c + 4u * k;
+                    int qv0 = q3_value(base, e + 0u);
+                    int qv1 = q3_value(base, e + 1u);
+                    int qv2 = q3_value(base, e + 2u);
+                    int qv3 = q3_value(base, e + 3u);
+                    int wsc = q3_scale(base, 2u * c + (k >= 4u ? 1u : 0u));
+                    for (uint u = 0u; u < TOK_TILE; u++) {
+                        if (!tok_live[u]) continue;
+                        int s4 = qv0 * q8_i8(u, e + 0u)
+                               + qv1 * q8_i8(u, e + 1u)
+                               + qv2 * q8_i8(u, e + 2u)
+                               + qv3 * q8_i8(u, e + 3u);
+                        lk[u] += wsc * s4;
                     }
                 }
                 for (uint u = 0u; u < TOK_TILE; u++) {

@@ -25,6 +25,7 @@ enum {
     P36_VK_TENSOR_F32     = 0,
     P36_VK_TENSOR_F16     = 1,
     P36_VK_TENSOR_Q5_0    = 6,
+    P36_VK_TENSOR_Q8_0    = 8,
     P36_VK_TENSOR_Q2_K    = 10,
     P36_VK_TENSOR_Q3_K    = 11,
     P36_VK_TENSOR_Q4_K    = 12,
@@ -266,6 +267,7 @@ typedef struct {
     p36_vk_kernel moe_gate_up_decode_iq2s_r4;
     p36_vk_kernel moe_gate_up_decode_iq3xxs;
     p36_vk_kernel moe_gate_up_decode_iq3s;
+    p36_vk_kernel moe_gate_up_decode_iq3xxs_r4;
     p36_vk_kernel moe_gate_up_decode_q3k;
     p36_vk_kernel moe_gate_up_decode_iq2s_iq2xxs;
     p36_vk_kernel moe_gate_up_decode_iq2s_iq2xxs_r4;
@@ -274,13 +276,62 @@ typedef struct {
     p36_vk_kernel moe_down_q2k_sum_decode;
     p36_vk_kernel moe_down_q2k_sum_decode_iq2s;
     p36_vk_kernel moe_down_q2k_sum_decode_iq3s;
+    p36_vk_kernel moe_down_q2k_sum_decode_iq3s_r4;
     p36_vk_kernel moe_down_q2k_sum_decode_iq3xxs;
     p36_vk_kernel moe_down_q2k_sum_decode_iq3xxs4;
     p36_vk_kernel moe_down_q2k_sum_decode_iq3xxs4r4;
     p36_vk_kernel moe_down_q2k_sum_decode_q3k;
     p36_vk_kernel moe_down_q2k_sum_decode_q3kr4;
     p36_vk_kernel moe_gate_up_q4k_f32b;
+    p36_vk_kernel moe_gate_up_q4k_f32b_r4;
     p36_vk_kernel moe_down_q4k_sum_decode;
+    p36_vk_kernel moe_down_q4k_sum_decode_split_r4;
+    p36_vk_kernel moe_gate_up_gemm_q2k;
+    p36_vk_kernel moe_gate_up_gemm_q2k_t16;
+    p36_vk_kernel moe_gate_up_f32b_q2k;
+    p36_vk_kernel moe_down_sum_decode_q2k;
+    p36_vk_kernel moe_gate_up_gemm_iq4nl;
+    p36_vk_kernel moe_gate_up_gemm_iq4nl_t16;
+    p36_vk_kernel moe_down_gemm_iq4nl;
+    p36_vk_kernel moe_down_gemm_iq4nl_t16;
+    p36_vk_kernel moe_gate_up_f32b_iq4nl;
+    p36_vk_kernel moe_down_sum_decode_iq4nl;
+    p36_vk_kernel moe_gate_up_gemm_iq2xs;
+    p36_vk_kernel moe_gate_up_gemm_iq2xs_t16;
+    p36_vk_kernel moe_down_gemm_iq2xs;
+    p36_vk_kernel moe_down_gemm_iq2xs_t16;
+    p36_vk_kernel moe_gate_up_f32b_iq2xs;
+    p36_vk_kernel moe_down_sum_decode_iq2xs;
+    p36_vk_kernel moe_gate_up_gemm_iq1s;
+    p36_vk_kernel moe_gate_up_gemm_iq1s_t16;
+    p36_vk_kernel moe_down_gemm_iq1s;
+    p36_vk_kernel moe_down_gemm_iq1s_t16;
+    p36_vk_kernel moe_gate_up_f32b_iq1s;
+    p36_vk_kernel moe_down_sum_decode_iq1s;
+    p36_vk_kernel moe_gate_up_f32b_iq3s;
+    p36_vk_kernel moe_gate_up_f32b_q5k;
+    p36_vk_kernel moe_down_sum_decode_q5k;
+    p36_vk_kernel moe_gate_up_f32b_q6k;
+    p36_vk_kernel moe_down_sum_decode_q6k;
+    p36_vk_kernel moe_gate_up_f32b_iq4xs;
+    p36_vk_kernel moe_down_sum_decode_iq4xs;
+    p36_vk_kernel moe_gate_up_f32b_iq3s_r4;
+    p36_vk_kernel moe_gate_up_f32b_q5k_r4;
+    p36_vk_kernel moe_down_sum_decode_q5k_split_r4;
+    p36_vk_kernel moe_gate_up_f32b_q6k_r4;
+    p36_vk_kernel moe_down_sum_decode_q6k_split_r4;
+    p36_vk_kernel moe_gate_up_f32b_q5k_r4_l16;
+    p36_vk_kernel moe_down_sum_decode_q5k_split_r4_l16;
+    p36_vk_kernel moe_gate_up_f32b_iq4xs_r4;
+    p36_vk_kernel moe_down_sum_decode_iq4xs_split_r4;
+    p36_vk_kernel moe_gate_up_f32b_q2k_r4;
+    p36_vk_kernel moe_down_sum_decode_q2k_split_r4;
+    p36_vk_kernel moe_gate_up_f32b_iq4nl_r4;
+    p36_vk_kernel moe_down_sum_decode_iq4nl_split_r4;
+    p36_vk_kernel moe_gate_up_f32b_iq2xs_r4;
+    p36_vk_kernel moe_down_sum_decode_iq2xs_split_r4;
+    p36_vk_kernel moe_gate_up_f32b_iq1s_r4;
+    p36_vk_kernel moe_down_sum_decode_iq1s_split_r4;
     p36_vk_kernel moe_gate_up_gemm;
     p36_vk_kernel moe_gate_up_gemm_iq2s;
     p36_vk_kernel moe_gate_up_gemm_iq3xxs;
@@ -303,6 +354,26 @@ typedef struct {
     p36_vk_kernel moe_down_gemm_iq3s_t16;
     p36_vk_kernel moe_down_gemm_iq3xxs_t16;
     p36_vk_kernel moe_down_gemm_q3k_t16;
+    p36_vk_kernel moe_gate_up_gemm_q4k;
+    p36_vk_kernel moe_gate_up_gemm_q4k_t16;
+    p36_vk_kernel moe_down_gemm_q4k;
+    p36_vk_kernel moe_down_gemm_q4k_t16;
+    p36_vk_kernel moe_gate_up_gemm_q5k;
+    p36_vk_kernel moe_gate_up_gemm_q5k_t16;
+    p36_vk_kernel moe_down_gemm_q5k;
+    p36_vk_kernel moe_down_gemm_q5k_t16;
+    p36_vk_kernel moe_gate_up_gemm_q6k;
+    p36_vk_kernel moe_gate_up_gemm_q6k_t16;
+    p36_vk_kernel moe_down_gemm_q6k;
+    p36_vk_kernel moe_down_gemm_q6k_t16;
+    p36_vk_kernel moe_gate_up_gemm_iq4xs;
+    p36_vk_kernel moe_gate_up_gemm_iq4xs_t16;
+    p36_vk_kernel moe_down_gemm_iq4xs;
+    p36_vk_kernel moe_down_gemm_iq4xs_t16;
+    p36_vk_kernel moe_gate_up_gemm_q80;
+    p36_vk_kernel moe_gate_up_gemm_q80_t16;
+    p36_vk_kernel moe_down_gemm_q80;
+    p36_vk_kernel moe_down_gemm_q80_t16;
     p36_vk_kernel moe_matvec;
     p36_vk_kernel moe_matvec_fast;
     p36_vk_kernel dense_iq3_xxs_decode;
@@ -344,18 +415,24 @@ typedef struct {
     p36_vk_kernel dense_extra_mmq_ptq1_0;
     p36_vk_kernel dense_extra_mmq_iq2s;
     p36_vk_kernel dense_kquant_mmq;
+    p36_vk_kernel dense_q4k_mmq;
+    p36_vk_kernel dense_q5k_mmq;
     p36_vk_kernel dense_q6k_mmq;
     p36_vk_kernel predequant_b16;
     p36_vk_kernel dense_kquant_decode;
     p36_vk_kernel dense_q4k_decode;
     p36_vk_kernel dense_q4k_decode_r1;
     p36_vk_kernel dense_q5k_decode;
+    p36_vk_kernel dense_q5k_decode_fast;
+    p36_vk_kernel dense_q5k_decode_fast_r1;
     p36_vk_kernel dense_q6k_decode;
     p36_vk_kernel dense_kquant_decode_f16act;
     p36_vk_kernel dense_q4k_decode_f16act;
     p36_vk_kernel dense_q4k_decode_r1_f16act;
     p36_vk_kernel dense_q5k_decode_f16act;
     p36_vk_kernel dense_q6k_decode_f16act;
+    p36_vk_kernel dense_q6k_decode_fast;
+    p36_vk_kernel dense_q6k_decode_fast_r1;
     p36_vk_kernel dense_q3k_decode;
     p36_vk_kernel dense_q2k_decode;
     p36_vk_kernel dense_q3k_rows;
@@ -373,6 +450,8 @@ typedef struct {
     p36_vk_kernel moe_reduce;
     p36_vk_kernel moe_down_route_reduce;
     p36_vk_kernel moe_down_route_reduce_tail;
+    p36_vk_kernel moe_down_route_reduce_f64;        /* previous build: 256 lanes, f64 fma32 (P36_VK_MOE_RR_OLD=1) */
+    p36_vk_kernel moe_down_route_reduce_tail_f64;
     p36_vk_kernel ffn_tail;
     p36_vk_kernel fwht;
     p36_vk_kernel signs_mul;
