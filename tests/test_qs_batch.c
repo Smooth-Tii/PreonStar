@@ -184,7 +184,7 @@ int main(void) {
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_SAMPLE, "bias count != extra_len is refused");
         b = base(2, QS_F_SAMPLE);
         { qs_sample_req q = req(QS_SF_JSON, 0, 1); memcpy(b.extra[1], &q, sizeof(q)); }
-        CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_SAMPLE, "a reserved sample flag is refused");
+        CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_SAMPLE, "QS_SF_JSON in a batch row is refused (JSON rows run as single STEPs)");
         CHECK(qs_bstep_parse(buf, 10, 1, 0, &v) == QS_PE_SHORT, "shorter than the header");
         b = base(2, QS_F_LOGITS);
         CHECK(qs_bstep_parse(buf, 16 + 20, 1, 0, &v) == QS_PE_SHORT, "rows cut off");

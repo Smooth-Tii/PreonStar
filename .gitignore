@@ -144,4 +144,5 @@ __pycache__/
 /tests/test_qs_sample
 /tests/test_q4snap_fmt
 /tests/test_qs_batch
+/tests/test_qs_json
 /tests/test_qwen4_stage_batch

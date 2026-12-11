@@ -142,7 +142,7 @@ int main(void) {
         h.flags = QS_F_SAMPLE;
         qs_sample_req r = req(QS_SF_JSON, 0u);
         len = frame(&h, &r, NULL, NULL, toks, P36_RPC_F_PREFILL, 0u);
-        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "JSON mode is refused (no p36_json_mode.h here)");
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) != 0, "QS_SF_JSON without its qs_json_wire is refused (tests/test_qs_json.c)");
         r = req(0u, 2u);
         len = frame(&h, &r, NULL, NULL, toks, P36_RPC_F_PREFILL, 0u);
         CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "n_bias without QS_SF_BIAS_SET is refused");

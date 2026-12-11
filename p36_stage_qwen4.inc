@@ -223,9 +223,15 @@ static int q4w_store_bias(q4w_slot *sl, const qs_step_view *v) {
     return 0;
 }
 
+static int q4w_json_pick(void *ctx, int preferred, p36_json_state *st, int *how) {
+    return p36_session_json_pick((p36_session *)ctx, preferred, st, how);
+}
+
 /* The earlier v3 per-token selection on the last stage, in the server's order: think-close rank, else the penalized
- * sampler, then the EOS replacement for ignore_eos. The session holds the logits of the current position. */
-static int q4w_sample(p36_engine *e, q4w_slot *sl, const qs_sample_req *q, qs_sample_res *res) {
+ * sampler, then (QS_SF_JSON) the JSON pick, then the EOS replacement for ignore_eos. The session holds the logits of
+ * the current position. jin: the request's qs_json_wire (QS_SF_JSON) or NULL; jout: the reply's (zeroed without it). */
+static int q4w_sample(p36_engine *e, q4w_slot *sl, const qs_sample_req *q, const uint8_t *jin, qs_json_wire *jout,
+                      qs_sample_res *res) {
     p36_session *s = sl->s;
     const uint32_t pos = (uint32_t)p36_session_pos(s);
     const long g0 = qs_gen_start(pos, q->n_gen);
@@ -240,6 +246,15 @@ static int q4w_sample(p36_engine *e, q4w_slot *sl, const qs_sample_req *q, qs_sa
     int token = close_rank > 0 ? q->close_id :
         p36_session_sample_penalized(s, q->temperature, q->top_k, q->top_p, q->min_p, gen, (int)q->n_gen,
                                      q->presence, q->frequency, q->repeat, &bias, &rng);
+    if (jout) memset(jout, 0, sizeof(*jout));
+    if (q->flags & QS_SF_JSON) {
+        /* the server's order: the pick sees the sampler's token before any EOS replacement (server_16 json_active) */
+        qs_json_wire in;
+        if (!jin) return -1;
+        memcpy(&in, jin, sizeof(in));
+        token = qs_json_apply(q->flags, close_rank, &in, token, q4w_json_pick, s, jout);
+        if (token < 0) return -1;
+    }
     const int eos = p36_token_eos(e);
     if ((q->flags & QS_SF_IGNORE_EOS) && token == eos)
         token = p36_session_argmax_penalized_excluding(s, eos, gen, (int)q->n_gen, q->presence, q->frequency, q->repeat, &bias);
@@ -313,7 +328,7 @@ static int q4w_sample_draft(q4w_t *W, q4w_slot *sl, const qs_sample_req *req, ui
         if ((int32_t)sq->pad < 0 || (int32_t)sq->pad >= W->n_vocab) { snprintf(err, errlen, "forced token out of range"); return -1; }
         res.token = (int32_t)sq->pad;
         res.rng_after = rng_in;
-    } else if (q4w_sample(W->e, sl, &q, &res) != 0) { snprintf(err, errlen, "sampling failed"); return -1; }
+    } else if (q4w_sample(W->e, sl, &q, NULL, NULL, &res) != 0) { snprintf(err, errlen, "sampling failed"); return -1; }
     sr->rng_sampled = res.rng_after;
     sr->next_t0 = res.token;
     sr->close_rank = res.close_rank;
@@ -505,10 +520,12 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         blen = sizeof(sr);
     } else if (h.flags & QS_F_SAMPLE) {
         qs_sample_res res;
+        qs_json_wire jout;
         memset(&res, 0, sizeof(res));
-        if (q4w_sample(W->e, sl, &v.req, &res) != 0) { worker_err(fd, "STEP", "sampling failed"); return 1; }
+        if (q4w_sample(W->e, sl, &v.req, v.json, &jout, &res) != 0) { worker_err(fd, "STEP", "sampling failed"); return 1; }
         memcpy(body, &res, sizeof(res));
         blen = sizeof(res);
+        if (v.req.flags & QS_SF_JSON) { memcpy(body + blen, &jout, sizeof(jout)); blen += sizeof(jout); }
     } else if (h.flags & QS_F_LOGITS_OUT) {
         blen = (size_t)rows * (size_t)W->n_vocab * sizeof(float);
         memcpy(body, W->lg, blen);
@@ -589,7 +606,7 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         for (uint32_t r = 0; r < n; r++) {
             qs_sample_res res;
             memset(&res, 0, sizeof(res));
-            if (q4w_sample(W->e, sl[r], &v.rv[r].req, &res) != 0) { worker_err(fd, "STEP_BATCH", "sampling failed"); return 1; }
+            if (q4w_sample(W->e, sl[r], &v.rv[r].req, NULL, NULL, &res) != 0) { worker_err(fd, "STEP_BATCH", "sampling failed"); return 1; }
             memcpy(body + (size_t)r * sizeof(res), &res, sizeof(res));
         }
         blen = (size_t)n * sizeof(qs_sample_res);
@@ -821,6 +838,7 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
              * P36_QSTAGE_BATCH=0 (A/B) */
             const char *qb = getenv("P36_QSTAGE_BATCH");
             r.pad |= qs_caps_batch_bit(mtp_sessions, qb && qb[0] == '0');
+            if (W->last) r.pad |= QS_CAP_JSON;   /* response_format: QS_SF_JSON on a sample STEP */
         }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }

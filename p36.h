@@ -587,9 +587,9 @@ int p36_sessions_eval_batch(p36_decode_item *items, int count,
 /* ---- Qwen4 BCQ pool coordinator, the p36_pool_* interface -----------------------------------------------------------
  * The server (server_15, server_16) calls these only behind `s->qpool`. Implemented in src/core/core_qwen4_pool.inc
  * A CPU-only build reports "not available".
- * Names and semantics follow an earlier pool interface, so the server code ports with few edits. Deviations: no JSON
- * fields in p36_remote_sample (a --qpool server refuses response_format), err/errlen on the spec calls, and the three additions
- * marked NEW (p36_qpool_available, p36_pool_spec_supported, p36_pool_session_set_mtp). */
+ * Names and semantics follow an earlier pool interface, so the server code ports with few edits. Deviations: err/errlen on
+ * the spec calls, and the additions marked NEW (p36_qpool_available, p36_pool_spec_supported, p36_pool_session_set_mtp,
+ * p36_pool_json_supported). */
 
 /* NEW. True when the coordinator is built in. A server started with --qpool refuses to run when this is false (the
  * engine open would otherwise ignore the option and serve on S1 alone). */
@@ -632,9 +632,18 @@ typedef struct {
     bool ignore_eos;
     p36_logit_bias bias;
     uint64_t rng;
+    /* response_format: json != 0 constrains this token on the last stage with the single-node pick
+     * (p36_session_json_pick, after the sampler, before the ignore_eos replacement), unless the think close is taken by
+     * its rank. json_st is the validator state before the token. Never with the p36_pool_spec_* calls (refused). */
+    bool json;
+    p36_json_state json_st;
 } p36_remote_sample;
-typedef struct { int token, close_rank; uint64_t rng_after; } p36_remote_sample_result;
+/* json_ok: the last stage ran the pick (json set, no think-close rank); json_st is then the state after the token and
+ * json_how p36_json_pick's *how (3 = nothing continues the object: the token is EOS). */
+typedef struct { int token, close_rank; uint64_t rng_after; bool json_ok; int json_how; p36_json_state json_st; } p36_remote_sample_result;
 bool p36_pool_head_remote(p36_engine *e);
+/* NEW. True when the last stage serves JSON mode (its CREATE reply carried QS_CAP_JSON). */
+bool p36_pool_json_supported(p36_engine *e);
 /* Arm: the session's next evaluated token (p36_session_eval, a continuous step) also samples on the last stage;
  * p36_pool_sample_take returns that result afterwards (-1: none arrived). 0 = ok, -1 = refused. */
 int p36_pool_sample_arm(p36_session *s, const p36_remote_sample *rq, char *err, size_t errlen);

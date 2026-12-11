@@ -72,7 +72,7 @@ extern char **environ;   /* HELLO_EXT: the numerics env list (qs_env_collect) */
 #define Q4P_DL_DECODE_MS 10000
 #define Q4P_DL_PREFILL_MS 60000
 #define Q4P_DL_CTRL_MS 30000
-#define Q4P_EXTRA_CAP (sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u + sizeof(qs_spec_req))
+#define Q4P_EXTRA_CAP (sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u + sizeof(qs_json_wire) + sizeof(qs_spec_req))
 
 enum { Q4P_ST_A = 0, Q4P_ST_LAST = 1, Q4P_ST_DONE = 2 };     /* sent to worker A (relay pending), to the last stage, done */
 /* last-stage reply body: int32 ack, qs_sample_res, logits rows, qs_spec_res */
@@ -87,6 +87,7 @@ typedef struct {
     p36_session *rsess;                 /* QS_F_SAMPLE: the session that receives the result */
     const uint8_t *extra;               /* relay: qs_sample_req + bias for the last stage (the session's q4p_extra) */
     uint32_t extra_len;
+    bool rjson;                         /* the sample request carried QS_SF_JSON: the reply adds a qs_json_wire */
     float *lg_dst;                      /* QS_F_LOGITS_OUT: the rows land here */
     /* pool batch (QS_STEP_BATCH, one worker only): nb rows of continuous decode, matched by bseq; 0 = a STEP entry */
     uint8_t nb;
@@ -620,6 +621,7 @@ static int q4p_pump(q4p_pool *Q, bool block) {
                         bs->q4p_res_token = res.token;
                         bs->q4p_res_rank = res.close_rank;
                         bs->q4p_res_rng = res.rng_after;
+                        bs->q4p_res_json_ok = false;   /* JSON rows never join a batch */
                         bs->q4p_res_valid = true;
                     }
                     bs->q4p_pref_pos = en->bpos[k];
@@ -648,16 +650,25 @@ static int q4p_pump(q4p_pool *Q, bool block) {
         const uint8_t *body = Q->rl + sizeof(h);
         const size_t blen = len - sizeof(h);
         if (!en) snprintf(why, sizeof(why), "last-stage reply for slot %u position %u flags 0x%x matches no open step", h.slot, h.pos0, h.flags);
-        else if (blen != qs_reply_body_len(en->lflags, en->n_tok, Q->n_vocab))
+        else if (blen != qs_reply_body_len_j(en->lflags, en->n_tok, Q->n_vocab, en->rjson))
             snprintf(why, sizeof(why), "last-stage reply of %zu bytes at slot %u position %u", blen, h.slot, h.pos0);
         else {
             if (en->rk == Q4P_R_SAMPLE && en->rsess) {
                 qs_sample_res res;
                 memcpy(&res, body, sizeof(res));
+                en->rsess->q4p_res_json_ok = false;
+                if (en->rjson) {   /* the validator state after the token */
+                    qs_json_wire jw;
+                    memcpy(&jw, body + sizeof(res), sizeof(jw));
+                    if (qs_json_unpack(&en->rsess->q4p_res_json, &jw) != 0 || jw.how > 3u)
+                        snprintf(why, sizeof(why), "%s returned an invalid JSON state at slot %u position %u",
+                                 q4p_who(Q, Q->nw - 1), h.slot, h.pos0);
+                    else { en->rsess->q4p_res_json_ok = true; en->rsess->q4p_res_how = jw.how; }
+                }
                 en->rsess->q4p_res_token = res.token;
                 en->rsess->q4p_res_rank = res.close_rank;
                 en->rsess->q4p_res_rng = res.rng_after;
-                en->rsess->q4p_res_valid = true;
+                en->rsess->q4p_res_valid = !why[0];
             } else if (en->rk == Q4P_R_ROWS && en->lg_dst) {
                 memcpy(en->lg_dst, body, blen);
             } else if (en->rk == Q4P_R_SPEC && en->slot < QS_MAX_SLOTS) {   /* read by the spec finish/start */
@@ -782,6 +793,7 @@ static bool q4p_push_send(q4p_pool *Q, const q4p_ent *tmpl, const int *tokens, s
     q4p_ent *en = &Q->ring[Q->tail % Q4P_RING];
     en->slot = tmpl->slot; en->pos0 = tmpl->pos0; en->n_tok = tmpl->n_tok; en->lflags = tmpl->lflags;
     en->rk = tmpl->rk; en->sess = tmpl->sess; en->rsess = tmpl->rsess; en->extra = tmpl->extra; en->extra_len = tmpl->extra_len;
+    en->rjson = tmpl->rjson;
     en->lg_dst = tmpl->lg_dst;
     en->nb = 0;   /* a STEP entry (pool batch entries go through q4p_push_send_batch) */
     en->st = Q->nw == 1 ? Q4P_ST_LAST : Q4P_ST_A;
@@ -817,6 +829,7 @@ static bool q4p_step(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_
             if (sample_after) *sample_after = s->q4p_armed;
         } else if (s->q4p_armed) {
             t.lflags |= QS_F_SAMPLE; t.rk = Q4P_R_SAMPLE; t.rsess = s; t.extra = s->q4p_extra; t.extra_len = s->q4p_extra_len;
+            t.rjson = s->q4p_json;
             armed = true;
         } else {
             t.lflags |= QS_F_LOGITS;
@@ -872,6 +885,7 @@ static int q4p_send_sample_only(q4p_pool *Q, p36_session *s, uint32_t *idx, char
     memset(en, 0, offsetof(q4p_ent, toks));
     en->slot = slot; en->pos0 = pos; en->n_tok = 0u; en->lflags = h.flags; en->st = Q4P_ST_LAST;
     en->rk = draft ? Q4P_R_SPEC : Q4P_R_SAMPLE; en->rsess = s;
+    en->rjson = !draft && (r.flags & QS_SF_JSON) != 0u;
     *idx = Q->tail;
     s->q4p_res_valid = false;
     if (draft) Q->spec_valid[slot] = false;
@@ -1736,7 +1750,8 @@ int p36_pool_decode_submit_many(p36_engine *e, p36_session **ss, const int *toke
         p36_session *s = ss[i];
         if (!s || q4p_of(s->engine) != Q) { if (Q4P_ERR(i)) snprintf(Q4P_ERR(i), errlen, "not a session of this pool"); continue; }
         if (q4p_cont_check(Q, s, Q4P_ERR(i), errlen) != 0) continue;
-        const bool batchable = q4p_batch_ok(Q) && !s->q4p_mtp && Q->mtp_fill != 2;
+        /* a JSON-mode sample (QS_SF_JSON) runs as a single STEP: QS_STEP_BATCH carries no JSON state */
+        const bool batchable = q4p_batch_ok(Q) && !s->q4p_mtp && Q->mtp_fill != 2 && !(s->q4p_armed && s->q4p_json);
         if (!batchable) { single[ns++] = i; continue; }
         const int k = s->q4p_armed ? 1 : 0;
         lst[k][nl[k]++] = i;
@@ -2073,9 +2088,27 @@ static int q4p_build_extra(q4p_pool *Q, p36_session *s, const p36_remote_sample 
         }
         s->q4p_bias_hash = hsh;
     }
+    s->q4p_json = false;
+    if (rq->json) {   /* response_format: the validator state before this token follows the bias block */
+        if (!qs_caps_json(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE))) {
+            if (err && errlen) snprintf(err, errlen, "response_format needs a last-stage worker that serves JSON mode (QS_CAP_JSON)");
+            return -1;
+        }
+        r.flags |= QS_SF_JSON;
+        qs_json_wire jw;
+        qs_json_pack(&jw, &rq->json_st, 0);
+        memcpy(s->q4p_extra + len, &jw, sizeof(jw));
+        len += (uint32_t)sizeof(jw);
+        s->q4p_json = true;
+    }
     memcpy(s->q4p_extra, &r, sizeof(r));
     s->q4p_extra_len = len;
     return 0;
+}
+
+bool p36_pool_json_supported(p36_engine *e) {
+    q4p_pool *Q = q4p_of(e);
+    return Q && qs_caps_json(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE));
 }
 
 int p36_pool_sample_arm(p36_session *s, const p36_remote_sample *rq, char *err, size_t errlen) {
@@ -2094,7 +2127,12 @@ int p36_pool_sample_take(p36_session *s, p36_remote_sample_result *out) {
     if (!Q || !out) return -1;
     pthread_mutex_lock(&Q->mu);   /* the pump writes the result under mu */
     const bool ok = s->q4p_res_valid;
-    if (ok) { out->token = s->q4p_res_token; out->close_rank = s->q4p_res_rank; out->rng_after = s->q4p_res_rng; s->q4p_res_valid = false; }
+    if (ok) {
+        out->token = s->q4p_res_token; out->close_rank = s->q4p_res_rank; out->rng_after = s->q4p_res_rng; s->q4p_res_valid = false;
+        out->json_ok = s->q4p_res_json_ok; out->json_how = s->q4p_res_how;
+        if (s->q4p_res_json_ok) out->json_st = s->q4p_res_json; else p36_json_init(&out->json_st);
+        s->q4p_res_json_ok = false;
+    }
     s->q4p_armed = false;   /* an armed request that no step took (the eval failed before sending) is dropped */
     pthread_mutex_unlock(&Q->mu);
     return ok ? 0 : -1;
@@ -2168,6 +2206,10 @@ static int q4p_spec_refusal(q4p_pool *Q, char *err, size_t errlen) {
 /* s->q4p_extra = sample request (+ bias) + qs_spec_req {budget}. */
 static int q4p_spec_extra(q4p_pool *Q, p36_session *s, const p36_remote_sample *rq, uint32_t budget, int forced,
                           char *err, size_t errlen) {
+    if (rq && rq->json) {   /* JSON mode never speculates (the single-node path skips spec under json_mode too) */
+        if (err && errlen) snprintf(err, errlen, "pooled MTP is refused for a response_format request");
+        return -1;
+    }
     if (q4p_build_extra(Q, s, rq, err, errlen) != 0) return -1;
     const qs_spec_req sq = { budget, 0u, forced >= 0 ? QS_SQ_TOKEN : 0u, forced >= 0 ? (uint32_t)forced : 0u };
     memcpy(s->q4p_extra + s->q4p_extra_len, &sq, sizeof(sq));
@@ -2395,6 +2437,7 @@ int p36_pool_decode_wait_next(p36_engine *e, int timeout_ms, p36_session **out) 
 int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen) { (void)s; if (err && errlen) snprintf(err, errlen, "no GPU"); return 1; }
 int p36_pool_prefill_settle(p36_engine *e) { (void)e; return 0; }
 bool p36_pool_head_remote(p36_engine *e) { (void)e; return false; }
+bool p36_pool_json_supported(p36_engine *e) { (void)e; return false; }
 int p36_pool_sample_arm(p36_session *s, const p36_remote_sample *rq, char *err, size_t errlen) {
     (void)s; (void)rq; if (err && errlen) snprintf(err, errlen, "no GPU"); return -1;
 }

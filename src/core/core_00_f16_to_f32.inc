@@ -937,6 +937,10 @@ struct p36_session {
     bool q4p_mtp;               /* p36_pool_session_set_mtp: this request runs MTP (pooled) */
     int q4p_res_token, q4p_res_rank;
     uint64_t q4p_res_rng;
+    bool q4p_json;              /* the armed sample request carries QS_SF_JSON (response_format): a single STEP, no batch */
+    bool q4p_res_json_ok;       /* the result carries the JSON state after its token */
+    int q4p_res_how;            /* p36_json_pick's *how on the last stage */
+    p36_json_state q4p_res_json;
     uint8_t *q4p_extra;         /* qs_sample_req + bias pairs for the last stage */
     uint32_t q4p_extra_len;
     uint64_t q4p_bias_hash;

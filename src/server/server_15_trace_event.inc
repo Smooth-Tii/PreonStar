@@ -531,10 +531,14 @@ static int server_eval_token(server *s, server_slot *slot, int token,
 /* Head on the last stage (--qpool): evaluate the pending token and select the next one in ONE pool step, the last
  * stage samples. pend < 0: sample-only (the first token after the prefill). force_close: the server closes thinking
  * without looking at the logits (the sampler does not run, rng unchanged), so the pending token is evaluated plainly.
- * Returns the token, or -1 with err set. *rq carries the sampler settings, rng in and out. */
+ * Returns the token, or -1 with err set. *rq carries the sampler settings, rng in and out. res_out (may be NULL) gets the
+ * whole result (the JSON state after the token when rq->json; json_ok false on a forced close). */
 static int server_remote_select(server *s, server_slot *slot, int pend, bool force_close, int close_id,
-                                p36_remote_sample *rq, int *close_rank, char *err, size_t errlen) {
+                                p36_remote_sample *rq, int *close_rank, p36_remote_sample_result *res_out,
+                                char *err, size_t errlen) {
     p36_remote_sample_result res;
+    memset(&res, 0, sizeof(res));
+    if (res_out) memset(res_out, 0, sizeof(*res_out));
     *close_rank = 0;
     if (force_close) {
         if (pend >= 0 && server_eval_token(s, slot, pend, err, errlen) != 0) return -1;
@@ -552,6 +556,7 @@ static int server_remote_select(server *s, server_slot *slot, int pend, bool for
     }
     rq->rng = res.rng_after;
     *close_rank = res.close_rank;
+    if (res_out) *res_out = res;
     return res.token;
 }
 

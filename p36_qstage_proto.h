@@ -93,6 +93,10 @@ static inline int qs_caps_batch(uint32_t caps) { return (caps & QS_CAP_BATCH) !=
 static inline uint32_t qs_caps_batch_bit(int mtp_sessions, int disabled) {
     return (mtp_sessions || disabled) ? 0u : QS_CAP_BATCH;
 }
+/* JSON mode: bit 2 = this last stage serves QS_SF_JSON on a QS_F_SAMPLE STEP (p36_qstage_sample.h). An older worker sends
+ * 0 and refuses the flag; the coordinator then keeps refusing response_format with --qpool. Bits 3..7 stay reserved: 0. */
+#define QS_CAP_JSON 4u
+static inline int qs_caps_json(uint32_t caps) { return (caps & QS_CAP_JSON) != 0u; }
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* QS_STEP_BATCH header and row. magic tells a batch reply from a STEP reply (a STEP echo starts with its slot, which is
  * < QS_MAX_SLOTS). seq: chosen by the coordinator, echoed, matches the reply to its ring entry. extra_len: bytes of this
