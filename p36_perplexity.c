@@ -12,9 +12,15 @@
  *
  * --dump FILE writes one record per scored token for paired comparisons:
  *   int32 target, int32 argmax, float nll, float p_argmax
+ *
+ * --kld-save FILE / --kld-base FILE: KL divergence between two runs (possibly
+ * two quantizations) without both models in memory.  Run 1 saves the
+ * reference log-probs of every scored token, run 2 compares against them.
+ * Batched mode only.  File format and math: p36_kld.c.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "p36.h"
+#include "p36_kld.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -94,6 +100,54 @@ static double log_sum_exp(const float *lg, int nv) {
     return mx + log(sum);
 }
 
+/* Per-row hook state for --kld-save / --kld-base. */
+typedef struct {
+    FILE *f;
+    bool save;
+    uint32_t n_vocab;
+    const int *buf;        /* current chunk tokens (targets) */
+    int first;
+    double *lp_new, *lp_base;
+    uint8_t *scratch;
+    p36_kld_stats *stats;
+    long row;              /* global scored-row counter */
+    char msg[256];
+} kld_state;
+
+static int kld_row(void *ud, int o, const float *lg, int nv) {
+    kld_state *k = ud;
+    if ((uint32_t)nv != k->n_vocab) {
+        snprintf(k->msg, sizeof k->msg, "n_vocab %d from the engine, expected %u", nv, k->n_vocab);
+        return 1;
+    }
+    const int target = k->buf[k->first + o];
+    p36_log_softmax_d(lg, nv, k->lp_new);
+    if (k->save) {
+        if (p36_kld_record_write(k->f, target, k->lp_new, k->n_vocab, k->scratch) != 0) {
+            snprintf(k->msg, sizeof k->msg, "write failed at scored token %ld", k->row);
+            return 1;
+        }
+    } else {
+        int32_t bt = 0;
+        if (p36_kld_record_read(k->f, &bt, k->lp_base, k->n_vocab, k->scratch) != 0) {
+            snprintf(k->msg, sizeof k->msg, "base file ended early at scored token %ld", k->row);
+            return 1;
+        }
+        if (bt != target) {
+            snprintf(k->msg, sizeof k->msg, "target mismatch at scored token %ld: base %d, this run %d",
+                     k->row, (int)bt, target);
+            return 1;
+        }
+        if (target < 0 || (uint32_t)target >= k->n_vocab) {
+            snprintf(k->msg, sizeof k->msg, "target %d out of vocabulary at scored token %ld", target, k->row);
+            return 1;
+        }
+        p36_kld_stats_add(k->stats, k->lp_base, k->lp_new, nv, target);
+    }
+    k->row++;
+    return 0;
+}
+
 static void usage(void) {
     fprintf(stderr,
             "usage: p36-perplexity -m MODEL -f TEXT [options]\n"
@@ -106,11 +160,15 @@ static void usage(void) {
             "  --tokens FILE      eval6 tokens file (BCQTOK1); implies --decode, ctx/first from header\n"
             "  --write-ref FILE --ref-k K   write BCQREF1 teacher reference from this model (needs --tokens)\n"
             "  --kl-ref FILE --kl-out FILE  KL/top-k vs a BCQREF1 file; per-pos f32 kl,nll_q,q_tail,i32 flags\n"
-            "  --dump FILE        per-token records: i32 target, i32 argmax, f32 nll, f32 pmax\n");
+            "  --dump FILE        per-token records: i32 target, i32 argmax, f32 nll, f32 pmax\n"
+            "  --kld-save FILE    run 1: save reference log-probs (2*n_vocab+4 bytes per scored token)\n"
+            "  --kld-base FILE    run 2: compare against a --kld-save file (KLD, same-top-p, PPL ratio)\n"
+            "                     the two are mutually exclusive, batched mode only; both runs need\n"
+            "                     identical text, -c, --chunks, --bos and KV cache types\n");
 }
 
 int main(int argc, char **argv) {
-    const char *model = NULL, *file = NULL, *dump = NULL;
+    const char *model = NULL, *file = NULL, *dump = NULL, *kld_save = NULL, *kld_base = NULL;
     const char *tokfile = NULL, *wref = NULL, *klref = NULL, *klout = NULL;
     int ref_k = 1024, tok_first = 0;
     int n_ctx = 512, chunks = 0, bos = -1, prefill_chunk = 0;
@@ -136,6 +194,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ref-k") && has) ref_k = atoi(argv[++i]);
         else if (!strcmp(a, "--kl-ref") && has) klref = argv[++i];
         else if (!strcmp(a, "--kl-out") && has) klout = argv[++i];
+        else if (!strcmp(a, "--kld-save") && has) kld_save = argv[++i];
+        else if (!strcmp(a, "--kld-base") && has) kld_base = argv[++i];
         else { usage(); return 2; }
     }
     int32_t tok_nchunks = 0;
@@ -162,6 +222,14 @@ int main(int argc, char **argv) {
     if (klref && !klout) { fprintf(stderr, "p36-perplexity: --kl-ref needs --kl-out\n"); return 2; }
     if (ref_k < 5) { fprintf(stderr, "p36-perplexity: --ref-k must be >= 5\n"); return 2; }
     if (!model || !file || n_ctx < 4) { usage(); return 2; }
+    if (kld_save && kld_base) {
+        fprintf(stderr, "p36-perplexity: --kld-save and --kld-base are mutually exclusive\n");
+        return 2;
+    }
+    if ((kld_save || kld_base) && decode) {
+        fprintf(stderr, "p36-perplexity: --kld-save/--kld-base need the batched path, not --decode\n");
+        return 2;
+    }
     if (prefill_chunk <= 0) prefill_chunk = n_ctx;
 
     p36_engine_options opt = {0};
@@ -218,6 +286,75 @@ int main(int argc, char **argv) {
         lp_k = malloc(sizeof(float) * (size_t)ref_k); ids_k = malloc(sizeof(int) * (size_t)ref_k);
     }
     double kl_sum = 0, ptail_sum = 0, qtail_sum = 0; long n_t1 = 0, n_t5 = 0, n_s5 = 0;
+    kld_state kld = {0};
+    p36_kld_stats kstats = {0};
+    const bool kld_on = kld_save || kld_base;
+    if (kld_on) {
+        if (chunks <= 0) { fprintf(stderr, "p36-perplexity: no complete chunk to score\n"); return 1; }
+        const int nv = p36_qwen35_n_vocab();
+        p36_kld_header cur = {
+            .n_vocab = (uint32_t)nv, .n_ctx = (uint32_t)n_ctx, .n_chunks = (uint32_t)chunks,
+            .bos = bos >= 0 ? (uint32_t)bos : P36_KLD_NO_BOS,
+            .token_hash = p36_kld_hash_tokens(toks.v, (size_t)toks.len),
+            .n_scored = (uint64_t)chunks * (uint64_t)per_chunk,
+        };
+        kld.n_vocab = cur.n_vocab;
+        kld.first = first;
+        kld.save = kld_save != NULL;
+        if (kld_save) {
+            const uint64_t need = p36_kld_file_bytes(&cur);
+            uint64_t avail = 0;
+            fprintf(stderr, "p36-perplexity: kld-save: %llu scored tokens x (4 + 2*%u) bytes = %.2f GiB\n",
+                    (unsigned long long)cur.n_scored, cur.n_vocab, (double)need / 1073741824.0);
+            if (p36_kld_free_bytes(kld_save, &avail) != 0) {
+                fprintf(stderr, "p36-perplexity: cannot stat the filesystem of %s\n", kld_save);
+                return 1;
+            }
+            if (avail < need) {
+                fprintf(stderr, "p36-perplexity: refusing: need %.2f GiB, only %.2f GiB free at %s\n",
+                        (double)need / 1073741824.0, (double)avail / 1073741824.0, kld_save);
+                return 1;
+            }
+            if (!(kld.f = fopen(kld_save, "wb"))) { perror(kld_save); return 1; }
+            if (p36_kld_header_write(kld.f, &cur) != 0) {
+                fprintf(stderr, "p36-perplexity: header write failed\n");
+                return 1;
+            }
+        } else {
+            p36_kld_header base;
+            char msg[256];
+            if (!(kld.f = fopen(kld_base, "rb"))) { perror(kld_base); return 1; }
+            const int hr = p36_kld_header_read(kld.f, &base);
+            if (hr != 0) {
+                fprintf(stderr, "p36-perplexity: %s: %s\n", kld_base,
+                        hr == 2 ? "bad magic, not a P36KLD01 file" : "short or unreadable header");
+                return 1;
+            }
+            if (p36_kld_header_compare(&base, &cur, msg, sizeof msg) != 0) {
+                fprintf(stderr, "p36-perplexity: %s does not match this run: %s\n", kld_base, msg);
+                return 1;
+            }
+            fseek(kld.f, 0, SEEK_END);
+            if ((uint64_t)ftell(kld.f) != p36_kld_file_bytes(&base)) {
+                fprintf(stderr, "p36-perplexity: %s has the wrong size (expected %llu bytes): truncated?\n",
+                        kld_base, (unsigned long long)p36_kld_file_bytes(&base));
+                return 1;
+            }
+            fseek(kld.f, (long)P36_KLD_HEADER_SIZE, SEEK_SET);
+            if (p36_kld_stats_init(&kstats, (size_t)cur.n_scored) != 0) {
+                fprintf(stderr, "p36-perplexity: out of memory for KLD values\n");
+                return 1;
+            }
+            kld.stats = &kstats;
+            kld.lp_base = malloc(sizeof(double) * (size_t)nv);
+        }
+        kld.lp_new = malloc(sizeof(double) * (size_t)nv);
+        kld.scratch = malloc((size_t)2 * (size_t)nv);
+        if (!kld.lp_new || !kld.scratch || (kld_base && !kld.lp_base)) {
+            fprintf(stderr, "p36-perplexity: out of memory for KLD buffers\n");
+            return 1;
+        }
+    }
 
     p36_session *s = NULL;
     if (p36_session_create(&s, e, n_ctx) != 0) { fprintf(stderr, "p36-perplexity: session create failed\n"); return 1; }
@@ -237,7 +374,15 @@ int main(int argc, char **argv) {
         memcpy(buf, toks.v + (size_t)c * n_ctx, sizeof(int) * (size_t)n_ctx);
         if (bos >= 0) buf[0] = bos;
         p36_tokens chunk = { .v = buf, .len = n_ctx, .cap = n_ctx };
-        if (!decode) {
+        if (!decode && kld_on) {
+            kld.buf = buf;
+            if (p36_session_score_tokens_rows(s, &chunk, first, nll, amax, pmax,
+                                              kld_row, &kld, err, sizeof(err)) != 0) {
+                fprintf(stderr, "p36-perplexity: chunk %d: %s%s%s\n", c, err,
+                        kld.msg[0] ? ": " : "", kld.msg);
+                return 1;
+            }
+        } else if (!decode) {
             if (p36_session_score_tokens(s, &chunk, first, nll, amax, pmax, err, sizeof(err)) != 0) {
                 fprintf(stderr, "p36-perplexity: chunk %d: %s\n", c, err);
                 return 1;
@@ -348,6 +493,17 @@ int main(int argc, char **argv) {
                "mean p_tail = %.3e  mean q_tail = %.3e  (K=%d, n=%ld)\n",
                kl_sum / count, 100.0 * n_t1 / count, 100.0 * n_t5 / count, 100.0 * n_s5 / count,
                ptail_sum / count, qtail_sum / count, ref_k, count);
+    if (kld_on) {
+        if (kld_save) {
+            if (fclose(kld.f) != 0) { fprintf(stderr, "p36-perplexity: kld-save: close failed\n"); return 1; }
+            printf("kld-save: wrote %ld scored tokens to %s\n", kld.row, kld_save);
+        } else {
+            fclose(kld.f);
+            p36_kld_stats_report(&kstats, stdout);
+            p36_kld_stats_free(&kstats);
+        }
+        free(kld.lp_new); free(kld.lp_base); free(kld.scratch);
+    }
     free(buf); free(nll); free(pmax); free(amax);
     if (!tokfile) p36_tokens_free(&toks);
     p36_session_free(s);

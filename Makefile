@@ -1490,8 +1490,25 @@ p36-agent: p36_agent.o p36_help.o p36_kvstore.o p36_ssd.o p36_prompt_prefix.o p3
 p36-eval: p36_eval.o p36_eval_cases.o p36_help.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ p36_eval.o p36_eval_cases.o p36_help.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
-p36-perplexity: p36_perplexity.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
-	$(CC) $(GPU_CFLAGS) -o $@ p36_perplexity.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+# Built without -ffast-math: the KLD math relies on NaN and -inf semantics.
+p36_kld.o: p36_kld.c p36_kld.h
+	$(CC) -O3 -Wall -Wextra -std=c99 -D_GNU_SOURCE -c -o $@ p36_kld.c
+
+p36_perplexity.o: p36_perplexity.c p36.h p36_kld.h
+
+p36-perplexity: p36_perplexity.o p36_kld.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ p36_perplexity.o p36_kld.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+
+# KL-divergence mode math and file format: model independent unit test.
+# Not part of `make test`; run with `make test-kld`.
+KLD_TEST := tests/test_ppl_kld
+
+$(KLD_TEST): tests/test_ppl_kld.c p36_kld.c p36_kld.h
+	$(CC) -O3 -Wall -Wextra -std=c99 -Werror -D_GNU_SOURCE -I. -o $@ tests/test_ppl_kld.c p36_kld.c -lm
+
+.PHONY: test-kld
+test-kld: $(KLD_TEST)
+	./$(KLD_TEST)
 
 # Qwen4 greedy parity probe against the llama.cpp reference (tests/qwen4_parity.py).
 tests/qwen4_parity: tests/qwen4_parity.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)

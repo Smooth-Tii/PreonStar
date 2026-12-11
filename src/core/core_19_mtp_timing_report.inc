@@ -2775,9 +2775,10 @@ int p36_compare_prefill_layers(p36_engine *p36_e,
  * tokens[0..p), the argmax token, and the argmax probability.  Output arrays
  * hold len - first entries (any may be NULL except nll_out).  The session is
  * invalidated before and after: this is a measurement path, not a cache. */
-int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first,
-                             float *nll_out, int *argmax_out, float *pmax_out,
-                             char *err, size_t errlen) {
+int p36_session_score_tokens_rows(p36_session *s, const p36_tokens *tokens, int first,
+                                  float *nll_out, int *argmax_out, float *pmax_out,
+                                  p36_score_row_fn row_fn, void *row_ud,
+                                  char *err, size_t errlen) {
     if (!s || !tokens || !nll_out || first < 1 || first >= tokens->len) {
         if (err && errlen) snprintf(err, errlen, "bad score arguments");
         return 1;
@@ -2852,6 +2853,11 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
                     ? (float)(lse - lg[target]) : NAN;
                 if (argmax_out) argmax_out[o] = am;
                 if (pmax_out) pmax_out[o] = (float)exp((double)mx - lse);
+                if (row_fn && row_fn(row_ud, o, lg, (int)n_vocab) != 0) {
+                    if (err && errlen) snprintf(err, errlen, "score row callback failed at row %d", o);
+                    rc = 1;
+                    break;
+                }
             }
         }
         i += n;
@@ -2863,6 +2869,15 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
 #else
     (void)argmax_out;
     (void)pmax_out;
+    (void)row_fn;
+    (void)row_ud;
     return p36_unsupported_runtime(err, errlen);
 #endif
+}
+
+int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first,
+                             float *nll_out, int *argmax_out, float *pmax_out,
+                             char *err, size_t errlen) {
+    return p36_session_score_tokens_rows(s, tokens, first, nll_out, argmax_out, pmax_out,
+                                         NULL, NULL, err, errlen);
 }
