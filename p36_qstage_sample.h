@@ -82,12 +82,13 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
     const uint32_t head = f & QS_F_HEAD_MASK;
     if (head & (head - 1u)) return QS_PE_FLAGS;                               /* at most one head reply kind */
     if (head && !last) return QS_PE_HEAD;
+    if ((f & QS_F_MTP_FILL) && !last) return QS_PE_HEAD;                      /* the MTP KV lives on the last stage */
     if ((f & QS_F_NEED_HIDDEN) && last) return QS_PE_HEAD;
     if ((f & QS_F_LOGITS_OUT) && !parity) return QS_PE_PARITY;
     if ((f & QS_F_VERIFY) && (f & (QS_F_SAMPLE | QS_F_LOGITS))) return QS_PE_FLAGS;   /* verify replies rows: LOGITS_OUT / TOP2 */
     if (v->h.n_tok > QS_MAX_CHUNK) return QS_PE_NTOK;
     if (v->h.n_tok == 0u && !(f & QS_F_SAMPLE)) return QS_PE_NTOK;          /* only a sample-only step carries no rows */
-    if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN))) return QS_PE_NTOK;
+    if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN | QS_F_MTP_FILL))) return QS_PE_NTOK;
     if ((f & QS_F_VERIFY) && v->h.n_tok > QS_MAX_VERIFY) return QS_PE_NTOK;
     size_t off = sizeof(qs_step);
     if (f & QS_F_SAMPLE) {

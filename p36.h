@@ -476,6 +476,11 @@ int p36_inkling2_stage_prefill_f(p36_engine *e, p36_session *s, const int *token
 #define P36_QWEN4_BOUNDARY_DIM 8192u
 #define P36_STAGE_VERIFY    8u
 #define P36_STAGE_CLOVER    16u
+/* P36_STAGE_LOGITS_DEV (last stage, plain forward or verify, logits_out must be NULL, not with TOP2): project the logits
+ * into rt->logits (verify: rt->spec_logits) and read nothing to the host.  The session sampler, the packed min-p path and
+ * the verify acceptance then read the GPU tensor (the host row is fetched lazily only for penalties or bias).  Without it
+ * a NULL logits_out computes no logits and a buffer forces a 993 KB readback per step. */
+#define P36_STAGE_LOGITS_DEV 32u
 int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
                               uint32_t il_start, uint32_t il_end,
                               const void *in_boundary, size_t in_bytes,
@@ -499,6 +504,10 @@ int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uin
 /* Hash of the settings that change kernels or numerics (KV types, GDN state precision, conv path, QSA,
  * context, quality).  All stages of one pipeline must agree.  0 for a non-Qwen4 session. */
 uint64_t p36_qwen4_stage_config_hash(const p36_session *s);
+/* Per-call MTP fill switch of the last stage: on = the forward and the commit fill the MTP KV (rt->mtp_enabled),
+ * off = they skip it.  Returns the previous state (0 or 1), or -ENOTSUP when the engine was opened without an MTP head
+ * (turning it on is refused then; turning it off is a no-op returning 0), or -EINVAL.  The caller restores the state. */
+int p36_qwen4_stage_mtp_fill(p36_session *s, int on);
 /* Test hooks for the stage gate: the production single-engine verify and commit. */
 int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
                           char *err, size_t errlen);

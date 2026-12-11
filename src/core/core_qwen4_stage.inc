@@ -165,9 +165,12 @@ int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, 
     int mode = Q4S_MODE_NORMAL;
     if (err && errlen) err[0] = '\0';
     if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
-    const uint32_t known = P36_STAGE_TOP2 | P36_STAGE_VERIFY | P36_STAGE_CLOVER;
+    const uint32_t known = P36_STAGE_TOP2 | P36_STAGE_VERIFY | P36_STAGE_CLOVER | P36_STAGE_LOGITS_DEV;
     if ((flags & ~known) != 0u || ((flags & P36_STAGE_VERIFY) && (flags & P36_STAGE_CLOVER)))
         Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: flags 0x%x are not supported", flags);
+    if ((flags & P36_STAGE_LOGITS_DEV) &&
+        (il_end != P36_N_LAYER || logits_out || (flags & P36_STAGE_TOP2)))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: LOGITS_DEV needs the last stage, logits_out NULL and no TOP2");
     mode = (int)q4s_mode_of(flags);
     const bool first = il_start == 0u, last = il_end == P36_N_LAYER;
     if (!tokens || n_tok == 0u || n_tok > rt->prefill_cap || n_tok > P36_RPC_MAX_TOK ||
@@ -221,7 +224,8 @@ int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, 
     if (mode == Q4S_MODE_NORMAL && pos0 == 0u) p36_gpu_stream_expert_cache_reset_route_hotness();
     s->mtp_draft_valid = false;
     fwd_started = true;
-    p36_gpu_tensor *ldev = !last ? NULL : (mode != Q4S_MODE_NORMAL ? rt->spec_logits : (logits_out ? rt->logits : NULL));
+    p36_gpu_tensor *ldev = !last ? NULL : (mode != Q4S_MODE_NORMAL ? rt->spec_logits
+                                                       : ((logits_out || (flags & P36_STAGE_LOGITS_DEV)) ? rt->logits : NULL));
     if (!q4s_forward(s, rt, tokens, n_tok, pos0, il_start, il_end, first ? NULL : rows_h, rows_h, mode, ldev))
         Q4S_FAIL(-EIO, "qwen4 stage_prefill: forward failed for layers [%u,%u) at %u", il_start, il_end, pos0);
     if (!last) {
@@ -278,9 +282,11 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
     if (err && errlen) err[0] = '\0';
     if (!sessions || !tokens || n_rows == 0u || n_rows > P36_RPC_MAX_ROWS)
         Q4S_FAIL(-EINVAL, "qwen4 stage_run: n_rows=%u must be 1..%u", n_rows, P36_RPC_MAX_ROWS);
-    if ((flags & ~P36_STAGE_TOP2) != 0u)
+    if ((flags & ~(P36_STAGE_TOP2 | P36_STAGE_LOGITS_DEV)) != 0u)
         Q4S_FAIL(-EINVAL, "qwen4 stage_run: flags 0x%x are not supported (verify runs through stage_prefill_f)", flags);
     const bool first = il_start == 0u, last = il_end == P36_N_LAYER;
+    if ((flags & P36_STAGE_LOGITS_DEV) && (!last || logits_out || (flags & P36_STAGE_TOP2)))
+        Q4S_FAIL(-EINVAL, "qwen4 stage_run: LOGITS_DEV needs the last stage, logits_out NULL and no TOP2");
     for (uint32_t r = 0; r < n_rows; r++) {
         if ((ret = q4s_check(e, sessions[r], il_start, il_end, &rts[r], err, errlen)) != 0) goto done;
         p36_session *s = sessions[r];
@@ -331,7 +337,7 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
         s->mtp_draft_valid = false;
         s->spec_bonus_valid = false;
         if (!q4s_forward(s, rt, &tokens[r], 1u, pos, il_start, il_end, first ? NULL : row, row,
-                         Q4S_MODE_NORMAL, last && logits_out ? rt->logits : NULL)) {
+                         Q4S_MODE_NORMAL, last && (logits_out || (flags & P36_STAGE_LOGITS_DEV)) ? rt->logits : NULL)) {
             s->checkpoint_valid = false;
             Q4S_FAIL(-EIO, "qwen4 stage_run: forward of row %u failed for layers [%u,%u)", r, il_start, il_end);
         }
@@ -439,6 +445,17 @@ int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uin
     s->checkpoint.len = (int)s->spec_tail_start + (int)keep_n;
 done:
     return ret;
+}
+
+/* Per-call MTP fill switch.  The runtime opens with rt->mtp_enabled from the engine options; the last-stage
+ * forward and commit read it.  The MTP buffers exist only when the engine was opened with MTP (mtp_full.k). */
+int p36_qwen4_stage_mtp_fill(p36_session *s, int on) {
+    p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
+    if (!rt || !s->engine || s->engine->variant != P36_VARIANT_QWEN4EXP) return -EINVAL;
+    const int prev = rt->mtp_enabled ? 1 : 0;
+    if (on && !rt->mtp_full.k) return -ENOTSUP;
+    rt->mtp_enabled = on != 0;
+    return prev;
 }
 
 /* FNV-1a over the settings that change kernels or numerics.  Every stage of one pipeline must
@@ -617,6 +634,7 @@ int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uin
     return -ENOSYS;
 }
 uint64_t p36_qwen4_stage_config_hash(const p36_session *s) { (void)s; return 0; }
+int p36_qwen4_stage_mtp_fill(p36_session *s, int on) { (void)s; (void)on; return -ENOTSUP; }
 int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
                           char *err, size_t errlen) {
     (void)s; (void)tokens; (void)n; (void)logits_out; (void)err; (void)errlen;

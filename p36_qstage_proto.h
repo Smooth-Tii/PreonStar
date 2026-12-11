@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "p36_rpc.h"
@@ -28,7 +29,7 @@
 #define QS_MAX_SLOTS 8u
 
 /* ---- frame types (the KL frame "type" word). KL owns 1..11. ---- */
-#define QS_HELLO_EXT 30u     /* RESERVED: numerics env list after the HELLO. Refused in v5. */
+#define QS_HELLO_EXT 30u     /* C->W: the numerics env list (text, see qs_env_collect) after HELLO + auth -> RESULT qs_hello_ext_res + names */
 #define QS_CREATE 31u        /* qs_create -> RESULT qs_create_res */
 #define QS_STEP 32u          /* qs_step ... -> RESULT qs_step echo + body (see qs_reply_body_len) */
 /* 33 (QS_RESULT), 34 (QS_ERR), 36 (QS_RESULT_T) were reply ids of the earlier protocol. Not used here: replies are KL RESULT / ERROR. */
@@ -51,13 +52,16 @@
 #define QS_F_SAMPLE 16u          /* last stage: compute logits, sample (qs_sample_req follows the header), reply qs_sample_res */
 #define QS_F_LOGITS 32u          /* last stage: compute the logits and keep them in the slot's session, reply the ack */
 #define QS_F_POS3 64u            /* RESERVED, vision M-RoPE positions: refused */
-#define QS_F_DRAFT 128u          /* RESERVED for pooled MTP: draft after the sample, append qs_draft_res */
-#define QS_F_MTP_FILL 256u       /* RESERVED: fill MTP KV for these rows */
+#define QS_F_DRAFT 128u          /* RESERVED for pooled MTP: draft after the sample, append qs_draft_res. Refused */
+#define QS_F_MTP_FILL 256u       /* last stage only: fill the MTP KV for these rows; the slot keeps mtp_kv_end */
 #define QS_F_LOGITS_OUT 512u     /* last stage, parity: reply rows x n_vocab f32 (VERIFY: all rows). Worker needs --parity */
 #define QS_F_TOP2 1024u          /* last stage: reply rows x 2 int32 (argmax, second), found on the GPU */
-#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
+#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
 #define QS_F_HEAD_MASK (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
 
+/* HELLO_EXT reply: status 0 = the env lists agree. Else -EINVAL, n_diff = number of differing names, and the text after
+ * the struct is the comma separated list of those names (at most QS_ENV_NAMES_MAX bytes). */
+typedef struct { int32_t status; uint32_t n_diff; } qs_hello_ext_res;
 typedef struct { uint32_t slot, ctx; } qs_create;
 /* config_hash = p36_qwen4_stage_config_hash of the slot's new session. The coordinator
  * compares it with the hash of its own slot session and refuses the slot on a difference. 0 = not a Qwen4 session. */
@@ -78,15 +82,15 @@ static inline int qs_msg_id_known(uint32_t id) {
         return 0;
     }
 }
-/* 1 for an id this v5 worker serves, 0 for a reserved or unknown one (refused with an ERROR frame). */
+/* 1 for an id this worker serves, 0 for a reserved or unknown one (refused with an ERROR frame). */
 static inline int qs_msg_id_served(uint32_t id) {
-    return id == QS_CREATE || id == QS_STEP || id == QS_FREE || id == QS_SPEC_COMMIT || id == QS_SPEC_REWIND;
+    return id == QS_HELLO_EXT || id == QS_CREATE || id == QS_STEP || id == QS_FREE || id == QS_SPEC_COMMIT || id == QS_SPEC_REWIND;
 }
 _Static_assert((QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_HIDDEN_F16 | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 |
                 QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2) ==
                (QS_F_NEED_HIDDEN + QS_F_VERIFY + QS_F_HIDDEN_F16 + QS_F_PRIO + QS_F_SAMPLE + QS_F_LOGITS + QS_F_POS3 +
                 QS_F_DRAFT + QS_F_MTP_FILL + QS_F_LOGITS_OUT + QS_F_TOP2), "qs step flags share a bit");
-_Static_assert(sizeof(qs_step) == 16 && sizeof(qs_spec_ctl) == 16 && sizeof(qs_create_res) == 16, "fixed wire sizes");
+_Static_assert(sizeof(qs_step) == 16 && sizeof(qs_spec_ctl) == 16 && sizeof(qs_create_res) == 16 && sizeof(qs_hello_ext_res) == 8, "fixed wire sizes");
 
 /* HELLO of a Qwen4 stage: KL p36_rpc_hello with the Qwen4 dims and the qstage version in loop_count. The coordinator
  * presents [0, worker.il_start) (everything before that worker), so the ranges touch for 2 and for 3 stages. */
@@ -107,6 +111,8 @@ static inline p36_rpc_hello qs_make_hello(uint32_t il_start, uint32_t il_end, ui
     h.stage_id = stage_id; h.n_stages = n_stages;
     return h;
 }
+
+/* ---- handshake additions: model fingerprint and numerics env list ---- */
 
 /* Model fingerprint for the HELLO. A BCQ model is a directory, and the stages of a pipeline hold different file
  * subsets (the experts of their own layers only), so the directory itself is no model identity: it is fingerprinted
@@ -147,5 +153,131 @@ static inline uint64_t qs_stage_fingerprint(const char *model) {
     }
     return p36_rpc_model_fingerprint(model);
 }
+
+/* Numerics env list (HELLO_EXT). Every variable that changes a kernel or the numerics must agree on all stages: the
+ * config hash only covers settings kept in the session. Included: P36_VK_* (with P36_VK_RECURRENT_* and
+ * P36_VK_STRICT_PARITY), P36_QSA_*, P36_MTP_*, P36_REWIND_FULL. Excluded: names ending _PROF or _TIMING, names
+ * containing LOG, DEBUG, TRACE or VERBOSE (logging), and P36_QPOOL*, P36_SERVER_* (never in the prefixes above). */
+#define QS_ENV_MAX 8192u        /* bytes of the HELLO_EXT payload */
+#define QS_ENV_NAMES_MAX 1024u  /* bytes of the differing-name list in the reply */
+#define QS_ENV_LINES 256u
+static inline int qs_env_name_ok(const char *name, size_t nlen) {
+    static const char *const pre[] = { "P36_VK_", "P36_QSA_", "P36_MTP_" };
+    int in = 0;
+    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) {
+        const size_t pl = strlen(pre[i]);
+        if (nlen > pl && !memcmp(name, pre[i], pl)) in = 1;
+    }
+    if (nlen == 15u && !memcmp(name, "P36_REWIND_FULL", 15)) in = 1;
+    if (!in) return 0;
+    char tmp[128];
+    if (nlen >= sizeof(tmp)) return 0;
+    memcpy(tmp, name, nlen); tmp[nlen] = 0;
+    static const char *const tail[] = { "_PROF", "_TIMING" };
+    for (size_t i = 0; i < sizeof(tail) / sizeof(tail[0]); i++) {
+        const size_t tl = strlen(tail[i]);
+        if (nlen >= tl && !memcmp(tmp + nlen - tl, tail[i], tl)) return 0;
+    }
+    static const char *const has[] = { "LOG", "DEBUG", "TRACE", "VERBOSE" };
+    for (size_t i = 0; i < sizeof(has) / sizeof(has[0]); i++) if (strstr(tmp, has[i])) return 0;
+    return 1;
+}
+static inline int qs_env_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+/* Sorted "NAME=VALUE\n" lines of the included variables of envp (NULL-terminated, as environ). Returns the byte count
+ * (NUL after it, not counted), or -1 when it does not fit cap or QS_ENV_LINES. */
+static inline int qs_env_collect(char *const *envp, char *out, size_t cap) {
+    const char *sel[QS_ENV_LINES];
+    size_t n = 0;
+    for (size_t i = 0; envp && envp[i]; i++) {
+        const char *eq = strchr(envp[i], '=');
+        if (!eq || !qs_env_name_ok(envp[i], (size_t)(eq - envp[i]))) continue;
+        if (n == QS_ENV_LINES) return -1;
+        sel[n++] = envp[i];
+    }
+    qsort(sel, n, sizeof(sel[0]), qs_env_cmp);
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        const size_t l = strlen(sel[i]);
+        if (off + l + 2u > cap) return -1;
+        memcpy(out + off, sel[i], l); off += l;
+        out[off++] = '\n';
+    }
+    if (off >= cap) return -1;
+    out[off] = 0;
+    return (int)off;
+}
+typedef struct { const char *name, *val; size_t nlen, vlen; } qs_env_ent;
+static inline int qs_env_parse(const char *t, size_t len, qs_env_ent *e) {
+    int n = 0;
+    size_t i = 0;
+    while (i < len) {
+        const char *ln = t + i;
+        const char *nl = (const char *)memchr(ln, '\n', len - i);
+        const size_t l = nl ? (size_t)(nl - ln) : len - i;
+        const char *eq = (const char *)memchr(ln, '=', l);
+        if (!eq) return -1;
+        if (n == (int)QS_ENV_LINES) return -1;
+        e[n].name = ln; e[n].nlen = (size_t)(eq - ln); e[n].val = eq + 1; e[n].vlen = l - e[n].nlen - 1u;
+        n++;
+        i += l + (nl ? 1u : 0u);
+    }
+    return n;
+}
+static inline const qs_env_ent *qs_env_find(const qs_env_ent *e, int n, const qs_env_ent *k) {
+    for (int i = 0; i < n; i++) if (e[i].nlen == k->nlen && !memcmp(e[i].name, k->name, k->nlen)) return &e[i];
+    return NULL;
+}
+/* Compare two env lists. Returns the number of names that are set on one side only or differ in value (0 = agree),
+ * -1 when a list does not parse. names gets the comma separated list (truncated at cap, always NUL ended). */
+static inline int qs_env_diff(const char *a, size_t alen, const char *b, size_t blen, char *names, size_t cap) {
+    qs_env_ent ea[QS_ENV_LINES], eb[QS_ENV_LINES];
+    const int na = qs_env_parse(a, alen, ea), nb = qs_env_parse(b, blen, eb);
+    if (na < 0 || nb < 0) return -1;
+    if (names && cap) names[0] = 0;
+    size_t off = 0;
+    int diff = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const qs_env_ent *x = pass ? eb : ea, *y = pass ? ea : eb;
+        const int nx = pass ? nb : na, ny = pass ? na : nb;
+        for (int i = 0; i < nx; i++) {
+            const qs_env_ent *o = qs_env_find(y, ny, &x[i]);
+            if (pass && o) continue;                                   /* pass 1: only names missing on the first side */
+            if (o && o->vlen == x[i].vlen && !memcmp(o->val, x[i].val, x[i].vlen)) continue;
+            diff++;
+            if (names && off + x[i].nlen + 2u < cap) {
+                if (off) names[off++] = ',';
+                memcpy(names + off, x[i].name, x[i].nlen); off += x[i].nlen;
+                names[off] = 0;
+            }
+        }
+    }
+    return diff;
+}
+
+/* CREATE reply check, coordinator side. 0 = ok; else a message in err (clear, names both hashes). */
+static inline int qs_create_check(const qs_create_res *r, uint64_t mine, char *err, size_t errlen) {
+    if (r->status != 0) { snprintf(err, errlen, "worker could not create the slot (status %d)", (int)r->status); return -1; }
+    if (r->config_hash != mine) {
+        snprintf(err, errlen, "config hash differs: local %016llx worker %016llx (KV types, GDN state, QSA, ctx, prefill cap, quality)",
+                 (unsigned long long)mine, (unsigned long long)r->config_hash);
+        return -2;
+    }
+    return 0;
+}
+
+/* MTP KV watermark of a slot on the last stage: positions [0, end) have MTP KV rows. A STEP of n rows at pos0
+ * advances it only when it was filled and starts exactly at the watermark. A hole (a step without MTP_FILL) stays
+ * a hole: the watermark does not move past it. A restart at pos 0 resets it (the caller). */
+static inline uint32_t qs_mtp_kv_advance(uint32_t end, uint32_t pos0, uint32_t n, int filled) {
+    return (filled && end == pos0) ? pos0 + n : end;
+}
+/* A rewind to keep_n rows of a verify that started at start_pos cuts the watermark back. */
+static inline uint32_t qs_mtp_kv_rewind(uint32_t end, uint32_t start_pos, uint32_t keep_n) {
+    return end > start_pos + keep_n ? start_pos + keep_n : end;
+}
+/* A speculative cycle may start at pos only when the MTP KV is complete up to it. */
+static inline int qs_mtp_kv_ready(uint32_t end, uint32_t pos) { return end == pos; }
 
 #endif

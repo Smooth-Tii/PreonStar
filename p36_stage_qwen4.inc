@@ -5,7 +5,9 @@
  * p36_qstage_proto.h + p36_qstage_sample.h (frame ids, layouts and rules).
  *
  *   worker:      p36-stage --qwen4 --role worker --listen IP PORT -m BCQ_DIR --range LO HI [--ctx N] [--prefill-chunk N]
- *                [--no-mtp] [--parity] [--n-stages N] [--stage-id K] [--auth-secret-file F]
+ *                [--no-mtp] [--parity] [--mtp-fill request|always] [--n-stages N] [--stage-id K] [--auth-secret-file F]
+ *       (Handshake: the HELLO fingerprint is <BCQ_DIR>/bcq.json; HELLO_EXT env check before CREATE; LOGITS_OUT needs --parity;
+ *       SAMPLE keeps the logits on the GPU; QS_F_MTP_FILL fills the MTP KV per STEP, --mtp-fill always fills every row.)
  *       serves layers [LO,HI) of every slot. HI == 40: the last stage (logits, top2, sampling on this process).
  *   coordinator: p36-stage --qwen4 --role coordinator --connect IP PORT -m BCQ_DIR --cut C --corpus FILE [--depth 1500]
  *                [--steps 32] [--ctx 4096] [--prefill-chunk N] [--no-spec] [--dump PREFIX]
@@ -23,6 +25,8 @@
 #include "p36_qstage_proto.h"
 #include "p36_qstage_sample.h"
 #include "p36_qstage_pick.h"
+
+extern char **environ;
 
 static p36_engine *q4_open_engine(const char *model, uint32_t lo, uint32_t hi, int ctx, int chunk, bool mtp) {
     p36_engine_options opt;
@@ -63,6 +67,8 @@ typedef struct {
     int32_t vtok[QS_MAX_VERIFY];        /* the last verify of the slot */
     uint32_t v_start, v_n;
     bool v_pending;
+    bool v_fill;                        /* the pending verify ran with MTP fill: its commit fills too */
+    uint32_t mtp_kv_end;                /* positions [0, mtp_kv_end) have MTP KV rows (qs_mtp_kv_*) */
 } q4w_slot;
 
 typedef struct {
@@ -170,6 +176,9 @@ typedef struct {
     uint32_t lo, hi;
     int ctx_default;
     bool last, parity;
+    bool mtp_cap;          /* engine opened with an MTP head (not --no-mtp) */
+    bool fill_always;      /* --mtp-fill always: fill every row whatever the STEP says (no holes) */
+    bool env_ok;           /* HELLO_EXT received and equal: CREATE is refused before it */
     int n_vocab;
     q4w_slot slot[QS_MAX_SLOTS];
     uint8_t *out;          /* reply: qs_step echo + body */
@@ -204,6 +213,11 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         worker_err(fd, "STEP", "bias allocation failed");
         return 1;
     }
+    if ((h.flags & QS_F_MTP_FILL) && !W->mtp_cap) {
+        worker_err(fd, "STEP refused", "QS_F_MTP_FILL on a worker started with --no-mtp (no MTP head)");
+        return 1;
+    }
+    const bool fill = W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
     const bool verify = (h.flags & QS_F_VERIFY) != 0u;
     const uint32_t rows = verify ? h.n_tok : 1u;
     uint8_t *body = W->out + sizeof(qs_step);
@@ -217,11 +231,17 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
             memcpy(toks, v.toks, (size_t)h.n_tok * 4u);
             tk = toks;
         }
-        const bool head = (h.flags & QS_F_HEAD_MASK) != 0u;
-        void *lg = NULL;
-        if (head) lg = W->lg;   /* SAMPLE / LOGITS read the logits into the session too (q4s_read_logits) */
-        const uint32_t api = (verify ? P36_STAGE_VERIFY : 0u) | ((h.flags & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u);
+        /* LOGITS_OUT / TOP2 reply rows to the host. SAMPLE / LOGITS keep the logits on the GPU (P36_STAGE_LOGITS_DEV):
+         * no 993 KB readback per step, the session sampler reads rt->logits (host row only for penalties). */
+        void *lg = (h.flags & (QS_F_LOGITS_OUT | QS_F_TOP2)) ? (void *)W->lg : NULL;
+        const bool dev = !verify && (h.flags & (QS_F_SAMPLE | QS_F_LOGITS)) != 0u;
+        const uint32_t api = (verify ? P36_STAGE_VERIFY : 0u) | ((h.flags & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) |
+                             (dev ? P36_STAGE_LOGITS_DEV : 0u);
         size_t ob = 0;
+        if (W->last && W->mtp_cap && p36_qwen4_stage_mtp_fill(sl->s, fill ? 1 : 0) < 0) {
+            worker_err(fd, "STEP", "cannot switch the MTP fill");
+            return 1;
+        }
         int rc = v.prefill
             ? p36_qwen4_stage_prefill_f(W->e, sl->s, tk, h.n_tok, W->lo, W->hi, v.bnd, v.bnd_bytes,
                                         W->last ? NULL : body, W->last ? 0 : body_cap, W->last ? NULL : &ob,
@@ -232,10 +252,11 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         if (rc != 0) { worker_err(fd, verify ? "stage verify failed" : "stage forward failed", err); return 1; }
         if (verify) {
             memcpy(sl->vtok, tk, (size_t)h.n_tok * 4u);
-            sl->v_start = h.pos0; sl->v_n = h.n_tok; sl->v_pending = true;
+            sl->v_start = h.pos0; sl->v_n = h.n_tok; sl->v_pending = true; sl->v_fill = fill;
             sl->logits_pos = UINT32_MAX;
         } else {
             sl->v_pending = false;
+            sl->mtp_kv_end = qs_mtp_kv_advance(sl->mtp_kv_end, h.pos0, h.n_tok, fill);
             if (q4w_store_toks(sl, h.pos0, tk, h.n_tok) != 0) { worker_err(fd, "STEP", "token history allocation failed"); return 1; }
             sl->logits_pos = (h.flags & (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT)) ? h.pos0 + h.n_tok : UINT32_MAX;
         }
@@ -269,8 +290,26 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
 static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_t len) {
     char err[256] = {0};
     if (type == QS_STEP) return q4w_step(W, fd, buf, len);
+    if (type == QS_HELLO_EXT) {   /* the numerics env list. A difference is refused and the worker stops */
+        char mine[QS_ENV_MAX + 1u];
+        uint8_t reply[sizeof(qs_hello_ext_res) + QS_ENV_NAMES_MAX + 1u];
+        if (len > QS_ENV_MAX) { worker_err(fd, "HELLO_EXT", "env list too long"); return 1; }
+        const int ml = qs_env_collect(environ, mine, sizeof(mine));
+        if (ml < 0) { worker_err(fd, "HELLO_EXT", "this worker's env list does not fit"); return 1; }
+        char *names = (char *)(reply + sizeof(qs_hello_ext_res));
+        const int nd = qs_env_diff(mine, (size_t)ml, (const char *)buf, len, names, QS_ENV_NAMES_MAX + 1u);
+        if (nd < 0) { worker_err(fd, "HELLO_EXT", "env list does not parse (NAME=VALUE lines)"); return 1; }
+        qs_hello_ext_res er = { nd == 0 ? 0 : -EINVAL, (uint32_t)nd };
+        memcpy(reply, &er, sizeof(er));
+        const size_t nl = nd ? strlen(names) : 0u;
+        const int src = rpc_send(fd, P36_RPC_MSG_RESULT, reply, sizeof(er) + nl, NULL);
+        if (nd) fprintf(stderr, "worker: HELLO_EXT refused, numerics env differs on %d name(s): %s\n", nd, names);
+        else W->env_ok = true;
+        return (src != 0 || nd != 0) ? 1 : 0;
+    }
     if (type == QS_CREATE) {
         qs_create c;
+        if (!W->env_ok) { worker_err(fd, "CREATE refused", "send HELLO_EXT (numerics env list) first"); return 1; }
         if (len != sizeof(c)) { worker_err(fd, "CREATE", "bad length"); return 1; }
         memcpy(&c, buf, sizeof(c));
         if (c.slot >= QS_MAX_SLOTS) { worker_err(fd, "CREATE", "slot out of range"); return 1; }
@@ -301,13 +340,16 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
                 rc = -ESTALE;
                 snprintf(err, sizeof(err), "no pending verify at %u of %u rows", q.start, q.verify_n);
             } else {
+                if (W->last && W->mtp_cap) (void)p36_qwen4_stage_mtp_fill(sl->s, sl->v_fill ? 1 : 0);
                 rc = p36_qwen4_stage_commit(W->e, sl->s, W->lo, W->hi, sl->vtok, sl->v_n, q.n, err, sizeof(err));
                 sl->v_pending = false;
                 if (rc == 0 && q4w_store_toks(sl, sl->v_start, sl->vtok, q.n) != 0) rc = -ENOMEM;
+                if (rc == 0) sl->mtp_kv_end = qs_mtp_kv_advance(sl->mtp_kv_end, sl->v_start, q.n, sl->v_fill);
             }
         } else {
             rc = q.start != sl->v_start ? -ESTALE
                                         : p36_qwen4_stage_rewind(W->e, sl->s, W->lo, W->hi, q.n, err, sizeof(err));
+            if (rc == 0) sl->mtp_kv_end = qs_mtp_kv_rewind(sl->mtp_kv_end, q.start, q.n);
         }
         if (rc != 0) fprintf(stderr, "worker: %s slot %u: %d %s\n", type == QS_SPEC_COMMIT ? "commit" : "rewind", q.slot, rc, err);
         sl->logits_pos = UINT32_MAX;
@@ -325,12 +367,13 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
 }
 
 static int q4_run_worker(const char *model, const char *ip, int port, uint32_t lo, uint32_t hi, int ctx, int chunk,
-                         bool mtp, bool parity, uint32_t n_stages, uint32_t stage_id) {
+                         bool mtp, bool parity, bool fill_always, uint32_t n_stages, uint32_t stage_id) {
     p36_engine *e = q4_open_engine(model, lo, hi, ctx, chunk, mtp);
     if (!e) return 1;
     q4w_t W;
     memset(&W, 0, sizeof(W));
     W.e = e; W.lo = lo; W.hi = hi; W.ctx_default = ctx; W.last = hi == QS_N_LAYER; W.parity = parity;
+    W.mtp_cap = mtp; W.fill_always = fill_always;
     W.n_vocab = p36_engine_vocab_size(e);
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) W.slot[i].logits_pos = UINT32_MAX;
     const uint32_t cap_rows = p36_engine_prefill_chunk(e);
@@ -438,6 +481,7 @@ typedef struct {
     uint8_t *msg; size_t msg_cap;
     uint8_t *res; size_t res_cap;
     bool live;                      /* false during a replay: nothing is dumped */
+    bool mtp;                       /* the run uses MTP: every STEP carries QS_F_MTP_FILL (the worker fills per request) */
     FILE *dbnd, *dlg;
     q4j_op *ops; int n_ops, cap_ops;
     int32_t *jt; uint32_t n_jt, cap_jt;
@@ -471,7 +515,7 @@ static int q4c_pass(q4c_t *C, int kind, const int *toks, uint32_t n, bool want_l
     const uint32_t pos0 = (uint32_t)p36_session_pos(C->s);
     const bool verify = kind == Q4J_VERIFY;
     qs_step h = { 0u, pos0, n, (want_logits ? QS_F_LOGITS_OUT : 0u) | (verify ? QS_F_VERIFY : 0u) |
-                               (kind != Q4J_PREFILL ? QS_F_PRIO : 0u) };
+                               (kind != Q4J_PREFILL ? QS_F_PRIO : 0u) | (C->mtp ? QS_F_MTP_FILL : 0u) };
     const size_t off = qs_step_build(C->msg, &h, NULL, NULL, NULL, (const int32_t *)toks);
     size_t bb = 0;
     int rc = kind == Q4J_DECODE
@@ -576,6 +620,26 @@ static int q4c_attach_once(q4c_t *C) {
         if (rc != 0) rc = P36_RPC_E_AUTH;
     }
     if (rc != 0) return rc;
+    {   /* the numerics env list must agree before any slot exists */
+        char env[QS_ENV_MAX + 1u], names[QS_ENV_NAMES_MAX + 1u];
+        const int el = qs_env_collect(environ, env, sizeof(env));
+        if (el < 0) { fprintf(stderr, "coord: numerics env list does not fit (%u bytes, %u lines)\n", QS_ENV_MAX, QS_ENV_LINES); return 1; }
+        rc = rpc_send(fd, QS_HELLO_EXT, env, (size_t)el, &ho);
+        uint32_t et = 0;
+        size_t el_rx = 0;
+        uint8_t eb[sizeof(qs_hello_ext_res) + QS_ENV_NAMES_MAX];
+        if (rc == 0) rc = coord_recv(fd, &et, eb, sizeof(eb), &el_rx, &ho);
+        if (rc != 0) return rc;
+        qs_hello_ext_res er;
+        if (et != P36_RPC_MSG_RESULT || el_rx < sizeof(er)) { fprintf(stderr, "coord: bad HELLO_EXT reply\n"); return 1; }
+        memcpy(&er, eb, sizeof(er));
+        if (er.status != 0) {
+            const size_t nl = el_rx - sizeof(er);
+            memcpy(names, eb + sizeof(er), nl); names[nl] = 0;
+            fprintf(stderr, "coord: worker refuses: numerics env differs on %u name(s): %s\n", er.n_diff, names);
+            return 2;
+        }
+    }
     if (p36_session_create(&C->s, C->e, C->ctx) != 0) return 1;
     qs_create cr = { 0u, (uint32_t)C->ctx };
     rc = rpc_send(fd, QS_CREATE, &cr, sizeof(cr), &ho);
@@ -585,13 +649,10 @@ static int q4c_attach_once(q4c_t *C) {
     memset(&res, 0, sizeof(res));
     if (rc == 0) rc = coord_recv(fd, &rt, &res, sizeof(res), &rl, &ho);
     if (rc != 0) return rc;
-    if (rt != P36_RPC_MSG_RESULT || rl != sizeof(res) || res.status != 0) return 1;
-    const uint64_t mine = p36_qwen4_stage_config_hash(C->s);
-    if (res.config_hash != mine) {
-        fprintf(stderr, "coord: config hash differs: local %016llx worker %016llx (KV types, GDN state, QSA, ctx, prefill cap, quality)\n",
-                (unsigned long long)mine, (unsigned long long)res.config_hash);
-        return 2;
-    }
+    if (rt != P36_RPC_MSG_RESULT || rl != sizeof(res)) return 1;
+    char cerr[256];
+    const int ck = qs_create_check(&res, p36_qwen4_stage_config_hash(C->s), cerr, sizeof(cerr));
+    if (ck != 0) { fprintf(stderr, "coord: CREATE refused: %s\n", cerr); return ck == -2 ? 2 : 1; }
     return 0;
 }
 
@@ -635,7 +696,7 @@ static int q4_run_coordinator(const char *model, const char *ip, int port, uint3
     if (!e) return 1;
     q4c_t C;
     memset(&C, 0, sizeof(C));
-    C.e = e; C.ip = ip; C.port = port; C.cut = cut; C.ctx = ctx; C.fd = -1; C.live = true;
+    C.e = e; C.ip = ip; C.port = port; C.cut = cut; C.ctx = ctx; C.fd = -1; C.live = true; C.mtp = mtp;
     C.n_vocab = p36_engine_vocab_size(e);
     const int nv = C.n_vocab;
     /* the prompt: the first `depth` tokens of the corpus, as test_qwen4_stage_split */
@@ -817,7 +878,7 @@ static int q4_main(int argc, char **argv) {
     const char *role = NULL, *host = "127.0.0.1", *model = NULL, *corpus = NULL, *auth_file = NULL, *dump = NULL, *kill_cmd = NULL;
     int port = 9921, lo = -1, hi = -1, cut = 20, ctx = 4096, chunk = 0, depth = 1500, steps = 32, kill_at = -1;
     int budget_s = 600, step_deadline_ms = 120000, n_stages = 2, stage_id = -1;
-    bool mtp = true, spec = true, parity = false;
+    bool mtp = true, spec = true, parity = false, fill_always = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--qwen4")) continue;
         else if (!strcmp(argv[i], "--role") && i + 1 < argc) role = argv[++i];
@@ -841,6 +902,11 @@ static int q4_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-mtp")) mtp = false;
         else if (!strcmp(argv[i], "--no-spec")) spec = false;
         else if (!strcmp(argv[i], "--parity")) parity = true;
+        else if (!strcmp(argv[i], "--mtp-fill") && i + 1 < argc) {   /* worker: request (default) or always (no MTP KV holes) */
+            const char *m = argv[++i];
+            if (!strcmp(m, "always")) fill_always = true;
+            else if (strcmp(m, "request")) { fprintf(stderr, "--mtp-fill: request or always\n"); return 1; }
+        }
         else if (!strcmp(argv[i], "--mmproj") || !strcmp(argv[i], "--image")) { fprintf(stderr, "p36-stage --qwen4: vision is not supported in stage mode\n"); return 1; }
         else { fprintf(stderr, "p36-stage --qwen4: unknown argument %s\n", argv[i]); return 1; }
     }
@@ -850,7 +916,7 @@ static int q4_main(int argc, char **argv) {
         steps < 0 || step_deadline_ms < 100 || n_stages < 2 || n_stages > 8) {
         fprintf(stderr,
                 "Usage: p36-stage --qwen4 --role worker --listen IP PORT -m BCQ_DIR --range LO HI [--ctx N] [--prefill-chunk N]\n"
-                "                 [--no-mtp] [--parity] [--n-stages N] [--stage-id K] [--auth-secret-file F]\n"
+                "                 [--no-mtp] [--parity] [--mtp-fill request|always] [--n-stages N] [--stage-id K] [--auth-secret-file F]\n"
                 "       p36-stage --qwen4 --role coordinator --connect IP PORT -m BCQ_DIR --cut C --corpus FILE [--depth 1500]\n"
                 "                 [--steps 32] [--ctx 4096] [--prefill-chunk N] [--no-mtp] [--no-spec] [--dump PREFIX]\n"
                 "                 [--kill-at-step K --kill-cmd CMD] [--recover-budget-s 600] [--step-deadline-ms 120000]\n"
@@ -870,7 +936,7 @@ static int q4_main(int argc, char **argv) {
     g_model_path = model;
     g_model_fp = qs_stage_fingerprint(model);   /* a BCQ directory: its bcq.json (shared with the --qpool coordinator) */
     if (g_model_fp == 0) { fprintf(stderr, "cannot fingerprint %s, refusing to start\n", model); return 1; }
-    int rc = worker ? q4_run_worker(model, host, port, (uint32_t)lo, (uint32_t)hi, ctx, chunk, mtp, parity, (uint32_t)n_stages, (uint32_t)stage_id)
+    int rc = worker ? q4_run_worker(model, host, port, (uint32_t)lo, (uint32_t)hi, ctx, chunk, mtp, parity, fill_always, (uint32_t)n_stages, (uint32_t)stage_id)
                     : q4_run_coordinator(model, host, port, (uint32_t)cut, corpus, depth, steps, ctx, chunk, mtp, spec, dump,
                                          kill_at, kill_cmd, budget_s);
     if (rc != 0 && g_exit_code > 1) rc = g_exit_code;
