@@ -1387,7 +1387,7 @@ typedef struct {
     float *emb;
 } p36_qwen4_ple_fetch_ctx;
 
-/* IQ4_NL dequant of the hashed n-gram rows for tokens [t0, t1). */
+/* IQ4_NL / Q5_1 dequant of the hashed n-gram rows for tokens [t0, t1). */
 static void p36_qwen4_ple_fetch_worker(void *vctx, uint64_t t0, uint64_t t1) {
     const p36_qwen4_ple_fetch_ctx *c = vctx;
     const p36_qwen4_weights *q = &g_p36_qwen4;
@@ -1415,6 +1415,8 @@ static void p36_qwen4_ple_fetch_worker(void *vctx, uint64_t t0, uint64_t t1) {
                 const float sc = p36_f16_to_f32(s16);
                 const int8_t *qb = (const int8_t *)(raw + 4);
                 for (uint32_t j = 0; j < P36_Q4_PLE_DIM; j++) dst[j] = (float)qb[j] * sc;
+            } else if (tab->type == P36_TENSOR_Q5_1) {
+                p36_dequantize_row_q5_1((const p36_block_q5_1 *)raw, dst, P36_Q4_PLE_DIM);
             } else {
                 p36_dequantize_row_iq4_nl((const p36_block_iq4_nl *)raw, dst, P36_Q4_PLE_DIM);
             }

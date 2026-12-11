@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "p36_ssd.h"
+#include "p36_json_mode.h"
 
 #define P36_DEFAULT_MODEL_FILE "Qwen3.6-35B-A3B-AntirezExperts-IQ2XXS-gateup-Q2K-down-Q8rest.gguf"
 #define P36_DEFAULT_MODEL_PATH "gguf/" P36_DEFAULT_MODEL_FILE
@@ -419,6 +420,9 @@ bool p36_session_in_think_with(p36_session *s, int next_token);
 int p36_session_eos_to_think_close(p36_session *s, int token);
 int p36_session_think_reopen_to_text(p36_session *s, int token);
 int p36_session_token_rank(p36_session *s, int token, int max_rank);
+/* response_format JSON mode: keep `preferred` if it extends the JSON prefix in *st, else the best valid
+ * token (top 64, then the whole vocabulary, else EOS). Advances *st over the token. *how as p36_json_pick. */
+int p36_session_json_pick(p36_session *s, int preferred, p36_json_state *st, int *how);
 int p36_session_top_logprobs(p36_session *s, p36_token_score *out, int k);
 /* Teacher-forced scoring (perplexity): one batched prefill with logits for
  * every row.  For each p in [first, tokens->len), writes NLL of tokens[p]
@@ -571,7 +575,7 @@ int p36_sessions_eval_batch(p36_decode_item *items, int count,
  * The server (server_15, server_16) calls these only behind `s->qpool`. Implemented in src/core/core_qwen4_pool.inc
  * A CPU-only build reports "not available".
  * Names and semantics follow an earlier pool interface, so the server code ports with few edits. Deviations: no JSON
- * fields in p36_remote_sample (this tree has no response_format), err/errlen on the spec calls, and the three additions
+ * fields in p36_remote_sample (a --qpool server refuses response_format), err/errlen on the spec calls, and the three additions
  * marked NEW (p36_qpool_available, p36_pool_spec_supported, p36_pool_session_set_mtp). */
 
 /* NEW. True when the coordinator is built in. A server started with --qpool refuses to run when this is false (the
