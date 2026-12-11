@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #define QS_PICK_STEP 32u      /* == QS_STEP */
+#define QS_PICK_STEP_BATCH 46u /* == QS_STEP_BATCH (pool batch): STEP-like, its slots are `mask` */
 #define QS_PICK_F_PRIO 8u     /* == QS_F_PRIO: the coordinator marks decode / MTP-verify steps */
 #define QS_PICK_AGING 8u      /* a frame passed over this many times runs next */
 
@@ -16,12 +17,21 @@ typedef struct {
     uint32_t slot;     /* STEP slot (unused for other types) */
     uint32_t flags;    /* STEP flags */
     uint32_t skipped;  /* times a younger frame ran before this one */
+    uint32_t mask;     /* QS_PICK_STEP_BATCH: bit per slot of its rows (0 for other types) */
 } qs_qent;
+
+/* Slots a step frame touches (bit per slot), or 0 for a barrier frame (not a STEP / STEP_BATCH). */
+static inline uint32_t qs_pick_bits(const qs_qent *e) {
+    if (e->type == QS_PICK_STEP) return e->slot < 32u ? (1u << e->slot) : 0xffffffffu;
+    if (e->type == QS_PICK_STEP_BATCH) return e->mask ? e->mask : 0xffffffffu;
+    return 0u;
+}
 
 /* Index of the frame to run next (0..n-1), or -1 for an empty queue. Rules:
  * - the oldest frame runs if it was passed over QS_PICK_AGING times (no starvation);
  * - else the oldest STEP marked QS_PICK_F_PRIO whose slot has no older queued frame (per-slot order is kept), scanning
- *   only up to the first non-STEP frame (CREATE / FREE / SPEC_COMMIT / SPEC_REWIND are barriers);
+ *   only up to the first non-STEP frame (CREATE / FREE / SPEC_COMMIT / SPEC_REWIND are barriers). A STEP_BATCH is a
+ *   STEP over all slots of its mask: it runs early only when none of them has an older queued frame;
  * - else the oldest frame.
  * Every frame older than the pick gets skipped++ (the caller removes the pick from the queue). */
 static inline int qs_pick(qs_qent *q, int n) {
@@ -30,8 +40,8 @@ static inline int qs_pick(qs_qent *q, int n) {
     if (q[0].skipped < QS_PICK_AGING) {
         uint32_t seen = 0;
         for (int j = 0; j < n; j++) {
-            if (q[j].type != QS_PICK_STEP) break;
-            const uint32_t bit = q[j].slot < 32u ? (1u << q[j].slot) : 0xffffffffu;
+            const uint32_t bit = qs_pick_bits(&q[j]);
+            if (!bit) break;
             if ((q[j].flags & QS_PICK_F_PRIO) && !(seen & bit)) { pick = j; break; }
             seen |= bit;
         }
@@ -45,8 +55,8 @@ static inline int qs_has_runnable_prio(const qs_qent *q, int n) {
     if (n <= 0 || q[0].skipped >= QS_PICK_AGING) return 0;
     uint32_t seen = 0;
     for (int j = 0; j < n; j++) {
-        if (q[j].type != QS_PICK_STEP) return 0;
-        const uint32_t bit = q[j].slot < 32u ? (1u << q[j].slot) : 0xffffffffu;
+        const uint32_t bit = qs_pick_bits(&q[j]);
+        if (!bit) return 0;
         if ((q[j].flags & QS_PICK_F_PRIO) && !(seen & bit)) return 1;
         seen |= bit;
     }

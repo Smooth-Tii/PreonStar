@@ -8,8 +8,8 @@
 static int fails;
 #define CHECK(c, msg) do { if (!(c)) { fprintf(stderr, "FAIL: %s\n", msg); fails++; } } while (0)
 
-static qs_qent st(uint32_t slot, int prio) { qs_qent e = { QS_PICK_STEP, slot, prio ? QS_PICK_F_PRIO : 0u, 0u }; return e; }
-static qs_qent ctl(void) { qs_qent e = { 31u, 0u, 0u, 0u }; return e; }
+static qs_qent st(uint32_t slot, int prio) { qs_qent e = { QS_PICK_STEP, slot, prio ? QS_PICK_F_PRIO : 0u, 0u, 0u }; return e; }
+static qs_qent ctl(void) { qs_qent e = { 31u, 0u, 0u, 0u, 0u }; return e; }
 
 int main(void) {
     qs_qent q[8];

@@ -509,13 +509,18 @@ int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, 
                               const void *in_boundary, size_t in_bytes,
                               void *out_boundary, size_t out_cap, size_t *out_bytes,
                               float *logits_out, char *err, size_t errlen, uint32_t flags);
-/* Decode step of 1 to 4 sessions, one token each.  Each row runs as its own single-session forward.
- * flags: 0 or P36_STAGE_TOP2. */
+/* Decode step of 1 to 4 sessions, one token each.  2-4 rows run as ONE forward of the range through the Qwen4 rows
+ * driver (p36_qwen4_batch_rows) when every row allows it (no MTP fill, BCQ, ...), else
+ * each row as its own single-session forward.  flags: 0, P36_STAGE_TOP2 or P36_STAGE_LOGITS_DEV. */
 int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows, const int *tokens,
                           uint32_t il_start, uint32_t il_end,
                           const void *in_boundary, size_t in_bytes,
                           void *out_boundary, size_t out_cap, size_t *out_bytes,
                           float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Pool batch counters of this process: fwd_by_rows[k] = batched stage_run_f forwards of k rows (k < n,
+ * P36_QWEN4_BATCH_HIST), *serial = multi-row calls that ran row by row (support check refused). */
+#define P36_QWEN4_BATCH_HIST 5u
+void p36_qwen4_stage_batch_stats(uint64_t *fwd_by_rows, uint32_t n, uint64_t *serial);
 /* Accept the first commit_n rows of the pending verify on this stage's layers (no boundary traffic).
  * A failed partial replay restores the snapshot and returns -EIO: the caller replays the accepted rows
  * through every stage or invalidates the session. */
@@ -597,6 +602,15 @@ bool p36_pool_decode_supported(p36_engine *e);
 int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen);
 int p36_pool_decode_wait_next(p36_engine *e, int timeout_ms, p36_session **out);
 int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen);
+/* Pool batch: submit n plain continuous steps at once. The coordinator sends them in
+ * groups (one QS_STEP_BATCH per group, sized to keep every stage busy) or one by one; each is finished through
+ * wait_next / decode_finish as before. Returns the number submitted; rc[i] 0 or 1 with errs + i * errlen set. */
+int p36_pool_decode_submit_many(p36_engine *e, p36_session **ss, const int *tokens, int n, int *rc, char *errs, size_t errlen);
+/* Largest group the pool may form now (1 = batching off: no QS_CAP_BATCH worker, P36_QPOOL_BATCH=0, two workers). */
+int p36_pool_batch_rows(p36_engine *e);
+/* 1 when the server should hold `pending` posted plain steps a little longer so they join one group (a partial group is
+ * in flight, whose sessions will post soon). The server bounds the hold (P36_QPOOL_BATCH_COALESCE_US). */
+int p36_pool_batch_want(p36_engine *e, int pending);
 /* Interleaved prefill: drop arrived prefill acks, return prefill chunks still in flight (0 = settled, -1 = broken). */
 int p36_pool_prefill_settle(p36_engine *e);
 /* core_qwen4_pool.inc. Roll every stage of a pool session back to its newest snapshot at or before `keep`

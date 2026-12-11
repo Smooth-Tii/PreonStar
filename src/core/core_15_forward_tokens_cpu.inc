@@ -2748,9 +2748,16 @@ static bool p36_qwen4_batch_recurrent(p36_engine *e, p36_vulkan_runtime *b, cons
     return p36_recurrent_tail_vulkan(e, b, l, il, rows, out);
 }
 
-static bool p36_qwen4_batch_forward_rows(p36_decode_item *items, int count) {
-    if (!items || count < 1 || count > P36_Q4B_ROWS) return false;
-    p36_session *first = items[0].session;
+/* Layers [lo, hi) for `count` sessions, one decode token each (the Qwen4 batched decode rows; the pool batch runs a
+ * stage range of it).  b = the first session's runtime holds every shared buffer.
+ * lo == 0 embeds the tokens; lo > 0 expects the count boundary rows in b->q4_x (as p36_qwen4_stage_rows).
+ * hi < P36_N_LAYER stops with the boundary rows in b->q4_x.  hi == P36_N_LAYER runs the head mixer and, per row, the
+ * copies p36_vulkan_update_last_h makes; with want_logits also the lm_head over the rows and each row's logits into its
+ * own rt->logits; with host_logits also into s->logits (the full-model batched decode). */
+static bool p36_qwen4_batch_rows(p36_session **ss, const int *tok_in, int count, uint32_t lo, uint32_t hi,
+                                 bool want_logits, bool host_logits) {
+    if (!ss || !tok_in || count < 1 || count > P36_Q4B_ROWS || lo >= hi || hi > P36_N_LAYER) return false;
+    p36_session *first = ss[0];
     p36_engine *e = first->engine;
     p36_vulkan_runtime *b = (p36_vulkan_runtime *)first->runtime;
     const p36_qwen4_weights *q = &g_p36_qwen4;
@@ -2759,25 +2766,27 @@ static bool p36_qwen4_batch_forward_rows(p36_decode_item *items, int count) {
     p36_q4b_row row[P36_Q4B_MAX];
     int tokens[P36_Q4B_MAX];
     for (int i = 0; i < count; i++) {
-        p36_session *s = items[i].session;
+        p36_session *s = ss[i];
         row[i].s = s;
         row[i].rt = (p36_vulkan_runtime *)s->runtime;
         row[i].pos = (uint32_t)s->checkpoint.len;
-        tokens[i] = items[i].token;
-        s->spec_tail_valid = false;   /* as p36_forward_tokens_vulkan_into */
+        tokens[i] = tok_in[i];
+        s->spec_tail_valid = false;   /* as p36_forward_tokens_vulkan_into_range */
         s->logits_stale = false;
     }
     p36_gpu_stream_expert_cache_note_tokens(rows);
 
-    p36_gpu_tensor *stage = b->embed_stage[b->embed_flip & 1u];
-    b->embed_flip ^= 1u;
-    if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, rows, stage) ||
-        !p36_gpu_copy_f32_tensor(b->hidden, stage, rows * P36_N_EMBD) ||
-        !p36_gpu_qwen4_hc_combine_tensor(b->q4_x, b->hidden, NULL, rows)) {
-        fprintf(stderr, "p36: qwen4 batch embed failed\n");
-        return false;
+    if (lo == 0u) {
+        p36_gpu_tensor *stage = b->embed_stage[b->embed_flip & 1u];
+        b->embed_flip ^= 1u;
+        if (!p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, rows, stage) ||
+            !p36_gpu_copy_f32_tensor(b->hidden, stage, rows * P36_N_EMBD) ||
+            !p36_gpu_qwen4_hc_combine_tensor(b->q4_x, b->hidden, NULL, rows)) {
+            fprintf(stderr, "p36: qwen4 batch embed failed\n");
+            return false;
+        }
     }
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+    for (uint32_t il = lo; il < hi; il++) {
         const p36_layer_weights *l = &e->weights.layer[il];
         const p36_qwen4_layer *ql = &q->layer[il];
         bool ok = (il != P36_Q4_PLE_LAYER || p36_qwen4_batch_ple(e, b, row, tokens, rows)) &&
@@ -2797,8 +2806,25 @@ static bool p36_qwen4_batch_forward_rows(p36_decode_item *items, int count) {
             return false;
         }
     }
+    if (hi < P36_N_LAYER) return true;   /* not the last stage: the boundary rows stay in b->q4_x */
     if (!p36_qwen4_mix_vulkan(e, b, q->output_hc_norm, q->output_hc_down, q->output_hc_up, rows))
         return false;
+    if (!want_logits) {   /* a last stage asked for no logits: only the head state (p36_vulkan_update_last_h) per row */
+        for (uint32_t r = 0; r < rows; r++) {
+            p36_vulkan_runtime *rt = row[r].rt;
+            if (!rt->last_h ||
+                !p36_gpu_tensor_copy(rt->last_h, 0, b->norm,
+                                     (uint64_t)r * P36_N_EMBD * sizeof(float), P36_N_EMBD * sizeof(float)) ||
+                (rt->last_h_raw &&
+                 !p36_gpu_tensor_copy(rt->last_h_raw, 0, b->next_hidden,
+                                      (uint64_t)r * P36_N_EMBD * sizeof(float), P36_N_EMBD * sizeof(float))) ||
+                (rt->q4_last_h &&
+                 !p36_gpu_tensor_copy(rt->q4_last_h, 0, b->q4_x,
+                                      (uint64_t)r * hc_dim * sizeof(float), (uint64_t)hc_dim * sizeof(float))))
+                return false;
+        }
+        return true;
+    }
 
     if (e->session_batch_logits_cap < rows) {
         p36_gpu_tensor *logits = p36_gpu_tensor_alloc((uint64_t)rows * P36_N_VOCAB * sizeof(float));
@@ -2836,7 +2862,7 @@ static bool p36_qwen4_batch_forward_rows(p36_decode_item *items, int count) {
             return false;
         }
     }
-    for (uint32_t r = 0; r < rows; r++) {
+    for (uint32_t r = 0; host_logits && r < rows; r++) {
         p36_session *s = row[r].s;
         if (!p36_gpu_tensor_read(e->session_batch_logits, (uint64_t)r * vb, s->logits, vb)) return false;
         s->logits_host_valid = true;
@@ -2844,6 +2870,14 @@ static bool p36_qwen4_batch_forward_rows(p36_decode_item *items, int count) {
         s->spec_bonus_valid = false;
     }
     return true;
+}
+
+static bool p36_qwen4_batch_forward_rows(p36_decode_item *items, int count) {
+    if (!items || count < 1 || count > P36_Q4B_ROWS) return false;
+    p36_session *ss[P36_Q4B_MAX];
+    int tokens[P36_Q4B_MAX];
+    for (int i = 0; i < count; i++) { ss[i] = items[i].session; tokens[i] = items[i].token; }
+    return p36_qwen4_batch_rows(ss, tokens, count, 0u, P36_N_LAYER, true, true);
 }
 
 /* 5..8 sessions run as forwards of at most P36_Q4B_ROWS rows. */
@@ -2858,8 +2892,11 @@ static bool p36_qwen4_sessions_eval_batch_vulkan(p36_decode_item *items, int cou
 
 /* Qwen4 batched decode support.  Anything the driver above does not reproduce
  * exactly keeps the ordered single-session path. */
-static bool p36_qwen4_sessions_batch_supported(p36_decode_item *items, int count, p36_engine *e) {
-    if (!items || !e || count < 2 || count > P36_Q4B_MAX) return false;
+/* Rows of `count` sessions over layers [lo, hi) (pool batch: a stage range).  Same rules as the full-model check;
+ * the runtime must hold the range, and the PLE state is needed only when layer 1 is in it. */
+static bool p36_qwen4_batch_rows_supported(p36_session **ss, int count, p36_engine *e, uint32_t lo, uint32_t hi) {
+    if (!ss || !e || count < 2 || count > P36_Q4B_MAX || lo >= hi || hi > P36_N_LAYER) return false;
+    if (e->variant != P36_VARIANT_QWEN4EXP) return false;
     const char *en = getenv("P36_Q4_SESSION_BATCH");
     if (en && en[0] == '0') return false;
     if (!e->model.is_bcq) {
@@ -2869,16 +2906,30 @@ static bool p36_qwen4_sessions_batch_supported(p36_decode_item *items, int count
         if (!g || g[0] != '1') return false;
     }
     if (e->quality || e->ssd_streaming) return false;
+    const bool ple = lo <= P36_Q4_PLE_LAYER && P36_Q4_PLE_LAYER < hi && g_p36_qwen4.ple_table;
     for (int i = 0; i < count; i++) {
-        p36_session *s = items[i].session;
+        p36_session *s = ss[i];
         p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
         if (!s || s->engine != e || s->vision_state || !s->checkpoint_valid || !rt ||
             rt->prefill_cap < (uint32_t)count ||
+            rt->layer_lo > lo || rt->layer_hi < hi ||
             rt->mtp_enabled || rt->clover_preview || rt->qsa_split_verify || rt->attn_kv_only ||
-            !rt->q4_x || (g_p36_qwen4.ple_table && (!rt->q4_seq || !rt->q4_ple_state)))
+            !rt->q4_x || (ple && (!rt->q4_seq || !rt->q4_ple_state)))
             return false;
+        for (int j = 0; j < i; j++) if (ss[j] == s) return false;
     }
     return true;
+}
+
+static bool p36_qwen4_sessions_batch_supported(p36_decode_item *items, int count, p36_engine *e) {
+    if (!items || !e || count < 2 || count > P36_Q4B_MAX) return false;
+    p36_session *ss[P36_Q4B_MAX];
+    for (int i = 0; i < count; i++) {
+        ss[i] = items[i].session;
+        p36_vulkan_runtime *rt = ss[i] ? (p36_vulkan_runtime *)ss[i]->runtime : NULL;
+        if (!rt || rt->layer_lo != 0u || rt->layer_hi != P36_N_LAYER) return false;   /* full-model runtimes only */
+    }
+    return p36_qwen4_batch_rows_supported(ss, count, e, 0u, P36_N_LAYER);
 }
 
 /* P36_HOST_PROF: per-token host breakdown of the sampling handoff.  The

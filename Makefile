@@ -1626,6 +1626,14 @@ tests/test_qwen4_stage_split.o: tests/test_qwen4_stage_split.c p36.h
 tests/test_qwen4_stage_split: tests/test_qwen4_stage_split.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
+# Pool batch stage driver gate (model-backed, not part of check): two stage engines in one process, batched
+# stage_run_f rows vs the single-session chain. P36_TEST_MODEL=<qwen4 BCQ dir> ./tests/test_qwen4_stage_batch --cut 21
+tests/test_qwen4_stage_batch.o: tests/test_qwen4_stage_batch.c p36.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+tests/test_qwen4_stage_batch: tests/test_qwen4_stage_batch.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
 tests/test_ckpt_stage.o: tests/test_ckpt_stage.c p36.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
@@ -1773,11 +1781,12 @@ test-rpc: tests/test_rpc_boundary_codec tests/test_rpc_transport
 # No model and no GPU needed; `check` runs it.  The model-backed stage gates
 # are tests/test_inkling2_stage_split and tests/test_ckpt_stage (set
 # P36_TEST_MODEL and P36_TEST_CORPUS, otherwise they print "skipped").
-test-distributed: test-rpc tests/test_ckpt_store tests/test_ckpt_rep tests/test_qs_pick tests/test_qs_sample tests/test_q4snap_fmt
+test-distributed: test-rpc tests/test_ckpt_store tests/test_ckpt_rep tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_q4snap_fmt
 	./tests/test_ckpt_store
 	./tests/test_ckpt_rep
 	./tests/test_qs_pick
 	./tests/test_qs_sample
+	./tests/test_qs_batch
 	./tests/test_q4snap_fmt
 
 # Qwen4 BCQ stage wire: pick policy and STEP frame code, no model, no GPU.
@@ -1786,6 +1795,10 @@ tests/test_qs_pick: tests/test_qs_pick.c p36_qstage_pick.h
 
 tests/test_qs_sample: tests/test_qs_sample.c p36_qstage_proto.h p36_qstage_sample.h p36_qstage_pick.h p36_rpc.o p36_rpc.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_qs_sample.c p36_rpc.o $(LDLIBS)
+
+# Pool batch: QS_STEP_BATCH frame code, group size, pick lane. No model, no GPU.
+tests/test_qs_batch: tests/test_qs_batch.c p36_qstage_proto.h p36_qstage_sample.h p36_qstage_pick.h p36_rpc.o p36_rpc.h src/core/p36_rpc_boundary.h
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_qs_batch.c p36_rpc.o $(LDLIBS)
 
 # Qwen4 stage checkpoint record format (no model, no GPU). In check via test-distributed.
 tests/test_q4snap_fmt: tests/test_q4snap_fmt.c src/core/p36_q4snap_fmt.h
@@ -2190,7 +2203,7 @@ install: $(INSTALL_BINS) $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 	for b in $(INSTALL_BINS); do ln -sf $(P36_LIBDIR)/$$b $(DESTDIR)$(BINDIR)/$$b; done
 
 clean:
-	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
+	rm -f p36 p36-server p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 
 p36_prompt_prefix.o: p36_prompt_prefix.c p36_prompt_prefix.h p36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ p36_prompt_prefix.c

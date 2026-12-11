@@ -11,8 +11,10 @@
  *  - MTP embed: the last stage embeds the tokens for the MTP KV fill itself (p36_qwen4_stage_rows).
  *  - FP32: the boundary is FP32 only.
  * Vision input (embeddings, M-RoPE positions) is out of scope here: the API takes token ids only.
- * The multi-session batched decode (p36_sessions_eval_batch_vulkan) is never used: stage_run_f
- * runs each row as its own single-session forward. */
+ * The qwen35 multi-session batched decode (p36_sessions_eval_batch_vulkan) is never used.  A multi-row
+ * stage_run_f runs its rows through the Qwen4 batched rows driver on this range when
+ * p36_qwen4_batch_rows_supported holds (pool batch), else each row as its own
+ * single-session forward. */
 
 #include "p36_rpc_boundary.h"
 
@@ -92,6 +94,31 @@ static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *token
     /* last stage, plain forward: same last_h update as p36_forward_tokens_vulkan */
     if (mode == Q4S_MODE_NORMAL && !p36_vulkan_update_last_h(rt, n_tok - 1u)) return false;
     return true;
+}
+
+/* Pool batch: one decode token for each of n sessions over layers [lo, hi) in ONE
+ * forward (the Qwen4 batched rows driver), with the boundary I/O of q4s_forward: in_x / out_x are n host rows, through the same
+ * staging tensor and device copies into / out of the first session's q4_x.  Last stage: the head state per row as
+ * p36_vulkan_update_last_h, and with logits_dev each row's logits in its own rt->logits.  The caller checked
+ * p36_qwen4_batch_rows_supported and reserved the KV of every row. */
+static bool q4s_forward_batch(p36_session **ss, const int *tokens, uint32_t n, uint32_t lo, uint32_t hi,
+                              const float *in_x, float *out_x, bool logits_dev) {
+    p36_vulkan_runtime *b = (p36_vulkan_runtime *)ss[0]->runtime;
+    const uint64_t bytes = (uint64_t)n * P36_QWEN4_BOUNDARY_DIM * sizeof(float);
+    p36_gpu_tensor *io = (lo > 0u || hi < P36_N_LAYER) ? p36_ink_stage_io_get(bytes) : NULL;
+    if ((lo > 0u || hi < P36_N_LAYER) && !io) return false;
+    if (lo > 0u && (!p36_gpu_tensor_write(io, 0, in_x, bytes) || !p36_gpu_tensor_copy(b->q4_x, 0, io, 0, bytes)))
+        return false;
+    if (!p36_qwen4_batch_rows(ss, tokens, (int)n, lo, hi, logits_dev, false)) return false;
+    if (hi < P36_N_LAYER) return p36_gpu_tensor_copy(io, 0, b->q4_x, 0, bytes) && p36_gpu_tensor_read(io, 0, out_x, bytes);
+    return true;
+}
+
+/* Pool batch counters (stage_run_f): rows of every batched forward, and serial fallbacks of multi-row calls. */
+static uint64_t g_q4s_batch_fwd[P36_QWEN4_BATCH_HIST], g_q4s_batch_serial;
+void p36_qwen4_stage_batch_stats(uint64_t *fwd_by_rows, uint32_t n, uint64_t *serial) {
+    for (uint32_t i = 0; i < n && i < P36_QWEN4_BATCH_HIST; i++) fwd_by_rows[i] = __atomic_load_n(&g_q4s_batch_fwd[i], __ATOMIC_RELAXED);
+    if (serial) *serial = __atomic_load_n(&g_q4s_batch_serial, __ATOMIC_RELAXED);
 }
 
 /* Last stage: hand back the logits of a plain forward (last row) from rt->logits. */
@@ -327,6 +354,33 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
             Q4S_FAIL(-ENOSPC, "qwen4 stage_run: outgoing boundary needs %zu bytes, buffer is %zu", need, out_cap);
     }
     const size_t out_stride = (flags & P36_STAGE_TOP2) ? 2u : (size_t)P36_N_VOCAB;   /* floats, or int32 pairs */
+    if (n_rows >= 2u && p36_qwen4_batch_rows_supported(sessions, (int)n_rows, e, il_start, il_end)) {
+        /* Pool batch: one forward over the rows (batched rows driver on this range). Every row's KV first. */
+        for (uint32_t r = 0; r < n_rows; r++) {
+            if (!p36_session_reserve_kv(sessions[r], rd[r].pos + 1u, rd[r].pos))
+                Q4S_FAIL(-ENOMEM, "qwen4 stage_run: failed to grow the KV cache of row %u", r);
+            sessions[r]->mtp_draft_valid = false;
+            sessions[r]->spec_bonus_valid = false;
+        }
+        const bool ldev = last && (logits_out || (flags & P36_STAGE_LOGITS_DEV));
+        if (!q4s_forward_batch(sessions, tokens, n_rows, il_start, il_end, first ? NULL : rows_h, rows_h, ldev)) {
+            for (uint32_t r = 0; r < n_rows; r++) sessions[r]->checkpoint_valid = false;   /* every row was advanced together */
+            Q4S_FAIL(-EIO, "qwen4 stage_run: batched forward of %u rows failed for layers [%u,%u)", n_rows, il_start, il_end);
+        }
+        for (uint32_t r = 0; r < n_rows; r++) {
+            p36_session *s = sessions[r];
+            if (last && !q4s_read_logits(s, rts[r], logits_out ? logits_out + (size_t)r * out_stride : NULL, flags)) {
+                for (uint32_t q = r; q < n_rows; q++) sessions[q]->checkpoint_valid = false;
+                Q4S_FAIL(-EIO, "qwen4 stage_run: reading logits of row %u failed", r);
+            }
+            p36_tokens_push(&s->checkpoint, tokens[r]);
+            s->checkpoint_valid = true;
+            done_rows++;
+        }
+        __atomic_add_fetch(&g_q4s_batch_fwd[n_rows < P36_QWEN4_BATCH_HIST ? n_rows : 0u], 1u, __ATOMIC_RELAXED);
+        goto boundary_out;
+    }
+    if (n_rows >= 2u) __atomic_add_fetch(&g_q4s_batch_serial, 1u, __ATOMIC_RELAXED);
     for (uint32_t r = 0; r < n_rows; r++) {
         p36_session *s = sessions[r];
         p36_vulkan_runtime *rt = rts[r];
@@ -349,6 +403,7 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
         s->checkpoint_valid = true;
         done_rows++;
     }
+boundary_out:
     if (!last) {
         p36_rpc_boundary_hdr hdr;
         memset(&hdr, 0, sizeof(hdr));
@@ -781,6 +836,10 @@ int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uin
 }
 uint64_t p36_qwen4_stage_config_hash(const p36_session *s) { (void)s; return 0; }
 int p36_qwen4_stage_mtp_fill(p36_session *s, int on) { (void)s; (void)on; return -ENOTSUP; }
+void p36_qwen4_stage_batch_stats(uint64_t *fwd_by_rows, uint32_t n, uint64_t *serial) {
+    for (uint32_t i = 0; i < n; i++) fwd_by_rows[i] = 0;
+    if (serial) *serial = 0;
+}
 int p36_qwen4_stage_abort_verify(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
                                  char *err, size_t errlen) {
     (void)e; (void)s; (void)il_start; (void)il_end;

@@ -73,7 +73,8 @@ enum {
     QS_PE_HEAD = -4,        /* head flags on a worker without the last layer, or NEED_HIDDEN on the last stage */
     QS_PE_SAMPLE = -5,      /* bad sample request (unknown QS_SF_*, bias count) */
     QS_PE_BOUNDARY = -6,    /* boundary blob missing, not FP32 / no blocks, or its header disagrees with the STEP */
-    QS_PE_PARITY = -7       /* QS_F_LOGITS_OUT without --parity */
+    QS_PE_PARITY = -7,      /* QS_F_LOGITS_OUT without --parity */
+    QS_PE_BATCH = -8        /* QS_STEP_BATCH: bad magic, a slot out of range or repeated */
 };
 static inline const char *qs_parse_strerror(int rc) {
     switch (rc) {
@@ -84,6 +85,7 @@ static inline const char *qs_parse_strerror(int rc) {
     case QS_PE_SAMPLE: return "bad sample request";
     case QS_PE_BOUNDARY: return "boundary message missing or inconsistent with the STEP header";
     case QS_PE_PARITY: return "QS_F_LOGITS_OUT needs a worker started with --parity";
+    case QS_PE_BATCH: return "batch header: bad magic, or a slot out of range or repeated";
     default: return "ok";
     }
 }
@@ -201,6 +203,122 @@ static inline size_t qs_reply_body_len(uint32_t flags, uint32_t n_tok, uint32_t 
     if (flags & QS_F_LOGITS_OUT) return rows * (size_t)n_vocab * sizeof(float);
     if (flags & QS_F_TOP2) return rows * 2u * sizeof(int32_t);
     return sizeof(int32_t);   /* ack (QS_F_LOGITS, plain step) */
+}
+
+/* ---- Pool batch: QS_STEP_BATCH ----
+ * Layout: qs_bstep | n_rows x qs_brow | per row extra_len bytes [qs_sample_req | bias ids | bias vals] | n_rows x int32
+ * tokens | boundary message (decode, n_rows rows, row r at rows[r].pos0). Flags are common to all rows. */
+#define QS_BF_ALLOWED (QS_F_NEED_HIDDEN | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
+typedef struct {
+    qs_sample_req req;             /* zero without QS_F_SAMPLE */
+    const uint8_t *bias_ids;       /* n_bias int32 (memcpy out), NULL without QS_SF_BIAS_SET */
+    const uint8_t *bias_vals;
+} qs_brow_view;
+typedef struct {
+    qs_bstep h;
+    qs_brow rows[QS_MAX_BATCH];
+    qs_brow_view rv[QS_MAX_BATCH];
+    const uint8_t *toks;           /* n_rows int32 */
+    const uint8_t *bnd;            /* the boundary message */
+    size_t bnd_bytes;
+} qs_bstep_view;
+
+/* last / parity as qs_step_parse. Returns 0 or a QS_PE_* code. */
+static inline int qs_bstep_parse(const uint8_t *buf, size_t len, int last, int parity, qs_bstep_view *v) {
+    memset(v, 0, sizeof(*v));
+    if (len < sizeof(qs_bstep)) return QS_PE_SHORT;
+    memcpy(&v->h, buf, sizeof(qs_bstep));
+    if (v->h.magic != QS_BSTEP_MAGIC) return QS_PE_BATCH;
+    const uint32_t n = v->h.n_rows, f = v->h.flags;
+    if (n < 2u || n > QS_MAX_BATCH) return QS_PE_NTOK;
+    if (f & ~QS_BF_ALLOWED) return QS_PE_FLAGS;
+    const uint32_t head = f & QS_F_HEAD_MASK;
+    if (head & (head - 1u)) return QS_PE_FLAGS;
+    if (head && !last) return QS_PE_HEAD;
+    if ((f & QS_F_NEED_HIDDEN) && last) return QS_PE_HEAD;
+    if ((f & QS_F_LOGITS_OUT) && !parity) return QS_PE_PARITY;
+    size_t off = sizeof(qs_bstep);
+    if (len - off < (size_t)n * sizeof(qs_brow)) return QS_PE_SHORT;
+    memcpy(v->rows, buf + off, (size_t)n * sizeof(qs_brow));
+    off += (size_t)n * sizeof(qs_brow);
+    for (uint32_t r = 0; r < n; r++) {
+        if (v->rows[r].slot >= QS_MAX_SLOTS) return QS_PE_BATCH;
+        for (uint32_t q = 0; q < r; q++) if (v->rows[q].slot == v->rows[r].slot) return QS_PE_BATCH;
+    }
+    for (uint32_t r = 0; r < n; r++) {
+        const size_t el = v->rows[r].extra_len;
+        if (len - off < el) return QS_PE_SHORT;
+        if (!(f & QS_F_SAMPLE)) {
+            if (el != 0u) return QS_PE_SAMPLE;
+            continue;
+        }
+        if (el < sizeof(qs_sample_req)) return QS_PE_SAMPLE;
+        qs_brow_view *rv = &v->rv[r];
+        memcpy(&rv->req, buf + off, sizeof(qs_sample_req));
+        if (rv->req.flags & ~(QS_SF_IGNORE_EOS | QS_SF_USE_BIAS | QS_SF_BIAS_SET)) return QS_PE_SAMPLE;
+        if (rv->req.flags & QS_SF_BIAS_SET) {
+            if (rv->req.n_bias > QS_MAX_BIAS) return QS_PE_SAMPLE;
+            const size_t nb = (size_t)rv->req.n_bias * 4u;
+            if (el != sizeof(qs_sample_req) + 2u * nb) return QS_PE_SAMPLE;
+            rv->bias_ids = buf + off + sizeof(qs_sample_req);
+            rv->bias_vals = rv->bias_ids + nb;
+        } else if (rv->req.n_bias != 0u || el != sizeof(qs_sample_req)) return QS_PE_SAMPLE;
+        off += el;
+    }
+    if (len - off < (size_t)n * 4u) return QS_PE_SHORT;
+    v->toks = buf + off;
+    off += (size_t)n * 4u;
+    if (len - off < sizeof(p36_rpc_boundary_hdr)) return QS_PE_BOUNDARY;
+    p36_rpc_boundary_hdr bh;
+    memcpy(&bh, buf + off, sizeof(bh));
+    if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.dtype != P36_RPC_DTYPE_FP32 ||
+        bh.n_blocks != 0u || (bh.flags & (P36_RPC_F_CLOVER | P36_RPC_F_PREFILL | P36_RPC_F_VERIFY)))
+        return QS_PE_BOUNDARY;
+    if (p36_rpc_boundary_bytes_v2(&bh, QS_EMBD) != len - off) return QS_PE_BOUNDARY;
+    if (bh.n_rows != n || bh.n_tok != n) return QS_PE_BOUNDARY;
+    for (uint32_t r = 0; r < n; r++) {
+        p36_rpc_row_desc rd;
+        memcpy(&rd, buf + off + sizeof(bh) + (size_t)r * sizeof(rd), sizeof(rd));
+        if (rd.pos != v->rows[r].pos0) return QS_PE_BOUNDARY;
+    }
+    v->bnd = buf + off;
+    v->bnd_bytes = len - off;
+    return 0;
+}
+
+/* Header, rows, extras (extras[r], rows[r].extra_len bytes; NULL rows with extra_len 0) and tokens to dst. Returns the
+ * offset where the boundary message goes. */
+static inline size_t qs_bstep_build(uint8_t *dst, const qs_bstep *h, const qs_brow *rows, const uint8_t *const *extras,
+                                    const int32_t *toks) {
+    size_t off = 0;
+    memcpy(dst, h, sizeof(*h)); off += sizeof(*h);
+    memcpy(dst + off, rows, (size_t)h->n_rows * sizeof(qs_brow)); off += (size_t)h->n_rows * sizeof(qs_brow);
+    for (uint32_t r = 0; r < h->n_rows; r++) {
+        if (rows[r].extra_len && extras && extras[r]) memcpy(dst + off, extras[r], rows[r].extra_len);
+        off += rows[r].extra_len;
+    }
+    memcpy(dst + off, toks, (size_t)h->n_rows * 4u); off += (size_t)h->n_rows * 4u;
+    return off;
+}
+
+/* Echo of a batch reply (header + rows) and its body length for the fixed-size kinds (NEED_HIDDEN: a boundary message). */
+static inline size_t qs_bstep_echo_len(uint32_t n_rows) { return sizeof(qs_bstep) + (size_t)n_rows * sizeof(qs_brow); }
+static inline size_t qs_breply_body_len(uint32_t flags, uint32_t n_rows, uint32_t n_vocab) {
+    if (flags & QS_F_SAMPLE) return (size_t)n_rows * sizeof(qs_sample_res);
+    if (flags & QS_F_LOGITS_OUT) return (size_t)n_rows * (size_t)n_vocab * sizeof(float);
+    if (flags & QS_F_TOP2) return (size_t)n_rows * 2u * sizeof(int32_t);
+    return sizeof(int32_t);   /* ack (QS_F_LOGITS, plain) */
+}
+
+/* Group size of the coordinator: R rows (to submit + continuous in flight) over S stages, at most cap
+ * (<= QS_MAX_BATCH). 1 = no batch. */
+static inline uint32_t qs_batch_group(uint32_t rows, uint32_t stages, uint32_t cap) {
+    if (cap > QS_MAX_BATCH) cap = QS_MAX_BATCH;
+    if (cap < 1u) cap = 1u;
+    if (stages < 1u) stages = 1u;
+    uint32_t g = (rows + stages - 1u) / stages;
+    if (g < 1u) g = 1u;
+    return g > cap ? cap : g;
 }
 
 /* Start of the penalty history inside the slot's tokens [0, pos): -1 when n_gen does not fit. */
