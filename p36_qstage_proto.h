@@ -34,10 +34,13 @@
 #define QS_STEP 32u          /* qs_step ... -> RESULT qs_step echo + body (see qs_reply_body_len) */
 /* 33 (QS_RESULT), 34 (QS_ERR), 36 (QS_RESULT_T) were reply ids of the earlier protocol. Not used here: replies are KL RESULT / ERROR. */
 #define QS_FREE 35u          /* uint32 slot -> RESULT int32 0 */
-#define QS_SNAPSHOT 37u      /* RESERVED for per-stage snapshots. Refused in v5. */
-#define QS_ROLLBACK 38u      /* RESERVED for per-stage snapshots. Refused in v5. */
-#define QS_SAVE_STAGE 39u    /* RESERVED for per-stage snapshots. Refused in v5. */
-#define QS_LOAD_STAGE 40u    /* RESERVED for per-stage snapshots. Refused in v5. */
+/* 37..40: per-stage snapshots, served by a worker built with them. A v5 worker without them refuses them with an
+ * ERROR frame and keeps serving. The coordinator then turns snapshots off for the pool (no version bump: the HELLO is unchanged). Every semantic
+ * failure is a status in the RESULT, the worker keeps serving; only a malformed frame is an ERROR. */
+#define QS_SNAPSHOT 37u      /* qs_snap -> RESULT int32: 0, or -errno (p36_qwen4_stage_snapshot of the slot's session) */
+#define QS_ROLLBACK 38u      /* qs_snap -> RESULT int32: 0, or -errno (p36_qwen4_stage_rollback); the slot is then at pos */
+#define QS_SAVE_STAGE 39u    /* qs_save -> RESULT qs_save_res: the worker writes its record to its --ckpt-dir */
+#define QS_LOAD_STAGE 40u    /* qs_load + n_tok x int32 tokens -> RESULT qs_load_res: the worker loads its record */
 #define QS_VENC 41u          /* RESERVED, vision (out of scope). Refused in v5. */
 #define QS_VENC_CAP 42u      /* RESERVED, vision. Refused in v5. */
 #define QS_SPEC_COMMIT 43u   /* qs_spec_ctl (n = commit_n) -> RESULT int32: 0, or -errno (-EIO: replay the accepted rows) */
@@ -74,6 +77,20 @@ typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* commit: n = commit_n; rewind: n = keep_n. start = position of the verify's first row (the session position before
  * the verify). verify_n = rows of that verify. The worker keeps the verify tokens from the STEP, none travel here. */
 typedef struct { uint32_t slot, start, verify_n, n; } qs_spec_ctl;
+/* SNAPSHOT / ROLLBACK: snap_id 0..1 (GPU slot of the slot's session), pos = the session position (SNAPSHOT) or the
+ * snapshot position (ROLLBACK). SAVE: rows = the position the coordinator expects the slot at; key = the record name
+ * (the worker writes <ckpt-dir>/q4p-<key>-<lo>-<hi>.q4sc, KV + tail from row 0). LOAD: the worker loads that record into
+ * the slot's session, then sets its tokens to the n_tok tokens that follow the struct (n_tok must equal the record rows). */
+typedef struct { uint32_t slot, snap_id, pos, pad; } qs_snap;
+typedef struct { uint32_t slot, rows; uint64_t key; } qs_save;
+typedef struct { int32_t status; uint32_t pad; uint64_t bytes; } qs_save_res;
+typedef struct { uint32_t slot, n_tok; uint64_t key; } qs_load;
+/* logits = 1: the record held the last stage's logits for position rows (a sample-only STEP at rows is served). */
+typedef struct { int32_t status; uint32_t rows, logits, pad; } qs_load_res;
+/* Record file name of a stage (worker side). */
+static inline int qs_ckpt_name(char *out, size_t cap, const char *dir, uint64_t key, uint32_t lo, uint32_t hi) {
+    return snprintf(out, cap, "%s/q4p-%016llx-%u-%u.q4sc", dir, (unsigned long long)key, lo, hi);
+}
 
 /* Every message id goes into this switch: a duplicate value is a compile error (duplicate case). */
 static inline int qs_msg_id_known(uint32_t id) {
@@ -88,13 +105,16 @@ static inline int qs_msg_id_known(uint32_t id) {
 }
 /* 1 for an id this worker serves, 0 for a reserved or unknown one (refused with an ERROR frame). */
 static inline int qs_msg_id_served(uint32_t id) {
-    return id == QS_HELLO_EXT || id == QS_CREATE || id == QS_STEP || id == QS_FREE || id == QS_SPEC_COMMIT || id == QS_SPEC_REWIND;
+    return id == QS_HELLO_EXT || id == QS_CREATE || id == QS_STEP || id == QS_FREE || id == QS_SPEC_COMMIT || id == QS_SPEC_REWIND ||
+           id == QS_SNAPSHOT || id == QS_ROLLBACK || id == QS_SAVE_STAGE || id == QS_LOAD_STAGE;
 }
 _Static_assert((QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_HIDDEN_F16 | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 |
                 QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2) ==
                (QS_F_NEED_HIDDEN + QS_F_VERIFY + QS_F_HIDDEN_F16 + QS_F_PRIO + QS_F_SAMPLE + QS_F_LOGITS + QS_F_POS3 +
                 QS_F_DRAFT + QS_F_MTP_FILL + QS_F_LOGITS_OUT + QS_F_TOP2), "qs step flags share a bit");
 _Static_assert(sizeof(qs_step) == 16 && sizeof(qs_spec_ctl) == 16 && sizeof(qs_create_res) == 16 && sizeof(qs_hello_ext_res) == 8, "fixed wire sizes");
+_Static_assert(sizeof(qs_snap) == 16 && sizeof(qs_save) == 16 && sizeof(qs_save_res) == 16 && sizeof(qs_load) == 16 &&
+               sizeof(qs_load_res) == 16, "fixed snapshot wire sizes");
 
 /* HELLO of a Qwen4 stage: KL p36_rpc_hello with the Qwen4 dims and the qstage version in loop_count. The coordinator
  * presents [0, worker.il_start) (everything before that worker), so the ranges touch for 2 and for 3 stages. */

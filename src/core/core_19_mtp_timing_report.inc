@@ -1340,6 +1340,12 @@ void p36_session_rewind(p36_session *s, int pos) {
     s->spec_tail_valid = false;
     if (getenv("P36_LOOKUP_TIME")) fprintf(stderr, "rewind: FULL resync to pos=%d (len=%d tail_start=%u tail_commit=%d)\n", pos, s->checkpoint.len, s->spec_tail_start, s->spec_tail_commit);
     for (int i = 0; i < pos; i++) p36_tokens_push(&prefix, s->checkpoint.v[i]);
+    if (s->engine && s->engine->qpool && pos > 1 && p36_pool_rewind(s, pos - 1) > 0) {
+        /* --qpool: every stage rolled back to a snapshot before pos; evaluate the rest (at least one token) */
+        if (p36_session_sync(s, &prefix, NULL, 0) != 0) p36_session_invalidate(s);
+        p36_tokens_free(&prefix);
+        return;
+    }
     p36_session_reset_runtime(s);
     s->mtp_draft_valid = false;
     s->mtp_draft_token = -1;
@@ -1674,6 +1680,7 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
 
 uint64_t p36_session_payload_bytes(p36_session *s) {
     if (!s || s->vision_state) return 0;
+    if (s->engine && s->engine->qpool) return q4pool_payload_bytes(s);   /* --qpool: S1 record + key, workers keep theirs */
     uint32_t rows = (uint32_t)s->checkpoint.len;
     bool typed = s->engine &&
         (s->engine->cache_type_k != P36_KV_CACHE_F16 ||
@@ -1832,6 +1839,7 @@ int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen)
         p36_payload_set_err(err, errlen, "session has no valid checkpoint to save");
         return 1;
     }
+    if (s->engine && s->engine->qpool) return q4pool_payload_save(s, fp, err, errlen) == 0 ? 0 : 1;   /* pool payload */
     if (p36_session_is_qwen4_stage(s)) {
         p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
         return 1;
@@ -2178,6 +2186,11 @@ static int p36_session_load_payload_impl(p36_session *s, FILE *fp, uint64_t payl
 }
 
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    if (s && s->engine && s->engine->qpool) {   /* pool payload: S1 record here, the workers load theirs by key */
+        int rc = q4pool_payload_load(s, fp, payload_bytes, err, errlen) == 0 ? 0 : 1;
+        if (rc == 0) P36_SESSION_ASSERT(s, "load_payload");
+        return rc;
+    }
     if (p36_session_is_qwen4_stage(s)) {
         p36_payload_set_err(err, errlen, "a Qwen4 stage session has no full-model payload");
         return 1;

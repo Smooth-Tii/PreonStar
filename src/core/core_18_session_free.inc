@@ -249,6 +249,14 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     {
         return p36_session_prefill_range(s, prompt, s->checkpoint.len, err, errlen);
     }
+    if (s->engine && s->engine->qpool && !s->vision_state && s->checkpoint_valid) {
+        /* --qpool: roll every stage back to a snapshot inside the common prefix instead of a restart at 0. At least
+         * one token is evaluated again (the pool rolls no logits back). */
+        const int common = p36_session_common_prefix(s, prompt);
+        const int keep = common < prompt->len ? common : prompt->len - 1;
+        const int at = keep > 0 ? p36_pool_rewind(s, keep) : -1;
+        if (at > 0) return p36_session_prefill_range(s, prompt, at, err, errlen);
+    }
     p36_session_reset_runtime(s);
     s->vision_state = false;
     free(s->vision_spans);

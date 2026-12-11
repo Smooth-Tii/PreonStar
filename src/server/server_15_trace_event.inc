@@ -368,6 +368,14 @@ static int server_session_sync(server *s, server_slot *slot,
     int common = p36_session_common_prefix(slot->session, prompt);
     pthread_mutex_unlock(&s->inference_mu);
     int done = common == live && prompt->len >= live ? live : 0;
+    if (s->qpool && done == 0 && live > 0 && common > 0) {
+        /* --qpool: the prompt leaves the slot's tokens. Roll every stage back to a snapshot inside the common
+         * prefix first, with the whole prompt in view (the slices below see only their own prefix of it). */
+        if (!server_prefill_enter(s, slot)) return P36_SESSION_SYNC_INTERRUPTED;
+        const int at = p36_pool_rewind(slot->session, common < prompt->len ? common : prompt->len - 1);
+        server_prefill_leave(s);
+        if (at > 0) done = at;
+    }
     bool called = false;
     while (!g_stop_requested && (!called || done < prompt->len)) {
         int target = done + server_prefill_quantum(s);

@@ -76,10 +76,8 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
             return false;
         }
     }
-    if (c->kv_disk_dir) {
-        snprintf(err, errlen, "--qpool cannot be combined with --kv-disk-dir (not supported until per-stage snapshots are available)");
-        return false;
-    }
+    /* --kv-disk-dir works with --qpool: the file keeps this engine's stage record, every worker keeps its own record under
+     * the same key in its --ckpt-dir (a worker without one refuses the save, and the store is skipped). */
     if (c->n_models_dirs) {
         snprintf(err, errlen, "--qpool cannot be combined with --models-dir (a model swap would leave the workers on the old model)");
         return false;
@@ -5003,7 +5001,7 @@ static void test_qpool_options(void) {
     r.engine.qpool_addr = "h";
     TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--qpool takes"));
     r = ok; r.kv_disk_dir = "/tmp/x";
-    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--kv-disk-dir"));
+    TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));   /* --kv-disk-dir is allowed with --qpool */
     r = ok; r.n_models_dirs = 1;
     TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--models-dir"));
     r = ok; r.engine.vision_path = "/tmp/v.gguf";

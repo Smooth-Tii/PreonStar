@@ -584,6 +584,11 @@ int p36_pool_decode_wait_next(p36_engine *e, int timeout_ms, p36_session **out);
 int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen);
 /* Interleaved prefill: drop arrived prefill acks, return prefill chunks still in flight (0 = settled, -1 = broken). */
 int p36_pool_prefill_settle(p36_engine *e);
+/* core_qwen4_pool.inc. Roll every stage of a pool session back to its newest snapshot at or before `keep`
+ * (keep < the session position). Snapshots are taken at the end of each prompt on the prefill grid. Returns the new
+ * position (> 0, the caller prefills from there), 0 when the session was invalidated (restart at 0), -1 when no
+ * snapshot was usable (nothing changed). p36_session_sync and p36_session_rewind call it on a pool session. */
+int p36_pool_rewind(p36_session *s, int keep);
 
 /* Head and sampling on the last stage (always, for a Qwen4 pool). The engine holds no LM head: the
  * p36_session_sample / argmax / rank / logprob calls fail on its sessions, the caller samples through the calls below.

@@ -934,6 +934,9 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt);
 static void q4pool_close(p36_engine *e);
 static bool q4pool_register(p36_engine *e, p36_session *s);
 static void q4pool_unregister(p36_engine *e, p36_session *s);
+static uint64_t q4pool_payload_bytes(p36_session *s);                                          /* pool payload */
+static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen);
+static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
 static bool q4pool_parse_cuts(const p36_engine_options *opt, uint32_t cuts[2], int *n_workers, char *err, size_t errlen);
 
 typedef struct {

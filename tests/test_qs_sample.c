@@ -154,8 +154,17 @@ int main(void) {
     CHECK(qs_reply_body_len(QS_F_SAMPLE, 1u, 1000u) == sizeof(qs_sample_res), "sample reply");
     CHECK(qs_reply_body_len(QS_F_TOP2, 1u, 1000u) == 8u, "top2 reply");
     CHECK(qs_reply_body_len(QS_F_LOGITS, 1u, 1000u) == 4u && qs_reply_body_len(0u, 4u, 1000u) == 4u, "ack replies");
-    CHECK(qs_msg_id_known(QS_SPEC_ABORT) && !qs_msg_id_served(QS_SPEC_ABORT) && !qs_msg_id_served(QS_SNAPSHOT) &&
+    CHECK(qs_msg_id_known(QS_SPEC_ABORT) && !qs_msg_id_served(QS_SPEC_ABORT) &&
           !qs_msg_id_served(QS_VENC) && qs_msg_id_served(QS_HELLO_EXT) && qs_msg_id_served(QS_SPEC_COMMIT), "served ids");
+    /* snapshot frames 37..40 are served (snapshot, rollback, save, load) */
+    CHECK(QS_SNAPSHOT == 37u && QS_ROLLBACK == 38u && QS_SAVE_STAGE == 39u && QS_LOAD_STAGE == 40u &&
+          qs_msg_id_served(QS_SNAPSHOT) && qs_msg_id_served(QS_ROLLBACK) && qs_msg_id_served(QS_SAVE_STAGE) &&
+          qs_msg_id_served(QS_LOAD_STAGE), "snapshot ids 37..40 served");
+    {
+        char nm[256];
+        qs_ckpt_name(nm, sizeof(nm), "/d", 0x00ab00cd00ef0012ull, 20u, 40u);
+        CHECK(!strcmp(nm, "/d/q4p-00ab00cd00ef0012-20-40.q4sc"), "stage record name");
+    }
     CHECK(QS_HELLO_EXT == 30u && QS_SPEC_ABORT == 45u && QS_F_DRAFT == 128u && QS_F_MTP_FILL == 256u &&
           QS_F_LOGITS_OUT == 512u, "frozen wire ids");
     for (uint32_t id = 1; id <= 11; id++) CHECK(!qs_msg_id_known(id), "KL frame types 1..11 stay KL's");

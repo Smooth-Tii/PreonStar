@@ -25,8 +25,8 @@
  * broken pool fails every call. The next position-0 forward or session create with no step in flight tries ONE
  * reconnect (at most every 10 s) and re-creates the registered slots; their sessions restart at position 0.
  *
- * Not in this part: pooled MTP (p36_pool_spec_*: refused here), snapshot / rollback / disk checkpoints
- * (-ENOTSUP stubs below), vision. */
+ * Not here: vision. Pooled MTP (p36_pool_spec_*) is at the end of this file. Snapshot / rollback / save / load on
+ * every stage (frames 37..40) is the block before the forward hook. */
 
 /* Cuts: "c1" (one worker) or "c1,c2" (two). NULL = 20 for one worker, 13,27 for two. The HELLO refuses a worker whose
  * range differs, so a wrong default fails at startup, never silently. */
@@ -119,6 +119,12 @@ typedef struct {
     uint32_t mtp_end[QS_MAX_SLOTS];     /* mirror of the worker's mtp_kv_end: [0, mtp_end) has MTP KV rows */
     uint64_t bias_hash[QS_MAX_SLOTS];
     bool bias_known[QS_MAX_SLOTS];
+    /* snap_pos[slot][k]: position of snapshot slot k on EVERY stage (S1 and each worker took it), UINT32_MAX = none */
+    uint32_t snap_pos[QS_MAX_SLOTS][2];
+    bool snap_on;                       /* P36_QPOOL_SNAP != 0: snapshot at the end of a prompt (rollback target) */
+    bool snap_off;                       /* a worker refused frames 37..40 (built without them): no snapshot, rollback, save */
+    uint32_t snap_grid;                 /* snapshot positions are multiples of it (the prefill cap: the same chunk rows) */
+    int dl_ckpt;                        /* SAVE / LOAD reply deadline, ms (P36_QPOOL_CKPT_MS) */
     p36_session *cont_sess[QS_MAX_SLOTS];
     int cont_tok[QS_MAX_SLOTS];
     uint8_t cont_kind[QS_MAX_SLOTS];
@@ -405,7 +411,10 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     Q->dl_prefill = all ? all : q4p_env_ms("P36_QPOOL_PREFILL_MS", Q4P_DL_PREFILL_MS);
     Q->dl_ctrl = all ? all : q4p_env_ms("P36_QPOOL_CTRL_MS", Q4P_DL_CTRL_MS);
     { const char *w = getenv("P36_QPOOL_WINDOW"); long v = w && w[0] ? strtol(w, NULL, 10) : 2L; Q->window = v >= 0 && v <= 8 ? (uint32_t)v : 2u; }
-    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) Q->logits_pos[i] = UINT32_MAX;
+    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) Q->logits_pos[i] = Q->snap_pos[i][0] = Q->snap_pos[i][1] = UINT32_MAX;
+    { const char *sv = getenv("P36_QPOOL_SNAP"); Q->snap_on = !(sv && sv[0] == '0'); }
+    Q->snap_grid = Q->prefill_cap;
+    Q->dl_ckpt = q4p_env_ms("P36_QPOOL_CKPT_MS", 300000);
     pthread_mutex_init(&Q->op_mu, NULL); pthread_mutex_init(&Q->wl_mu, NULL); pthread_mutex_init(&Q->mu, NULL);
     pthread_cond_init(&Q->cv, NULL);
     if (!Q->fp) { fprintf(stderr, "p36 qpool: cannot fingerprint %s\n", opt->model_path); q4p_free(Q); return false; }
@@ -661,7 +670,11 @@ static bool q4p_step(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_
     const size_t fl = q4p_local_frame(Q, s, tokens, n_tok, pos0, first, Q->nw == 1 ? t.extra : NULL, Q->nw == 1 ? t.extra_len : 0u);
     if (!fl) return false;
     pthread_mutex_lock(&Q->mu);
-    if (pos0 == 0u) { Q->bias_known[slot] = false; Q->mtp_end[slot] = 0u; }   /* a slot restart at position 0 drops both on the worker */
+    if (pos0 == 0u) {   /* a slot restart at position 0 drops these on the worker (a new session: no snapshot slots either) */
+        Q->bias_known[slot] = false;
+        Q->mtp_end[slot] = 0u;
+        Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
+    }
     Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], pos0, n_tok, fill);
     if (armed) {
         qs_sample_req rq;
@@ -765,6 +778,7 @@ static int q4p_create_slot(q4p_pool *Q, uint32_t slot) {
     Q->logits_pos[slot] = UINT32_MAX;
     Q->remote_len[slot] = 0u;
     Q->mtp_end[slot] = 0u;
+    Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
     int rc = q4p_ctrl_all(Q, QS_CREATE, &c, sizeof(c), Q->slot_hash[slot]);
     if (rc == -2 && q4p_ctrl_all(Q, QS_FREE, &slot, sizeof(slot), 0) == -1) return -1;   /* free it where it worked */
     return rc;
@@ -831,9 +845,413 @@ static void q4pool_unregister(p36_engine *e, p36_session *s) {
     Q->used[slot] = false;   /* freed here in every case; a closed connection frees every worker slot */
     Q->remote_len[slot] = 0u;
     Q->logits_pos[slot] = UINT32_MAX;
+    Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
     if (Q->cont_sess[slot] == s) Q->cont_sess[slot] = NULL;
     s->q4p_slot = -1;
     pthread_mutex_unlock(&Q->op_mu);
+}
+
+/* ---- snapshot / rollback / save / load on every stage (frames 37..40, p36_qstage_proto.h) ----
+ *
+ * Every call here holds op_mu and runs on a quiesced pool (empty ring, idle relay): the control replies are plain RESULT
+ * frames, not STEP echoes, so no STEP may be in flight. S1's own layers [0,c1) use the same stage calls locally.
+ *
+ * Snapshots (GPU, 2 per slot and stage): taken before a prefill chunk that computes logits (the end of a prompt or of a
+ * server slice) when it starts on the prefill grid (a multiple of the prefill cap, > 0). On the grid, a resume from the
+ * snapshot runs the same chunk rows as a prefill from position 0, so the result is bitwise the single-node one.
+ * A request whose prompt leaves the slot's tokens (p36_session_sync, p36_session_rewind, the server's sliced prefill)
+ * calls p36_pool_rewind: every stage rolls back to the newest snapshot inside the common prefix, then the prefill
+ * continues from there. Without a usable snapshot the old path runs: a restart at position 0.
+ *
+ * Save / load (p36_session_save_payload / _load_payload on a pool session, so the server's --kv-disk-dir works): the
+ * payload holds S1's record and a key; every worker writes its own record under that key to its --ckpt-dir. */
+
+static uint64_t q4p_mix64(uint64_t x) {   /* splitmix64 finalizer */
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+/* A snapshot control frame to every worker: every send, then every reply (exactly rep_len bytes each) into rep + k*rep_len.
+ * 0 = every worker answered (each reply starts with its int32 status), -1 = broken (the pool is marked broken),
+ * -2 = a worker refused the frame type (that worker has no snapshot frames: they are turned off for the pool, it keeps serving). */
+static int q4p_snap_all(q4p_pool *Q, uint32_t type, const void *payload, size_t plen, uint8_t *rep, size_t rep_len, int dl) {
+    static const char *const nm[] = { "SNAPSHOT", "ROLLBACK", "SAVE_STAGE", "LOAD_STAGE" };
+    const char *name = type >= QS_SNAPSHOT && type <= QS_LOAD_STAGE ? nm[type - QS_SNAPSHOT] : "SNAPSHOT_CTL";
+    char why[256];
+    for (int k = 0; k < Q->nw; k++) {
+        int r = q4p_send(Q, Q->fd[k], type, payload, plen, dl, false);
+        if (r != 0) {
+            snprintf(why, sizeof(why), "%s %s send: %s", q4p_who(Q, k), name, p36_rpc_strerror(r));
+            q4p_set_broken(Q, why);
+            return -1;
+        }
+    }
+    int rc = 0;
+    for (int k = 0; k < Q->nw; k++) {
+        uint32_t t = 0;
+        size_t len = 0;
+        uint8_t buf[512];
+        int r = q4p_recv(Q, Q->fd[k], dl, &t, buf, sizeof(buf), &len, false);
+        if (r != 0) {
+            snprintf(why, sizeof(why), "%s %s reply: %s", q4p_who(Q, k), name, p36_rpc_strerror(r));
+            q4p_set_broken(Q, why);
+            return -1;
+        }
+        if (t == P36_RPC_MSG_ERROR) {   /* a worker without snapshot frames refuses ids 37..40 and keeps serving */
+            q4p_err_frame(why, sizeof(why), q4p_who(Q, k), buf, len);
+            if (!Q->snap_off) fprintf(stderr, "p36 qpool: %s refused %s (%s): snapshot, rollback and save/load are off for this pool\n",
+                                     q4p_who(Q, k), name, why);
+            Q->snap_off = true;
+            rc = -2;
+            continue;
+        }
+        if (t != P36_RPC_MSG_RESULT || len != rep_len) {
+            snprintf(why, sizeof(why), "%s %s reply type %u of %zu bytes, expected %zu", q4p_who(Q, k), name, t, len, rep_len);
+            q4p_set_broken(Q, why);
+            return -1;
+        }
+        memcpy(rep + (size_t)k * rep_len, buf, rep_len);
+    }
+    return rc;
+}
+
+/* First non-zero worker status of the replies, 0 if all are 0. */
+static int32_t q4p_snap_status(const q4p_pool *Q, const uint8_t *rep, size_t rep_len, int *who) {
+    for (int k = 0; k < Q->nw; k++) {
+        int32_t st;
+        memcpy(&st, rep + (size_t)k * rep_len, sizeof(st));
+        if (st != 0) { if (who) *who = k; return st; }
+    }
+    return 0;
+}
+
+/* SNAPSHOT slot snap_id of every stage at the session position. 0, or -errno (the slot's mirror is cleared first, so a
+ * failure on any stage leaves no half snapshot in use). */
+static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
+    if (Q->snap_off || !Q->snap_on) return -ENOTSUP;
+    if (snap_id > 1u || s->q4p_slot < 0) return -EINVAL;
+    const uint32_t slot = (uint32_t)s->q4p_slot, pos = (uint32_t)s->checkpoint.len;
+    char err[256];
+    Q->snap_pos[slot][snap_id] = UINT32_MAX;
+    if (pos == 0u || pos != Q->remote_len[slot]) return -ESTALE;
+    if (!q4p_quiesce(Q)) return -EIO;
+    int rc = p36_qwen4_stage_snapshot(s->engine, s, 0u, Q->cut[0], snap_id, pos, err, sizeof(err));
+    if (rc != 0) { fprintf(stderr, "p36 qpool: local snapshot at %u: %s\n", pos, err); return rc; }
+    const qs_snap q = { slot, snap_id, pos, 0u };
+    uint8_t rep[2 * sizeof(int32_t)];
+    int r = q4p_snap_all(Q, QS_SNAPSHOT, &q, sizeof(q), rep, sizeof(int32_t), Q->dl_ctrl);
+    if (r != 0) return r == -2 ? -ENOTSUP : -EIO;
+    int who = 0;
+    const int32_t st = q4p_snap_status(Q, rep, sizeof(int32_t), &who);
+    if (st != 0) { fprintf(stderr, "p36 qpool: %s snapshot at %u: %d\n", q4p_who(Q, who), pos, (int)st); return st; }
+    Q->snap_pos[slot][snap_id] = pos;
+    if (getenv("P36_SNAP_PROF")) fprintf(stderr, "p36 qpool: slot %u snapshot %u at %u on every stage\n", slot, snap_id, pos);
+    return 0;
+}
+
+/* ROLLBACK every stage to snapshot snap_id. 0 = the session and every worker stand at that position. -ESTALE etc. =
+ * refused before anything moved (the session is unchanged). -EIO = S1 moved but a worker did not: the session is
+ * invalidated (empty), so the next forward restarts every stage at position 0. */
+static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
+    if (Q->snap_off) return -ENOTSUP;
+    if (snap_id > 1u || s->q4p_slot < 0) return -EINVAL;
+    const uint32_t slot = (uint32_t)s->q4p_slot, pos = Q->snap_pos[slot][snap_id];
+    char err[256];
+    if (pos == UINT32_MAX || pos == 0u) return -ESTALE;
+    if (!q4p_quiesce(Q)) return -EIO;
+    int rc = p36_qwen4_stage_rollback(s->engine, s, 0u, Q->cut[0], snap_id, pos, err, sizeof(err));
+    if (rc != 0) {   /* the prefix changed or the runtime was reset since: this snapshot is gone on S1 */
+        fprintf(stderr, "p36 qpool: local rollback of slot %u to %u refused: %s\n", slot, pos, err);
+        Q->snap_pos[slot][snap_id] = UINT32_MAX;
+        if (!s->checkpoint_valid) return -EIO;   /* a failed copy invalidated the session */
+        return rc;
+    }
+    const qs_snap q = { slot, snap_id, pos, 0u };
+    uint8_t rep[2 * sizeof(int32_t)];
+    int r = q4p_snap_all(Q, QS_ROLLBACK, &q, sizeof(q), rep, sizeof(int32_t), Q->dl_ctrl);
+    int who = 0;
+    const int32_t st = r == 0 ? q4p_snap_status(Q, rep, sizeof(int32_t), &who) : -EIO;
+    if (r != 0 || st != 0) {
+        if (r == 0) fprintf(stderr, "p36 qpool: %s rollback of slot %u to %u: %d, the slot restarts at position 0\n",
+                            q4p_who(Q, who), slot, pos, (int)st);
+        Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
+        p36_session_invalidate(s);
+        return -EIO;
+    }
+    Q->remote_len[slot] = pos;
+    Q->logits_pos[slot] = UINT32_MAX;
+    Q->mtp_end[slot] = qs_mtp_kv_rewind(Q->mtp_end[slot], pos, 0u);
+    s->logits_stale = false;   /* S1 holds no logits; the pool's own mirror is logits_pos */
+    s->q4p_pref_valid = false;
+    s->q4p_logits_deferred = false;
+    if (getenv("P36_SNAP_PROF")) fprintf(stderr, "p36 qpool: slot %u rolled back to %u (snapshot %u) on every stage\n", slot, pos, snap_id);
+    return 0;
+}
+
+/* Before a prefill chunk at pos0: snapshot when it computes logits and starts on the grid (see the block comment). The
+ * slot to overwrite: one at pos0 already, else one past pos0 (another branch), else the older one. Best effort: a
+ * failed snapshot only means a later request may re-prefill from 0. */
+static void q4p_maybe_snapshot(q4p_pool *Q, p36_session *s, uint32_t n_tok, uint32_t pos0, bool compute_logits) {
+    if (!compute_logits || n_tok < 2u || pos0 == 0u || Q->snap_off || !Q->snap_on || pos0 % Q->snap_grid != 0u) return;
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    const uint32_t *sp = Q->snap_pos[slot];
+    uint32_t k;
+    if (sp[0] == pos0 || sp[1] == pos0) k = sp[0] == pos0 ? 0u : 1u;
+    else if (sp[0] == UINT32_MAX || (sp[0] > pos0 && sp[1] != UINT32_MAX && sp[1] <= pos0)) k = 0u;
+    else if (sp[1] == UINT32_MAX || sp[1] > pos0) k = 1u;
+    else k = sp[0] < sp[1] ? 0u : 1u;
+    (void)q4pool_snapshot(Q, s, k);
+}
+
+/* SAVE: every worker writes its record under `key`, S1 writes its own into fp (pool payload, see q4pool_payload_save). */
+static int q4pool_save_disk(q4p_pool *Q, p36_session *s, uint64_t key, FILE *fp, char *err, size_t errlen) {
+    const uint32_t slot = (uint32_t)s->q4p_slot, rows = (uint32_t)s->checkpoint.len;
+    const qs_save q = { slot, rows, key };
+    for (int k = 0; k < Q->nw; k++) {   /* the workers write while S1 writes its record */
+        int r = q4p_send(Q, Q->fd[k], QS_SAVE_STAGE, &q, sizeof(q), Q->dl_ckpt, false);
+        if (r != 0) {
+            char why[200];
+            snprintf(why, sizeof(why), "%s SAVE_STAGE send: %s", q4p_who(Q, k), p36_rpc_strerror(r));
+            q4p_set_broken(Q, why);
+            if (err && errlen) snprintf(err, errlen, "%s", why);
+            return -EIO;
+        }
+    }
+    int lrc = p36_qwen4_stage_save(s, 0u, Q->cut[0], 0u, P36_CKPT_KV | P36_CKPT_TAIL, fp, err, errlen);
+    int rc = 0;
+    for (int k = 0; k < Q->nw; k++) {
+        uint32_t t = 0;
+        size_t len = 0;
+        uint8_t buf[512];
+        char why[256];
+        int r = q4p_recv(Q, Q->fd[k], Q->dl_ckpt, &t, buf, sizeof(buf), &len, false);
+        if (r != 0 || (t != P36_RPC_MSG_RESULT && t != P36_RPC_MSG_ERROR) || (t == P36_RPC_MSG_RESULT && len != sizeof(qs_save_res))) {
+            snprintf(why, sizeof(why), "%s SAVE_STAGE reply: %s (type %u, %zu bytes)", q4p_who(Q, k), r ? p36_rpc_strerror(r) : "bad reply", t, len);
+            q4p_set_broken(Q, why);
+            if (err && errlen) snprintf(err, errlen, "%s", why);
+            return -EIO;
+        }
+        if (t == P36_RPC_MSG_ERROR) {
+            q4p_err_frame(why, sizeof(why), q4p_who(Q, k), buf, len);
+            Q->snap_off = true;
+            if (err && errlen) snprintf(err, errlen, "%s (that worker has no snapshot frames)", why);
+            rc = -ENOTSUP;
+            continue;
+        }
+        qs_save_res sr;
+        memcpy(&sr, buf, sizeof(sr));
+        if (sr.status != 0 && rc == 0) {
+            rc = sr.status;
+            if (err && errlen) snprintf(err, errlen, "%s could not save its stage record: %d%s", q4p_who(Q, k), (int)sr.status,
+                                        sr.status == -ENOTSUP ? " (start it with --ckpt-dir)" : "");
+        }
+    }
+    if (lrc != 0 && rc == 0) rc = lrc;
+    return rc;
+}
+
+/* LOAD: every worker loads its record of `key`; S1 loads its own from fp (rec bytes). On success every stage stands at
+ * tokens[0..rows) and *logits says whether the last stage holds the logits of position rows. */
+static int q4pool_load_disk(q4p_pool *Q, p36_session *s, uint32_t rows, uint64_t key, const int32_t *tokens, FILE *fp,
+                            uint64_t rec, bool *logits, char *err, size_t errlen) {
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    const size_t fl = sizeof(qs_load) + (size_t)rows * 4u;
+    uint8_t *frame = (uint8_t *)malloc(fl);
+    if (!frame) { if (err && errlen) snprintf(err, errlen, "out of memory"); return -ENOMEM; }
+    const qs_load q = { slot, rows, key };
+    memcpy(frame, &q, sizeof(q));
+    memcpy(frame + sizeof(q), tokens, (size_t)rows * 4u);
+    for (int k = 0; k < Q->nw; k++) {   /* the workers load while S1 loads */
+        int r = q4p_send(Q, Q->fd[k], QS_LOAD_STAGE, frame, fl, Q->dl_ckpt, false);
+        if (r != 0) {
+            char why[200];
+            snprintf(why, sizeof(why), "%s LOAD_STAGE send: %s", q4p_who(Q, k), p36_rpc_strerror(r));
+            q4p_set_broken(Q, why);
+            if (err && errlen) snprintf(err, errlen, "%s", why);
+            free(frame);
+            return -EIO;
+        }
+    }
+    free(frame);
+    uint32_t lrows = 0, parts = 0;
+    int lrc = p36_qwen4_stage_load(s, 0u, Q->cut[0], fp, rec, &lrows, &parts, err, errlen);
+    if (lrc == 0 && (lrows != rows || parts != (P36_CKPT_KV | P36_CKPT_TAIL))) {
+        lrc = -EBADMSG;
+        if (err && errlen) snprintf(err, errlen, "S1 record holds %u rows (parts %u), the payload says %u", lrows, parts, rows);
+    }
+    if (lrc == 0) lrc = p36_qwen4_stage_load_finish(s, tokens, rows, err, errlen);
+    int rc = 0;
+    *logits = false;
+    for (int k = 0; k < Q->nw; k++) {
+        uint32_t t = 0;
+        size_t len = 0;
+        uint8_t buf[512];
+        char why[256];
+        int r = q4p_recv(Q, Q->fd[k], Q->dl_ckpt, &t, buf, sizeof(buf), &len, false);
+        if (r != 0 || (t != P36_RPC_MSG_RESULT && t != P36_RPC_MSG_ERROR) || (t == P36_RPC_MSG_RESULT && len != sizeof(qs_load_res))) {
+            snprintf(why, sizeof(why), "%s LOAD_STAGE reply: %s (type %u, %zu bytes)", q4p_who(Q, k), r ? p36_rpc_strerror(r) : "bad reply", t, len);
+            q4p_set_broken(Q, why);
+            if (err && errlen) snprintf(err, errlen, "%s", why);
+            return -EIO;
+        }
+        if (t == P36_RPC_MSG_ERROR) {
+            q4p_err_frame(why, sizeof(why), q4p_who(Q, k), buf, len);
+            Q->snap_off = true;
+            if (err && errlen) snprintf(err, errlen, "%s (that worker has no snapshot frames)", why);
+            rc = -ENOTSUP;
+            continue;
+        }
+        qs_load_res lr;
+        memcpy(&lr, buf, sizeof(lr));
+        if ((lr.status != 0 || lr.rows != rows) && rc == 0) {
+            rc = lr.status ? lr.status : -EBADMSG;
+            if (err && errlen) snprintf(err, errlen, "%s could not load its stage record: %d", q4p_who(Q, k), (int)lr.status);
+        }
+        if (k == Q->nw - 1 && lr.status == 0) *logits = lr.logits != 0u;
+    }
+    if (lrc != 0 && rc == 0) rc = lrc;
+    return rc;
+}
+
+/* Pool payload (the server's --kv-disk-dir file body on a --qpool server): Q4P_PL_WORDS u32 (magic "Q4PP", version, rows,
+ * n_workers, cut0, cut1, key lo, key hi, fingerprint lo, hi), tokens (rows x int32), u64 record bytes, S1's stage record
+ * (KV + tail from row 0). The workers' records live in their --ckpt-dir under the key. */
+#define Q4P_PL_MAGIC 0x50503451u
+#define Q4P_PL_VERSION 1u
+#define Q4P_PL_WORDS 10u
+
+static uint64_t q4pool_payload_bytes(p36_session *s) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || s->q4p_slot < 0 || !s->checkpoint_valid || s->checkpoint.len <= 0 || Q->snap_off) return 0;
+    const uint64_t rec = p36_qwen4_stage_save_bytes(s, 0u, Q->cut[0], 0u, P36_CKPT_KV | P36_CKPT_TAIL);
+    if (!rec) return 0;
+    return (uint64_t)Q4P_PL_WORDS * 4u + (uint64_t)s->checkpoint.len * 4u + 8u + rec;
+}
+
+static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || !fp) { if (err && errlen) snprintf(err, errlen, "no pool"); return -EINVAL; }
+    int rc = -ESTALE;
+    pthread_mutex_lock(&Q->op_mu);
+    const int sl = s->q4p_slot;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (Q->snap_off) { rc = -ENOTSUP; if (err && errlen) snprintf(err, errlen, "a pool worker has no stage save/load"); goto out; }
+    if (q4p_is_broken(Q) || sl < 0 || !Q->used[sl] || Q->cont_sess[sl] || !s->checkpoint_valid || rows == 0u ||
+        Q->remote_len[sl] != rows) {
+        if (err && errlen) snprintf(err, errlen, "pool slot %d is not in a state to save (session at %u, workers at %u)", sl, rows,
+                                    sl >= 0 ? Q->remote_len[sl] : 0u);
+        goto out;
+    }
+    if (!q4p_quiesce(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
+    const uint64_t rec = p36_qwen4_stage_save_bytes(s, 0u, Q->cut[0], 0u, P36_CKPT_KV | P36_CKPT_TAIL);
+    if (!rec) { rc = -EINVAL; if (err && errlen) snprintf(err, errlen, "S1 record size unknown"); goto out; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    static uint64_t ctr;
+    const uint64_t key = q4p_mix64(p36_ckpt_hash_tokens((const int32_t *)s->checkpoint.v, rows) ^
+                                   q4p_mix64((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) ^
+                                   q4p_mix64(((uint64_t)getpid() << 32) ^ __atomic_add_fetch(&ctr, 1u, __ATOMIC_RELAXED)));
+    const uint32_t w[Q4P_PL_WORDS] = { Q4P_PL_MAGIC, Q4P_PL_VERSION, rows, (uint32_t)Q->nw, Q->cut[0], Q->cut[1],
+                                       (uint32_t)key, (uint32_t)(key >> 32), (uint32_t)Q->fp, (uint32_t)(Q->fp >> 32) };
+    if (fwrite(w, sizeof(uint32_t), Q4P_PL_WORDS, fp) != Q4P_PL_WORDS ||
+        fwrite(s->checkpoint.v, sizeof(int32_t), rows, fp) != rows || fwrite(&rec, sizeof(rec), 1, fp) != 1) {
+        rc = -EIO;
+        if (err && errlen) snprintf(err, errlen, "pool payload header write failed");
+        goto out;
+    }
+    rc = q4pool_save_disk(Q, s, key, fp, err, errlen);
+    if (rc == 0 && getenv("P36_SNAP_PROF"))
+        fprintf(stderr, "p36 qpool: slot %d saved at %u rows, key %016llx, S1 record %llu bytes\n", sl, rows,
+                (unsigned long long)key, (unsigned long long)rec);
+out:
+    pthread_mutex_unlock(&Q->op_mu);
+    return rc;
+}
+
+static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || !fp) { if (err && errlen) snprintf(err, errlen, "no pool"); return -EINVAL; }
+    uint32_t w[Q4P_PL_WORDS];
+    uint64_t rec = 0;
+    int32_t *tok = NULL;
+    int rc = -EBADMSG;
+    if (fread(w, sizeof(uint32_t), Q4P_PL_WORDS, fp) != Q4P_PL_WORDS || w[0] != Q4P_PL_MAGIC || w[1] != Q4P_PL_VERSION) {
+        if (err && errlen) snprintf(err, errlen, "not a pool payload (a single-node payload cannot load into a --qpool session)");
+        return rc;
+    }
+    const uint32_t rows = w[2];
+    const uint64_t key = (uint64_t)w[6] | ((uint64_t)w[7] << 32), fp_id = (uint64_t)w[8] | ((uint64_t)w[9] << 32);
+    if (w[3] != (uint32_t)Q->nw || w[4] != Q->cut[0] || w[5] != Q->cut[1] || fp_id != Q->fp) {
+        if (err && errlen) snprintf(err, errlen, "pool payload of another pool layout or model (%u workers, cuts %u,%u)", w[3], w[4], w[5]);
+        return rc;
+    }
+    if (rows == 0u || rows >= (uint32_t)s->ctx_size) { if (err && errlen) snprintf(err, errlen, "pool payload of %u rows", rows); return rc; }
+    tok = (int32_t *)malloc((size_t)rows * 4u);
+    if (!tok) { if (err && errlen) snprintf(err, errlen, "out of memory"); return -ENOMEM; }
+    if (fread(tok, sizeof(int32_t), rows, fp) != rows || fread(&rec, sizeof(rec), 1, fp) != 1 ||
+        (uint64_t)Q4P_PL_WORDS * 4u + (uint64_t)rows * 4u + 8u + rec != bytes) {
+        if (err && errlen) snprintf(err, errlen, "pool payload is truncated or of another size");
+        free(tok);
+        return rc;
+    }
+    pthread_mutex_lock(&Q->op_mu);
+    const int sl = s->q4p_slot;
+    bool logits = false;
+    if (Q->snap_off) { rc = -ENOTSUP; if (err && errlen) snprintf(err, errlen, "a pool worker has no stage save/load"); goto out; }
+    if (sl < 0 || !Q->used[sl] || Q->cont_sess[sl]) { rc = -EBUSY; if (err && errlen) snprintf(err, errlen, "pool slot %d is busy or gone", sl); goto out; }
+    if (q4p_is_broken(Q) && !q4p_try_reconnect(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
+    if (!q4p_quiesce(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
+    Q->snap_pos[sl][0] = Q->snap_pos[sl][1] = UINT32_MAX;   /* a load moves every stage off its snapshots */
+    rc = q4pool_load_disk(Q, s, rows, key, tok, fp, rec, &logits, err, errlen);
+    if (rc != 0) {
+        p36_session_invalidate(s);   /* S1 and the workers may disagree: the next forward restarts every stage at 0 */
+        Q->logits_pos[sl] = UINT32_MAX;
+        goto out;
+    }
+    Q->remote_len[sl] = rows;
+    Q->logits_pos[sl] = logits ? rows : UINT32_MAX;
+    Q->mtp_end[sl] = 0u;           /* the worker does not know where the MTP KV ends after a load */
+    s->logits_stale = false;       /* S1 holds no logits; the pool mirror is logits_pos */
+    s->q4p_pref_valid = false;
+    s->q4p_logits_deferred = false;
+    if (getenv("P36_SNAP_PROF"))
+        fprintf(stderr, "p36 qpool: slot %d loaded %u rows (key %016llx), last stage logits %s\n", sl, rows,
+                (unsigned long long)key, logits ? "restored" : "absent");
+out:
+    pthread_mutex_unlock(&Q->op_mu);
+    free(tok);
+    return rc;
+}
+
+/* p36.h. Roll every stage of the session's slot back to the newest snapshot at or before `keep` (keep < the session
+ * position). Returns the new position (> 0), 0 when the session was invalidated (a worker failed after S1 moved: restart
+ * at 0), -1 when nothing was usable (nothing changed). */
+int p36_pool_rewind(p36_session *s, int keep) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || s->q4p_slot < 0 || keep <= 0) return -1;
+    int got = -1;
+    pthread_mutex_lock(&Q->op_mu);
+    const uint32_t slot = (uint32_t)s->q4p_slot, len = (uint32_t)s->checkpoint.len;
+    if (Q->snap_off || q4p_is_broken(Q) || !Q->used[slot] || Q->cont_sess[slot] || !s->checkpoint_valid || Q->remote_len[slot] != len)
+        goto out;
+    for (int tries = 0; tries < 2 && got < 0; tries++) {
+        int best = -1;
+        for (int k = 0; k < 2; k++) {
+            const uint32_t p = Q->snap_pos[slot][k];
+            if (p != UINT32_MAX && p > 0u && p <= (uint32_t)keep && p <= len && (best < 0 || p > Q->snap_pos[slot][best])) best = k;
+        }
+        if (best < 0) break;
+        const uint32_t at = Q->snap_pos[slot][best];
+        const int rc = q4pool_rollback(Q, s, (uint32_t)best);
+        if (rc == 0) got = (int)at;
+        else if (rc == -EIO) { got = 0; break; }
+        /* refused on S1 (that slot's prefix is gone): its mirror is cleared, try the other one */
+    }
+out:
+    pthread_mutex_unlock(&Q->op_mu);
+    return got;
 }
 
 /* ---- the forward hook (core_15 p36_forward_tokens_vulkan): every prefill chunk and every p36_session_eval ---- */
@@ -857,11 +1275,14 @@ static bool q4pool_forward(p36_session *s, const int *tokens, uint32_t n_tok, ui
     if (s->q4p_slot < 0 || !Q->used[s->q4p_slot]) { fprintf(stderr, "p36 qpool: the session has no worker slot\n"); goto out; }
     const uint32_t slot = (uint32_t)s->q4p_slot;
     if (Q->cont_sess[slot]) { fprintf(stderr, "p36 qpool: slot %u has a continuous step in flight: forward refused\n", slot); goto out; }
-    if (pos0 != 0u && pos0 != Q->remote_len[slot]) {
-        fprintf(stderr, "p36 qpool: slot %u call at position %u but the workers hold %u tokens: the pool cannot roll back "
-                        "without per-stage snapshots, failing this request (the next one restarts at position 0)\n", slot, pos0, Q->remote_len[slot]);
+    if (pos0 != 0u && pos0 != Q->remote_len[slot]) {   /* a prefix change goes through p36_pool_rewind first */
+        fprintf(stderr, "p36 qpool: slot %u call at position %u but the workers hold %u tokens (out of sync), failing this "
+                        "request (the next one restarts at position 0)\n", slot, pos0, Q->remote_len[slot]);
         goto out;
     }
+    /* The end of a prompt (or of a server slice) on the prefill grid is a rollback target for a later request.
+     * Not while continuous steps are in flight: the snapshot quiesces the pool (interleaved prefill keeps decoding). */
+    if (!Q->cont_n) q4p_maybe_snapshot(Q, s, n_tok, pos0, compute_logits);
     /* prefill chunks in flight besides this one; continuous steps in the ring do not count (interleaved prefill) */
     if (!q4p_drain(Q, Q->window + (Q->cont_n - Q->park_n))) goto out;
     const bool defer = compute_logits && s->q4p_more;
@@ -887,12 +1308,6 @@ out:
     pthread_mutex_unlock(&Q->op_mu);
     return ok;
 }
-
-/* ---- snapshot / rollback / disk checkpoints. Not supported until per-stage snapshots are available: -ENOTSUP ---- */
-static inline int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) { (void)Q; (void)s; (void)snap_id; return -ENOTSUP; }
-static inline int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) { (void)Q; (void)s; (void)snap_id; return -ENOTSUP; }
-static inline int q4pool_save_disk(q4p_pool *Q, p36_session *s, uint64_t hash) { (void)Q; (void)s; (void)hash; return -ENOTSUP; }
-static inline int q4pool_load_disk(q4p_pool *Q, p36_session *s, uint32_t pos, uint64_t hash) { (void)Q; (void)s; (void)pos; (void)hash; return -ENOTSUP; }
 
 /* ---- the p36_pool_* interface (p36.h) ---- */
 
@@ -1176,6 +1591,14 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
 static void q4pool_close(p36_engine *e) { (void)e; }
 static bool q4pool_register(p36_engine *e, p36_session *s) { (void)e; (void)s; return true; }
 static void q4pool_unregister(p36_engine *e, p36_session *s) { (void)e; (void)s; }
+static uint64_t q4pool_payload_bytes(p36_session *s) { (void)s; return 0; }
+static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen) {
+    (void)s; (void)fp; if (err && errlen) snprintf(err, errlen, "no GPU"); return -ENOTSUP;
+}
+static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
+    (void)s; (void)fp; (void)bytes; if (err && errlen) snprintf(err, errlen, "no GPU"); return -ENOTSUP;
+}
+int p36_pool_rewind(p36_session *s, int keep) { (void)s; (void)keep; return -1; }
 bool p36_qpool_available(void) { return false; }
 bool p36_pool_decode_supported(p36_engine *e) { (void)e; return false; }
 int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen) {
