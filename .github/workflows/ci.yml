@@ -19,6 +19,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential glslang-tools libvulkan-dev
 
+      # The distro glslang (15.1.0 on ubuntu-24.04) rejects `#extension GL_EXT_integer_dot_product`
+      # at --target-env vulkan1.1, so 20 of the shaders (dense_iq3_*, dense_iq4_xs_*, dense_extra_*) do not
+      # compile and the build stops there. glslang 16.5.0 compiles all of them. Pinned release, checksum checked,
+      # put first on PATH for the later steps (the ./glslc wrapper calls glslangValidator from PATH).
+      - name: Newer glslang
+        run: |
+          curl -fsSL -o /tmp/glslang.tar.gz \
+            https://github.com/KhronosGroup/glslang/releases/download/16.5.0/glslang-16.5.0-linux-x86_64-release.tar.gz
+          echo "b9b1f96acb898a62251b171f7695efcecfc206a530299054071919b06820f657  /tmp/glslang.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/glslang"
+          tar xzf /tmp/glslang.tar.gz -C "$HOME/glslang"
+          echo "$HOME/glslang/bin" >> "$GITHUB_PATH"
+          "$HOME/glslang/bin/glslangValidator" --version | head -1
+
       - name: Build every binary
         run: make -j"$(nproc)"
 

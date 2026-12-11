@@ -695,6 +695,29 @@ int p36_session_sample_penalized(p36_session *s,
         repeat_penalty, bias, rng, s->sample_probs);
 }
 
+static char *p36_json_session_text(void *ctx, int token, size_t *len) {
+    p36_engine *e = ctx;
+    size_t n = 0;
+    char *t = p36_token_text(e, token, &n);
+    /* Special tokens (<|im_end|> ...) decode to their literal text, which would pass as string content. */
+    if (token == p36_token_eos(e) || token == e->vocab.think_end_id || token == e->vocab.think_start_id ||
+        (n >= 4 && t[0] == '<' && t[1] == '|' && t[n - 2] == '|' && t[n - 1] == '>')) {
+        free(t);
+        return NULL;
+    }
+    if (len) *len = n;
+    return t;
+}
+
+int p36_session_json_pick(p36_session *s, int preferred, p36_json_state *st, int *how) {
+    if (!s || !st || !p36_session_ensure_logits_host(s)) return -1;
+    p36_json_state next = *st;
+    int tok = p36_json_pick(s->logits, P36_N_VOCAB, preferred, st, p36_json_session_text, s->engine,
+                            p36_token_eos(s->engine), &next, how);
+    if (tok != p36_token_eos(s->engine)) *st = next;
+    return tok;
+}
+
 int p36_session_argmax_penalized_excluding(p36_session *s, int excluded_id,
                                            const int *tokens, int n_tokens,
                                            float presence, float frequency,

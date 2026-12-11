@@ -10,6 +10,7 @@ static void p36_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m
 
 static bool tensor_nbytes(uint32_t type, uint64_t elements, uint64_t *bytes);
 static void p36_dequantize_row_q8_0(const p36_block_q8_0 *x, float *y, uint64_t k);
+static void p36_dequantize_row_q5_1(const p36_block_q5_1 *x, float *y, uint64_t k);
 static void p36_dequantize_row_bf16(const uint16_t *x, float *y, uint64_t k);
 static void p36_dequantize_row_q2_0(const p36_block_q2_0 *x, float *y, uint64_t k);
 static void p36_dequantize_row_pq2_0(const p36_block_pq2_0 *x, float *y, uint64_t k);
@@ -96,6 +97,9 @@ static bool p36_dequantize_row_from_ptr(uint32_t type, const uint8_t *src, float
     case P36_TENSOR_Q8_0:
         p36_dequantize_row_q8_0((const p36_block_q8_0 *)src, dst, n);
         return true;
+    case P36_TENSOR_Q5_1:
+        p36_dequantize_row_q5_1((const p36_block_q5_1 *)src, dst, n);
+        return true;
     case P36_TENSOR_Q2_0:
         p36_dequantize_row_q2_0((const p36_block_q2_0 *)src, dst, n);
         return true;
@@ -170,6 +174,25 @@ static void p36_dequantize_row_q8_0(const p36_block_q8_0 *x, float *y, uint64_t 
     for (uint64_t i = 0; i < nb; i++) {
         float d = p36_f16_to_f32(x[i].d);
         for (uint32_t j = 0; j < P36_QK8_0; j++) *y++ = d * (float)x[i].qs[j];
+    }
+}
+
+/* Q5_1 as ggml dequantize_row_q5_1 (ggml/src/ggml-quants.c:468-493): y = q*d + m, q = low nibble | bit j (first half) or
+ * bit j+16 (second half) of qh, element j from the low nibble of qs[j], element j+16 from the high nibble. Same float
+ * operations in the same order, so the output is bit-identical. */
+static void p36_dequantize_row_q5_1(const p36_block_q5_1 *x, float *y, uint64_t k) {
+    if ((k % P36_QK5_1) != 0) p36_die("q5_1 row size mismatch");
+    const uint64_t nb = k / P36_QK5_1;
+    for (uint64_t i = 0; i < nb; i++) {
+        const float d = p36_f16_to_f32(x[i].d), m = p36_f16_to_f32(x[i].m);
+        uint32_t qh;
+        memcpy(&qh, x[i].qh, sizeof(qh));
+        for (uint32_t j = 0; j < P36_QK5_1 / 2u; j++) {
+            const int x0 = (x[i].qs[j] & 0x0F) | (int)(((qh >> j) << 4) & 0x10u);
+            const int x1 = (x[i].qs[j] >> 4) | (int)((qh >> (j + 12u)) & 0x10u);
+            y[i * P36_QK5_1 + j] = (float)x0 * d + m;
+            y[i * P36_QK5_1 + j + P36_QK5_1 / 2u] = (float)x1 * d + m;
+        }
     }
 }
 
