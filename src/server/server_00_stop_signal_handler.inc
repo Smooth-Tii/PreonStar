@@ -1,5 +1,6 @@
 #include "p36.h"
 #include "p36_tool_text.h"
+#include "p36_image.h"
 #include "rax.h"
 #include "p36_cli_args.h"
 
@@ -321,6 +322,26 @@ static bool json_int(const char **p, int *out) {
     return true;
 }
 
+/* per-request "image_max_tokens". Must be an integer in 1..16384; anything else is a 400 (no silent clamp
+ * of garbage). A valid value above the server option is accepted here and clamped at encode time. */
+static bool json_image_max_tokens(const char **p, uint32_t *out) {
+    double v = 0.0;
+    if (!json_number(p, &v)) return false;
+    if (!isfinite(v) || v < 1.0 || v > (double)P36_IMAGE_MAX_TOKENS_LIMIT || v != floor(v)) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+/* --image-max-tokens / --image-min-tokens value, 1..16384 digits only. */
+static bool server_parse_image_tokens_arg(const char *s, uint32_t *out) {
+    if (!s || !s[0]) return false;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (*end || v < 1 || v > (long)P36_IMAGE_MAX_TOKENS_LIMIT) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
 static bool json_bool(const char **p, bool *out) {
     json_ws(p);
     if (json_lit(p, "true")) {
@@ -464,6 +485,7 @@ typedef struct {
     char marker[SERVER_IMAGE_MARKER_BYTES];
     uint8_t *encoded;
     size_t encoded_len;
+    uint32_t cap_tokens;   /* effective image_max_tokens this input is encoded under (cache key part), 0 = n/a */
 } server_image_input;
 
 typedef struct {
@@ -872,6 +894,7 @@ typedef struct {
     char *tool_schema_key;
     tool_schema_orders tool_orders;
     int max_tokens;
+    uint32_t image_max_tokens;   /* request field "image_max_tokens", 0 = not given (server cap applies) */
     int cached_tokens;
     int top_k;
     float temperature;
