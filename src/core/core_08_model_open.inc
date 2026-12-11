@@ -1052,9 +1052,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
         p36_gpu_tensor *gnorm = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
         p36_gpu_tensor *gqkv = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * 3456u * sizeof(float));
-        p36_gpu_tensor *gwork = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
         p36_gpu_tensor *gwide = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * 4304u * sizeof(float));
-        p36_gpu_tensor *gmerg = p36_gpu_tensor_alloc_uninitialized((uint64_t)merged * 4608u * sizeof(float));
         p36_gpu_tensor *gout = p36_gpu_tensor_alloc_uninitialized((uint64_t)merged * P36_N_EMBD * sizeof(float));
         const uint32_t gx_e = (uint32_t)((base_values + 255u) / 256u);
         const uint32_t gx_f = (uint32_t)(((uint64_t)rows * 4304u + 255u) / 256u);
@@ -1062,7 +1060,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         const uint32_t gx_m = (uint32_t)(((uint64_t)merged * 4608u + 255u) / 256u);
         /* vision_ops op 10 = tanh GELU + bias, op 3 = erf GELU + bias */
         const uint32_t gelu_op = p36_vision_qwen_gelu_tanh() ? 10u : 3u;
-        int gpu_ok = gpatch && gx && gnorm && gqkv && gwork && gwide && gmerg && gout &&
+        int gpu_ok = gpatch && gx && gnorm && gqkv && gwide && gout &&
                      p36_gpu_tensor_write(gpatch, 0, patches.patches,
                                           (uint64_t)rows * 768u * sizeof(float));
         bool batched = false;
@@ -1101,9 +1099,11 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                      /* fused qkv bias + split-half 4-section M-RoPE in place */
                      p36_gpu_vision_op(6u, gqkv, gqkv, qkvb, NULL, rows, 1152u,
                                        0u, patches.grid_width, 0u, 0.0f, gx_q) &&
-                     p36_gpu_vision_attention_ex(gwork, gqkv, rows, 16u, 72u) &&
+                     /* attention output in gwide: idle until ffn_up below; a
+                      * separate [rows, 1152] buffer cost ~74 MB on an A4 page */
+                     p36_gpu_vision_attention_ex(gwide, gqkv, rows, 16u, 72u) &&
                      p36_vision_mm_gpu(e, p36_vision_tensorf(m, il, "attn_out.weight"),
-                                       gwork, gnorm, rows, 1152u, 1152u) &&
+                                       gwide, gnorm, rows, 1152u, 1152u) &&
                      /* x = attn_out + bias + x (op 7: B + C + D) */
                      p36_gpu_vision_op(7u, gx, gnorm, outb, gx, rows, 1152u,
                                        3u, 0u, 0u, 0.0f, gx_e) &&
@@ -1177,8 +1177,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         }
         p36_gpu_tensor_free(gpatch); p36_gpu_tensor_free(gx);
         p36_gpu_tensor_free(gnorm);  p36_gpu_tensor_free(gqkv);
-        p36_gpu_tensor_free(gwork);  p36_gpu_tensor_free(gwide);
-        p36_gpu_tensor_free(gmerg);  p36_gpu_tensor_free(gout);
+        p36_gpu_tensor_free(gwide);  p36_gpu_tensor_free(gout);
         /* ponytail: re-upload per image (~0.6 GB copy); a multi-image request
          * pays it per image.  Release once per request if that ever shows up. */
         p36_vision_release_resident_gpu(e);

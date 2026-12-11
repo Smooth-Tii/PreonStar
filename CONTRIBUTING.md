@@ -142,7 +142,10 @@ make release-build-check  # generic/BC-250 Vulkan and CPU builds with -Werror
 `make test-release` runs the complete sequence, including reference vectors.
 The manual hardware, server, agent, long-context, power and sign-off checklist
 is in [`QA_BEFORE_RELEASES.md`](QA_BEFORE_RELEASES.md). Distributed inference
-is outside P36's release scope.
+([`docs/distributed-inference.md`](docs/distributed-inference.md)) is not a
+release feature yet: its multi-board runs are not part of the release QA. A
+change to it must leave single-board output and speed unchanged, and `make
+check` runs its CPU tests (`test-distributed`).
 
 `p36-eval --suite hard-smoke` selects 12 harder cases; `--suite hard` selects
 all 50. The original 92 cases remain the default `core` suite. Use

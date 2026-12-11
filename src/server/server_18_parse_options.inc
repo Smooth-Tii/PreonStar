@@ -1157,6 +1157,46 @@ static void test_anthropic_live_stream_incomplete_tool_in_thinking_terminates(vo
     close(sv[1]);
 }
 
+/* A bare <function=NAME> block (no <tool_call> wrapper) becomes a call in the
+ * final parse; the live stream must not also send it as content.  When the final
+ * parse finds no call, the same text is prose and must reach the client. */
+static void openai_bare_function_case(bool is_call) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.stream = true;
+    r.think_mode = P36_THINK_HIGH;
+    r.has_tools = true;
+    r.tool_orders = make_bash_order();
+    openai_stream st;
+    openai_stream_start(&r, &st);
+    const char *raw1 = "<think>t</think>Run it.\n<func";
+    const char *raw = "<think>t</think>Run it.\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>";
+    TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "c", &st, raw1, strlen(raw1), false));
+    TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "c", &st, raw, strlen(raw), false));
+    tool_calls calls = is_call ? make_swapped_bash_call() : (tool_calls){0};
+    TEST_ASSERT(openai_sse_finish_live(sv[0], NULL, &r, "c", &st, raw, strlen(raw), &calls,
+                                       is_call ? "tool_calls" : "stop", 10, 8));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(out, "\"content\":\"Run it.\"") != NULL);
+    TEST_ASSERT(strstr(out, "<func") == NULL || !is_call);
+    TEST_ASSERT(is_call ? strstr(out, "\"tool_calls\"") != NULL : strstr(out, "<function=bash>") != NULL);
+    free(out);
+    tool_calls_free(&calls);
+    request_free(&r);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_openai_stream_bare_function_block(void) {
+    openai_bare_function_case(true);
+    openai_bare_function_case(false);
+}
+
 static void test_openai_tool_stream_sends_incremental_text(void) {
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -6162,6 +6202,7 @@ static void p36_server_unit_tests_run(void) {
     test_anthropic_live_stream_sends_incremental_blocks();
     test_anthropic_qwen_tool_stream_sends_answer_before_finish();
     test_openai_tool_stream_sends_incremental_text();
+    test_openai_stream_bare_function_block();
     test_openai_chat_stream_splits_reasoning_without_tools();
     test_openai_qwen_tool_stream_sends_answer_before_finish();
     test_openai_tool_stream_sends_partial_arguments();

@@ -507,6 +507,8 @@ static int p36_resize_pillow_u8(const uint8_t *src, int sw, int sh, uint8_t *dst
  * it for one request, never raise it above the server value. */
 static uint32_t p36_cap_server_min = P36_IMAGE_MIN_TOKENS_DEFAULT;
 static uint32_t p36_cap_server_max = P36_IMAGE_MAX_TOKENS_DEFAULT;
+/* Process global, not per request: the server sets, uses and clears it only while it holds
+ * server_inference_lock (server_03, the one encode path), so two requests never see each other's cap. */
 static uint32_t p36_cap_request_max = 0;
 
 int p36_image_cap_set_server(uint32_t min_tokens, uint32_t max_tokens) {

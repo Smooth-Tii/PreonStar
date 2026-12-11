@@ -490,7 +490,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             while (st->emit_pos < raw_len && raw[st->emit_pos] == '\n') st->emit_pos++;
         const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
         size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+                                              r->has_tools, final, st->final_calls);
 
         if (limit > st->emit_pos) {
             if (!sse_chat_delta_n(fd, r, id, "content",
@@ -528,6 +528,7 @@ static bool openai_sse_finish_live(int fd, server *s, const request *r, const ch
                                    size_t raw_len, const tool_calls *calls,
                                    const char *finish, int prompt_tokens,
                                    int completion_tokens) {
+    st->final_calls = calls && calls->len > 0;
     if (!openai_sse_stream_update(fd, s, r, id, st, raw, raw_len, true)) return false;
 
     buf b = {0};

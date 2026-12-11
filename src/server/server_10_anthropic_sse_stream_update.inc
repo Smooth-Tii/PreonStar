@@ -81,7 +81,7 @@ static bool anthropic_sse_stream_update(int fd, const request *r, const char *id
             while (st->emit_pos < raw_len && raw[st->emit_pos] == '\n') st->emit_pos++;
         const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
         size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+                                              r->has_tools, final, st->final_calls);
 
         if (limit > st->emit_pos) {
             if (!anthropic_sse_open_block(fd, st, ANTH_BLOCK_TEXT)) return false;
@@ -163,6 +163,7 @@ static bool anthropic_sse_finish_live(int fd, const request *r, const char *id,
                                       anthropic_stream *st, const char *raw,
                                       size_t raw_len, const tool_calls *calls,
                                       const char *finish, int completion_tokens) {
+    st->final_calls = calls && calls->len > 0;
     if (!anthropic_sse_stream_update(fd, r, id, st, raw, raw_len, true)) return false;
 
     if (!st->sent_text && (!calls || calls->len == 0)) {

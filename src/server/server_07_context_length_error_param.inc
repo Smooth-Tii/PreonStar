@@ -220,6 +220,7 @@ typedef struct {
     bool checked_think_prefix;
     bool sent_reasoning;
     bool sent_content;
+    bool final_calls;   /* set by the finish: the final parse returned tool calls */
     openai_tool_stream tool;
 } openai_stream;
 
@@ -281,7 +282,7 @@ static const char *openai_tool_stream_id(server *s, openai_tool_stream *ts,
 
 static size_t text_stream_safe_limit(const char *raw, size_t start,
                                      size_t raw_len, bool has_tools,
-                                     bool final);
+                                     bool final, bool final_calls);
 
 static bool sse_chat_delta_n(int fd, const request *r, const char *id,
                              const char *field, const char *text, size_t len) {

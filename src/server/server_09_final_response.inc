@@ -354,6 +354,7 @@ typedef struct {
     bool checked_think_prefix;
     bool sent_thinking;
     bool sent_text;
+    bool final_calls;   /* set by the finish: the final parse returned tool calls */
 } anthropic_stream;
 
 static bool anthropic_sse_start_live(int fd, const request *r, const char *id,
@@ -457,12 +458,23 @@ static bool anthropic_sse_close_block_live(int fd, const char *id,
 
 static size_t text_stream_safe_limit(const char *raw, size_t start,
                                      size_t raw_len, bool has_tools,
-                                     bool final) {
+                                     bool final, bool final_calls) {
     if (raw_len <= start) return raw_len;
 
     size_t limit = raw_len;
     if (has_tools) {
         const char *tool = find_any_tool_start(raw + start);
+        /* A bare <function=NAME> block (no <tool_call> wrapper) is turned into a
+         * call by the final parse (tool_repair_apply), so it must not reach the
+         * client as text too.  Hold it until the end; then drop it when the
+         * final parse returned calls, else stream it as the prose it was.
+         * ponytail: final_calls is per response, so prose that mentions
+         * <function= before a valid later call is dropped too. */
+        const char *bare = strstr(raw + start, P36_INVOKE_START);
+        if (bare && (!tool || bare < tool) && (!final || final_calls)) {
+            limit = trim_tool_separator_ws(raw, start, (size_t)(bare - raw));
+            return utf8_stream_safe_len(raw, start, limit, true);
+        }
         if (tool) {
             limit = trim_tool_separator_ws(raw, start, (size_t)(tool - raw));
             return utf8_stream_safe_len(raw, start, limit, true);
@@ -479,15 +491,19 @@ static size_t text_stream_safe_limit(const char *raw, size_t start,
              * dropped. */
             while (limit > start && isspace((unsigned char)raw[limit - 1])) limit--;
 
-            /* Also hold a trailing partial "<tool_call>" prefix that may be
-             * split across generated tokens, without stalling on ordinary '<'. */
-            const size_t tlen = strlen(P36_TOOL_CALLS_START);
-            size_t scan = raw_len - start > tlen - 1 ? raw_len - (tlen - 1) : start;
-            for (size_t pos = scan; pos < raw_len; pos++) {
-                size_t rem = raw_len - pos;
-                if (raw[pos] == '<' && !strncmp(raw + pos, P36_TOOL_CALLS_START, rem)) {
-                    if (pos < limit) limit = pos;
-                    break;
+            /* Also hold a trailing partial "<tool_call>" or "<function="
+             * prefix that may be split across generated tokens, without
+             * stalling on ordinary '<'. */
+            static const char *const marks[] = { P36_TOOL_CALLS_START, P36_INVOKE_START };
+            for (size_t m = 0; m < 2; m++) {
+                const size_t tlen = strlen(marks[m]);
+                size_t scan = raw_len - start > tlen - 1 ? raw_len - (tlen - 1) : start;
+                for (size_t pos = scan; pos < raw_len; pos++) {
+                    size_t rem = raw_len - pos;
+                    if (raw[pos] == '<' && !strncmp(raw + pos, marks[m], rem)) {
+                        if (pos < limit) limit = pos;
+                        break;
+                    }
                 }
             }
             limit = trim_tool_separator_ws(raw, start, limit);
