@@ -368,6 +368,13 @@ done:
     return ret;
 }
 
+/* Test only (pooled MTP gate): P36_TEST_FAIL_PARTIAL=1 makes every partial accept take the replay path (state restored to the
+ * snapshot, -EIO), as if the partial replay had failed.  Set it on ONE stage process. */
+static bool q4s_test_fail_partial(void) {
+    const char *v = getenv("P36_TEST_FAIL_PARTIAL");
+    return v && v[0] && v[0] != '0';
+}
+
 int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
                            const int *verify, uint32_t verify_n, uint32_t commit_n, char *err, size_t errlen) {
     int ret = 0;
@@ -386,7 +393,7 @@ int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uin
             p36_session_invalidate(s);
             Q4S_FAIL(-EIO, "qwen4 stage_commit: frontier adopt failed at %u", start_pos);
         }
-    } else if (!p36_vulkan_spec_commit_partial_range(s, commit_n, il_start, il_end)) {
+    } else if (q4s_test_fail_partial() || !p36_vulkan_spec_commit_partial_range(s, commit_n, il_start, il_end)) {
         /* Replay path: no stage can re-forward alone.  Restore the snapshot and let the coordinator replay
          * the accepted rows through every stage, or invalidate the session. */
         bool restored = p36_vulkan_spec_frontier_restore_range(rt, il_start, il_end);
@@ -456,6 +463,145 @@ int p36_qwen4_stage_mtp_fill(p36_session *s, int on) {
     if (on && !rt->mtp_full.k) return -ENOTSUP;
     rt->mtp_enabled = on != 0;
     return prev;
+}
+
+/* Drop a verify that ran (stage_prefill_f VERIFY) and will not be committed: restore the range snapshot. */
+int p36_qwen4_stage_abort_verify(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                                 char *err, size_t errlen) {
+    int ret = 0;
+    p36_vulkan_runtime *rt = NULL;
+    if (err && errlen) err[0] = '\0';
+    if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
+    if (!s->spec_tail_valid || s->spec_tail_start != (uint32_t)s->checkpoint.len || s->spec_tail_commit != 0)
+        Q4S_FAIL(-ESTALE, "qwen4 stage_abort_verify: no pending verify on this session");
+    s->spec_tail_valid = false;
+    s->spec_bonus_valid = false;
+    s->gpu_top2_valid = false;
+    s->logits_host_valid = false;
+    if (!p36_vulkan_spec_frontier_restore_range(rt, il_start, il_end)) {
+        p36_session_invalidate(s);
+        Q4S_FAIL(-EIO, "qwen4 stage_abort_verify: snapshot restore failed, session invalidated");
+    }
+    if (il_end == P36_N_LAYER) s->logits_stale = true;   /* the verify overwrote rt->logits */
+done:
+    return ret;
+}
+
+/* ---- the speculative cycle of the last pipeline stage (pooled MTP) ----
+ * The single-node cycle (core_19) split at the network: p36_qwen4_stage_spec_draft is the draft phase without the plain
+ * forward (p36_spec_draft_rows), p36_qwen4_stage_spec_verify is the verify phase with the stage forward in place of the
+ * full-model forward and p36_qwen4_stage_commit in place of p36_spec_commit_pending_n.  The cycle (draft rows, penalty
+ * table, draft distributions) is held between the two, across one network round trip. */
+struct p36_stage_spec {
+    p36_spec_cycle c;
+    bool held;
+    int t0;
+    uint32_t pos;
+};
+
+p36_stage_spec *p36_qwen4_stage_spec_new(void) {
+    return (p36_stage_spec *)calloc(1, sizeof(p36_stage_spec));
+}
+
+void p36_qwen4_stage_spec_drop(p36_session *s, p36_stage_spec *st) {
+    if (!st || !st->held) return;
+    p36_spec_cycle_release(s, &st->c);
+    st->held = false;
+}
+
+void p36_qwen4_stage_spec_free(p36_session *s, p36_stage_spec *st) {
+    if (!st) return;
+    p36_qwen4_stage_spec_drop(s, st);
+    free(st);
+}
+
+int p36_qwen4_stage_spec_draft(p36_session *s, p36_stage_spec *st, int t0, int max_tokens, int accepted_cap,
+                               const p36_spec_params *sp, int *rows, int *n_mtp, char *err, size_t errlen) {
+    if (err && errlen) err[0] = '\0';
+    if (n_mtp) *n_mtp = 0;
+    if (!s || !st || !rows || !s->engine || s->engine->variant != P36_VARIANT_QWEN4EXP) return -EINVAL;
+    p36_qwen4_stage_spec_drop(s, st);
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    if (!rt || !rt->mtp_enabled || !g_p36_qwen4.mtp_bcq_ready || s->engine->mtp_draft_tokens <= 1) return 0;
+    if (max_tokens <= 0 || accepted_cap <= 0) return 0;   /* as p36_session_eval_speculative: nothing to draft */
+    p36_spec_cycle *c = &st->c;
+    const int r = p36_spec_draft_rows(s, t0, max_tokens, p36_token_eos(s->engine), sp, accepted_cap, c, err, errlen);
+    if (r == P36_DR_ERR) return -EIO;
+    /* The gate took every draft: *n_mtp = -1 tells the caller, which writes the single-node "no-draft" cycle record when the plain
+     * step for this position really runs (a draft the server then replaces must leave no record). */
+    if (r == P36_DR_PLAIN_GATED && n_mtp) *n_mtp = -1;
+    if (r != P36_DR_VERIFY) return 0;
+    st->held = true;
+    st->t0 = t0;
+    st->pos = c->start_pos;
+    memcpy(rows, c->verify + 1, (size_t)(c->verify_n - 1) * sizeof(int));
+    if (n_mtp) *n_mtp = c->n_draft;
+    return c->verify_n - 1;
+}
+
+int p36_qwen4_stage_spec_verify(p36_engine *e, p36_session *s, p36_stage_spec *st, const int *verify, uint32_t n,
+                                uint32_t il_start, uint32_t il_end, const void *in_boundary, size_t in_bytes,
+                                const p36_spec_params *sp, uint32_t *commit_out, char *err, size_t errlen) {
+    int ret = 0;
+    if (err && errlen) err[0] = '\0';
+    if (commit_out) *commit_out = 0;
+    if (!s || !st || !verify || !commit_out) return -EINVAL;
+    p36_spec_cycle *c = &st->c;
+    if (!st->held) Q4S_FAIL(-ESTALE, "qwen4 stage_spec_verify: no drafted cycle on this session");
+    if (il_end != P36_N_LAYER) Q4S_FAIL(-EINVAL, "qwen4 stage_spec_verify: only the last stage verifies a cycle");
+    if (n < 2u || n > (uint32_t)c->verify_n || verify[0] != st->t0 || st->pos != (uint32_t)s->checkpoint.len ||
+        memcmp(verify, c->verify, (size_t)n * sizeof(int)) != 0)
+        Q4S_FAIL(-EINVAL, "qwen4 stage_spec_verify: %u rows at %d do not match the drafted cycle (%d rows at %u)",
+                 n, s->checkpoint.len, c->verify_n, st->pos);
+    if ((int)n < c->verify_n) {   /* the coordinator kept a prefix of the rows */
+        c->verify_n = (int)n;
+        if (c->head_covered > (int)n) c->head_covered = (int)n;
+        if (c->n_draft > (int)n - 1) c->n_draft = (int)n - 1;
+        if (c->n_draft + c->n_lookup > (int)n - 1) c->n_lookup = (int)n - 1 - c->n_draft;
+    }
+    const int eos = p36_token_eos(e);
+    int commit_n = 1, bonus = -1;
+    bool have_bonus = false;
+    double tc_snap = 0.0, tc_verify = 0.0;
+    if (c->mtp_timing) tc_snap = p36_now_sec();
+    if (c->use_spec_path) {
+        /* p36_vulkan_verify_suffix_spec: penalty upload, forward, then the acceptance (_post) */
+        if (!p36_spec_pen_finalize_verify(s, &c->pt, c->verify, c->verify_n))
+            Q4S_FAIL(-ENOMEM, "qwen4 stage_spec_verify: MTP penalty finalize failed");
+        bool up = false;
+        if (c->pt.active && c->pt.n > 0u) up = p36_gpu_logits_penalize_upload(c->pt.entries, c->pt.n) != 0;
+        ret = p36_qwen4_stage_prefill_f(e, s, c->verify, n, il_start, il_end, in_boundary, in_bytes, NULL, 0, NULL,
+                                        NULL, err, errlen, P36_STAGE_VERIFY);
+        if (ret != 0) goto done;
+        if (!p36_vulkan_verify_suffix_spec_post(s, c->verify, c->verify_n, eos, sp, &c->pt, c->draft_dists,
+                                                c->stochastic, up, &commit_n, &bonus, &have_bonus)) {
+            (void)p36_qwen4_stage_abort_verify(e, s, il_start, il_end, NULL, 0);
+            Q4S_FAIL(-EIO, "qwen4 stage_spec_verify: acceptance failed at %u", st->pos);
+        }
+    } else {
+        /* p36_vulkan_verify_suffix_tops: the forward, then every row's top-2 on the device (q4s_read_rows TOP2) */
+        int32_t tops[2u * P36_MTP_MAX_DRAFT];
+        int row_tops[P36_MTP_MAX_DRAFT];
+        ret = p36_qwen4_stage_prefill_f(e, s, c->verify, n, il_start, il_end, in_boundary, in_bytes, NULL, 0, NULL,
+                                        (float *)(void *)tops, err, errlen, P36_STAGE_VERIFY | P36_STAGE_TOP2);
+        if (ret != 0) goto done;
+        for (uint32_t i = 0; i + 1u < n; i++) row_tops[i] = tops[2u * i];
+        commit_n = p36_spec_greedy_commit_n(c->verify, c->verify_n, row_tops, eos);
+    }
+    if (c->mtp_timing) tc_verify = p36_now_sec();
+    *commit_out = (uint32_t)commit_n;
+    ret = p36_qwen4_stage_commit(e, s, il_start, il_end, c->verify, n, (uint32_t)commit_n, err, errlen);
+    if (ret != 0) goto done;   /* -EIO: back at the snapshot, the coordinator replays the commit_n accepted rows */
+    if (have_bonus) p36_session_set_spec_bonus(s, bonus, sp, c->verify, commit_n);
+    if (c->mtp_timing)
+        p36_mtp_timing_report(st->pos, commit_n == c->verify_n ? "full-accept" : "partial", c->verify_n, commit_n,
+                              c->n_draft, c->tc0, c->tc_fwd, c->tc_draft, tc_snap, tc_verify, p36_now_sec(),
+                              c->tr0, c->tf0);
+    s->mtp_draft_valid = false;
+    s->mtp_draft_token = -1;
+done:
+    p36_qwen4_stage_spec_drop(s, st);
+    return ret;
 }
 
 /* FNV-1a over the settings that change kernels or numerics.  Every stage of one pipeline must
@@ -635,6 +781,29 @@ int p36_qwen4_stage_rewind(p36_engine *e, p36_session *s, uint32_t il_start, uin
 }
 uint64_t p36_qwen4_stage_config_hash(const p36_session *s) { (void)s; return 0; }
 int p36_qwen4_stage_mtp_fill(p36_session *s, int on) { (void)s; (void)on; return -ENOTSUP; }
+int p36_qwen4_stage_abort_verify(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                                 char *err, size_t errlen) {
+    (void)e; (void)s; (void)il_start; (void)il_end;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
+p36_stage_spec *p36_qwen4_stage_spec_new(void) { return NULL; }
+void p36_qwen4_stage_spec_drop(p36_session *s, p36_stage_spec *st) { (void)s; (void)st; }
+void p36_qwen4_stage_spec_free(p36_session *s, p36_stage_spec *st) { (void)s; (void)st; }
+int p36_qwen4_stage_spec_draft(p36_session *s, p36_stage_spec *st, int t0, int max_tokens, int accepted_cap,
+                               const p36_spec_params *sp, int *rows, int *n_mtp, char *err, size_t errlen) {
+    (void)s; (void)st; (void)t0; (void)max_tokens; (void)accepted_cap; (void)sp; (void)rows; (void)n_mtp;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
+int p36_qwen4_stage_spec_verify(p36_engine *e, p36_session *s, p36_stage_spec *st, const int *verify, uint32_t n,
+                                uint32_t il_start, uint32_t il_end, const void *in_boundary, size_t in_bytes,
+                                const p36_spec_params *sp, uint32_t *commit_out, char *err, size_t errlen) {
+    (void)e; (void)s; (void)st; (void)verify; (void)n; (void)il_start; (void)il_end; (void)in_boundary;
+    (void)in_bytes; (void)sp; (void)commit_out;
+    if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
+    return -ENOSYS;
+}
 int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
                           char *err, size_t errlen) {
     (void)s; (void)tokens; (void)n; (void)logits_out; (void)err; (void)errlen;

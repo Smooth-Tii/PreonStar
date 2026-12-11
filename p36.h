@@ -634,8 +634,14 @@ typedef struct {
     int drafts[P36_POOL_SPEC_MAX_DRAFT];
     uint64_t rng_after;
     uint32_t flags;
+    /* The rng after the acceptance (before next_t0 was sampled) and after the sample (before the draft). A server
+     * that replaces next_t0 continues from the state a single node would have (no sample: rng_accepted; a sampled
+     * token replaced afterwards: rng_sampled) and asks for a redraft. */
+    uint64_t rng_accepted, rng_sampled;
 } p36_pool_spec_result;
-/* Sample the logits S_last holds (first token after a prefill) and draft from them, synchronously. 0 = ok, -1 = failed,
+/* draft_cap (both calls): the request's token budget, the rows of this step included (max_tokens - completion).
+ * S_last drafts the next t0 with budget - committed rows as the single-node max_tokens, so the draft depth matches.
+ * Sample the logits S_last holds (first token after a prefill) and draft from them, synchronously. 0 = ok, -1 = failed,
  * -2 = soft refusal (MTP-KV hole: the caller decodes plain). */
 int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, p36_pool_spec_result *out,
                         char *err, size_t errlen);
@@ -644,6 +650,11 @@ int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t dr
 int p36_pool_spec_submit(p36_session *s, const int *verify, int n, const p36_remote_sample *rq, uint32_t draft_cap,
                          char *err, size_t errlen);
 int p36_pool_spec_take(p36_session *s, p36_pool_spec_result *out);
+/* NEW: the server replaced the token S_last drafted for (hard think close, EOS -> think close). Draft for `token`
+ * at the session position instead, nothing sampled; rq->rng is the rng to draft with. out as p36_pool_spec_start
+ * (next_t0 = token). 0, -1, -2 (MTP-KV hole). */
+int p36_pool_spec_redraft(p36_session *s, int token, const p36_remote_sample *rq, uint32_t draft_cap,
+                          p36_pool_spec_result *out, char *err, size_t errlen);
 int p36_sessions_eval_batch_with_prefill(
         p36_decode_item *items, int count,
         p36_session *prefill_session, const p36_tokens *prefill_prompt,
@@ -667,6 +678,30 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
                                  const p36_spec_params *params,
                                  int *accepted, int accepted_cap,
                                  char *err, size_t errlen);
+
+/* ---- Pooled MTP: Qwen4 stage additions, NEW functions only (src/core/core_qwen4_stage.inc) ----
+ * p36_qwen4_stage_abort_verify: a verify of [il_start, il_end) ran (stage_prefill_f VERIFY) and will not be committed:
+ *   restore the range snapshot.  0, -ESTALE (no pending verify), -EIO (restore failed, session invalidated).
+ * Last stage spec driver (the single-node core_19 cycle, split at the network):
+ *   p36_qwen4_stage_spec_draft: draft rows for t0 at the session position (no forward).  Returns k >= 1 draft rows in
+ *     rows[] (the verify is [t0, rows[0..k)], held in st), 0 = no verify (decode t0 plainly), < 0 = -errno.
+ *     max_tokens: the request's token budget from t0 on (the single-node max_tokens argument).  *n_mtp = rows drafted
+ *     by the MTP head, -1 with return 0 when the margin gate took every draft (the single-node "no-draft" cycle).
+ *   p36_qwen4_stage_spec_verify: forward the verify rows (a prefix of the held cycle, >= 2) on [il_start, 40), accept
+ *     (greedy, penalties or rejection sampling, as a single node), p36_qwen4_stage_commit.  0 = committed *commit_n
+ *     rows (a bonus token is left for p36_session_sample_penalized), -EIO = the partial replay failed: the stage is back
+ *     at its snapshot and *commit_n accepted rows must be replayed; other -errno.  The held cycle is released. */
+int p36_qwen4_stage_abort_verify(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                                 char *err, size_t errlen);
+typedef struct p36_stage_spec p36_stage_spec;
+p36_stage_spec *p36_qwen4_stage_spec_new(void);
+void p36_qwen4_stage_spec_drop(p36_session *s, p36_stage_spec *st);
+void p36_qwen4_stage_spec_free(p36_session *s, p36_stage_spec *st);
+int p36_qwen4_stage_spec_draft(p36_session *s, p36_stage_spec *st, int t0, int max_tokens, int accepted_cap,
+                               const p36_spec_params *sp, int *rows, int *n_mtp, char *err, size_t errlen);
+int p36_qwen4_stage_spec_verify(p36_engine *e, p36_session *s, p36_stage_spec *st, const int *verify, uint32_t n,
+                                uint32_t il_start, uint32_t il_end, const void *in_boundary, size_t in_bytes,
+                                const p36_spec_params *sp, uint32_t *commit_out, char *err, size_t errlen);
 int p36_session_eval_speculative_argmax(p36_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,

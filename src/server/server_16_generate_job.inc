@@ -357,6 +357,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     bool spec_have = false;
     int spec_t0 = -1, spec_close_rank = 0, spec_n_draft = 0;   /* the cycle's next t0, its think-close rank, its draft count */
     int spec_drafts[P36_POOL_SPEC_MAX_DRAFT];
+    uint64_t spec_rng_acc = 0, spec_rng_smp = 0;   /* rng before / after S_last sampled spec_t0 */
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            p36_session_pos(slot->session) + (pend >= 0 ? 1 : 0) < p36_session_ctx(slot->session)) {
@@ -418,6 +419,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         int token;
         int blk_n_draft = 0;   /* drafts that go with `token` into this iteration's spec cycle, in spec_drafts */
+        int draft_for = -1;    /* the token S_last drafted for this iteration (-1: none) */
+        uint64_t rng_acc = 0, rng_smp = 0;
         if (head_remote) {
             p36_remote_sample rq = {
                 temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
@@ -429,11 +432,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 token = hard_think_close ? think_close_id : spec_close_rank > 0 ? think_close_id : spec_t0;
                 close_rank = hard_think_close ? 0 : spec_close_rank;
                 blk_n_draft = hard_think_close || spec_close_rank > 0 ? 0 : spec_n_draft;
+                draft_for = spec_t0; rng_acc = spec_rng_acc; rng_smp = spec_rng_smp;
                 spec_have = false;
             } else if (pool_spec && !hard_think_close) {
                 /* first token after the prefill, or after a plain step: sample and draft on the last stage */
                 p36_pool_spec_result sr;
-                int src = server_spec_start(s, slot, &rq, P36_POOL_SPEC_MAX_DRAFT, &sr, err, sizeof(err));
+                /* the budget (max_tokens - completion, the single-node max_tokens argument) sets the draft depth */
+                int src = server_spec_start(s, slot, &rq, (uint32_t)(max_tokens - completion), &sr, err, sizeof(err));
                 if (src == -2) {
                     /* soft refusal: the MTP KV has a hole, decode this request plain from here (design 2.4) */
                     telemetry_set_mtp(s, slot, MTP_STATE_OFF_HOLE);
@@ -449,7 +454,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                     token = sr.next_t0;
                     close_rank = sr.close_rank;
                     rq.rng = sr.rng_after;
-                    blk_n_draft = close_rank > 0 ? 0 : sr.n_draft;
+                    blk_n_draft = sr.n_draft;   /* drafted for next_t0, which is the think close when it was ranked */
+                    draft_for = sr.next_t0; rng_acc = sr.rng_accepted; rng_smp = sr.rng_sampled;
                     if (blk_n_draft > 0) memcpy(spec_drafts, sr.drafts, (size_t)blk_n_draft * sizeof(int));
                 }
                 if (token >= 0 && close_rank > 0) token = think_close_id;
@@ -471,6 +477,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                     generated_tokens.v, generated_tokens.len,
                     presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
         }
+        const int sel_token = token;   /* the drafts follow this token; a replacement below drops them */
         if (hard_think_close && think_loop_close)
             trace_event(s, trace_id, "thinking loop close at thinking_tokens=%d",
                         thinking_tokens);
@@ -496,6 +503,31 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             finish = "error";
             snprintf(err, sizeof(err), "failed to select a token");
             break;
+        }
+        if (token != sel_token) blk_n_draft = 0;
+        if (pool_spec && draft_for >= 0 && token >= 0 && token != draft_for && token != p36_token_eos(s->engine)) {
+            /* The server replaced the token S_last drafted for (hard think close, EOS -> think close). A single
+             * node drafts for the token it evaluates, from the rng it holds then: unsampled for a hard close, else after
+             * the sample. Ask S_last for that draft instead. */
+            rng = hard_think_close ? rng_acc : rng_smp;
+            p36_remote_sample rq2 = {
+                temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
+                -1, 0, (int)generated_tokens.len, j->req.ignore_eos, bias, rng };
+            p36_pool_spec_result rr;
+            const int rrc = server_spec_redraft(s, slot, token, &rq2, (uint32_t)(max_tokens - completion), &rr, err,
+                                                sizeof(err));
+            if (rrc == 0) {
+                blk_n_draft = rr.n_draft;
+                if (blk_n_draft > 0) memcpy(spec_drafts, rr.drafts, (size_t)blk_n_draft * sizeof(int));
+                rng = rr.rng_after;
+            } else if (rrc == -2) {
+                err[0] = '\0';
+                blk_n_draft = 0;
+            } else {
+                finish = "error";
+                if (!err[0]) snprintf(err, sizeof(err), "spec redraft failed");
+                break;
+            }
         }
         if (token == p36_token_eos(s->engine)) {
             finish = "stop";
@@ -529,7 +561,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
                 -1, 0, (int)generated_tokens.len, j->req.ignore_eos, bias, rng };
             p36_pool_spec_result sr;
-            const int src = server_spec_step(s, slot, verify, 1 + nd, &rq, P36_POOL_SPEC_MAX_DRAFT, &sr, err, sizeof(err));
+            const int src = server_spec_step(s, slot, verify, 1 + nd, &rq, (uint32_t)(max_tokens - completion), &sr, err,
+                                             sizeof(err));
             if (src == -2) {
                 /* soft refusal: decode this request plain from here, t0 stays pending (design 2.4) */
                 telemetry_set_mtp(s, slot, MTP_STATE_OFF_HOLE);
@@ -547,6 +580,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 rng = sr.rng_after;
                 spec_have = true;
                 spec_t0 = sr.next_t0;
+                spec_rng_acc = sr.rng_accepted;
+                spec_rng_smp = sr.rng_sampled;
                 spec_close_rank = sr.close_rank;
                 spec_n_draft = sr.n_draft > P36_POOL_SPEC_MAX_DRAFT ? P36_POOL_SPEC_MAX_DRAFT : sr.n_draft;
                 if (spec_n_draft > 0) memcpy(spec_drafts, sr.drafts, (size_t)spec_n_draft * sizeof(int));

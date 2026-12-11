@@ -565,6 +565,16 @@ static int server_spec_start(server *s, server_slot *slot, const p36_remote_samp
     return rc;
 }
 
+/* Pooled MTP: the server replaced the token S_last drafted for; draft for the replacement instead, as a single
+ * node does (it drafts for the token it evaluates). Same return codes as server_spec_start. */
+static int server_spec_redraft(server *s, server_slot *slot, int token, const p36_remote_sample *rq, uint32_t cap,
+                               p36_pool_spec_result *out, char *err, size_t errlen) {
+    if (!s->batched_mode) pthread_mutex_lock(&s->inference_mu);
+    int rc = p36_pool_spec_redraft(slot->session, token, rq, cap, out, err, errlen);
+    if (!s->batched_mode) pthread_mutex_unlock(&s->inference_mu);
+    return rc;
+}
+
 /* Pooled MTP, one cycle: verify rows [t0, d1..dk] go down the pipeline as ONE step.
  * Batched mode posts the step to the continuous decode worker like server_eval_token does (decode_ntok > 0 marks it a
  * spec cycle); a single slot runs it inline. *res is the finished cycle. 0 = ok, -2 = soft refusal, 1 = failed. */

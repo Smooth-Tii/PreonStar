@@ -27,9 +27,10 @@ static qs_sample_req req(uint32_t flags, uint32_t n_bias) {
 }
 
 /* STEP header (+ request) + tokens + a boundary of n_tok rows at pos0. bflags: P36_RPC_F_* of the boundary. */
+static const qs_spec_req *g_sq;   /* the spec request written after the sample request of a QS_F_DRAFT step */
 static size_t frame(const qs_step *h, const qs_sample_req *r, const int32_t *bids, const float *bvals, const int32_t *toks,
                     uint32_t bflags, uint32_t bpos) {
-    size_t off = qs_step_build(buf, h, r, bids, bvals, toks);
+    size_t off = qs_step_build_spec(buf, h, r, bids, bvals, g_sq, toks);
     if (h->n_tok == 0u) return off;
     p36_rpc_boundary_hdr bh; memset(&bh, 0, sizeof(bh));
     const int prefill = (bflags & P36_RPC_F_PREFILL) != 0u;
@@ -154,8 +155,60 @@ int main(void) {
     CHECK(qs_reply_body_len(QS_F_SAMPLE, 1u, 1000u) == sizeof(qs_sample_res), "sample reply");
     CHECK(qs_reply_body_len(QS_F_TOP2, 1u, 1000u) == 8u, "top2 reply");
     CHECK(qs_reply_body_len(QS_F_LOGITS, 1u, 1000u) == 4u && qs_reply_body_len(0u, 4u, 1000u) == 4u, "ack replies");
-    CHECK(qs_msg_id_known(QS_SPEC_ABORT) && !qs_msg_id_served(QS_SPEC_ABORT) &&
+    CHECK(qs_msg_id_known(QS_SPEC_ABORT) && qs_msg_id_served(QS_SPEC_ABORT) &&
           !qs_msg_id_served(QS_VENC) && qs_msg_id_served(QS_HELLO_EXT) && qs_msg_id_served(QS_SPEC_COMMIT), "served ids");
+    /* pooled MTP frames (QS_F_DRAFT, qs_spec_req / qs_spec_res, capability bits in qs_create_res.pad) */
+    {
+        const qs_spec_req sq = { 37u, 0u, 0u, 0u };
+        g_sq = &sq;
+        qs_step_view v;
+        qs_step h = { 2u, 50u, 0u, QS_F_SAMPLE | QS_F_DRAFT | QS_F_PRIO };   /* spec start: sample-only + draft */
+        qs_sample_req r = req(QS_SF_USE_BIAS | QS_SF_BIAS_SET, 3u);
+        size_t len = frame(&h, &r, bids, bvals, NULL, 0u, 0u);
+        CHECK(len == sizeof(qs_step) + sizeof(r) + 3u * 8u + sizeof(qs_spec_req), "draft sample-only length (request, bias, spec)");
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == 0 && v.spec.budget == 37u && v.req.n_bias == 3u, "draft sample-only parses");
+        CHECK(qs_step_parse(buf, len - 1u, 1, 0, &v) == QS_PE_SHORT, "a truncated spec request is refused");
+        CHECK(qs_step_parse(buf, len, 0, 0, &v) == QS_PE_HEAD, "DRAFT on a non-last worker is refused");
+        h.n_tok = 1u; h.flags |= QS_F_MTP_FILL;                               /* plain 1-row spec step */
+        len = frame(&h, &r, bids, bvals, toks, 0u, 50u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == 0 && v.spec.budget == 37u && !v.prefill, "draft plain decode step parses");
+        h.n_tok = 4u; h.flags |= QS_F_VERIFY;                                 /* spec cycle */
+        len = frame(&h, &r, bids, bvals, toks, P36_RPC_F_PREFILL | P36_RPC_F_VERIFY, 50u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == 0 && v.h.n_tok == 4u && v.prefill, "VERIFY | SAMPLE | DRAFT parses");
+        h.n_tok = 1u;
+        len = frame(&h, &r, bids, bvals, toks, P36_RPC_F_PREFILL | P36_RPC_F_VERIFY, 50u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_NTOK, "a 1-row spec verify is refused");
+        h.n_tok = 4u; h.flags = QS_F_VERIFY | QS_F_DRAFT;                      /* DRAFT without SAMPLE */
+        len = frame(&h, NULL, NULL, NULL, toks, P36_RPC_F_PREFILL | P36_RPC_F_VERIFY, 50u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_FLAGS, "DRAFT without SAMPLE is refused");
+        const qs_spec_req bad = { 5u, 0u, 2u, 0u };
+        g_sq = &bad;
+        h.n_tok = 0u; h.flags = QS_F_SAMPLE | QS_F_DRAFT;
+        r = req(0u, 0u);
+        len = frame(&h, &r, NULL, NULL, NULL, 0u, 0u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "unknown spec request flags are refused");
+        g_sq = NULL;
+        CHECK(qs_reply_body_len(QS_F_SAMPLE | QS_F_DRAFT, 0u, 1000u) == sizeof(qs_spec_res) &&
+              qs_reply_body_len(QS_F_VERIFY | QS_F_SAMPLE | QS_F_DRAFT, 4u, 1000u) == 128u, "spec replies are one qs_spec_res");
+        /* forced token (redraft): sample-only only */
+        const qs_spec_req fq = { 9u, 0u, QS_SQ_TOKEN, 1234u };
+        g_sq = &fq;
+        h.n_tok = 0u; h.flags = QS_F_SAMPLE | QS_F_DRAFT;
+        len = frame(&h, &r, NULL, NULL, NULL, 0u, 0u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == 0 && (v.spec.flags & QS_SQ_TOKEN) && v.spec.pad == 1234u, "a forced-token redraft parses");
+        h.n_tok = 1u;
+        len = frame(&h, &r, NULL, NULL, toks, 0u, 0u);
+        CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_SAMPLE, "a forced token with rows is refused");
+        g_sq = NULL;
+        /* capability bits: an older worker sends pad 0 = no MTP */
+        qs_create_res old = { 0, 0u, 1ull };
+        CHECK(!qs_caps_mtp(old.pad) && qs_caps_mtp_draft(old.pad) == 0, "pad 0 (older worker) = no MTP capability");
+        CHECK(qs_caps_mtp(qs_caps_make(1, 5)) && qs_caps_mtp_draft(qs_caps_make(1, 5)) == 5, "MTP worker with 5 drafts");
+        CHECK(!qs_caps_mtp(qs_caps_make(1, 1)) && qs_caps_make(0, 5) == 0u, "no MTP: draft <= 1 or no head");
+        qs_create_res nw = { 0, qs_caps_make(1, 4), 2ull }, rt2;
+        uint8_t wire[sizeof(nw)]; memcpy(wire, &nw, sizeof(nw)); memcpy(&rt2, wire, sizeof(rt2));
+        CHECK(qs_caps_mtp(rt2.pad) && qs_create_check(&rt2, 2ull, NULL, 0) == 0, "caps ride the CREATE reply, the hash check is unchanged");
+    }
     /* snapshot frames 37..40 are served (snapshot, rollback, save, load) */
     CHECK(QS_SNAPSHOT == 37u && QS_ROLLBACK == 38u && QS_SAVE_STAGE == 39u && QS_LOAD_STAGE == 40u &&
           qs_msg_id_served(QS_SNAPSHOT) && qs_msg_id_served(QS_ROLLBACK) && qs_msg_id_served(QS_SAVE_STAGE) &&

@@ -45,7 +45,7 @@
 #define QS_VENC_CAP 42u      /* RESERVED, vision. Refused in v5. */
 #define QS_SPEC_COMMIT 43u   /* qs_spec_ctl (n = commit_n) -> RESULT int32: 0, or -errno (-EIO: replay the accepted rows) */
 #define QS_SPEC_REWIND 44u   /* qs_spec_ctl (n = keep_n)   -> RESULT int32: 0, or -errno */
-#define QS_SPEC_ABORT 45u    /* RESERVED for pooled MTP (needs p36_qwen4_stage_abort_verify). Refused in v5. */
+#define QS_SPEC_ABORT 45u    /* qs_spec_ctl (n = 0): drop a pending verify (p36_qwen4_stage_abort_verify) -> RESULT int32 */
 /* 46: RESERVED for a future batched decode step (one STEP for 2-4 sessions). Not served: not in qs_msg_id_known, so a
  * worker answers an ERROR frame (unknown id) and stops. The coordinator sends it only to a worker that announced it. */
 
@@ -57,11 +57,11 @@
 #define QS_F_SAMPLE 16u          /* last stage: compute logits, sample (qs_sample_req follows the header), reply qs_sample_res */
 #define QS_F_LOGITS 32u          /* last stage: compute the logits and keep them in the slot's session, reply the ack */
 #define QS_F_POS3 64u            /* RESERVED, vision M-RoPE positions: refused */
-#define QS_F_DRAFT 128u          /* RESERVED for pooled MTP: draft after the sample, append qs_draft_res. Refused */
+#define QS_F_DRAFT 128u          /* last stage, with SAMPLE: draft for the sampled token; qs_spec_req in, qs_spec_res out */
 #define QS_F_MTP_FILL 256u       /* last stage only: fill the MTP KV for these rows; the slot keeps mtp_kv_end */
 #define QS_F_LOGITS_OUT 512u     /* last stage, parity: reply rows x n_vocab f32 (VERIFY: all rows). Worker needs --parity */
 #define QS_F_TOP2 1024u          /* last stage: reply rows x 2 int32 (argmax, second), found on the GPU */
-#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
+#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
 #define QS_F_HEAD_MASK (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
 
 /* HELLO_EXT reply: status 0 = the env lists agree. Else -EINVAL, n_diff = number of differing names, and the text after
@@ -73,6 +73,16 @@ typedef struct { uint32_t slot, ctx; } qs_create;
 typedef struct { int32_t status; uint32_t pad; uint64_t config_hash; } qs_create_res;
 /* qs_create_res.pad capability bit 1 (value 2): RESERVED for a future batched decode step (2-4 sessions per STEP).
  * A worker sends it as 0. */
+/* qs_create_res.pad carries the worker's capabilities (it was always 0 before, so an older worker reads as "no
+ * capability"): bit 0 QS_CAP_MTP = this last stage holds an MTP head and serves QS_F_DRAFT; bits 8..15 = its
+ * mtp_draft_tokens. Layout unchanged. */
+#define QS_CAP_MTP 1u
+static inline uint32_t qs_caps_make(int mtp, int mtp_draft_tokens) {
+    const uint32_t d = mtp_draft_tokens < 0 ? 0u : mtp_draft_tokens > 255 ? 255u : (uint32_t)mtp_draft_tokens;
+    return mtp ? (QS_CAP_MTP | (d << 8)) : 0u;
+}
+static inline int qs_caps_mtp(uint32_t caps) { return (caps & QS_CAP_MTP) != 0u && ((caps >> 8) & 0xffu) > 1u; }
+static inline int qs_caps_mtp_draft(uint32_t caps) { return (int)((caps >> 8) & 0xffu); }
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
 /* commit: n = commit_n; rewind: n = keep_n. start = position of the verify's first row (the session position before
  * the verify). verify_n = rows of that verify. The worker keeps the verify tokens from the STEP, none travel here. */
@@ -106,6 +116,7 @@ static inline int qs_msg_id_known(uint32_t id) {
 /* 1 for an id this worker serves, 0 for a reserved or unknown one (refused with an ERROR frame). */
 static inline int qs_msg_id_served(uint32_t id) {
     return id == QS_HELLO_EXT || id == QS_CREATE || id == QS_STEP || id == QS_FREE || id == QS_SPEC_COMMIT || id == QS_SPEC_REWIND ||
+           id == QS_SPEC_ABORT ||
            id == QS_SNAPSHOT || id == QS_ROLLBACK || id == QS_SAVE_STAGE || id == QS_LOAD_STAGE;
 }
 _Static_assert((QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_HIDDEN_F16 | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 |

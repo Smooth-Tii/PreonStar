@@ -37,6 +37,34 @@ typedef struct {
 
 _Static_assert(sizeof(qs_sample_req) == 56 && sizeof(qs_sample_res) == 16, "sample structs on the wire");
 
+/* ---- pooled MTP (QS_F_DRAFT) ---- */
+/* Follows the sample request (and its bias pairs) when QS_F_DRAFT is set. budget: tokens the request may still produce,
+ * the rows of this step included (the single-node max_tokens argument); the draft for the next token uses
+ * budget - committed rows. draft_cap: verify rows at most (0 = the worker's own cap); it can lower, never raise. */
+typedef struct { uint32_t budget, draft_cap, flags, pad; } qs_spec_req;
+/* qs_spec_req.flags: QS_SQ_TOKEN = do not sample: draft for the token in `pad` (sample-only steps only). The server
+ * replaced the sampled token (hard think close, EOS -> think close); a single node drafts for the replacement. */
+#define QS_SQ_TOKEN 1u
+#define QS_SR_HOLE 1u      /* no draft: the MTP KV is not complete at the position; the token is sampled */
+#define QS_SR_REPLAY 2u    /* status -EIO: the last stage's partial replay failed, it is back at its snapshot; nothing
+                            * was sampled; replay the commit_n accepted rows through every stage */
+/* Reply body of a QS_F_DRAFT step (instead of qs_sample_res). rows: rows of this step (0 sample-only, 1 plain, k+1
+ * verify, or a replay). commit_n: rows committed (== rows unless a verify). next_t0: sampled after them; drafts[0..n_draft)
+ * the rows drafted for it (n_mtp of them by the MTP head, the rest by prompt lookup). mtp_kv_end: the slot's watermark.
+ * rng: rng_accepted = after the verify's acceptance (before the sample), rng_sampled = after the sample (before the
+ * draft), rng_after = after the draft. A server that replaces next_t0 restarts from the state a single node has. */
+typedef struct {
+    int32_t status;
+    uint32_t rows, commit_n;
+    int32_t next_t0, close_rank;
+    uint32_t n_draft, n_mtp, mtp_kv_end;
+    uint64_t rng_after;
+    uint32_t flags, pad;
+    int32_t drafts[QS_MAX_VERIFY];
+    uint64_t rng_accepted, rng_sampled;
+} qs_spec_res;
+_Static_assert(sizeof(qs_spec_req) == 16 && sizeof(qs_spec_res) == 128, "spec structs on the wire");
+
 /* ---- STEP parse ---- */
 enum {
     QS_PE_SHORT = -1,       /* shorter than its header / request / bias / tokens */
@@ -63,6 +91,7 @@ static inline const char *qs_parse_strerror(int rc) {
 typedef struct {
     qs_step h;
     qs_sample_req req;             /* zero without QS_F_SAMPLE */
+    qs_spec_req spec;              /* zero without QS_F_DRAFT */
     const uint8_t *bias_ids;       /* n_bias int32 (copy out with memcpy), NULL without QS_SF_BIAS_SET */
     const uint8_t *bias_vals;
     const uint8_t *toks;           /* n_tok int32 */
@@ -85,7 +114,11 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
     if ((f & QS_F_MTP_FILL) && !last) return QS_PE_HEAD;                      /* the MTP KV lives on the last stage */
     if ((f & QS_F_NEED_HIDDEN) && last) return QS_PE_HEAD;
     if ((f & QS_F_LOGITS_OUT) && !parity) return QS_PE_PARITY;
-    if ((f & QS_F_VERIFY) && (f & (QS_F_SAMPLE | QS_F_LOGITS))) return QS_PE_FLAGS;   /* verify replies rows: LOGITS_OUT / TOP2 */
+    if ((f & QS_F_DRAFT) && !(f & QS_F_SAMPLE)) return QS_PE_FLAGS;          /* a draft follows a sample */
+    /* verify replies rows (LOGITS_OUT / TOP2), or is a spec cycle (SAMPLE | DRAFT) */
+    if ((f & QS_F_VERIFY) && (f & QS_F_LOGITS)) return QS_PE_FLAGS;
+    if ((f & QS_F_VERIFY) && (f & QS_F_SAMPLE) && !(f & QS_F_DRAFT)) return QS_PE_FLAGS;
+    if ((f & QS_F_VERIFY) && (f & QS_F_DRAFT) && v->h.n_tok < 2u) return QS_PE_NTOK;
     if (v->h.n_tok > QS_MAX_CHUNK) return QS_PE_NTOK;
     if (v->h.n_tok == 0u && !(f & QS_F_SAMPLE)) return QS_PE_NTOK;          /* only a sample-only step carries no rows */
     if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN | QS_F_MTP_FILL))) return QS_PE_NTOK;
@@ -103,6 +136,13 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
             v->bias_ids = buf + off; off += nb;
             v->bias_vals = buf + off; off += nb;
         } else if (v->req.n_bias != 0u) return QS_PE_SAMPLE;
+        if (f & QS_F_DRAFT) {
+            if (len < off + sizeof(qs_spec_req)) return QS_PE_SHORT;
+            memcpy(&v->spec, buf + off, sizeof(qs_spec_req));
+            off += sizeof(qs_spec_req);
+            if ((v->spec.flags & ~QS_SQ_TOKEN) != 0u || v->spec.draft_cap > QS_MAX_VERIFY) return QS_PE_SAMPLE;
+            if ((v->spec.flags & QS_SQ_TOKEN) && v->h.n_tok != 0u) return QS_PE_SAMPLE;   /* a forced token: sample-only */
+        }
     }
     const size_t tb = (size_t)v->h.n_tok * 4u;
     if (len < off + tb) return QS_PE_SHORT;
@@ -130,9 +170,10 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
     return 0;
 }
 
-/* Write header, sample request (+ bias) and tokens to dst. Returns the offset where the boundary message goes. */
-static inline size_t qs_step_build(uint8_t *dst, const qs_step *h, const qs_sample_req *r, const int32_t *bias_ids,
-                                   const float *bias_vals, const int32_t *toks) {
+/* Write header, sample request (+ bias), the spec request (QS_F_DRAFT) and tokens to dst. Returns the offset where the
+ * boundary message goes. */
+static inline size_t qs_step_build_spec(uint8_t *dst, const qs_step *h, const qs_sample_req *r, const int32_t *bias_ids,
+                                        const float *bias_vals, const qs_spec_req *sq, const int32_t *toks) {
     size_t off = 0;
     memcpy(dst, h, sizeof(*h)); off += sizeof(*h);
     if (r) {
@@ -141,15 +182,21 @@ static inline size_t qs_step_build(uint8_t *dst, const qs_step *h, const qs_samp
             memcpy(dst + off, bias_ids, (size_t)r->n_bias * 4u); off += (size_t)r->n_bias * 4u;
             memcpy(dst + off, bias_vals, (size_t)r->n_bias * 4u); off += (size_t)r->n_bias * 4u;
         }
+        if (sq && (h->flags & QS_F_DRAFT)) { memcpy(dst + off, sq, sizeof(*sq)); off += sizeof(*sq); }
     }
     if (h->n_tok) { memcpy(dst + off, toks, (size_t)h->n_tok * 4u); off += (size_t)h->n_tok * 4u; }
     return off;
+}
+static inline size_t qs_step_build(uint8_t *dst, const qs_step *h, const qs_sample_req *r, const int32_t *bias_ids,
+                                   const float *bias_vals, const int32_t *toks) {
+    return qs_step_build_spec(dst, h, r, bias_ids, bias_vals, NULL, toks);
 }
 
 /* Body length of a STEP reply (after the qs_step echo) for the fixed-size kinds; NEED_HIDDEN replies a boundary message
  * (p36_rpc_boundary_bytes_v2 of its header). rows: n_tok with VERIFY, else 1. */
 static inline size_t qs_reply_body_len(uint32_t flags, uint32_t n_tok, uint32_t n_vocab) {
     const size_t rows = (flags & QS_F_VERIFY) ? n_tok : 1u;
+    if (flags & QS_F_DRAFT) return sizeof(qs_spec_res);
     if (flags & QS_F_SAMPLE) return sizeof(qs_sample_res);
     if (flags & QS_F_LOGITS_OUT) return rows * (size_t)n_vocab * sizeof(float);
     if (flags & QS_F_TOP2) return rows * 2u * sizeof(int32_t);

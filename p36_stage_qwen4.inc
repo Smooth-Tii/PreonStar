@@ -33,23 +33,37 @@
 
 extern char **environ;
 
-/* -ctk/-ctv (server semantics, p36_parse_kv_cache_type): set by q4_main, applied to every engine this process opens.
- * Unset keeps the engine default (F16). Both stages and the --qpool server must agree (config-hash check). */
+/* --sessions N: engine session count; default 2 (the live session plus one during a re-sync), a --qpool worker
+ * needs one per server slot. */
 static int g_sessions = 2;
-static bool g_kv_set_k, g_kv_set_v;
-static p36_kv_cache_type g_kv_k, g_kv_v;
+
+/* The spec settings of the last stage (the p36-server --mtp-draft / --mtp-margin / --lookup-k / --lookup-order,
+ * same meaning and defaults except the draft count, which stays 4 as before when not given) and the KV types (-ctk/-ctv;
+ * not given = 0 as before, which is f16). They must match the single-node reference for per-cycle parity. */
+typedef struct {
+    int mtp_draft;          /* 0 = 4 (the earlier fixed value) */
+    float mtp_margin;       /* < 0 = the p36-server default 3.0 */
+    int lookup_k, lookup_order;
+    bool ctk_set, ctv_set;
+    p36_kv_cache_type ctk, ctv;
+} q4_eopt;
+static q4_eopt g_q4_eopt = { 0, -1.0f, 0, 3, false, false, P36_KV_CACHE_F16, P36_KV_CACHE_F16 };
 
 static p36_engine *q4_open_engine(const char *model, uint32_t lo, uint32_t hi, int ctx, int chunk, bool mtp) {
     p36_engine_options opt;
     memset(&opt, 0, sizeof(opt));
-    if (g_kv_set_k) opt.cache_type_k = g_kv_k;
-    if (g_kv_set_v) opt.cache_type_v = g_kv_v;
     opt.model_path = model;
     opt.backend = P36_BACKEND_VULKAN;
     opt.context_size = ctx;
     opt.session_count = g_sessions;     /* default 2: the live session plus one during a re-sync; a --qpool worker needs one per server slot */
     opt.prefill_chunk = chunk > 0 ? (uint32_t)chunk : 0u;
-    opt.mtp_draft_tokens = mtp ? 4 : 0; /* as tests/test_qwen4_stage_split: every stage gets the verify scratch */
+    /* as tests/test_qwen4_stage_split: every stage gets the verify scratch */
+    opt.mtp_draft_tokens = mtp ? (g_q4_eopt.mtp_draft > 1 ? g_q4_eopt.mtp_draft : 4) : 0;
+    opt.mtp_margin = g_q4_eopt.mtp_margin >= 0.0f ? g_q4_eopt.mtp_margin : 3.0f;
+    opt.lookup_k = g_q4_eopt.lookup_k;
+    opt.lookup_order = g_q4_eopt.lookup_order;
+    if (g_q4_eopt.ctk_set) opt.cache_type_k = g_q4_eopt.ctk;
+    if (g_q4_eopt.ctv_set) opt.cache_type_v = g_q4_eopt.ctv;
     opt.stage_il_start = lo;
     opt.stage_il_end = hi;
     p36_engine *e = NULL;
@@ -82,6 +96,9 @@ typedef struct {
     bool v_pending;
     bool v_fill;                        /* the pending verify ran with MTP fill: its commit fills too */
     uint32_t mtp_kv_end;                /* positions [0, mtp_kv_end) have MTP KV rows (qs_mtp_kv_*) */
+    p36_stage_spec *spec;               /* the drafted cycle held between a DRAFT reply and its verify STEP */
+    bool nd_pending;                    /* the last draft was gated at nd_pos: the "no-draft" record is due when */
+    uint32_t nd_pos;                    /*        the plain step for nd_pos arrives (P36_MTP_TIMING) */
 } q4w_slot;
 
 typedef struct {
@@ -123,6 +140,7 @@ static void *q4w_reader(void *arg) {
 }
 
 static void q4w_free_slot(q4w_slot *sl) {
+    if (sl->spec) p36_qwen4_stage_spec_free(sl->s, sl->spec);   /* before the session: it cleans the session's penalty map */
     if (sl->s) p36_session_free(sl->s);
     free(sl->toks); free(sl->bias_ids); free(sl->bias_vals);
     memset(sl, 0, sizeof(*sl));
@@ -201,6 +219,121 @@ typedef struct {
 
 static int q4w_reply_int(int fd, int32_t v) { return rpc_send(fd, P36_RPC_MSG_RESULT, &v, sizeof(v), NULL); }
 
+/* ---- pooled MTP on the last stage ---- */
+
+/* The single-node p36_spec_params from a sample request: the penalty history is the last n_gen tokens before the session position. */
+static int q4w_spec_params(q4w_slot *sl, const qs_sample_req *q, p36_logit_bias *bias, uint64_t *rng, p36_spec_params *sp) {
+    const uint32_t pos = (uint32_t)p36_session_pos(sl->s);
+    const long g0 = qs_gen_start(pos, q->n_gen);
+    if (g0 < 0 || (q->n_gen && !sl->toks)) return -1;
+    bias->ids = (q->flags & QS_SF_USE_BIAS) ? sl->bias_ids : NULL;
+    bias->vals = (q->flags & QS_SF_USE_BIAS) ? sl->bias_vals : NULL;
+    bias->n = (q->flags & QS_SF_USE_BIAS) ? sl->n_bias : 0;
+    *rng = q->rng;
+    memset(sp, 0, sizeof(*sp));
+    sp->temperature = q->temperature; sp->top_k = q->top_k; sp->top_p = q->top_p; sp->min_p = q->min_p;
+    sp->history = q->n_gen ? (const int *)(sl->toks + g0) : NULL;
+    sp->n_history = (int)q->n_gen;
+    sp->presence_penalty = q->presence; sp->frequency_penalty = q->frequency; sp->repeat_penalty = q->repeat;
+    sp->bias = bias;
+    sp->rng = rng;
+    return 0;
+}
+
+/* After `committed` rows of a DRAFT step: sample the next token (penalty history + committed), then draft for it as the
+ * next p36_session_eval_speculative would (budget - committed as its max_tokens). Fills sr. 0 or -1 (err set). */
+static int q4w_sample_draft(q4w_t *W, q4w_slot *sl, const qs_sample_req *req, uint64_t rng_in, const qs_spec_req *sq,
+                            uint32_t committed, qs_spec_res *sr, char *err, size_t errlen) {
+    qs_sample_req q = *req;
+    q.n_gen += committed;
+    q.rng = rng_in;
+    qs_sample_res res;
+    memset(&res, 0, sizeof(res));
+    sr->rng_accepted = rng_in;
+    if (sq->flags & QS_SQ_TOKEN) {   /* the server replaced the token: draft for it, nothing sampled (rng unchanged) */
+        if ((int32_t)sq->pad < 0 || (int32_t)sq->pad >= W->n_vocab) { snprintf(err, errlen, "forced token out of range"); return -1; }
+        res.token = (int32_t)sq->pad;
+        res.rng_after = rng_in;
+    } else if (q4w_sample(W->e, sl, &q, &res) != 0) { snprintf(err, errlen, "sampling failed"); return -1; }
+    sr->rng_sampled = res.rng_after;
+    sr->next_t0 = res.token;
+    sr->close_rank = res.close_rank;
+    sr->rng_after = res.rng_after;
+    const uint32_t pos = (uint32_t)p36_session_pos(sl->s);
+    if (!qs_mtp_kv_ready(sl->mtp_kv_end, pos)) {
+        sr->flags |= QS_SR_HOLE;   /* drafting needs the MTP KV of every earlier row */
+    } else if (W->mtp_cap) {
+        p36_logit_bias bias;
+        uint64_t rng = res.rng_after;
+        p36_spec_params sp;
+        q.rng = res.rng_after;
+        if (q4w_spec_params(sl, &q, &bias, &rng, &sp) != 0) { snprintf(err, errlen, "penalty history out of range"); return -1; }
+        if (!sl->spec && !(sl->spec = p36_qwen4_stage_spec_new())) { snprintf(err, errlen, "out of memory"); return -1; }
+        if (p36_qwen4_stage_mtp_fill(sl->s, 1) < 0) { snprintf(err, errlen, "cannot switch the MTP fill"); return -1; }
+        const int budget = sq->budget > committed ? (int)(sq->budget - committed) : 0;
+        const int cap = sq->draft_cap ? (int)sq->draft_cap : (int)QS_MAX_VERIFY + 1;   /* as p36-server: toks[17] */
+        int rows[QS_MAX_VERIFY], n_mtp = 0;
+        const int nd = p36_qwen4_stage_spec_draft(sl->s, sl->spec, res.token, budget, cap, &sp, rows, &n_mtp, err, errlen);
+        if (nd < 0) return -1;
+        sl->nd_pending = nd == 0 && n_mtp < 0;
+        sl->nd_pos = pos;
+        if (n_mtp < 0) n_mtp = 0;
+        if (nd > (int)QS_MAX_VERIFY - 1) { snprintf(err, errlen, "draft of %d rows exceeds the verify cap", nd); return -1; }
+        sr->n_draft = (uint32_t)nd;
+        sr->n_mtp = (uint32_t)n_mtp;
+        memcpy(sr->drafts, rows, (size_t)nd * sizeof(int32_t));
+        sr->rng_after = rng;   /* a stochastic draft consumes the rng */
+    }
+    sr->mtp_kv_end = sl->mtp_kv_end;
+    return 0;
+}
+
+/* A spec cycle: VERIFY | SAMPLE | DRAFT. Verify the held cycle's rows, accept, commit, then sample and draft the next.
+ * 0 = go on, 1 = stop (error reported). */
+static int q4w_spec_step(q4w_t *W, int fd, q4w_slot *sl, const qs_step_view *v, const int *tk, bool fill) {
+    char err[256] = {0};
+    const qs_step h = v->h;
+    p36_logit_bias bias;
+    uint64_t rng = 0;
+    p36_spec_params sp;
+    if (!sl->spec || !fill) { worker_err(fd, "STEP refused", "a spec cycle needs a drafted cycle and QS_F_MTP_FILL"); return 1; }
+    if (q4w_spec_params(sl, &v->req, &bias, &rng, &sp) != 0) { worker_err(fd, "STEP", "penalty history out of range"); return 1; }
+    if (p36_qwen4_stage_mtp_fill(sl->s, 1) < 0) { worker_err(fd, "STEP", "cannot switch the MTP fill"); return 1; }
+    uint32_t commit = 0;
+    int rc = p36_qwen4_stage_spec_verify(W->e, sl->s, sl->spec, tk, h.n_tok, W->lo, W->hi, v->bnd, v->bnd_bytes, &sp,
+                                         &commit, err, sizeof(err));
+    qs_spec_res sr;
+    memset(&sr, 0, sizeof(sr));
+    sr.rows = h.n_tok;
+    sr.commit_n = commit;
+    sl->v_pending = false;
+    sl->logits_pos = UINT32_MAX;
+    if (rc == -EIO && commit > 0u && sl->s && p36_session_pos(sl->s) == (int)h.pos0) {
+        /* Replay path: back at the snapshot, nothing committed or sampled: the coordinator replays the accepted rows */
+        fprintf(stderr, "worker: slot %u spec cycle at %u: %s; asking for a replay of %u rows\n", h.slot, h.pos0, err, commit);
+        sr.status = -EIO;
+        sr.flags = QS_SR_REPLAY;
+        sr.mtp_kv_end = sl->mtp_kv_end;
+    } else if (rc != 0) {
+        worker_err(fd, "spec cycle failed", err);
+        return 1;
+    } else {
+        if (q4w_store_toks(sl, h.pos0, tk, commit) != 0) { worker_err(fd, "STEP", "token history allocation failed"); return 1; }
+        sl->mtp_kv_end = qs_mtp_kv_advance(sl->mtp_kv_end, h.pos0, commit, 1);
+        sl->v_start = h.pos0; sl->v_n = h.n_tok; sl->v_fill = true;   /* for a later QS_SPEC_REWIND inside this tail */
+        memcpy(sl->vtok, tk, (size_t)h.n_tok * 4u);
+        sl->logits_pos = h.pos0 + commit;
+        if (q4w_sample_draft(W, sl, &v->req, rng, &v->spec, commit, &sr, err, sizeof(err)) != 0) {
+            worker_err(fd, "spec cycle", err);
+            return 1;
+        }
+    }
+    uint8_t *body = W->out + sizeof(qs_step);
+    memcpy(body, &sr, sizeof(sr));
+    memcpy(W->out, &h, sizeof(h));
+    return rpc_send(fd, P36_RPC_MSG_RESULT, W->out, sizeof(h) + sizeof(sr), NULL) != 0;
+}
+
 /* One STEP. 0 = go on, 1 = stop (error already reported or the send failed). */
 static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     char err[256] = {0};
@@ -230,8 +363,23 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         worker_err(fd, "STEP refused", "QS_F_MTP_FILL on a worker started with --no-mtp (no MTP head)");
         return 1;
     }
+    if ((h.flags & QS_F_DRAFT) && !W->mtp_cap) {
+        worker_err(fd, "STEP refused", "QS_F_DRAFT on a worker started with --no-mtp (no MTP head)");
+        return 1;
+    }
     const bool fill = W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
     const bool verify = (h.flags & QS_F_VERIFY) != 0u;
+    if (verify && (h.flags & QS_F_DRAFT)) {   /* a pooled MTP cycle (parse: SAMPLE set, 2..16 rows) */
+        int32_t vt[QS_MAX_VERIFY];
+        memcpy(vt, v.toks, (size_t)h.n_tok * 4u);
+        return q4w_spec_step(W, fd, sl, &v, (const int *)vt, fill);
+    }
+    if (sl->spec) p36_qwen4_stage_spec_drop(sl->s, sl->spec);   /* any other STEP ends a drafted cycle */
+    if (sl->nd_pending && (h.flags & QS_F_DRAFT) && h.n_tok == 1u && h.pos0 == sl->nd_pos && getenv("P36_MTP_TIMING"))
+        /* the single-node record of a gated cycle (p36_spec_draft_phase "no-draft"); the timing fields are not comparable */
+        fprintf(stderr, "p36: mtp cycle pos=%u %-12s verify_n=0 commit_n=1 drafts=0 fwd=0.00 (pool: plain step)\n",
+                h.pos0, "no-draft");
+    sl->nd_pending = false;
     const uint32_t rows = verify ? h.n_tok : 1u;
     uint8_t *body = W->out + sizeof(qs_step);
     const size_t body_cap = W->out_cap - sizeof(qs_step);
@@ -278,7 +426,18 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         worker_err(fd, "STEP refused", "a sample-only step needs the logits of the current position");
         return 1;
     }
-    if (h.flags & QS_F_SAMPLE) {
+    if (h.flags & QS_F_DRAFT) {   /* sample, then draft for the sampled token (plain step, replay or sample-only) */
+        qs_spec_res sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.rows = h.n_tok;
+        sr.commit_n = h.n_tok;
+        if (q4w_sample_draft(W, sl, &v.req, v.req.rng, &v.spec, h.n_tok, &sr, err, sizeof(err)) != 0) {
+            worker_err(fd, "STEP", err);
+            return 1;
+        }
+        memcpy(body, &sr, sizeof(sr));
+        blen = sizeof(sr);
+    } else if (h.flags & QS_F_SAMPLE) {
         qs_sample_res res;
         memset(&res, 0, sizeof(res));
         if (q4w_sample(W->e, sl, &v.req, &res) != 0) { worker_err(fd, "STEP", "sampling failed"); return 1; }
@@ -492,7 +651,11 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
         qs_create_res r;
         memset(&r, 0, sizeof(r));
         if (p36_session_create(&W->slot[c.slot].s, W->e, (int)W->slot[c.slot].ctx) != 0) r.status = -2;
-        else r.config_hash = p36_qwen4_stage_config_hash(W->slot[c.slot].s);
+        else {
+            r.config_hash = p36_qwen4_stage_config_hash(W->slot[c.slot].s);
+            /* capability bits in the former pad (0 from an older worker = no MTP) */
+            r.pad = qs_caps_make(W->last && W->mtp_cap && p36_engine_has_mtp(W->e), p36_engine_mtp_draft_tokens(W->e));
+        }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }
     if (type == QS_FREE) {
@@ -502,13 +665,26 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
         if (slot < QS_MAX_SLOTS) q4w_free_slot(&W->slot[slot]);
         return q4w_reply_int(fd, 0) != 0;
     }
-    if (type == QS_SPEC_COMMIT || type == QS_SPEC_REWIND) {
+    if (type == QS_SPEC_COMMIT || type == QS_SPEC_REWIND || type == QS_SPEC_ABORT) {
         qs_spec_ctl q;
         if (len != sizeof(q)) { worker_err(fd, "SPEC", "bad length"); return 1; }
         memcpy(&q, buf, sizeof(q));
         if (q.slot >= QS_MAX_SLOTS || !W->slot[q.slot].s) { worker_err(fd, "SPEC", "slot does not exist"); return 1; }
         q4w_slot *sl = &W->slot[q.slot];
         int32_t rc;
+        if (sl->spec) p36_qwen4_stage_spec_drop(sl->s, sl->spec);   /* a control frame ends a drafted cycle */
+        if (type == QS_SPEC_ABORT) {   /* a verify that will not be committed goes back to its snapshot */
+            if (!sl->v_pending || q.start != sl->v_start || q.verify_n != sl->v_n) {
+                rc = -ESTALE;
+                snprintf(err, sizeof(err), "no pending verify at %u of %u rows", q.start, q.verify_n);
+            } else {
+                rc = p36_qwen4_stage_abort_verify(W->e, sl->s, W->lo, W->hi, err, sizeof(err));
+                sl->v_pending = false;
+            }
+            if (rc != 0) fprintf(stderr, "worker: abort slot %u: %d %s\n", q.slot, rc, err);
+            sl->logits_pos = UINT32_MAX;
+            return q4w_reply_int(fd, rc) != 0;
+        }
         if (type == QS_SPEC_COMMIT) {
             if (!sl->v_pending || q.start != sl->v_start || q.verify_n != sl->v_n || q.n == 0u || q.n > sl->v_n) {
                 rc = -ESTALE;
@@ -526,7 +702,8 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
             if (rc == 0) sl->mtp_kv_end = qs_mtp_kv_rewind(sl->mtp_kv_end, q.start, q.n);
         }
         if (rc != 0) fprintf(stderr, "worker: %s slot %u: %d %s\n", type == QS_SPEC_COMMIT ? "commit" : "rewind", q.slot, rc, err);
-        sl->logits_pos = UINT32_MAX;
+        /* a rewind that keeps rows replays the head part too (logits of row keep_n - 1): the position has logits */
+        sl->logits_pos = (type == QS_SPEC_REWIND && rc == 0 && q.n > 0u && W->last) ? q.start + q.n : UINT32_MAX;
         return q4w_reply_int(fd, rc) != 0;
     }
     if (type == QS_SNAPSHOT || type == QS_ROLLBACK) return q4w_snap(W, fd, type, buf, len);
@@ -1079,12 +1256,12 @@ static int q4_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ckpt-dir") && i + 1 < argc) g_ckpt_dir = argv[++i];   /* SAVE/LOAD records */
         else if (!strcmp(argv[i], "--ckpt-max-gb") && i + 1 < argc) g_ckpt_cap_bytes = (uint64_t)(atof(argv[++i]) * 1073741824.0);
         else if ((!strcmp(argv[i], "-ctk") || !strcmp(argv[i], "--cache-type-k")) && i + 1 < argc) {
-            if (!p36_parse_kv_cache_type(argv[++i], &g_kv_k)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
-            g_kv_set_k = true;
+            if (!p36_parse_kv_cache_type(argv[++i], &g_q4_eopt.ctk)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
+            g_q4_eopt.ctk_set = true;
         }
         else if ((!strcmp(argv[i], "-ctv") || !strcmp(argv[i], "--cache-type-v")) && i + 1 < argc) {
-            if (!p36_parse_kv_cache_type(argv[++i], &g_kv_v)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
-            g_kv_set_v = true;
+            if (!p36_parse_kv_cache_type(argv[++i], &g_q4_eopt.ctv)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
+            g_q4_eopt.ctv_set = true;
         }
         else if (!strcmp(argv[i], "--sessions") && i + 1 < argc) {
             g_sessions = atoi(argv[++i]);
@@ -1098,6 +1275,10 @@ static int q4_main(int argc, char **argv) {
             if (!strcmp(m, "always")) fill_always = true;
             else if (strcmp(m, "request")) { fprintf(stderr, "--mtp-fill: request or always\n"); return 1; }
         }
+        else if (!strcmp(argv[i], "--mtp-draft") && i + 1 < argc) g_q4_eopt.mtp_draft = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mtp-margin") && i + 1 < argc) g_q4_eopt.mtp_margin = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--lookup-k") && i + 1 < argc) g_q4_eopt.lookup_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lookup-order") && i + 1 < argc) g_q4_eopt.lookup_order = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mmproj") || !strcmp(argv[i], "--image")) { fprintf(stderr, "p36-stage --qwen4: vision is not supported in stage mode\n"); return 1; }
         else { fprintf(stderr, "p36-stage --qwen4: unknown argument %s\n", argv[i]); return 1; }
     }
@@ -1109,7 +1290,8 @@ static int q4_main(int argc, char **argv) {
                 "Usage: p36-stage --qwen4 --role worker --listen IP PORT -m BCQ_DIR --range LO HI [--ctx N] [--prefill-chunk N]\n"
                 "                 [--no-mtp] [--parity] [--mtp-fill request|always] [--n-stages N] [--stage-id K] [--auth-secret-file F]\n"
                 "                 [--ckpt-dir DIR [--ckpt-max-gb G]]   (SAVE/LOAD records of this stage, oldest removed over G)\n"
-                "                 [-ctk TYPE] [-ctv TYPE]   (KV cache type, as p36-server; default f16)  [--sessions N] (default 2)\n"
+                "                 [--sessions N] (default 2)\n"
+                "                 [--mtp-draft N (4)] [--mtp-margin M (3.0)] [--lookup-k K] [--lookup-order O] [-ctk T] [-ctv T] (KV cache type, as p36-server; default f16)\n"
                 "       p36-stage --qwen4 --role coordinator --connect IP PORT -m BCQ_DIR --cut C --corpus FILE [--depth 1500]\n"
                 "                 [--steps 32] [--ctx 4096] [--prefill-chunk N] [--no-mtp] [--no-spec] [--dump PREFIX]\n"
                 "                 [--kill-at-step K --kill-cmd CMD] [--recover-budget-s 600] [--step-deadline-ms 120000]\n"

@@ -160,13 +160,10 @@ static int p36_spec_commit_pending_n(p36_session *s, const int *verify, int veri
     return commit_n;
 }
 
-/* Commit for the one-forward cycle (greedy): verify[0] is the pending token,
- * and row_tops[i] is the target's argmax after verify[i]. */
-static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify_n,
-                                   uint32_t start_pos, const int *row_tops,
-                                   int eos_token, int *accepted,
-                                   int head_covered, int n_lookup,
-                                   char *err, size_t errlen) {
+/* Greedy acceptance: the longest prefix the target's argmax agrees with, cut after an EOS.
+ * Shared by the one-forward cycle and the last pipeline stage (pooled MTP). */
+static int p36_spec_greedy_commit_n(const int *verify, int verify_n, const int *row_tops,
+                                    int eos_token) {
     int commit_n = 1;
     for (int i = 1; i < verify_n; i++) {
         if (row_tops[i - 1] != verify[i]) break;
@@ -178,6 +175,17 @@ static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify
             break;
         }
     }
+    return commit_n;
+}
+
+/* Commit for the one-forward cycle (greedy): verify[0] is the pending token,
+ * and row_tops[i] is the target's argmax after verify[i]. */
+static int p36_spec_commit_pending(p36_session *s, const int *verify, int verify_n,
+                                   uint32_t start_pos, const int *row_tops,
+                                   int eos_token, int *accepted,
+                                   int head_covered, int n_lookup,
+                                   char *err, size_t errlen) {
+    const int commit_n = p36_spec_greedy_commit_n(verify, verify_n, row_tops, eos_token);
     return p36_spec_commit_pending_n(s, verify, verify_n, commit_n, start_pos,
                                      accepted, head_covered, n_lookup, err, errlen);
 }
@@ -588,6 +596,14 @@ static bool p36_spec_target_row_cpu_fallback(p36_session *s,
     return ok;
 }
 
+static bool q4pool_rewind_tail(p36_session *s, int pos);   /* core_qwen4_pool.inc (pooled MTP) */
+static bool p36_vulkan_verify_suffix_spec_post(p36_session *s, const int *verify, int verify_n,
+                                               int eos_token, const p36_spec_params *sp,
+                                               const p36_spec_pen_table *pt,
+                                               const p36_spec_dist *draft_dists, bool stochastic,
+                                               bool pen_uploaded, int *out_commit_n,
+                                               int *out_bonus, bool *out_have_bonus);
+
 /* Target verification supporting GPU-side penalties/logit_bias and exact
  * stochastic rejection + residual sampling.  Always leaves rt->spec_logits
  * and rt->logits containing exact RAW (unpenalized, unbiased) logits. */
@@ -607,7 +623,6 @@ static bool p36_vulkan_verify_suffix_spec(p36_session *s,
     if (!rt || !rt->spec_logits || !rt->spec_tops || verify_n <= 0 ||
         verify_n > P36_MTP_MAX_DRAFT) return false;
 
-    const uint64_t row_bytes = (uint64_t)P36_N_VOCAB * sizeof(float);
     bool pen_uploaded = false;
     if (pt && pt->active && pt->n > 0u) {
         pen_uploaded = p36_gpu_logits_penalize_upload(pt->entries, pt->n) != 0;
@@ -615,6 +630,30 @@ static bool p36_vulkan_verify_suffix_spec(p36_session *s,
 
     if (!p36_vulkan_verify_suffix_forward(s, verify, (uint32_t)verify_n, start_pos))
         return false;
+    return p36_vulkan_verify_suffix_spec_post(s, verify, verify_n, eos_token, sp, pt, draft_dists,
+                                              stochastic, pen_uploaded, out_commit_n, out_bonus,
+                                              out_have_bonus);
+}
+
+/* The part of p36_vulkan_verify_suffix_spec after the target forward: rt->spec_logits holds the
+ * verify rows.  Pooled MTP: the last pipeline stage runs its verify forward through the stage API and
+ * then this, so the acceptance code exists once. */
+static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
+                                               const int *verify,
+                                               int verify_n,
+                                               int eos_token,
+                                               const p36_spec_params *sp,
+                                               const p36_spec_pen_table *pt,
+                                               const p36_spec_dist *draft_dists,
+                                               bool stochastic,
+                                               bool pen_uploaded,
+                                               int *out_commit_n,
+                                               int *out_bonus,
+                                               bool *out_have_bonus) {
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    const uint64_t row_bytes = (uint64_t)P36_N_VOCAB * sizeof(float);
+    if (!rt || !rt->spec_logits || !rt->spec_tops || verify_n <= 0 ||
+        verify_n > P36_MTP_MAX_DRAFT) return false;
 
     bool pen_applied = false;
     if (pt && pt->active && pt->n > 0u && pen_uploaded) {
@@ -1058,16 +1097,25 @@ static void p36_spec_cycle_release(p36_session *s, p36_spec_cycle *c) {
     p36_spec_pen_cleanup(s, &c->pt);
 }
 
-/* Draft phase.  *need_verify = true: the cycle holds verify rows and the
- * caller must run p36_spec_verify_phase (return value 0).  Otherwise the
- * cycle is finished and the return value is the result of the cycle
- * (accepted count, 0, or -1) and c holds nothing to free. */
-static int p36_spec_draft_phase(p36_session *s, int first_token,
-                                int max_tokens, int eos_token,
-                                const p36_spec_params *params,
-                                int accepted_cap, int *accepted,
-                                p36_spec_cycle *c, bool *need_verify,
-                                char *err, size_t errlen) {
+/* Result of p36_spec_draft_rows. */
+enum {
+    P36_DR_ERR = -1,          /* failed, err set (the session may be invalidated) */
+    P36_DR_NOTHING = 0,       /* no runtime state to draft from: the cycle returns 0 */
+    P36_DR_PLAIN = 1,         /* no draft budget (or first_token is EOS): decode first_token plainly */
+    P36_DR_PLAIN_GATED = 2,   /* the drafter ran but produced no row: decode plainly, "no-draft" report */
+    P36_DR_VERIFY = 3         /* c holds verify rows (verify_n >= 2) */
+};
+
+/* Plan and draft the rows of one cycle for first_token at the session position: caps, KV
+ * reserve, penalty table, prompt lookup, the MTP draft loop with the margin gate.  No target
+ * forward.  Pooled MTP: the last pipeline stage calls this alone; p36_spec_draft_phase adds the plain
+ * forward of the no-draft cases.  On every result except P36_DR_VERIFY, c holds nothing to free
+ * (its timing fields stay valid). */
+static int p36_spec_draft_rows(p36_session *s, int first_token,
+                               int max_tokens, int eos_token,
+                               const p36_spec_params *params,
+                               int accepted_cap, p36_spec_cycle *c,
+                               char *err, size_t errlen) {
     p36_engine *e = s->engine;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     int lookup[P36_MTP_MAX_DRAFT];
@@ -1076,9 +1124,8 @@ static int p36_spec_draft_phase(p36_session *s, int first_token,
     int lookup_n = 0;
     int prev_token;
 
-    *need_verify = false;
     memset(c, 0, sizeof(*c));
-    if (!rt || !rt->last_h || !rt->logits) return 0;
+    if (!rt || !rt->last_h || !rt->logits) return P36_DR_NOTHING;
 
     c->stochastic = (params && params->temperature > 0.0f && params->rng != NULL);
 
@@ -1102,11 +1149,7 @@ static int p36_spec_draft_phase(p36_session *s, int first_token,
      * for free, so the row budget is whichever source asks for more. */
     if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
     if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-    if (first_token == eos_token || draft_cap <= 1) {
-        if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
-        accepted[0] = first_token;
-        return 1;
-    }
+    if (first_token == eos_token || draft_cap <= 1) return P36_DR_PLAIN;
     c->start_pos = (uint32_t)s->checkpoint.len;
     if (!p36_session_reserve_kv(s, c->start_pos + (uint32_t)draft_cap, c->start_pos)) {
         if (err && errlen) snprintf(err, errlen, "failed to grow MTP KV cache");
@@ -1196,8 +1239,34 @@ static int p36_spec_draft_phase(p36_session *s, int first_token,
         }
     }
     if (c->verify_n <= 1) {
+        /* The gate took every draft: the caller decodes the pending token plainly. */
         p36_spec_cycle_release(s, c);
-        /* The gate took every draft: decode the pending token plainly. */
+        return P36_DR_PLAIN_GATED;
+    }
+    return P36_DR_VERIFY;
+}
+
+/* Draft phase.  *need_verify = true: the cycle holds verify rows and the
+ * caller must run p36_spec_verify_phase (return value 0).  Otherwise the
+ * cycle is finished and the return value is the result of the cycle
+ * (accepted count, 0, or -1) and c holds nothing to free. */
+static int p36_spec_draft_phase(p36_session *s, int first_token,
+                                int max_tokens, int eos_token,
+                                const p36_spec_params *params,
+                                int accepted_cap, int *accepted,
+                                p36_spec_cycle *c, bool *need_verify,
+                                char *err, size_t errlen) {
+    *need_verify = false;
+    const int r = p36_spec_draft_rows(s, first_token, max_tokens, eos_token, params, accepted_cap,
+                                      c, err, errlen);
+    switch (r) {
+    case P36_DR_NOTHING:
+        return 0;
+    case P36_DR_PLAIN:
+        if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    case P36_DR_PLAIN_GATED:
         if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
         accepted[0] = first_token;
         if (c->mtp_timing) {
@@ -1206,9 +1275,12 @@ static int p36_spec_draft_phase(p36_session *s, int first_token,
                                   c->tr0, c->tf0);
         }
         return 1;
+    case P36_DR_VERIFY:
+        *need_verify = true;
+        return 0;
+    default:
+        return -1;
     }
-    *need_verify = true;
-    return 0;
 }
 
 /* Verify phase: snapshot, verify forward through ops, accept, commit.
@@ -1395,6 +1467,12 @@ void p36_session_rewind(p36_session *s, int pos) {
     if (pos == s->checkpoint.len) return;
     s->spec_bonus_valid = false;
 #ifndef P36_NO_GPU
+    /* Qwen4 pool: a cut inside the last pooled spec cycle rewinds every stage cheaply. Any
+     * other cut is the full resync below, a position-0 restart through the forward hook. */
+    if (s->engine && s->engine->qpool) {
+        if (q4pool_rewind_tail(s, pos)) return;
+        s->spec_tail_valid = false;
+    }
     /* Cheap path: the cut is inside the verified tail of the last speculative step. */
     if (s->spec_tail_valid && !getenv("P36_REWIND_FULL") && p36_engine_uses_vulkan_runtime(s->engine) &&
         s->checkpoint.len == (int)s->spec_tail_start + s->spec_tail_commit &&

@@ -72,11 +72,11 @@ extern char **environ;   /* HELLO_EXT: the numerics env list (qs_env_collect) */
 #define Q4P_DL_DECODE_MS 10000
 #define Q4P_DL_PREFILL_MS 60000
 #define Q4P_DL_CTRL_MS 30000
-#define Q4P_EXTRA_CAP (sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u)
+#define Q4P_EXTRA_CAP (sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u + sizeof(qs_spec_req))
 
 enum { Q4P_ST_A = 0, Q4P_ST_LAST = 1, Q4P_ST_DONE = 2 };     /* sent to worker A (relay pending), to the last stage, done */
-/* last-stage reply body: int32 ack, qs_sample_res, logits rows */
-enum { Q4P_R_ACK = 0, Q4P_R_SAMPLE = 1, Q4P_R_ROWS = 2, Q4P_R_SNAP = 4 };   /* SNAP: int32 RESULT of an ordered SNAPSHOT */
+/* last-stage reply body: int32 ack, qs_sample_res, logits rows, qs_spec_res */
+enum { Q4P_R_ACK = 0, Q4P_R_SAMPLE = 1, Q4P_R_ROWS = 2, Q4P_R_SPEC = 3, Q4P_R_SNAP = 4 };   /* SNAP: int32 RESULT of an ordered SNAPSHOT */
 enum { Q4P_K_PLAIN = 1, Q4P_K_SPEC = 2 };                    /* kind of a slot's in-flight continuous step */
 
 typedef struct {
@@ -133,6 +133,14 @@ typedef struct {
     bool snap_off;                       /* a worker refused frames 37..40 (built without them): no snapshot, rollback, save */
     uint32_t snap_grid;                 /* snapshot positions are multiples of it (the prefill cap: the same chunk rows) */
     int dl_ckpt;                        /* SAVE / LOAD reply deadline, ms (P36_QPOOL_CKPT_MS) */
+    /* pooled MTP */
+    uint32_t caps;                      /* capability bits of the last stage (its CREATE reply, qs_caps_*): 0 = no MTP */
+    qs_spec_res spec_res[QS_MAX_SLOTS]; /* the last QS_F_DRAFT reply of the slot (written by the pump under mu) */
+    bool spec_valid[QS_MAX_SLOTS];
+    int32_t spec_v[QS_MAX_SLOTS][QS_MAX_VERIFY];   /* rows of the slot's spec step in flight */
+    uint32_t spec_n[QS_MAX_SLOTS], spec_pos[QS_MAX_SLOTS];
+    p36_pool_spec_result spec_out[QS_MAX_SLOTS];   /* the finished cycle, for p36_pool_spec_take */
+    bool spec_out_valid[QS_MAX_SLOTS];
     p36_session *cont_sess[QS_MAX_SLOTS];
     int cont_tok[QS_MAX_SLOTS];
     uint8_t cont_kind[QS_MAX_SLOTS];
@@ -473,6 +481,9 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
                         "decode %d ms, prefill %d ms, create/free %d ms, prefill window %u%s\n", Q->cut[0], Q->addr[0], Q->cut[0],
                 Q->cut[1], Q->addr[1], Q->cut[1], QS_N_LAYER, Q->dl_decode, Q->dl_prefill, Q->dl_ctrl, Q->window,
                 Q->parity ? ", parity (logits rows from the last stage)" : "");
+    if (Q->nw == 2)
+        fprintf(stderr, "p36 qpool: pooled MTP is OFF with two workers (3 stages): SPEC_COMMIT/REWIND replies on worker A's "
+                        "socket collide with the relay thread (not solved yet); requests decode plain\n");
     return true;
 }
 
@@ -577,6 +588,9 @@ static int q4p_pump(q4p_pool *Q, bool block) {
                 en->rsess->q4p_res_valid = true;
             } else if (en->rk == Q4P_R_ROWS && en->lg_dst) {
                 memcpy(en->lg_dst, body, blen);
+            } else if (en->rk == Q4P_R_SPEC && en->slot < QS_MAX_SLOTS) {   /* read by the spec finish/start */
+                memcpy(&Q->spec_res[en->slot], body, sizeof(qs_spec_res));
+                Q->spec_valid[en->slot] = true;
             }
             if (en->sess) {   /* a continuous step: stored for wait_next */
                 if (en->n_tok == 1u) __atomic_store_n(&Q->dec_warm, 1, __ATOMIC_RELEASE);
@@ -637,7 +651,7 @@ static bool q4p_quiesce(q4p_pool *Q) {
  * layers [0,c1) write in place. n_tok 1 = a decode message (stage_run_f on the worker), else a prefill message
  * (stage_prefill_f). Returns the frame length, 0 on failure. */
 static size_t q4p_local_frame(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_tok, uint32_t pos0, uint32_t flags,
-                              const uint8_t *extra, uint32_t extra_len) {
+                              const uint8_t *extra, uint32_t extra_len, int mode) {
     p36_vulkan_runtime *rt = NULL;
     char err[200];
     if (q4s_check(s->engine, s, 0u, Q->cut[0], &rt, err, sizeof(err)) != 0) { fprintf(stderr, "p36 qpool: %s\n", err); return 0; }
@@ -654,7 +668,7 @@ static size_t q4p_local_frame(q4p_pool *Q, p36_session *s, const int *tokens, ui
     bh.n_rows = 1u;
     bh.n_tok = (uint16_t)n_tok;
     bh.dtype = P36_RPC_DTYPE_FP32;
-    bh.flags = n_tok > 1u ? P36_RPC_F_PREFILL : 0u;
+    bh.flags = (n_tok > 1u ? P36_RPC_F_PREFILL : 0u) | (mode == Q4S_MODE_VERIFY ? P36_RPC_F_VERIFY : 0u);
     const p36_rpc_row_desc rd = { 0u, pos0 };
     memcpy(Q->m1 + off, &bh, sizeof(bh)); off += sizeof(bh);
     memcpy(Q->m1 + off, &rd, sizeof(rd)); off += sizeof(rd);
@@ -662,9 +676,15 @@ static size_t q4p_local_frame(q4p_pool *Q, p36_session *s, const int *tokens, ui
     if (off + rb > Q->m1_cap) { fprintf(stderr, "p36 qpool: frame of %u rows does not fit\n", n_tok); return 0; }
     s->mtp_draft_valid = false;
     s->spec_bonus_valid = false;
-    if (!q4s_forward(s, rt, tokens, n_tok, pos0, 0u, Q->cut[0], NULL, (float *)(void *)(Q->m1 + off), Q4S_MODE_NORMAL, NULL)) {
+    if (!q4s_forward(s, rt, tokens, n_tok, pos0, 0u, Q->cut[0], NULL, (float *)(void *)(Q->m1 + off), mode, NULL)) {
         fprintf(stderr, "p36 qpool: local layers [0,%u) failed at position %u\n", Q->cut[0], pos0);
+        if (mode == Q4S_MODE_VERIFY) (void)p36_vulkan_spec_frontier_restore_range(rt, 0u, Q->cut[0]);
         return 0;
+    }
+    if (mode == Q4S_MODE_VERIFY) {   /* as p36_qwen4_stage_prefill_f VERIFY: p36_qwen4_stage_commit pushes the accepted rows */
+        s->spec_tail_valid = true;
+        s->spec_tail_start = pos0;
+        s->spec_tail_commit = 0;
     }
     return off + rb;
 }
@@ -720,7 +740,8 @@ static bool q4p_step(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_
     const bool fill = s->q4p_mtp || Q->mtp_fill == 2;
     if (fill) t.lflags |= QS_F_MTP_FILL;
     const uint32_t first = Q->nw == 1 ? t.lflags : (QS_F_NEED_HIDDEN | (prio ? QS_F_PRIO : 0u));
-    const size_t fl = q4p_local_frame(Q, s, tokens, n_tok, pos0, first, Q->nw == 1 ? t.extra : NULL, Q->nw == 1 ? t.extra_len : 0u);
+    const size_t fl = q4p_local_frame(Q, s, tokens, n_tok, pos0, first, Q->nw == 1 ? t.extra : NULL, Q->nw == 1 ? t.extra_len : 0u,
+                                      Q4S_MODE_NORMAL);
     if (!fl) return false;
     pthread_mutex_lock(&Q->mu);
     if (pos0 == 0u) {   /* a slot restart at position 0 drops these on the worker (a new session: no snapshot slots either) */
@@ -744,11 +765,12 @@ static bool q4p_step(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_
 
 /* A sample-only step (n_tok 0) straight to the last stage, on the logits it holds for the session's position. Pushes and
  * sends; *idx = its ring index. The caller waits. 0 = sent, -1 = failed (err set). */
-static int q4p_send_sample_only(q4p_pool *Q, p36_session *s, uint32_t *idx, char *err, size_t errlen) {
+static int q4p_send_sample_only(q4p_pool *Q, p36_session *s, uint32_t *idx, char *err, size_t errlen, bool draft) {
     const uint32_t slot = (uint32_t)s->q4p_slot, pos = (uint32_t)s->checkpoint.len;
     qs_sample_req r;
     memcpy(&r, s->q4p_extra, sizeof(r));
-    const qs_step h = { slot, pos, 0u, QS_F_SAMPLE | QS_F_PRIO };
+    /* draft: the last stage also drafts for the sampled token; s->q4p_extra ends with the qs_spec_req */
+    const qs_step h = { slot, pos, 0u, QS_F_SAMPLE | QS_F_PRIO | (draft ? QS_F_DRAFT : 0u) };
     memcpy(Q->ms, &h, sizeof(h));
     memcpy(Q->ms + sizeof(h), s->q4p_extra, s->q4p_extra_len);
     pthread_mutex_lock(&Q->wl_mu);   /* with two workers the relay writes the last stage's fd too */
@@ -762,9 +784,11 @@ static int q4p_send_sample_only(q4p_pool *Q, p36_session *s, uint32_t *idx, char
     }
     q4p_ent *en = &Q->ring[Q->tail % Q4P_RING];
     memset(en, 0, offsetof(q4p_ent, toks));
-    en->slot = slot; en->pos0 = pos; en->n_tok = 0u; en->lflags = h.flags; en->st = Q4P_ST_LAST; en->rk = Q4P_R_SAMPLE; en->rsess = s;
+    en->slot = slot; en->pos0 = pos; en->n_tok = 0u; en->lflags = h.flags; en->st = Q4P_ST_LAST;
+    en->rk = draft ? Q4P_R_SPEC : Q4P_R_SAMPLE; en->rsess = s;
     *idx = Q->tail;
     s->q4p_res_valid = false;
+    if (draft) Q->spec_valid[slot] = false;
     s->q4p_armed = false;
     Q->tail++;
     if (r.flags & QS_SF_BIAS_SET) { Q->bias_hash[slot] = s->q4p_bias_hash; Q->bias_known[slot] = true; }
@@ -820,6 +844,8 @@ static int q4p_ctrl_all(q4p_pool *Q, uint32_t type, const void *payload, size_t 
                                 "quality, SSD streaming must match on every stage): slot refused\n",
                         q4p_who(Q, k), (unsigned long long)cr.config_hash, (unsigned long long)want_hash);
                 rc = -2;
+            } else if (k == Q->nw - 1) {
+                Q->caps = cr.pad;   /* capability bits of the last stage (0 from an older worker = no MTP) */
             }
         } else if (t != P36_RPC_MSG_RESULT || len != 4u) { q4p_set_broken(Q, "bad FREE reply"); return -1; }
     }
@@ -1426,7 +1452,7 @@ static bool q4pool_forward(p36_session *s, const int *tokens, uint32_t n_tok, ui
         if (sample_after) {   /* parity: the armed sample runs on the logits the last stage now holds */
             uint32_t si = 0;
             char serr[200];
-            if (q4p_send_sample_only(Q, s, &si, serr, sizeof(serr)) != 0) { fprintf(stderr, "p36 qpool: %s\n", serr); goto out; }
+            if (q4p_send_sample_only(Q, s, &si, serr, sizeof(serr), false) != 0) { fprintf(stderr, "p36 qpool: %s\n", serr); goto out; }
             if (!q4p_pump_until(Q, si)) goto out;
         }
     }
@@ -1530,6 +1556,137 @@ broken:
     return -1;
 }
 
+/* ---- pooled MTP. One worker only (see p36_pool_spec_supported). ---- */
+
+/* One spec step of session s: rows [pos, pos+n) through every stage; the last stage samples after them and drafts for
+ * the sampled token. verify: a speculative verify (S1 runs its layers in VERIFY mode and commits at finish), else plain
+ * rows (a 1-row decode or a replay; S1's checkpoint is pushed by the caller). s->q4p_extra holds the sample and
+ * spec requests. op_mu held. cont: a continuous step (parked for wait_next). *idx = its ring index. */
+static bool q4p_spec_send(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n, uint32_t pos, bool verify, bool cont,
+                          uint32_t *idx) {
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    q4p_ent t;
+    memset(&t, 0, sizeof(t));
+    t.slot = slot; t.pos0 = pos; t.n_tok = n;
+    t.lflags = QS_F_SAMPLE | QS_F_DRAFT | QS_F_PRIO | QS_F_MTP_FILL | (verify ? QS_F_VERIFY : 0u);
+    t.rk = Q4P_R_SPEC; t.rsess = s; t.sess = cont ? s : NULL; t.extra = s->q4p_extra; t.extra_len = s->q4p_extra_len;
+    const size_t fl = q4p_local_frame(Q, s, tokens, n, pos, t.lflags, t.extra, t.extra_len,
+                                      verify ? Q4S_MODE_VERIFY : Q4S_MODE_NORMAL);
+    if (!fl) return false;
+    qs_sample_req rq;
+    memcpy(&rq, s->q4p_extra, sizeof(rq));
+    pthread_mutex_lock(&Q->mu);
+    Q->spec_valid[slot] = false;
+    if (!verify) Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], pos, n, 1);
+    Q->logits_pos[slot] = UINT32_MAX;
+    if (rq.flags & QS_SF_BIAS_SET) { Q->bias_hash[slot] = s->q4p_bias_hash; Q->bias_known[slot] = true; }
+    pthread_mutex_unlock(&Q->mu);
+    *idx = Q->tail;   /* op_mu held: no other push in between */
+    return q4p_push_send(Q, &t, tokens, fl);
+}
+
+/* The spec step's reply (pump wrote it under mu). */
+static bool q4p_spec_reply(q4p_pool *Q, uint32_t slot, qs_spec_res *res) {
+    pthread_mutex_lock(&Q->mu);
+    const bool ok = Q->spec_valid[slot];
+    if (ok) *res = Q->spec_res[slot];
+    Q->spec_valid[slot] = false;
+    pthread_mutex_unlock(&Q->mu);
+    return ok;
+}
+
+/* S1 alone re-runs rows its partial replay could not (replay path on this stage; the workers have committed). */
+static bool q4p_local_rows(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n, uint32_t pos) {
+    p36_vulkan_runtime *rt = NULL;
+    char err[200];
+    if (q4s_check(s->engine, s, 0u, Q->cut[0], &rt, err, sizeof(err)) != 0) return false;
+    float *scratch = (float *)malloc((size_t)n * QS_EMBD * sizeof(float));
+    const bool ok = scratch && q4s_forward(s, rt, tokens, n, pos, 0u, Q->cut[0], NULL, scratch, Q4S_MODE_NORMAL, NULL);
+    free(scratch);
+    return ok;
+}
+
+/* Finish a spec step handed out by wait_next (op_mu NOT held: the 1-row case evaluates through the forward hook).
+ * Leaves the cycle's result for p36_pool_spec_take. 0, or 1 with err set. */
+static int q4p_spec_finish(q4p_pool *Q, p36_session *s, char *err, size_t errlen) {
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    const uint32_t n = Q->spec_n[slot], pos = Q->spec_pos[slot];
+    int v[QS_MAX_VERIFY];
+    for (uint32_t i = 0; i < n && i < QS_MAX_VERIFY; i++) v[i] = Q->spec_v[slot][i];
+    Q->spec_out_valid[slot] = false;
+    qs_spec_res res;
+    if (!q4p_spec_reply(Q, slot, &res) || res.rows != n) {
+        if (err && errlen) snprintf(err, errlen, "the last stage returned no spec result for slot %u", slot);
+        return 1;
+    }
+    const uint32_t commit = res.commit_n;
+    char cerr[256] = {0};
+    bool fill_verified = false;
+    if (n == 1u) {
+        if (res.status != 0 || commit != 1u) { if (err && errlen) snprintf(err, errlen, "plain spec step failed on the last stage"); return 1; }
+        if (p36_session_eval_internal(s, v[0], false, err, errlen) != 0) return 1;   /* the forward hook finds the step done */
+    } else if (res.status == 0) {
+        if (commit < 1u || commit > n) { if (err && errlen) snprintf(err, errlen, "spec cycle commit_n %u of %u rows", commit, n); return 1; }
+        int rc = p36_qwen4_stage_commit(s->engine, s, 0u, Q->cut[0], v, n, commit, cerr, sizeof(cerr));
+        if (rc == -EIO && s->checkpoint_valid && s->checkpoint.len == (int)pos) {
+            /* replay path on S1: back at its snapshot; the workers committed, so S1 re-runs the accepted rows alone */
+            fprintf(stderr, "p36 qpool: slot %u: %s; re-running %u rows locally\n", slot, cerr, commit);
+            if (!q4p_local_rows(Q, s, v, commit, pos)) { if (err && errlen) snprintf(err, errlen, "local replay of the accepted rows failed"); return 1; }
+            for (uint32_t i = 0; i < commit; i++) p36_tokens_push(&s->checkpoint, v[i]);
+            s->checkpoint_valid = true;
+        } else if (rc != 0) {
+            if (err && errlen) snprintf(err, errlen, "S1 commit: %s", cerr);
+            return 1;
+        }
+        fill_verified = true;
+        p36_mtp_stats_add((int)n, (int)commit, commit == n);
+    } else if ((res.flags & QS_SR_REPLAY) && commit >= 1u && commit <= n) {
+        /* Replay path on the last stage: it is back at its snapshot and sampled nothing. S1 goes back too, then the accepted
+         * rows go through every stage as plain rows (the single-node fallback, a core_19 re-forward) and that step samples and drafts. */
+        fprintf(stderr, "p36 qpool: slot %u: last-stage partial replay failed at %u, replaying %u rows\n", slot, pos, commit);
+        if (p36_qwen4_stage_abort_verify(s->engine, s, 0u, Q->cut[0], cerr, sizeof(cerr)) != 0) {
+            if (err && errlen) snprintf(err, errlen, "S1 abort: %s", cerr);
+            return 1;
+        }
+        uint32_t idx = 0;
+        pthread_mutex_lock(&Q->op_mu);
+        const bool ok = q4p_spec_send(Q, s, v, commit, pos, false, false, &idx) && q4p_pump_until(Q, idx);
+        pthread_mutex_unlock(&Q->op_mu);
+        if (!ok || !q4p_spec_reply(Q, slot, &res) || res.status != 0 || res.rows != commit) {
+            if (err && errlen) snprintf(err, errlen, "replay of the accepted rows failed");
+            return 1;
+        }
+        for (uint32_t i = 0; i < commit; i++) p36_tokens_push(&s->checkpoint, v[i]);
+        s->checkpoint_valid = true;
+        p36_mtp_stats_add((int)n, (int)commit, false);
+    } else {
+        if (err && errlen) snprintf(err, errlen, "spec cycle failed on the last stage (status %d)", (int)res.status);
+        return 1;
+    }
+    pthread_mutex_lock(&Q->op_mu);
+    pthread_mutex_lock(&Q->mu);
+    Q->remote_len[slot] = pos + commit;
+    if (fill_verified) Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], pos, commit, 1);
+    Q->logits_pos[slot] = pos + commit;
+    pthread_mutex_unlock(&Q->mu);
+    pthread_mutex_unlock(&Q->op_mu);
+    p36_pool_spec_result *o = &Q->spec_out[slot];
+    memset(o, 0, sizeof(*o));
+    o->verify_n = (int)n;
+    o->commit_n = (int)commit;
+    for (uint32_t i = 0; i < commit; i++) o->accepted[i] = v[i];
+    o->next_t0 = res.next_t0;
+    o->close_rank = res.close_rank;
+    o->n_draft = res.n_draft <= (uint32_t)P36_POOL_SPEC_MAX_DRAFT ? (int)res.n_draft : 0;
+    for (int i = 0; i < o->n_draft; i++) o->drafts[i] = res.drafts[i];
+    o->rng_after = res.rng_after;
+    o->rng_accepted = res.rng_accepted;
+    o->rng_sampled = res.rng_sampled;
+    o->flags = res.flags;
+    Q->spec_out_valid[slot] = true;
+    return 0;
+}
+
 /* Finish the step wait_next handed out: the local commit (the token goes into the checkpoint; the forward hook finds
  * the step done). A spec cycle (p36_pool_spec_submit) is finished here too and read with p36_pool_spec_take. */
 int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen) {
@@ -1543,10 +1700,10 @@ int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen) {
     if (mine) Q->cont_sess[slot] = NULL;
     pthread_mutex_unlock(&Q->op_mu);
     if (!mine || !s->q4p_pref_valid) { if (err && errlen) snprintf(err, errlen, "no continuous step to finish"); return 1; }
-    if (kind != Q4P_K_PLAIN) {   /* pooled MTP: the spec cycle's commit (stage_commit on S1) */
+    if (kind != Q4P_K_PLAIN) {   /* the spec cycle's commit on S1 (stage_commit), or the replay */
+        const int src = q4p_spec_finish(Q, s, err, errlen);
         s->q4p_pref_valid = false;
-        if (err && errlen) snprintf(err, errlen, "pooled MTP is not supported in this build");
-        return 1;
+        return src;
     }
     int rc = p36_session_eval_internal(s, token, false, err, errlen);
     s->q4p_pref_valid = false;
@@ -1661,7 +1818,7 @@ int p36_pool_sample_now(p36_session *s, const p36_remote_sample *rq, p36_remote_
                                     slot, pos, Q->logits_pos[slot] == UINT32_MAX ? -1 : (int)Q->logits_pos[slot]);
         goto fail;
     }
-    if (q4p_send_sample_only(Q, s, &idx, err, errlen) != 0) goto fail;
+    if (q4p_send_sample_only(Q, s, &idx, err, errlen, false) != 0) goto fail;
     pthread_mutex_unlock(&Q->op_mu);
     {   /* the last stage answers after the step it is computing (a prefill chunk at most): the prefill deadline */
         const double t_end = q4p_now_ms() + Q->dl_prefill;
@@ -1687,26 +1844,221 @@ fail:
     return -1;
 }
 
-/* Pooled MTP: not in this build. The MTP request flag is kept for it (and for QS_F_MTP_FILL); no spec cycle runs. */
+/* ---- Pooled MTP, the p36_pool_spec_* interface ---- */
 void p36_pool_session_set_mtp(p36_session *s, bool on) { if (s) s->q4p_mtp = on; }
 
-bool p36_pool_spec_supported(p36_engine *e) { (void)e; return false; }
+/* One worker whose CREATE reply carried QS_CAP_MTP. Two workers (3 stages) are refused: QS_SPEC_COMMIT / _REWIND replies
+ * on worker A's fd would be read by the relay thread, which expects STEP results (not solved yet). */
+bool p36_pool_spec_supported(p36_engine *e) {
+    q4p_pool *Q = q4p_of(e);
+    return Q && Q->nw == 1 && qs_caps_mtp(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE));
+}
+
+static int q4p_spec_refusal(q4p_pool *Q, char *err, size_t errlen) {
+    if (!err || !errlen) return -1;
+    if (!Q) snprintf(err, errlen, "pooled MTP needs --qpool");
+    else if (Q->nw != 1)
+        snprintf(err, errlen, "pooled MTP with two workers (3 stages) is not implemented: SPEC_COMMIT/REWIND replies on worker "
+                              "A's socket collide with the relay thread");
+    else snprintf(err, errlen, "pooled MTP needs a last-stage worker with an MTP head (started without --no-mtp, --mtp-draft > 1)");
+    return -1;
+}
+
+/* s->q4p_extra = sample request (+ bias) + qs_spec_req {budget}. */
+static int q4p_spec_extra(q4p_pool *Q, p36_session *s, const p36_remote_sample *rq, uint32_t budget, int forced,
+                          char *err, size_t errlen) {
+    if (q4p_build_extra(Q, s, rq, err, errlen) != 0) return -1;
+    const qs_spec_req sq = { budget, 0u, forced >= 0 ? QS_SQ_TOKEN : 0u, forced >= 0 ? (uint32_t)forced : 0u };
+    memcpy(s->q4p_extra + s->q4p_extra_len, &sq, sizeof(sq));
+    s->q4p_extra_len += (uint32_t)sizeof(sq);
+    return 0;
+}
+
+/* Sample-only spec step: sample (or take `forced`, >= 0) and draft, synchronously. */
+static int q4p_spec_start_impl(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, int forced,
+                               p36_pool_spec_result *out, char *err, size_t errlen) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || !rq || !out || !p36_pool_spec_supported(s->engine)) return q4p_spec_refusal(Q, err, errlen);
+    if (q4p_spec_extra(Q, s, rq, draft_cap, forced, err, errlen) != 0) return -1;
+    pthread_mutex_lock(&Q->op_mu);
+    const uint32_t slot = (uint32_t)s->q4p_slot, pos = (uint32_t)s->checkpoint.len;
+    uint32_t idx = 0;
+    if (q4p_is_broken(Q)) { if (err && errlen) snprintf(err, errlen, "pool broken"); goto fail; }
+    if (!s->checkpoint_valid || !Q->used[slot] || pos != Q->remote_len[slot] || Q->cont_sess[slot]) {
+        if (err && errlen) snprintf(err, errlen, "spec start at slot %u position %u does not match the workers' %u tokens", slot, pos, Q->remote_len[slot]);
+        goto fail;
+    }
+    if (Q->mtp_end[slot] != pos) { pthread_mutex_unlock(&Q->op_mu); return -2; }   /* MTP KV hole, decode plain */
+    if (Q->logits_pos[slot] != pos) {
+        if (err && errlen) snprintf(err, errlen, "no logits on the last stage for slot %u position %u", slot, pos);
+        goto fail;
+    }
+    if (q4p_send_sample_only(Q, s, &idx, err, errlen, true) != 0) goto fail;
+    pthread_mutex_unlock(&Q->op_mu);
+    {
+        const double t_end = q4p_now_ms() + Q->dl_prefill;
+        for (;;) {
+            pthread_mutex_lock(&Q->mu);
+            const bool done = Q->spec_valid[slot];
+            pthread_mutex_unlock(&Q->mu);
+            if (done) break;
+            if (q4p_is_broken(Q)) { if (err && errlen) snprintf(err, errlen, "pool broken"); return -1; }
+            if (q4p_now_ms() > t_end) { q4p_set_broken(Q, "last-stage spec start reply deadline"); if (err && errlen) snprintf(err, errlen, "spec start reply deadline"); return -1; }
+            struct pollfd p = { Q->fd[Q->nw - 1], POLLIN, 0 };
+            (void)poll(&p, 1, 2);
+            pthread_mutex_lock(&Q->op_mu);
+            const int pr = q4p_pump(Q, false);
+            pthread_mutex_unlock(&Q->op_mu);
+            if (pr < 0) { if (err && errlen) snprintf(err, errlen, "pool broken"); return -1; }
+        }
+    }
+    (void)idx;
+    qs_spec_res res;
+    if (!q4p_spec_reply(Q, slot, &res) || res.status != 0 || res.rows != 0u) {
+        if (err && errlen) snprintf(err, errlen, "the last stage returned no spec start result");
+        return -1;
+    }
+    if (res.flags & QS_SR_HOLE) {   /* the worker's watermark says hole although our mirror did not: trust the worker */
+        pthread_mutex_lock(&Q->mu);
+        Q->mtp_end[slot] = res.mtp_kv_end;
+        pthread_mutex_unlock(&Q->mu);
+        return -2;
+    }
+    memset(out, 0, sizeof(*out));
+    out->next_t0 = res.next_t0;
+    out->close_rank = res.close_rank;
+    out->n_draft = res.n_draft <= (uint32_t)P36_POOL_SPEC_MAX_DRAFT ? (int)res.n_draft : 0;
+    for (int i = 0; i < out->n_draft; i++) out->drafts[i] = res.drafts[i];
+    out->rng_after = res.rng_after;
+    out->rng_accepted = res.rng_accepted;
+    out->rng_sampled = res.rng_sampled;
+    out->flags = res.flags;
+    return 0;
+fail:
+    pthread_mutex_unlock(&Q->op_mu);
+    return -1;
+}
 
 int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, p36_pool_spec_result *out,
                         char *err, size_t errlen) {
-    (void)s; (void)rq; (void)draft_cap; (void)out;
-    if (err && errlen) snprintf(err, errlen, "pooled MTP is not supported in this build");
-    return -1;
+    return q4p_spec_start_impl(s, rq, draft_cap, -1, out, err, errlen);
+}
+
+int p36_pool_spec_redraft(p36_session *s, int token, const p36_remote_sample *rq, uint32_t draft_cap,
+                          p36_pool_spec_result *out, char *err, size_t errlen) {
+    if (token < 0) { if (err && errlen) snprintf(err, errlen, "redraft needs a token"); return -1; }
+    return q4p_spec_start_impl(s, rq, draft_cap, token, out, err, errlen);
 }
 
 int p36_pool_spec_submit(p36_session *s, const int *verify, int n, const p36_remote_sample *rq, uint32_t draft_cap,
                          char *err, size_t errlen) {
-    (void)s; (void)verify; (void)n; (void)rq; (void)draft_cap;
-    if (err && errlen) snprintf(err, errlen, "pooled MTP is not supported in this build");
-    return -1;
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || !rq || !verify || !p36_pool_spec_supported(s->engine)) return q4p_spec_refusal(Q, err, errlen);
+    if (n < 1 || n > (int)QS_MAX_VERIFY) { if (err && errlen) snprintf(err, errlen, "spec cycle of %d rows (1..%u)", n, QS_MAX_VERIFY); return -1; }
+    if (q4p_spec_extra(Q, s, rq, draft_cap, -1, err, errlen) != 0) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&Q->op_mu);
+    const uint32_t pos = (uint32_t)s->checkpoint.len;
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    uint32_t idx = 0;
+    if (q4p_is_broken(Q)) { if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
+    if (!s->checkpoint_valid || s->q4p_slot < 0 || !Q->used[slot] || pos != Q->remote_len[slot] || Q->cont_sess[slot]) {
+        if (err && errlen) snprintf(err, errlen, "spec cycle for slot %d at position %u does not continue the workers' tokens", s->q4p_slot, pos);
+        goto out;
+    }
+    if (Q->mtp_end[slot] != pos) { rc = -2; goto out; }   /* MTP KV hole */
+    if (pos + (uint32_t)n > (uint32_t)s->ctx_size) { if (err && errlen) snprintf(err, errlen, "context exhausted"); goto out; }
+    if (!p36_session_reserve_kv(s, pos + (uint32_t)n, pos)) { if (err && errlen) snprintf(err, errlen, "failed to grow KV cache"); goto out; }
+    s->q4p_pref_valid = false;
+    for (int i = 0; i < n; i++) Q->spec_v[slot][i] = verify[i];
+    Q->spec_n[slot] = (uint32_t)n;
+    Q->spec_pos[slot] = pos;
+    Q->spec_out_valid[slot] = false;
+    if (!q4p_spec_send(Q, s, verify, (uint32_t)n, pos, n >= 2, true, &idx)) { if (err && errlen) snprintf(err, errlen, "spec submit failed"); goto out; }
+    Q->remote_len[slot] = n == 1 ? pos + 1u : pos;   /* a verify commits at finish */
+    Q->cont_sess[slot] = s;
+    Q->cont_tok[slot] = verify[0];
+    Q->cont_kind[slot] = Q4P_K_SPEC;
+    Q->cont_t[slot] = q4p_now_ms();
+    Q->cont_n++;
+    rc = 0;
+out:
+    pthread_mutex_unlock(&Q->op_mu);
+    return rc;
 }
 
-int p36_pool_spec_take(p36_session *s, p36_pool_spec_result *out) { (void)s; (void)out; return -1; }
+int p36_pool_spec_take(p36_session *s, p36_pool_spec_result *out) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || !out || s->q4p_slot < 0 || (uint32_t)s->q4p_slot >= QS_MAX_SLOTS) return -1;
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    if (!Q->spec_out_valid[slot]) return -1;
+    *out = Q->spec_out[slot];
+    Q->spec_out_valid[slot] = false;
+    return 0;
+}
+
+/* QS_SPEC_* control frame to every worker with the ring empty (the reply is an int32, not a STEP result). op_mu held.
+ * Returns the first nonzero worker status, 0, or -1000 when the transport failed (the pool is then broken). */
+static int q4p_spec_ctl_all(q4p_pool *Q, uint32_t type, const qs_spec_ctl *c) {
+    if (!q4p_quiesce(Q)) return -1000;
+    int rc = 0;
+    for (int k = 0; k < Q->nw; k++) {
+        if (q4p_send(Q, Q->fd[k], type, c, sizeof(*c), Q->dl_ctrl, false) != 0) { q4p_set_broken(Q, "spec control send failed"); return -1000; }
+        uint32_t t = 0;
+        size_t len = 0;
+        uint8_t buf[512];
+        if (q4p_recv(Q, Q->fd[k], Q->dl_ctrl, &t, buf, sizeof(buf), &len, false) != 0) { q4p_set_broken(Q, "spec control reply"); return -1000; }
+        if (t == P36_RPC_MSG_ERROR) {
+            char why[256];
+            q4p_err_frame(why, sizeof(why), q4p_who(Q, k), buf, len);
+            q4p_set_broken(Q, why);
+            return -1000;
+        }
+        int32_t v = 0;
+        if (t != P36_RPC_MSG_RESULT || len != sizeof(v)) { q4p_set_broken(Q, "bad spec control reply"); return -1000; }
+        memcpy(&v, buf, sizeof(v));
+        if (v != 0 && rc == 0) rc = v;
+    }
+    return rc;
+}
+
+/* p36_session_rewind on a pool session (core_19 hook): a cut inside the last committed spec cycle rewinds S1 and every
+ * worker cheaply (QS_SPEC_REWIND). true = handled (the session is at pos, or invalidated when a stage failed: the next
+ * request restarts at position 0). false = not inside the tail: the caller's full resync. */
+static bool q4pool_rewind_tail(p36_session *s, int pos) {
+    q4p_pool *Q = q4p_of(s->engine);
+    if (!Q || s->q4p_slot < 0 || (uint32_t)s->q4p_slot >= QS_MAX_SLOTS) return false;
+    if (!s->spec_tail_valid || getenv("P36_REWIND_FULL") || s->spec_tail_commit <= 0 ||
+        s->checkpoint.len != (int)s->spec_tail_start + s->spec_tail_commit ||
+        pos < (int)s->spec_tail_start || pos >= s->checkpoint.len) return false;
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    const uint32_t start = s->spec_tail_start, keep = (uint32_t)pos - start;
+    char err[256] = {0};
+    pthread_mutex_lock(&Q->op_mu);
+    bool ok = !q4p_is_broken(Q) && !Q->cont_sess[slot] && Q->remote_len[slot] == (uint32_t)s->checkpoint.len;
+    if (ok) ok = p36_qwen4_stage_rewind(s->engine, s, 0u, Q->cut[0], keep, err, sizeof(err)) == 0;
+    if (ok) {
+        const qs_spec_ctl c = { slot, start, Q->spec_n[slot], keep };
+        const int rc = q4p_spec_ctl_all(Q, QS_SPEC_REWIND, &c);
+        if (rc != 0) { snprintf(err, sizeof(err), "worker rewind status %d", rc); ok = false; }
+    }
+    pthread_mutex_lock(&Q->mu);
+    if (ok) {
+        Q->remote_len[slot] = (uint32_t)pos;
+        Q->mtp_end[slot] = qs_mtp_kv_rewind(Q->mtp_end[slot], start, keep);
+        Q->logits_pos[slot] = keep > 0u ? (uint32_t)pos : UINT32_MAX;
+    } else {
+        Q->logits_pos[slot] = UINT32_MAX;
+    }
+    pthread_mutex_unlock(&Q->mu);
+    pthread_mutex_unlock(&Q->op_mu);
+    if (!ok) {
+        fprintf(stderr, "p36 qpool: slot %u rewind to %d failed (%s): session invalidated, the next request restarts at 0\n",
+                slot, pos, err[0] ? err : "pool busy or broken");
+        p36_session_invalidate(s);
+    }
+    return true;
+}
 
 #else  /* P36_NO_GPU: no stage forward, no pool */
 
@@ -1753,5 +2105,9 @@ int p36_pool_spec_submit(p36_session *s, const int *verify, int n, const p36_rem
     (void)s; (void)verify; (void)n; (void)rq; (void)draft_cap; if (err && errlen) snprintf(err, errlen, "no GPU"); return -1;
 }
 int p36_pool_spec_take(p36_session *s, p36_pool_spec_result *out) { (void)s; (void)out; return -1; }
+int p36_pool_spec_redraft(p36_session *s, int token, const p36_remote_sample *rq, uint32_t draft_cap,
+                          p36_pool_spec_result *out, char *err, size_t errlen) {
+    (void)s; (void)token; (void)rq; (void)draft_cap; (void)out; if (err && errlen) snprintf(err, errlen, "no GPU"); return -1;
+}
 
 #endif
