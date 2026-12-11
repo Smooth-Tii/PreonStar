@@ -983,6 +983,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     j->req.reasoning_tokens = thinking_tokens;
     j->req.prefill_s = decode_t0 - t0;
     j->req.decode_s = now_sec() - decode_t0;
+    j->req.timing_prompt_tokens = prompt_tokens;
+    j->req.timing_completion_tokens = completion;
     telemetry_record_request(s, slot, &j->req, prompt_tokens, completion);
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";

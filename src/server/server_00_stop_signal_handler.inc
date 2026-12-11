@@ -932,6 +932,7 @@ typedef struct {
     bool stop_after_tool_call;   /* end decode at the first complete tool call */
     int reasoning_tokens;        /* filled after decode, reported in usage */
     double prefill_s, decode_s;
+    int timing_prompt_tokens, timing_completion_tokens; /* set with prefill_s/decode_s */
     bool has_tools;
     bool kat_coder;
     bool qwen38;

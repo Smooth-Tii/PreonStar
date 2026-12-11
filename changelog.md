@@ -13,6 +13,12 @@
   GGUF naming the BCQ directory, so UIs that only accept `.gguf` can load BCQ.
 - **`p36-server`:** `GET /health` ready probe; `--api-key` / `--api-key-file`
   (Bearer or `X-Api-Key`, constant-time check, `/health` exempt).
+- **llama.cpp `timings` and flag spellings in `p36-server`:** chat and
+  completion responses carry llama-server's top-level `timings`, on the final
+  stream chunk, so llama.cpp UIs show tok/s (seen in Unsloth Studio's monitor).
+  `--ctx-size`, `--mmproj`, `--chat-template-file`, `--n-predict`, `-c 0`,
+  `-n -1` work, and GPU/batching flags (`-ngl`, `-fa`, `--jinja`, `-np`, ...) are
+  accepted and ignored; other unknown flags still fail.
 
 ## 2026-12-08
 

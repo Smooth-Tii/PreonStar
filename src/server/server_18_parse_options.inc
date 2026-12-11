@@ -109,6 +109,44 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
     return true;
 }
 
+/* llama-server flags that have no p36 equivalent (GPU offload, batching,
+ * llama.cpp's template engine, mmap, ...).  Typos still fail as unknown
+ * options; only these exact spellings are accepted, each with a note. */
+static bool llama_noop_flag(int *i, int argc, char **argv) {
+    static const char *const with_value[] = {
+        "-ngl", "--n-gpu-layers", "--gpu-layers", "-np", "--parallel", "-a", "--alias",
+        "-s", "--seed", "-b", "--batch-size", "-ub", "--ubatch-size", "--fit", "--fit-target",
+        "-sm", "--split-mode", "-mg", "--main-gpu", "-ts", "--tensor-split", "-dev", "--device",
+        "-tb", "--threads-batch", "--chat-template-kwargs", "--reasoning-format",
+        "--reasoning-budget", "-to", "--timeout", "--cache-reuse", NULL};
+    static const char *const bare[] = {
+        "--jinja", "--no-jinja", "--no-mmap", "--mlock", "-cb", "--cont-batching",
+        "-nocb", "--no-cont-batching", "--context-shift", "--no-context-shift", "--no-webui",
+        "--swa-full", "-kvu", "--kv-unified", "--no-warmup", "--spec-default", "--log-disable", NULL};
+    const char *a = argv[*i];
+    for (const char *const *f = with_value; *f; f++) {
+        if (strcmp(a, *f)) continue;
+        if (*i + 1 >= argc) return false;  /* let the unknown-option path report it */
+        server_log(P36_LOG_DEFAULT, "p36-server: ignoring llama.cpp option %s %s", a, argv[*i + 1]);
+        (*i)++;
+        return true;
+    }
+    for (const char *const *f = bare; *f; f++) {
+        if (strcmp(a, *f)) continue;
+        server_log(P36_LOG_DEFAULT, "p36-server: ignoring llama.cpp option %s", a);
+        return true;
+    }
+    if (!strcmp(a, "-fa") || !strcmp(a, "--flash-attn")) {
+        /* bare in older llama.cpp, on|off|auto in newer */
+        const char *v = *i + 1 < argc ? argv[*i + 1] : "";
+        bool has_v = !strcmp(v, "on") || !strcmp(v, "off") || !strcmp(v, "auto");
+        server_log(P36_LOG_DEFAULT, "p36-server: ignoring llama.cpp option %s%s%s", a, has_v ? " " : "", has_v ? v : "");
+        if (has_v) (*i)++;
+        return true;
+    }
+    return false;
+}
+
 static void server_add_api_key(const char *k) {
     if (!*k) return;
     if (g_n_api_keys >= P36_MAX_API_KEYS) {
@@ -192,9 +230,9 @@ static server_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--parity")) {
             c.engine.qpool_parity = true;
-        } else if (!strcmp(arg, "--chat-template")) {
+        } else if (!strcmp(arg, "--chat-template") || !strcmp(arg, "--chat-template-file")) {
             c.engine.chat_template = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--vision")) {
+        } else if (!strcmp(arg, "--vision") || !strcmp(arg, "--mmproj")) {
             c.engine.vision_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp")) {
             c.engine.mtp_path = need_arg(&i, argc, argv, arg);
@@ -206,8 +244,10 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.lookup_order = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--lookup-k")) {
             c.engine.lookup_k = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
-            c.ctx_size = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx") || !strcmp(arg, "--ctx-size")) {
+            /* llama.cpp: 0 = the model's own context; keep p36's default. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strcmp(v, "0")) c.ctx_size = parse_int_arg(v, arg);
         } else if (!strcmp(arg, "-ctk") || !strcmp(arg, "--cache-type-k")) {
             if (!p36_parse_kv_cache_type(need_arg(&i, argc, argv, arg), &c.engine.cache_type_k)) {
                 server_log(P36_LOG_DEFAULT, "p36-server: invalid cache type for %s", arg);
@@ -220,8 +260,11 @@ static server_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             cache_type_v_set = true;
-        } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens") || !strcmp(arg, "--default-tokens")) {
-            c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens") || !strcmp(arg, "--default-tokens") ||
+                   !strcmp(arg, "--n-predict") || !strcmp(arg, "--predict")) {
+            /* llama.cpp: -1 = unlimited, -2 = until context is full; keep p36's default. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strcmp(v, "-1") && strcmp(v, "-2")) c.default_tokens = parse_int_arg(v, arg);
         } else if (!strcmp(arg, "--presence-penalty") || !strcmp(arg, "--default-presence-penalty")) {
             c.default_presence_penalty = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
             c.default_presence_penalty_set = true;
@@ -406,6 +449,9 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.backend = parse_backend_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cpu")) {
             c.engine.backend = P36_BACKEND_CPU;
+        } else if (llama_noop_flag(&i, argc, argv)) {
+            /* llama.cpp flag with no meaning here; accepted so llama-server
+             * command lines run unchanged. */
         } else if (!strcmp(arg, "--cuda")) {
             server_log(P36_LOG_DEFAULT, "p36-server: %s is not supported; use --vulkan or --cpu", arg);
             exit(2);
@@ -5036,6 +5082,43 @@ static void test_telemetry_flags_parse(void) {
     TEST_ASSERT(!c.enable_slots);
 }
 
+static void test_llama_flag_spellings(void) {
+    char *argv[] = {"p36-server", "-m", "x.gguf", "--ctx-size", "8192", "--mmproj", "mm.gguf",
+                    "--chat-template-file", "t.jinja", "--n-predict", "-1", "-ngl", "99",
+                    "-fa", "on", "--jinja", "-fa", "--alias", "foo", "--no-mmap", "-np", "4"};
+    server_config c = parse_options((int)(sizeof(argv) / sizeof(argv[0])), argv);
+    TEST_ASSERT(c.ctx_size == 8192);
+    TEST_ASSERT(c.engine.vision_path && !strcmp(c.engine.vision_path, "mm.gguf"));
+    TEST_ASSERT(c.engine.chat_template && !strcmp(c.engine.chat_template, "t.jinja"));
+    char *def_argv[] = {"p36-server"};
+    server_config d = parse_options(1, def_argv);
+    TEST_ASSERT(c.default_tokens == d.default_tokens);   /* -1 keeps the default */
+    char *zero_argv[] = {"p36-server", "-c", "0"};
+    server_config z = parse_options(3, zero_argv);
+    TEST_ASSERT(z.ctx_size == d.ctx_size);               /* 0 keeps the default */
+}
+
+static void test_llama_timings_json(void) {
+    request r = {0};
+    r.api = API_OPENAI;
+    r.cached_tokens = 100;
+    r.timing_prompt_tokens = 300;
+    r.timing_completion_tokens = 50;
+    r.prefill_s = 0.5;
+    r.decode_s = 1.0;
+    buf b = {0};
+    append_llama_timings(&b, &r);
+    TEST_ASSERT(b.ptr && strstr(b.ptr, "\"cache_n\":100,\"prompt_n\":200,\"prompt_ms\":500.000"));
+    TEST_ASSERT(strstr(b.ptr, "\"prompt_per_second\":400.000"));
+    TEST_ASSERT(strstr(b.ptr, "\"predicted_n\":50,\"predicted_ms\":1000.000"));
+    TEST_ASSERT(strstr(b.ptr, "\"predicted_per_second\":50.000"));
+    buf_free(&b);
+    r.api = API_ANTHROPIC;                               /* OpenAI shapes only */
+    append_llama_timings(&b, &r);
+    TEST_ASSERT(b.len == 0);
+    buf_free(&b);
+}
+
 static void test_server_streaming_options(void) {
     char *argv[] = {
         "p36-server",
@@ -6239,6 +6322,8 @@ static void p36_server_unit_tests_run(void) {
     test_cors_headers_are_opt_in();
     test_http_response_ex_extra_headers();
     test_api_key_auth();
+    test_llama_flag_spellings();
+    test_llama_timings_json();
     test_http_error_not_supported_shape();
     test_telemetry_progress_values();
     test_telemetry_metrics_golden();

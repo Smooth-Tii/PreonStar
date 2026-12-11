@@ -92,8 +92,25 @@ Why the refusals:
 
 ## Server side
 
-Two `p36-server` features exist mainly for these UIs, but work without the
+These `p36-server` features exist mainly for these UIs, but work without the
 launcher too:
+
+- **llama-server flag spellings:** `--ctx-size`, `--mmproj`,
+  `--chat-template-file`, `--n-predict`/`--predict`, `-c 0` and `-n -1` (both
+  keep p36's default). Flags with no meaning here, such as `-ngl`, `-fa`,
+  `--jinja`, `--alias`, `-np`, `--seed`, `-b`/`-ub`, `--fit`, `--no-mmap` and
+  `--mlock`, are accepted and logged as ignored. Any other unknown flag is
+  still an error, so typos aren't silently swallowed. The launcher is still
+  needed for the binary name, the 8080 default port, BCQ pointers, and
+  dropping the long tail of other llama.cpp flags.
+- **`timings`:** OpenAI chat and completion responses carry llama-server's
+  top-level `timings` object: `cache_n`, `prompt_n`, `prompt_ms`,
+  `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`,
+  `predicted_per_token_ms` and `predicted_per_second`. When streaming, it rides
+  on the final chunk: the usage chunk if `stream_options.include_usage` is set,
+  otherwise the chunk with `finish_reason`. That's what UIs use for speed
+  stats; in Unsloth Studio they show in the request monitor. The older
+  `usage.timings.{prefill_ms,decode_ms}` is unchanged.
 
 - **`GET /health`** (and `/v1/health`) returns `{"status":"ok"}`. The socket only
   opens after the model has loaded, so any answer means ready. It doesn't need
@@ -108,6 +125,11 @@ launcher too:
 
 - Only the model families in [COMPAT.md](../COMPAT.md) load. Any other GGUF a UI
   offers fails at load with p36's loader error.
+- `--chat-template` takes a file in p36. In llama-server it takes a built-in
+  template name (`chatml`, ...), so pass that as `--chat-template-file` or leave
+  it out.
+- No live prefill progress (`prompt_progress`) in stream chunks; the speed
+  stats arrive with the final chunk.
 - No `llama-cli` drop-in, and no `/tokenize`, `/detokenize`, `/completion`
   (without `v1`), `/apply-template`, `/v1/embeddings` or `/infill`.
 - Unsloth warns that the build "lacks MTP support" and drops its

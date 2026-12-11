@@ -189,6 +189,15 @@ Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
 default.
 
+### llama.cpp timings
+
+OpenAI chat and completion responses include llama-server's top-level `timings`
+object (`prompt_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`,
+`predicted_ms`, `predicted_per_second`, ...). When streaming, it's on the final
+chunk: the usage chunk if `stream_options.include_usage` is set, otherwise the
+`finish_reason` chunk. llama-server flag spellings (`--ctx-size`, `--mmproj`,
+`-ngl`, `-fa`, ...) are accepted; see [llama-compat.md](llama-compat.md).
+
 ### API keys
 
 `--api-key KEY[,KEY]` or `--api-key-file FILE` (one key per line) makes every

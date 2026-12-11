@@ -545,7 +545,7 @@ static bool openai_sse_finish_live(int fd, server *s, const request *r, const ch
     buf_puts(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
     json_escape(&b, finish);
     if (r->incomplete_tool_call) buf_puts(&b, ",\"incomplete_tool_call\":true");
-    buf_puts(&b, "}]}\n\n");
+    close_finish_chunk(&b, r);
 
     bool ok = send_all(fd, b.ptr, b.len) &&
               sse_done(fd, r, id, prompt_tokens, completion_tokens);
