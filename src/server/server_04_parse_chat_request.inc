@@ -68,6 +68,11 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "image_max_tokens")) {
+            if (!json_image_max_tokens(&p, &r->image_max_tokens)) {
+                free(key);
+                goto bad;
+            }
         } else if (!strcmp(key, "thinking_budget")) {
             if (!json_int(&p, &r->thinking_budget)) {
                 free(key);
@@ -232,7 +237,7 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
         r, &msgs, active_tool_schemas, err, errlen);
     if (!r->prompt_text) goto image_error;
     request_note_tool_continuation(r, &msgs, active_tool_schemas);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) goto image_error;
+    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, ctx_size, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(tool_schemas);
     return true;
@@ -516,6 +521,11 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "image_max_tokens")) {
+            if (!json_image_max_tokens(&p, &r->image_max_tokens)) {
+                free(key);
+                goto bad;
+            }
         } else if (!strcmp(key, "max_output_tokens")) {
             if (!json_int(&p, &r->max_tokens)) {
                 free(key);
@@ -632,7 +642,7 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
         r, &msgs, active_tools, err, errlen);
     if (!r->prompt_text) goto image_error;
     request_note_tool_continuation(r, &msgs, active_tools);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) goto image_error;
+    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, ctx_size, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(instructions);
     free(tool_schemas);

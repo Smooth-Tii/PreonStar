@@ -305,6 +305,7 @@ typedef struct {
     p36_vision_embedding embedding;
     size_t data_bytes;
     uint64_t used;
+    uint32_t cap_tokens;   /* same bytes under a different image cap is a different embedding */
 } server_image_cache_entry;
 
 typedef struct {
@@ -333,6 +334,7 @@ static bool server_image_cache_get(server_image_cache *cache,
     for (size_t i = 0; i < SERVER_IMAGE_CACHE_ENTRIES; i++) {
         server_image_cache_entry *entry = &cache->entries[i];
         if (!entry->encoded || entry->encoded_len != input->encoded_len ||
+            entry->cap_tokens != input->cap_tokens ||
             memcmp(entry->encoded, input->encoded, input->encoded_len)) continue;
         float *data = malloc(entry->data_bytes);
         if (!data) return false;
@@ -385,7 +387,7 @@ static void server_image_cache_put(server_image_cache *cache,
     *dest = (server_image_cache_entry) {
         .encoded = encoded, .encoded_len = input->encoded_len,
         .embedding = *embedding, .data_bytes = (size_t)bytes,
-        .used = ++cache->clock,
+        .used = ++cache->clock, .cap_tokens = input->cap_tokens,
     };
     dest->embedding.data = data;
     cache->bytes += total;
