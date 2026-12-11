@@ -1402,6 +1402,14 @@ tests/test_qwen4_kernels.o: tests/test_qwen4_kernels.c p36_gpu.h p36_cli_args.h
 tests/test_qwen4_kernels: tests/test_qwen4_kernels.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
+# Qwen4 batched decode gate (model-backed, not part of check):
+# P36_TEST_MODEL=<qwen4 dir> P36_TEST_KV=q8_0,q8_0 ./tests/test_qwen4_batched_decode --np 2,3,4
+tests/test_qwen4_batched_decode.o: tests/test_qwen4_batched_decode.c p36.h
+	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
+
+tests/test_qwen4_batched_decode: tests/test_qwen4_batched_decode.o rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
+
 tests/test_moe_down.o: tests/test_moe_down.c p36_gpu.h p36_cli_args.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 

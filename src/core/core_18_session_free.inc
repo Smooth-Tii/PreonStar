@@ -878,6 +878,10 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
      * rt->hidden == NULL. Inkling has its own driver and its own support check. */
     if (e->variant == P36_VARIANT_INKLING2_LOOP)
         return p36_inkling2_sessions_batch_supported(items, count, e);
+    /* Qwen4 has its own driver (HC residual, PLE, QSA; no attn_norm tensors: the qwen35 driver
+     * dereferenced layer[0].attn_norm == NULL). */
+    if (e->variant == P36_VARIANT_QWEN4EXP)
+        return p36_qwen4_sessions_batch_supported(items, count, e);
     for (int i = 0; i < count; i++) {
         p36_session *s = items[i].session;
         if (s && s->vision_state) return false;
@@ -961,6 +965,8 @@ int p36_sessions_eval_batch(p36_decode_item *items, int count,
     if (p36_sessions_eval_batch_vulkan_supported(items, count, e)) {
         bool ok = e->variant == P36_VARIANT_INKLING2_LOOP
                       ? p36_inkling2_sessions_eval_batch_vulkan(items, count)
+                      : e->variant == P36_VARIANT_QWEN4EXP
+                      ? p36_qwen4_sessions_eval_batch_vulkan(items, count)
                       : p36_sessions_eval_batch_vulkan(items, count);
         if (!ok) {
             for (int i = 0; i < count; i++) p36_session_invalidate(items[i].session);
