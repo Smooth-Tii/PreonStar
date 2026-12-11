@@ -1,0 +1,20 @@
+pkgbase = preonstar-git
+	pkgdesc = PreonStar (p36): Vulkan LLM inference engine tuned for the AMD BC-250 (Qwen3.x/Qwen4, BCQ, Inkling-2)
+	pkgver = r0
+	pkgrel = 1
+	url = https://github.com/Trecto34/PreonStar
+	arch = x86_64
+	license = MIT
+	makedepends = git
+	makedepends = glslang
+	makedepends = vulkan-headers
+	depends = glibc
+	depends = vulkan-icd-loader
+	optdepends = vulkan-radeon: RADV driver for the BC-250 and other AMD GPUs
+	provides = preonstar
+	conflicts = preonstar
+	options = !lto
+	source = preonstar-git::git+https://github.com/Trecto34/PreonStar.git
+	sha256sums = SKIP
+
+pkgname = preonstar-git

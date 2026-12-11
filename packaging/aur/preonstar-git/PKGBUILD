@@ -1,0 +1,44 @@
+# Maintainer: PreonStar contributors
+pkgname=preonstar-git
+pkgver=r0
+pkgrel=1
+pkgdesc='PreonStar (p36): Vulkan LLM inference engine tuned for the AMD BC-250 (Qwen3.x/Qwen4, BCQ, Inkling-2)'
+arch=('x86_64')
+url='https://github.com/Trecto34/PreonStar'
+license=('MIT')
+depends=('glibc' 'vulkan-icd-loader')
+makedepends=('git' 'glslang' 'vulkan-headers')
+optdepends=('vulkan-radeon: RADV driver for the BC-250 and other AMD GPUs')
+provides=('preonstar')
+conflicts=('preonstar')
+# -march=native is the project's default and this package is built on the
+# machine that runs it; LTO and makepkg's CFLAGS would change the numerics.
+options=('!lto')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "$pkgname"
+  # The Makefile's own CFLAGS (-O3 -ffast-math -march=native, with
+  # -fno-finite-math-only where it matters) are part of the tested build.
+  unset CFLAGS CXXFLAGS
+  make all p36-perplexity
+}
+
+check() {
+  cd "$pkgname"
+  unset CFLAGS CXXFLAGS
+  make check
+}
+
+package() {
+  cd "$pkgname"
+  make install PREFIX=/usr DESTDIR="$pkgdir"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
