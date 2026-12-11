@@ -604,6 +604,17 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
         buf_puts(&suffix, "<|im_end|>\n");
         return buf_take(&suffix);
     }
+    if (r && r->qwen4 && !r->chat_template) {
+        /* render_qwen4_chat_prompt_text() history form after the "<think>" (or "<think></think>") prompt tail. */
+        if (p36_think_mode_enabled(r->think_mode)) {
+            buf_puts_trimmed(&suffix, reasoning);
+            buf_puts(&suffix, "</think>");
+        }
+        buf_puts_trimmed(&suffix, content);
+        append_qwen4_tool_calls_text(&suffix, calls);
+        buf_puts(&suffix, "<|im_end|>\n");
+        return buf_take(&suffix);
+    }
     if (r && r->chat_template) {
         if (p36_think_mode_enabled(r->think_mode)) {
             buf_puts_trimmed(&suffix, reasoning);
@@ -837,7 +848,12 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     size_t live_text_len = 0;
     char *live_text = render_tokens_text(s->engine, p36_session_tokens(slot->session), &live_text_len);
     pthread_mutex_unlock(&s->inference_mu);
-    if (byte_prefix_match(rendered.ptr ? rendered.ptr : "", rendered.len,
+    /* Qwen4: sampled tokens can spell the same bytes with another token split than the canonical
+     * tokenization of the next prompt (R156: 25 sampled tokens for a tool turn whose text tokenizes to 26).  Keeping
+     * them makes the reused prefix differ from a cold prefill token for token.  So no byte-level append: the slow path
+     * below tokenizes the canonical text and keeps only the true common token prefix. */
+    if (!j->req.qwen4 &&
+        byte_prefix_match(rendered.ptr ? rendered.ptr : "", rendered.len,
                           live_text, live_text_len))
     {
         /* The live graph already represents the exact canonical bytes up to

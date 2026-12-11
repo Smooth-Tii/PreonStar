@@ -683,18 +683,27 @@ int p36_gpu_embed_row_tensor(p36_gpu_tensor *dst,
 int p36_gpu_extract_full_attn_q_tensor(p36_gpu_tensor *dst,
                                        const p36_gpu_tensor *qg,
                                        uint32_t n_tok) {
-    if (n_tok == 0) return 0;
+    return p36_gpu_extract_full_attn_q_tensor_ex(dst, qg, n_tok, P36_VK_N_HEAD);
+}
+
+/* the head count of the model. The fixed P36_VK_N_HEAD (16, Qwen3.5 35B-A3B) copied only 16 of the
+ * 24 query heads per token: the rest of the rows kept whatever the buffer held before (state-dependent output). */
+int p36_gpu_extract_full_attn_q_tensor_ex(p36_gpu_tensor *dst,
+                                          const p36_gpu_tensor *qg,
+                                          uint32_t n_tok,
+                                          uint32_t n_head) {
+    if (n_tok == 0 || n_head == 0) return 0;
     struct {
         uint32_t src_stride;
         uint32_t dst_stride;
         uint32_t src_offset;
         uint32_t n;
         uint32_t rows;
-    } push = { P36_VK_N_HEAD_DIM * 2u, P36_VK_N_HEAD_DIM, 0u, P36_VK_N_HEAD_DIM, n_tok * P36_VK_N_HEAD };
+    } push = { P36_VK_N_HEAD_DIM * 2u, P36_VK_N_HEAD_DIM, 0u, P36_VK_N_HEAD_DIM, n_tok * n_head };
     const p36_gpu_tensor *bindings[2] = { qg, dst };
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_run_unlocked("attn_extract_q", &p36_vk.copy_rows, bindings, &push, sizeof(push),
-                                 (P36_VK_N_HEAD_DIM + 255u) / 256u, n_tok * P36_VK_N_HEAD, 1);
+                                 (P36_VK_N_HEAD_DIM + 255u) / 256u, n_tok * n_head, 1);
     pthread_mutex_unlock(&p36_vk_mu);
     return ok;
 }

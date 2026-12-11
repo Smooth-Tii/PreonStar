@@ -354,6 +354,8 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.vision_attention);
     p36_vk_kernel_destroy(&p36_vk.vision_attention_hd64);
     p36_vk_kernel_destroy(&p36_vk.vision_attention_hd72);
+    p36_vk_kernel_destroy(&p36_vk.vision_attention_tiled_hd72);
+    p36_vk_kernel_destroy(&p36_vk.vision_attention_tiled_hd72_f32);
     p36_vk_kernel_destroy(&p36_vk.vision_ops);
     for (uint32_t i = 0; i < P36_VK_CB_RING; i++) {
         if (p36_vk_ring[i].pool) vkDestroyDescriptorPool(p36_vk.device, p36_vk_ring[i].pool, NULL);
@@ -495,6 +497,15 @@ int p36_gpu_tensor_write(p36_gpu_tensor *tensor, uint64_t offset, const void *da
     unsigned char *dst = p36_vk_tensor_contents_labeled(tensor, "submit_wait_tensor_write");
     if (!dst || !data || !p36_gpu_tensor_range_ok(tensor, offset, bytes)) return 0;
     memcpy(dst + offset, data, (size_t)bytes);
+    {
+        uint64_t ro = 0;
+        p36_gpu_tensor *root = p36_gpu_tensor_root(tensor, &ro);
+        if (root) {
+            pthread_mutex_lock(&p36_vk_mu);
+            root->write_gen = ++p36_vk_write_gen_next;   /* host writes count too */
+            pthread_mutex_unlock(&p36_vk_mu);
+        }
+    }
     return 1;
 }
 
@@ -558,6 +569,7 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                 src_root->last_use_seq = p36_vk_submit_seq + 1;
                 dst_root->last_use_seq = p36_vk_submit_seq + 1;
                 dst_root->gpu_written = true;
+                dst_root->write_gen = ++p36_vk_write_gen_next;   /* a copy is a write too: derived caches must miss */
                 p36_vk_hazard_add(p36_vk_hazard_read, &p36_vk_hazard_read_n, src_root, root_src_offset, root_src_offset + bytes);
                 p36_vk_hazard_add(p36_vk_hazard_written, &p36_vk_hazard_written_n, dst_root, root_dst_offset, root_dst_offset + bytes);
                 p36_vk_note_written_tensor(dst_root);
@@ -607,6 +619,7 @@ int p36_gpu_tensor_fill_zero(p36_gpu_tensor *dst, uint64_t dst_offset, uint64_t 
             }
             if (ok) {
                 vkCmdFillBuffer(cmd, dst_root->buffer, root_dst_offset, bytes, 0u);
+                dst_root->write_gen = ++p36_vk_write_gen_next;   /* a fill is a write too: derived caches must miss */
                 p36_vk_hazard_transfer = true;
                 dst_root->last_use_seq = p36_vk_submit_seq + 1;
                 dst_root->gpu_written = true;
@@ -746,6 +759,7 @@ int p36_gpu_finish_model_cache(void) {
     p36_vk.arena_plan_sizes = NULL;
     p36_vk.arena_plan_count = 0;
     p36_vk.arena_plan_next = 0;
+    p36_vk.arena_tail_exact = true;
     pthread_mutex_unlock(&p36_vk_mu);
     return 1;
 }

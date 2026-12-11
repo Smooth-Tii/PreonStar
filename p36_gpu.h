@@ -617,6 +617,11 @@ int p36_gpu_extract_full_attn_q_tensor(
         p36_gpu_tensor       *dst,
         const p36_gpu_tensor *qg,
         uint32_t                n_tok);
+int p36_gpu_extract_full_attn_q_tensor_ex(
+        p36_gpu_tensor *dst,
+        const p36_gpu_tensor *qg,
+        uint32_t n_tok,
+        uint32_t n_head);
 
 /* Device-side contiguous f32 copy (dst[0..n) = src[0..n)), so host-staged
  * data reaches a GPU-written tensor without mapping it. */
