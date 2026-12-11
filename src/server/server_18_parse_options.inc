@@ -134,6 +134,7 @@ static server_config parse_options(int argc, char **argv) {
     bool cache_type_k_set = false;
     bool cache_type_v_set = false;
     bool show_help = false;
+    uint32_t image_min_tokens = P36_IMAGE_MIN_TOKENS_DEFAULT, image_max_tokens = P36_IMAGE_MAX_TOKENS_DEFAULT;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
@@ -263,6 +264,16 @@ static server_config parse_options(int argc, char **argv) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--image-max-tokens")) {
+            if (!server_parse_image_tokens_arg(need_arg(&i, argc, argv, arg), &image_max_tokens)) {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid value for %s (1..%u)", arg, P36_IMAGE_MAX_TOKENS_LIMIT);
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--image-min-tokens")) {
+            if (!server_parse_image_tokens_arg(need_arg(&i, argc, argv, arg), &image_min_tokens)) {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid value for %s (1..%u)", arg, P36_IMAGE_MAX_TOKENS_LIMIT);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cors")) {
@@ -426,6 +437,15 @@ static server_config parse_options(int argc, char **argv) {
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
     }
+    if (image_min_tokens > image_max_tokens && image_min_tokens == P36_IMAGE_MIN_TOKENS_DEFAULT)
+        image_min_tokens = image_max_tokens;   /* default min follows a low explicit max */
+    if (image_min_tokens > image_max_tokens && !show_help) {
+        /* an explicit min above max is an error */
+        server_log(P36_LOG_DEFAULT, "p36-server: --image-min-tokens %u exceeds --image-max-tokens %u",
+                   image_min_tokens, image_max_tokens);
+        exit(2);
+    }
+    if (!show_help) p36_image_cap_set_server(image_min_tokens, image_max_tokens);
     if (c.ctx_size > P36_CONTEXT_MAX) {
         server_log(P36_LOG_DEFAULT,
                    "p36-server: --ctx must not exceed %d", P36_CONTEXT_MAX);
@@ -5543,6 +5563,60 @@ static void test_tool_only_continuation_binding(void) {
     chat_msgs_free(&msgs);
 }
 
+/* option parsing, per-request override parsing, cache key and the 400 message. */
+static void test_server_image_cap_options(void) {
+    uint32_t v = 0;
+    TEST_ASSERT(server_parse_image_tokens_arg("16384", &v) && v == 16384u);
+    TEST_ASSERT(server_parse_image_tokens_arg("1", &v) && v == 1u);
+    TEST_ASSERT(!server_parse_image_tokens_arg("0", &v));
+    TEST_ASSERT(!server_parse_image_tokens_arg("16385", &v));
+    TEST_ASSERT(!server_parse_image_tokens_arg("-4", &v));
+    TEST_ASSERT(!server_parse_image_tokens_arg("12x", &v));
+    TEST_ASSERT(!server_parse_image_tokens_arg("", &v));
+    TEST_ASSERT(!server_parse_image_tokens_arg(NULL, &v));
+
+    const char *p = "4096";
+    TEST_ASSERT(json_image_max_tokens(&p, &v) && v == 4096u);
+    p = "16384";
+    TEST_ASSERT(json_image_max_tokens(&p, &v) && v == 16384u);
+    p = "0";
+    TEST_ASSERT(!json_image_max_tokens(&p, &v));
+    p = "-5";
+    TEST_ASSERT(!json_image_max_tokens(&p, &v));
+    p = "1.5";
+    TEST_ASSERT(!json_image_max_tokens(&p, &v));
+    p = "99999";
+    TEST_ASSERT(!json_image_max_tokens(&p, &v));
+    p = "\"big\"";
+    TEST_ASSERT(!json_image_max_tokens(&p, &v));
+
+    /* a bad request field is a 400 through every parser, not a silent default */
+    request r;
+    char err[160];
+    TEST_ASSERT(!parse_chat_request(NULL, NULL, "{\"messages\":[],\"image_max_tokens\":0}", 128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(!parse_chat_request(NULL, NULL, "{\"messages\":[],\"image_max_tokens\":\"x\"}", 128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(!parse_responses_request(NULL, NULL, "{\"input\":[],\"image_max_tokens\":-1}", 128, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(!parse_anthropic_request(NULL, NULL, "{\"messages\":[],\"image_max_tokens\":99999}", 128, 4096, &r, err, sizeof(err)));
+
+    /* the embedding cache keys on the effective cap: same bytes under another cap is a miss */
+    server_image_cache cache = {0};
+    uint8_t key = 9;
+    float data[2] = {1.0f, 2.0f};
+    server_image_input a = {.encoded = &key, .encoded_len = 1, .cap_tokens = 16384};
+    server_image_input b = {.encoded = &key, .encoded_len = 1, .cap_tokens = 4096};
+    p36_vision_embedding src = {.data = data, .token_count = 1, .width = 8};
+    p36_vision_embedding out = {0};
+    server_image_cache_put(&cache, &a, &src, 2, 4096);
+    TEST_ASSERT(!server_image_cache_get(&cache, &b, &out));
+    TEST_ASSERT(server_image_cache_get(&cache, &a, &out));
+    p36_vision_embedding_free(&out);
+    server_image_cache_clear(&cache);
+
+    /* the 400 text when the context cannot hold the image */
+    TEST_ASSERT(!p36_image_ctx_check(8580, 8192, 100, err, sizeof(err)));
+    TEST_ASSERT(!strcmp(err, "image needs 8580 tokens, context has 8092 left"));
+}
+
 static void test_server_image_embedding_cache(void) {
     server_image_cache cache = {0};
     uint8_t key = 1;
@@ -6037,6 +6111,7 @@ static void p36_server_unit_tests_run(void) {
     test_anthropic_tool_image_output();
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
+    test_server_image_cap_options();
     test_tool_only_continuation_binding();
     test_batched_prefill_round_robin();
     test_qpool_options();

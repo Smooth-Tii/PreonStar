@@ -502,34 +502,68 @@ static int p36_resize_pillow_u8(const uint8_t *src, int sw, int sh, uint8_t *dst
     return 1;
 }
 
-int p36_image_preprocess_qwen3vl(
-        p36_image_patches *out,
-        const p36_image *image,
-        uint32_t max_tokens,
-        char *error,
-        size_t error_cap) {
-    /* Matches the mtmd qwen3vl preprocessor (smart_resize) so both engines see
-     * the same patch grid: factor-32 alignment with round-half-even, an
-     * 8-token pixel floor that upscales tiny images, and a max_tokens*1024
-     * pixel ceiling that downscales large ones.  Budgets are in merged image
-     * tokens: one token is a 2x2 group of 16px patches = 1024 pixels. */
+/* Image token cap.  Image tokens = (H/32)*(W/32) after smart_resize (factor 32, a token is 2x2 patches of 16 px).
+ * The defaults are the original 8..4096.  A server option sets the cap for the process and a per-request field can lower
+ * it for one request, never raise it above the server value. */
+static uint32_t p36_cap_server_min = P36_IMAGE_MIN_TOKENS_DEFAULT;
+static uint32_t p36_cap_server_max = P36_IMAGE_MAX_TOKENS_DEFAULT;
+static uint32_t p36_cap_request_max = 0;
+
+int p36_image_cap_set_server(uint32_t min_tokens, uint32_t max_tokens) {
+    if (max_tokens < 1u || max_tokens > P36_IMAGE_MAX_TOKENS_LIMIT || min_tokens > max_tokens) return 0;
+    p36_cap_server_min = min_tokens;
+    p36_cap_server_max = max_tokens;
+    return 1;
+}
+
+void p36_image_cap_set_request(uint32_t request_max_tokens) {
+    p36_cap_request_max = request_max_tokens;
+}
+
+/* Request value 0 = not given.  The minimum never exceeds the resolved maximum. */
+void p36_image_cap_resolve(uint32_t server_min, uint32_t server_max, uint32_t request_max,
+                           uint32_t *min_out, uint32_t *max_out) {
+    uint32_t mx = server_max;
+    if (request_max && request_max < mx) mx = request_max;
+    if (mx < 1u) mx = 1u;
+    uint32_t mn = server_min > mx ? mx : server_min;
+    if (min_out) *min_out = mn;
+    if (max_out) *max_out = mx;
+}
+
+void p36_image_cap_effective(uint32_t *min_out, uint32_t *max_out) {
+    p36_image_cap_resolve(p36_cap_server_min, p36_cap_server_max, p36_cap_request_max, min_out, max_out);
+}
+
+int p36_image_ctx_check(uint32_t image_tokens, int ctx_size, size_t used_tokens, char *error, size_t error_cap) {
+    int64_t left = (int64_t)ctx_size - (int64_t)used_tokens;
+    if (left < 0) left = 0;
+    if ((int64_t)image_tokens <= left) return 1;
+    if (error && error_cap)
+        snprintf(error, error_cap, "image needs %u tokens, context has %lld left", image_tokens, (long long)left);
+    return 0;
+}
+
+/* Matches the mtmd qwen3vl preprocessor (smart_resize) so both engines see
+ * the same patch grid: factor-32 alignment with round-half-even, a
+ * min_tokens*1024 pixel floor that upscales tiny images, and a max_tokens*1024
+ * pixel ceiling that downscales large ones.  Budgets are in merged image
+ * tokens: one token is a 2x2 group of 16px patches = 1024 pixels. */
+int p36_image_qwen_target_size(uint32_t src_w, uint32_t src_h,
+                               uint32_t min_tokens, uint32_t max_tokens,
+                               uint32_t *out_w, uint32_t *out_h) {
     const uint32_t factor = 32;
-    const uint64_t min_pixels = 8ull * factor * factor;
+    if (!src_w || !src_h || !out_w || !out_h ||
+        max_tokens < 1u || max_tokens > P36_IMAGE_MAX_TOKENS_LIMIT || min_tokens > max_tokens) return 0;
+    const uint64_t min_pixels = (uint64_t)min_tokens * factor * factor;
     const uint64_t max_pixels = (uint64_t)max_tokens * factor * factor;
-    if (!out) return 0;
-    memset(out, 0, sizeof(*out));
-    if (!image || !image->rgb || !image->width || !image->height ||
-        max_tokens < 8 || max_tokens > 4096) {
-        p36_image_error(error, error_cap, "invalid Qwen3-VL image parameters");
-        return 0;
-    }
 
     /* Float arithmetic in the order of mtmd img_tool::calc_size_preserved_ratio,
      * so the grid is the reference grid also where float and double round
      * differently.  nearbyintf rounds half to even, as Python round() and the
      * reference (round_half_even) do. */
     const float ff = (float)factor;
-    const float iw = (float)image->width, ih = (float)image->height;
+    const float iw = (float)src_w, ih = (float)src_h;
     uint32_t width = (uint32_t)nearbyintf(iw / ff) * factor;
     uint32_t height = (uint32_t)nearbyintf(ih / ff) * factor;
     if (width < factor) width = factor;
@@ -545,6 +579,38 @@ int p36_image_preprocess_qwen3vl(
         height = (uint32_t)ceilf(ih * beta / ff) * factor;
         width = (uint32_t)ceilf(iw * beta / ff) * factor;
     }
+    *out_w = width;
+    *out_h = height;
+    return 1;
+}
+
+int p36_image_preprocess_qwen3vl(
+        p36_image_patches *out,
+        const p36_image *image,
+        uint32_t max_tokens,
+        char *error,
+        size_t error_cap) {
+    const uint32_t min_tokens = max_tokens < P36_IMAGE_MIN_TOKENS_DEFAULT ? max_tokens : P36_IMAGE_MIN_TOKENS_DEFAULT;
+    return p36_image_preprocess_qwen3vl_ex(out, image, min_tokens, max_tokens, error, error_cap);
+}
+
+int p36_image_preprocess_qwen3vl_ex(
+        p36_image_patches *out,
+        const p36_image *image,
+        uint32_t min_tokens,
+        uint32_t max_tokens,
+        char *error,
+        size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    uint32_t width = 0, height = 0;
+    if (!image || !image->rgb || !image->width || !image->height ||
+        !p36_image_qwen_target_size(image->width, image->height, min_tokens, max_tokens, &width, &height)) {
+        p36_image_error(error, error_cap, "invalid Qwen3-VL image parameters");
+        return 0;
+    }
+    out->src_width = image->width;
+    out->src_height = image->height;
 
     size_t canvas_values = (size_t)width * height * 3u;
     float *canvas = malloc(canvas_values * sizeof(*canvas));

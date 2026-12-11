@@ -1148,7 +1148,7 @@ static void request_note_tool_continuation(request *r, const chat_msgs *msgs,
 
 static bool request_tokenize_multimodal_prompt(p36_engine *e, server *s,
                                                request *r,
-                                               const chat_msgs *msgs,
+                                               const chat_msgs *msgs, int ctx_size,
                                                char *err, size_t errlen) {
     size_t count = 0;
     for (int i = 0; msgs && i < msgs->len; i++) count += msgs->v[i].images.len;
@@ -1176,12 +1176,21 @@ static bool request_tokenize_multimodal_prompt(p36_engine *e, server *s,
 
     bool ok = true;
     server_inference_lock(s);
+    /* the request's image_max_tokens (0 = absent) is clamped to the server option inside the cap resolver;
+     * the effective value is part of the embedding cache key. */
+    p36_image_cap_set_request(r->image_max_tokens);
+    {
+        uint32_t cap_min = 0, cap_max = 0;
+        p36_image_cap_effective(&cap_min, &cap_max);
+        for (size_t i = 0; i < count; i++) inputs[i]->cap_tokens = cap_max;
+    }
     for (size_t i = 0; i < count; i++) {
         if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
             ok = false;
             break;
         }
     }
+    p36_image_cap_set_request(0);
     server_inference_unlock(s);
     if (!ok) goto done;
 
@@ -1199,6 +1208,11 @@ static bool request_tokenize_multimodal_prompt(p36_engine *e, server *s,
         char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
         p36_tokenize_rendered_chat(e, prefix, &r->prompt);
         free(prefix);
+        /* never shrink an image further to fit; refuse with a clear 400 instead */
+        if (!p36_image_ctx_check(embeddings[i].token_count, ctx_size, r->prompt.len, err, errlen)) {
+            ok = false;
+            break;
+        }
         if (!p36_prompt_append_vision(e, &r->prompt, &r->images[i],
                                       &embeddings[i], err, errlen)) {
             ok = false;

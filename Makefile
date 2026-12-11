@@ -1994,10 +1994,14 @@ test-unit: test
 tests/test_vis_attn_tiled: tests/test_vis_attn_tiled.c p36_vis_attn_tiled.h
 	$(CC) $(CPU_CFLAGS) -I. -o $@ tests/test_vis_attn_tiled.c -lm
 
-check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST) tests/test_vis_attn_tiled tests/test_q8k_stage tests/test_vk_acc
+tests/test_image_cap: tests/test_image_cap.c p36_image.o p36_image.h
+	$(CC) $(CPU_CFLAGS) -I. -o $@ tests/test_image_cap.c p36_image.o -lm
+
+check: all $(WEB_STATE_TEST) tests/test_json_mode $(POWER_HINT_TEST) tests/test_vis_attn_tiled tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap
 	./tests/test_vis_attn_tiled
 	./tests/test_q8k_stage
 	./tests/test_vk_acc vulkan
+	./tests/test_image_cap
 	./$(WEB_STATE_TEST)
 	./tests/test_json_mode
 	./$(POWER_HINT_TEST)
