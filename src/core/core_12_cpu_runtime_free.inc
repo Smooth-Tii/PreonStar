@@ -318,6 +318,7 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
     if (!rt) return false;
     if (rt->ink) return p36_inkling2_vulkan_runtime_reset(rt);
     rt->inp_q8_valid = false;
+    rt->q4_snap_gen++;   /* a reset invalidates every stage snapshot slot */
     state_bytes = state_dim * (rt->recur_state_f16 ? sizeof(uint16_t) : sizeof(float));
     if (!p36_gpu_tensor_zero(rt->hidden) || !p36_gpu_tensor_zero(rt->next_hidden)) return false;
     if (rt->last_h && !p36_gpu_tensor_zero(rt->last_h)) return false;
@@ -413,6 +414,7 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
                             rt->q4_mtp_cur, rt->q4_mtp_x, rt->q4_mtp_h_in, rt->q4_mtp_e_proj,
                             rt->q4_mtp_h_norm, rt->q4_mtp_tok_embd, rt->q4_mtp_e_norm};
     for (size_t i = 0; i < sizeof(q4) / sizeof(q4[0]); i++) p36_gpu_tensor_free(q4[i]);
+    for (uint32_t i = 0; i < P36_Q4_SNAP_SLOTS; i++) p36_gpu_tensor_free(rt->q4_snap[i].buf);   /* stage snapshot slots */
     for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
         p36_gpu_tensor_free(rt->qsa_kpool_q8[il]);
         p36_gpu_tensor_free(rt->qsa_kpool_sc[il]);

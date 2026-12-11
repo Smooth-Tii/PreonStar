@@ -32,4 +32,5 @@
 #include "core_18_session_free.inc"
 #include "core_19_mtp_timing_report.inc"
 #include "core_qwen4_stage.inc"
+#include "core_qwen4_stage_snap.inc"
 #include "core_qwen4_pool.inc"        /* Qwen4 BCQ pool coordinator (--qpool), the p36_pool_* calls of p36.h */

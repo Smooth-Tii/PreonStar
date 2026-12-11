@@ -132,3 +132,4 @@ __pycache__/
 /tests/test_qwen4_stage_split
 /tests/test_qs_pick
 /tests/test_qs_sample
+/tests/test_q4snap_fmt

@@ -516,6 +516,36 @@ uint64_t p36_qwen4_stage_config_hash(const p36_session *s);
  * off = they skip it.  Returns the previous state (0 or 1), or -ENOTSUP when the engine was opened without an MTP head
  * (turning it on is refused then; turning it off is a no-op returning 0), or -EINVAL.  The caller restores the state. */
 int p36_qwen4_stage_mtp_fill(p36_session *s, int on);
+/* Per-stage snapshot / rollback / save / load of layers [il_start, il_end)
+ * (core_qwen4_stage_snap.inc).  Same return convention as the stage calls: 0, or a negative errno + err.
+ * SNAPSHOT copies the stage state at the session position (pos must equal it) into GPU slot snap_id (0 or 1):
+ *   GDN conv + state, QSA raw-key tails, PLE history (layer-1 owner), and on the last stage q4_last_h, last_h,
+ *   the MTP tail and the logits.  KV rows are not copied: rows >= pos are rewritten by the next forward.
+ * ROLLBACK restores slot snap_id: pos must equal the slot position, the session must still hold the same first pos
+ *   tokens, and the runtime must not have been reset since.  The slot stays valid.  The coordinator sends the same
+ *   SNAPSHOT/ROLLBACK to every stage. */
+int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen);
+int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen);
+uint64_t p36_qwen4_stage_snapshot_bytes(p36_session *s, uint32_t il_start, uint32_t il_end);
+/* SAVE writes one record (src/core/p36_q4snap_fmt.h): parts = P36_CKPT_KV (KV rows [kv_from, rows) and their QSA pool
+ * blocks) and/or P36_CKPT_TAIL (GDN, QSA tails, PLE, last_h, logits).  kv_from is a multiple of 32, <= rows.
+ * LOAD applies one record of exactly `bytes` bytes; apply KV parts in order, then a tail, then LOAD_FINISH(tokens).
+ * A record loads only into a stage with the same range, KV types, context, prefill cap and config hash. */
+int p36_qwen4_stage_save(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts,
+                         FILE *fp, char *err, size_t errlen);
+uint64_t p36_qwen4_stage_save_bytes(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts);
+int p36_qwen4_stage_load(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes,
+                         uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen);
+int p36_qwen4_stage_load_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen);
+/* p36_ckpt store wrappers with the contract of p36_inkling2_ckpt_take / _restore (below). */
+struct p36_ckpt_store;
+int p36_qwen4_ckpt_take(p36_session *s, struct p36_ckpt_store *st, uint32_t il_start, uint32_t il_end,
+                        char *err, size_t errlen);
+int p36_qwen4_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint32_t il_start, uint32_t il_end,
+                           const int32_t *tokens, uint32_t n_tokens, uint32_t want_rows, bool reset,
+                           uint32_t *rows_out, char *err, size_t errlen);
 /* Test hooks for the stage gate: the production single-engine verify and commit. */
 int p36_test_qwen4_verify(p36_session *s, const int *tokens, uint32_t n, float *logits_out,
                           char *err, size_t errlen);

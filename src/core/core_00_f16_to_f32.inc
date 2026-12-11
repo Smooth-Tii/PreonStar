@@ -1044,6 +1044,17 @@ typedef struct {
     p36_gpu_tensor *state;
 } p36_vulkan_recurrent_cache;
 
+/* One Qwen4 stage snapshot slot (core_qwen4_stage_snap.inc).  buf is allocated at the first snapshot. */
+enum { P36_Q4_SNAP_SLOTS = 2 };
+typedef struct {
+    p36_gpu_tensor *buf;
+    uint64_t bytes;
+    uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
+    uint32_t pos, lo, hi, gen;
+    bool valid;
+    bool logits_valid;
+} p36_q4_snap_slot;
+
 typedef struct {
     uint32_t prefill_cap;
     bool recur_conv_fused;
@@ -1165,6 +1176,9 @@ typedef struct {
     float q4_mtp_fh_margin;
     int32_t q4_mtp_fh_topk_ids[P36_GPU_FH_TOPK];
     float q4_mtp_fh_topk_vals[P36_GPU_FH_TOPK];
+    /* Stage snapshot slots; a runtime reset bumps q4_snap_gen and so invalidates them */
+    p36_q4_snap_slot q4_snap[P36_Q4_SNAP_SLOTS];
+    uint32_t q4_snap_gen;
 } p36_vulkan_runtime;
 #endif
 
