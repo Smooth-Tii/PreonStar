@@ -75,7 +75,8 @@ extern char **environ;   /* HELLO_EXT: the numerics env list (qs_env_collect) */
 #define Q4P_EXTRA_CAP (sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u)
 
 enum { Q4P_ST_A = 0, Q4P_ST_LAST = 1, Q4P_ST_DONE = 2 };     /* sent to worker A (relay pending), to the last stage, done */
-enum { Q4P_R_ACK = 0, Q4P_R_SAMPLE = 1, Q4P_R_ROWS = 2 };   /* last-stage reply body: int32 ack, qs_sample_res, logits rows */
+/* last-stage reply body: int32 ack, qs_sample_res, logits rows */
+enum { Q4P_R_ACK = 0, Q4P_R_SAMPLE = 1, Q4P_R_ROWS = 2, Q4P_R_SNAP = 4 };   /* SNAP: int32 RESULT of an ordered SNAPSHOT */
 enum { Q4P_K_PLAIN = 1, Q4P_K_SPEC = 2 };                    /* kind of a slot's in-flight continuous step */
 
 typedef struct {
@@ -87,7 +88,9 @@ typedef struct {
     const uint8_t *extra;               /* relay: qs_sample_req + bias for the last stage (the session's q4p_extra) */
     uint32_t extra_len;
     float *lg_dst;                      /* QS_F_LOGITS_OUT: the rows land here */
-    int32_t toks[QS_MAX_CHUNK];         /* relay: the tokens travel to the last stage too */
+    uint32_t snap_id, snap_ep;          /* Q4P_R_SNAP: snapshot slot and the slot's snapshot epoch when it was sent */
+    double snap_t;                      /* Q4P_R_SNAP: send time (P36_SNAP_PROF) */
+    int32_t toks[QS_MAX_CHUNK];        /* relay: the tokens travel to the last stage too */
 } q4p_ent;
 
 typedef struct {
@@ -122,6 +125,11 @@ typedef struct {
     /* snap_pos[slot][k]: position of snapshot slot k on EVERY stage (S1 and each worker took it), UINT32_MAX = none */
     uint32_t snap_pos[QS_MAX_SLOTS][2];
     bool snap_on;                       /* P36_QPOOL_SNAP != 0: snapshot at the end of a prompt (rollback target) */
+    bool snap_legacy;                   /* P36_QPOOL_SNAP=legacy: the old rule (every slice end, behind a full drain) */
+    bool snap_ok;                       /* every worker answered a SNAPSHOT with 0 once: ordered snapshots are safe */
+    int snap_prof;                      /* P36_SNAP_PROF: 1 = log, 2 = also time the device copies (synchronizes) */
+    uint32_t snap_ep[QS_MAX_SLOTS][2];  /* bumped whenever snap_pos[slot][k] is cleared or reissued: a late ordered reply of an older epoch is dropped */
+    uint32_t snap_open;                 /* ordered SNAPSHOT entries in the ring (they do not count as prefill chunks in flight) */
     bool snap_off;                       /* a worker refused frames 37..40 (built without them): no snapshot, rollback, save */
     uint32_t snap_grid;                 /* snapshot positions are multiples of it (the prefill cap: the same chunk rows) */
     int dl_ckpt;                        /* SAVE / LOAD reply deadline, ms (P36_QPOOL_CKPT_MS) */
@@ -412,7 +420,13 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     Q->dl_ctrl = all ? all : q4p_env_ms("P36_QPOOL_CTRL_MS", Q4P_DL_CTRL_MS);
     { const char *w = getenv("P36_QPOOL_WINDOW"); long v = w && w[0] ? strtol(w, NULL, 10) : 2L; Q->window = v >= 0 && v <= 8 ? (uint32_t)v : 2u; }
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) Q->logits_pos[i] = Q->snap_pos[i][0] = Q->snap_pos[i][1] = UINT32_MAX;
-    { const char *sv = getenv("P36_QPOOL_SNAP"); Q->snap_on = !(sv && sv[0] == '0'); }
+    {
+        const char *sv = getenv("P36_QPOOL_SNAP");
+        Q->snap_on = !(sv && sv[0] == '0');
+        Q->snap_legacy = sv && strcmp(sv, "legacy") == 0;
+        const char *pv = getenv("P36_SNAP_PROF");
+        Q->snap_prof = pv && pv[0] ? (pv[0] == '2' ? 2 : 1) : 0;
+    }
     Q->snap_grid = Q->prefill_cap;
     Q->dl_ckpt = q4p_env_ms("P36_QPOOL_CKPT_MS", 300000);
     pthread_mutex_init(&Q->op_mu, NULL); pthread_mutex_init(&Q->wl_mu, NULL); pthread_mutex_init(&Q->mu, NULL);
@@ -500,6 +514,41 @@ static int q4p_pump(q4p_pool *Q, bool block) {
     int r = q4p_recv(Q, fdl, dl, &type, Q->rl, Q->rl_cap, &len, false);
     char why[256];
     why[0] = 0;
+    if (r == 0 && type == P36_RPC_MSG_RESULT && len == sizeof(int32_t)) {
+        /* the status of an ordered SNAPSHOT (no STEP reply is this short). The worker serves non-STEP frames in send order
+         * (qs_pick: they are barriers), so it belongs to the oldest open snapshot entry. */
+        int32_t st;
+        memcpy(&st, Q->rl, sizeof(st));
+        pthread_mutex_lock(&Q->mu);
+        q4p_ent *en = NULL;
+        for (uint32_t i = Q->head; i != Q->tail; i++) {
+            q4p_ent *x = &Q->ring[i % Q4P_RING];
+            if (x->st == Q4P_ST_LAST && x->rk == Q4P_R_SNAP) { en = x; break; }
+        }
+        if (en) {
+            const uint32_t slot = en->slot, id = en->snap_id, pos = en->pos0;
+            const bool cur = en->snap_ep == Q->snap_ep[slot][id];
+            const double ms = q4p_now_ms() - en->snap_t;
+            if (st == 0 && cur) Q->snap_pos[slot][id] = pos;
+            en->st = Q4P_ST_DONE;
+            if (Q->snap_open) Q->snap_open--;
+            while (Q->head != Q->tail && Q->ring[Q->head % Q4P_RING].st == Q4P_ST_DONE) Q->head++;
+            pthread_cond_broadcast(&Q->cv);
+            pthread_mutex_unlock(&Q->mu);
+            if (st != 0) fprintf(stderr, "p36 qpool: %s snapshot of slot %u at %u: %d (no rollback target there)\n", q4p_who(Q, Q->nw - 1), slot, pos, (int)st);
+            else if (Q->snap_prof) {
+                struct timespec rt;
+                clock_gettime(CLOCK_REALTIME, &rt);
+                fprintf(stderr, "p36 qpool: slot %u snapshot %u at %u on every stage%s [snapprof t=%.3f mode=ordered reply_after_ms=%.2f]\n",
+                        slot, id, pos, cur ? "" : " (stale epoch, dropped)", (double)rt.tv_sec + rt.tv_nsec / 1e9, ms);
+            }
+            return 1;
+        }
+        pthread_mutex_unlock(&Q->mu);
+        snprintf(why, sizeof(why), "%s sent a 4-byte RESULT but no snapshot is open", q4p_who(Q, Q->nw - 1));
+        q4p_set_broken(Q, why);
+        return -1;
+    }
     qs_step h;
     memset(&h, 0, sizeof(h));
     if (r != 0) snprintf(why, sizeof(why), "%s receive: %s", q4p_who(Q, Q->nw - 1), p36_rpc_strerror(r));
@@ -558,21 +607,25 @@ static bool q4p_pump_until(q4p_pool *Q, uint32_t idx) {
     }
 }
 
-/* Pump until at most `keep` entries are in the ring. */
-static bool q4p_drain(q4p_pool *Q, uint32_t keep) {
+/* Pump until at most `keep` entries are in the ring. with_snap false: ordered SNAPSHOT entries do not count (they are
+ * not prefill chunks; the window of chunks in flight stays the same with or without a snapshot between them). */
+static bool q4p_drain_ex(q4p_pool *Q, uint32_t keep, bool with_snap) {
     for (;;) {
         if (q4p_is_broken(Q)) return false;
         pthread_mutex_lock(&Q->mu);
-        const uint32_t n = Q->tail - Q->head;
+        uint32_t n = Q->tail - Q->head;
+        if (!with_snap)
+            for (uint32_t i = Q->head; i != Q->tail; i++) if (Q->ring[i % Q4P_RING].rk == Q4P_R_SNAP) n--;
         pthread_mutex_unlock(&Q->mu);
         if (n <= keep) return true;
         if (q4p_pump(Q, true) < 0) return false;
     }
 }
+static bool q4p_drain(q4p_pool *Q, uint32_t keep) { return q4p_drain_ex(Q, keep, false); }
 
 /* Empty ring and idle relay: main owns every fd in both directions (CREATE, FREE). */
 static bool q4p_quiesce(q4p_pool *Q) {
-    if (!q4p_drain(Q, 0)) return false;
+    if (!q4p_drain_ex(Q, 0, true)) return false;
     pthread_mutex_lock(&Q->mu);
     while ((Q->relay_busy || Q->n_a != 0u) && !Q->broken) pthread_cond_wait(&Q->cv, &Q->mu);
     const bool ok = !Q->broken;
@@ -674,6 +727,7 @@ static bool q4p_step(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_
         Q->bias_known[slot] = false;
         Q->mtp_end[slot] = 0u;
         Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
+        Q->snap_ep[slot][0]++; Q->snap_ep[slot][1]++;
     }
     Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], pos0, n_tok, fill);
     if (armed) {
@@ -779,6 +833,7 @@ static int q4p_create_slot(q4p_pool *Q, uint32_t slot) {
     Q->remote_len[slot] = 0u;
     Q->mtp_end[slot] = 0u;
     Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
+    Q->snap_ep[slot][0]++; Q->snap_ep[slot][1]++;
     int rc = q4p_ctrl_all(Q, QS_CREATE, &c, sizeof(c), Q->slot_hash[slot]);
     if (rc == -2 && q4p_ctrl_all(Q, QS_FREE, &slot, sizeof(slot), 0) == -1) return -1;   /* free it where it worked */
     return rc;
@@ -794,6 +849,8 @@ static bool q4p_try_reconnect(q4p_pool *Q) {
     for (int k = 0; k < Q->nw; k++) { if (Q->fd[k] >= 0) close(Q->fd[k]); Q->fd[k] = -1; }
     pthread_mutex_lock(&Q->mu);
     Q->head = Q->tail = Q->n_a = 0u;
+    Q->snap_open = 0u;
+    Q->snap_ok = false;   /* a new worker process: the first snapshot proves snapshot support on it again (synchronous) */
     Q->relay_busy = false;
     Q->cont_n = Q->park_n = Q->park_head = 0u;
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) Q->cont_sess[i] = NULL;
@@ -846,6 +903,7 @@ static void q4pool_unregister(p36_engine *e, p36_session *s) {
     Q->remote_len[slot] = 0u;
     Q->logits_pos[slot] = UINT32_MAX;
     Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
+    Q->snap_ep[slot][0]++; Q->snap_ep[slot][1]++;   /* a snapshot reply still in flight for this slot is dropped */
     if (Q->cont_sess[slot] == s) Q->cont_sess[slot] = NULL;
     s->q4p_slot = -1;
     pthread_mutex_unlock(&Q->op_mu);
@@ -855,9 +913,13 @@ static void q4pool_unregister(p36_engine *e, p36_session *s) {
  *
  * Every call here holds op_mu and runs on a quiesced pool (empty ring, idle relay): the control replies are plain RESULT
  * frames, not STEP echoes, so no STEP may be in flight. S1's own layers [0,c1) use the same stage calls locally.
+ * Exception: with one worker, a SNAPSHOT is an ordered pipeline op (q4pool_snapshot), its status comes back
+ * through the pump. Rollback, save and load still quiesce first.
  *
- * Snapshots (GPU, 2 per slot and stage): taken before a prefill chunk that computes logits (the end of a prompt or of a
- * server slice) when it starts on the prefill grid (a multiple of the prefill cap, > 0). On the grid, a resume from the
+ * Snapshots (GPU, 2 per slot and stage): taken ONCE per prompt, before the prefill chunk that starts on the last grid
+ * point (a multiple of the prefill cap, > 0) before the prompt end (the server names the end of a sliced prompt,
+ * p36_session_set_prefill_end). P36_QPOOL_SNAP=legacy restores the old rule (every call that computes logits, i.e.
+ * every server slice, behind a full drain. It cost 17-37% prefill). On the grid, a resume from the
  * snapshot runs the same chunk rows as a prefill from position 0, so the result is bitwise the single-node one.
  * A request whose prompt leaves the slot's tokens (p36_session_sync, p36_session_rewind, the server's sliced prefill)
  * calls p36_pool_rewind: every stage rolls back to the newest snapshot inside the common prefix, then the prefill
@@ -927,19 +989,70 @@ static int32_t q4p_snap_status(const q4p_pool *Q, const uint8_t *rep, size_t rep
     return 0;
 }
 
+/* P36_SNAP_PROF: one log line per snapshot (mode, ring entries open, drain, local copy and wire times). */
+static void q4p_snap_prof(const q4p_pool *Q, uint32_t slot, uint32_t id, uint32_t pos, const char *mode, uint32_t ring_open,
+                          double quiesce_ms, double local_ms, double wire_ms, bool done) {
+    if (!Q->snap_prof) return;
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    if (done)
+        fprintf(stderr, "p36 qpool: slot %u snapshot %u at %u on every stage [snapprof t=%.3f mode=%s ring_open=%u quiesce_ms=%.2f "
+                        "local_ms=%.2f wire_ms=%.2f]\n", slot, id, pos, (double)rt.tv_sec + rt.tv_nsec / 1e9, mode, ring_open,
+                quiesce_ms, local_ms, wire_ms);
+    else
+        fprintf(stderr, "p36 qpool: slot %u sends snapshot id %u for %u [snapprof t=%.3f mode=%s ring_open=%u quiesce_ms=0 local_ms=%.2f "
+                        "send_ms=%.2f]\n", slot, id, pos, (double)rt.tv_sec + rt.tv_nsec / 1e9, mode, ring_open, local_ms, wire_ms);
+}
+
 /* SNAPSHOT slot snap_id of every stage at the session position. 0, or -errno (the slot's mirror is cleared first, so a
- * failure on any stage leaves no half snapshot in use). */
+ * failure on any stage leaves no half snapshot in use).
+ * Ordered (one worker, after one synchronous snapshot proved snapshot support on it, not P36_QPOOL_SNAP=legacy): no pipeline drain.
+ * S1 copies its layers now (its forward of every chunk before pos is complete: the boundary rows were read back), then the
+ * SNAPSHOT frame goes down the worker's socket behind the chunks in flight. The worker serves frames of one connection in
+ * order (a non-STEP frame is a barrier in qs_pick), so it copies its layers after the chunk that ends at pos and before
+ * the next one. The int32 status comes back through the pump (Q4P_R_SNAP); the mirror snap_pos is set only then.
+ * Every reader of snap_pos as a rollback target (rollback, save, load) quiesces first, so it sees every status. */
 static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     if (Q->snap_off || !Q->snap_on) return -ENOTSUP;
     if (snap_id > 1u || s->q4p_slot < 0) return -EINVAL;
     const uint32_t slot = (uint32_t)s->q4p_slot, pos = (uint32_t)s->checkpoint.len;
     char err[256];
     Q->snap_pos[slot][snap_id] = UINT32_MAX;
+    Q->snap_ep[slot][snap_id]++;
     if (pos == 0u || pos != Q->remote_len[slot]) return -ESTALE;
-    if (!q4p_quiesce(Q)) return -EIO;
+    const bool ordered = Q->nw == 1 && Q->snap_ok && !Q->snap_legacy;
+    pthread_mutex_lock(&Q->mu);
+    const uint32_t ring_open = Q->tail - Q->head;
+    pthread_mutex_unlock(&Q->mu);
+    const double t0 = q4p_now_ms();
+    if (!ordered && !q4p_quiesce(Q)) return -EIO;
+    const double t1 = q4p_now_ms();
     int rc = p36_qwen4_stage_snapshot(s->engine, s, 0u, Q->cut[0], snap_id, pos, err, sizeof(err));
+    const double t2 = q4p_now_ms();
     if (rc != 0) { fprintf(stderr, "p36 qpool: local snapshot at %u: %s\n", pos, err); return rc; }
     const qs_snap q = { slot, snap_id, pos, 0u };
+    if (ordered) {
+        pthread_mutex_lock(&Q->mu);
+        while (Q->tail - Q->head >= Q4P_RING && !Q->broken) pthread_cond_wait(&Q->cv, &Q->mu);
+        if (Q->broken) { pthread_mutex_unlock(&Q->mu); return -EIO; }
+        q4p_ent *en = &Q->ring[Q->tail % Q4P_RING];
+        memset(en, 0, offsetof(q4p_ent, toks));
+        en->slot = slot; en->pos0 = pos; en->n_tok = 0u; en->st = Q4P_ST_LAST; en->rk = Q4P_R_SNAP;
+        en->snap_id = snap_id; en->snap_ep = Q->snap_ep[slot][snap_id]; en->snap_t = t2;
+        Q->snap_open++;
+        Q->tail++;
+        pthread_cond_broadcast(&Q->cv);
+        pthread_mutex_unlock(&Q->mu);
+        const int r = q4p_send(Q, Q->fd[0], QS_SNAPSHOT, &q, sizeof(q), Q->dl_ctrl, false);
+        if (r != 0) {
+            char why[200];
+            snprintf(why, sizeof(why), "%s SNAPSHOT send: %s", q4p_who(Q, 0), p36_rpc_strerror(r));
+            if (r != P36_RPC_E_CANCELLED) q4p_set_broken(Q, why);
+            return -EIO;
+        }
+        q4p_snap_prof(Q, slot, snap_id, pos, "ordered", ring_open, 0.0, t2 - t1, q4p_now_ms() - t2, false);
+        return 0;
+    }
     uint8_t rep[2 * sizeof(int32_t)];
     int r = q4p_snap_all(Q, QS_SNAPSHOT, &q, sizeof(q), rep, sizeof(int32_t), Q->dl_ctrl);
     if (r != 0) return r == -2 ? -ENOTSUP : -EIO;
@@ -947,7 +1060,8 @@ static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     const int32_t st = q4p_snap_status(Q, rep, sizeof(int32_t), &who);
     if (st != 0) { fprintf(stderr, "p36 qpool: %s snapshot at %u: %d\n", q4p_who(Q, who), pos, (int)st); return st; }
     Q->snap_pos[slot][snap_id] = pos;
-    if (getenv("P36_SNAP_PROF")) fprintf(stderr, "p36 qpool: slot %u snapshot %u at %u on every stage\n", slot, snap_id, pos);
+    Q->snap_ok = true;
+    q4p_snap_prof(Q, slot, snap_id, pos, "drain", ring_open, t1 - t0, t2 - t1, q4p_now_ms() - t2, true);
     return 0;
 }
 
@@ -994,7 +1108,19 @@ static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
  * slot to overwrite: one at pos0 already, else one past pos0 (another branch), else the older one. Best effort: a
  * failed snapshot only means a later request may re-prefill from 0. */
 static void q4p_maybe_snapshot(q4p_pool *Q, p36_session *s, uint32_t n_tok, uint32_t pos0, bool compute_logits) {
-    if (!compute_logits || n_tok < 2u || pos0 == 0u || Q->snap_off || !Q->snap_on || pos0 % Q->snap_grid != 0u) return;
+    if (pos0 == 0u || Q->snap_off || !Q->snap_on || pos0 % Q->snap_grid != 0u) return;
+    if (Q->snap_legacy) {   /* the old rule: every call that computes logits, i.e. every server slice end */
+        if (!compute_logits || n_tok < 2u) return;
+    } else {
+        /* once per prompt: at the last grid point before its end. The server names the end of a sliced prompt
+         * (p36_session_set_prefill_end); without it the call that needs the logits is the end. */
+        uint32_t end = s->q4p_end > 0 ? (uint32_t)s->q4p_end : 0u;
+        if (!end) {
+            if (!compute_logits || s->q4p_more || n_tok < 2u) return;
+            end = pos0 + n_tok;
+        }
+        if (end <= pos0 || ((end - 1u) / Q->snap_grid) * Q->snap_grid != pos0) return;
+    }
     const uint32_t slot = (uint32_t)s->q4p_slot;
     const uint32_t *sp = Q->snap_pos[slot];
     uint32_t k;
@@ -1236,6 +1362,7 @@ int p36_pool_rewind(p36_session *s, int keep) {
     const uint32_t slot = (uint32_t)s->q4p_slot, len = (uint32_t)s->checkpoint.len;
     if (Q->snap_off || q4p_is_broken(Q) || !Q->used[slot] || Q->cont_sess[slot] || !s->checkpoint_valid || Q->remote_len[slot] != len)
         goto out;
+    if (Q->snap_open && !q4p_quiesce(Q)) goto out;   /* an ordered snapshot's status is still on the wire: take it first */
     for (int tries = 0; tries < 2 && got < 0; tries++) {
         int best = -1;
         for (int k = 0; k < 2; k++) {

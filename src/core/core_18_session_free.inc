@@ -102,6 +102,16 @@ void p36_session_set_prefill_more(p36_session *s, bool more) {
 #endif
 }
 
+/* Server hint for the pool client: the end of the whole prompt that the next sliced syncs belong to (0 = unknown). The
+ * pool takes its rollback snapshot once per prompt, at the last prefill-grid point before this end. */
+void p36_session_set_prefill_end(p36_session *s, int end) {
+#ifndef P36_NO_GPU
+    if (s && s->engine && s->engine->qpool) s->q4p_end = end > 0 ? end : 0;
+#else
+    (void)s; (void)end;
+#endif
+}
+
 static bool p36_session_logits_deferred(const p36_session *s) {
 #ifndef P36_NO_GPU
     if (s && s->engine && s->engine->qpool) return s->q4p_logits_deferred;

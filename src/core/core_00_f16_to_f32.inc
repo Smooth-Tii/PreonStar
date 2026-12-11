@@ -916,6 +916,7 @@ struct p36_session {
     /* Qwen4 BCQ pool coordinator (core_qwen4_pool.inc). Unused unless engine->qpool is set. */
     int q4p_slot;               /* worker slot of this session, -1 = none */
     bool q4p_more;              /* p36_session_set_prefill_more: the slice's logits are not needed */
+    int q4p_end;                /* p36_session_set_prefill_end: end of the whole prompt the slices belong to, 0 = unknown */
     bool q4p_logits_deferred;   /* the last prefill call skipped its logits (q4p_more) */
     bool q4p_pref_valid;        /* continuous step: the remote part for q4p_pref_pos is done, finish only commits */
     uint32_t q4p_pref_pos;

@@ -152,10 +152,26 @@ int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, u
         sl->bytes = sl->buf ? total : 0;
         if (!sl->buf) Q4W_FAIL(-ENOMEM, "qwen4 stage_snapshot: no GPU memory for %llu bytes", (unsigned long long)total);
     }
+    /* P36_SNAP_PROF=2: wait for the GPU before and after the copies, so the copy time is measured (measurement only:
+     * it serializes the stage; the copies are otherwise recorded into the command stream and never waited for). */
+    const char *pv = getenv("P36_SNAP_PROF");
+    const bool timed = pv && pv[0] == '2';
+    struct timespec ta, tb, tc;
+    if (timed) { clock_gettime(CLOCK_MONOTONIC, &ta); (void)p36_gpu_synchronize(); clock_gettime(CLOCK_MONOTONIC, &tb); }
     uint64_t off = 0;
     for (int i = 0; i < n; i++) {
         if (!p36_gpu_tensor_copy(sl->buf, off, p[i].t, 0, p[i].n)) Q4W_FAIL(-EIO, "qwen4 stage_snapshot: copy failed");
         off += q4w_align(p[i].n);
+    }
+    if (timed) {
+        (void)p36_gpu_synchronize();
+        clock_gettime(CLOCK_MONOTONIC, &tc);
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        fprintf(stderr, "p36 q4 snap timing [%u,%u) pos=%u pieces=%d bytes=%llu t=%.3f gpu_idle_wait_ms=%.3f copy_ms=%.3f\n",
+                il_start, il_end, pos, n, (unsigned long long)total, (double)rt.tv_sec + rt.tv_nsec / 1e9,
+                (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6,
+                (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
     }
     sl->pos = pos;
     sl->lo = il_start;

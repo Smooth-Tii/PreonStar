@@ -347,6 +347,9 @@ void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn
 void p36_session_set_cancel(p36_session *s, p36_session_cancel_fn fn, void *ud);
 /* Pool client only (no effect elsewhere): the slice about to be synced is not the last of its prompt, its logits are not needed. Set before each slice, false for the last. */
 void p36_session_set_prefill_more(p36_session *s, bool more);
+/* Pool client only: end of the whole prompt the sliced syncs belong to (0 = unknown, then the last sync call is the end).
+ * The pool takes its rollback snapshot once per prompt, at the last prefill-grid point before it. */
+void p36_session_set_prefill_end(p36_session *s, int end);
 
 typedef enum {
     P36_SESSION_REWRITE_ERROR = -1,
