@@ -9,6 +9,13 @@
   a line per 50 tokens; live progress as one rewritten row on a terminal;
   `WARN` for costly events. `-v` brings back progress lines, `--debug` adds a
   line per token and the full trace on stderr. See [docs/server.md](docs/server.md).
+- **Vision sessions no longer replay from token 0 after a tool turn:** when the
+  next prompt leaves the live tokens (a sampled Qwen4 reply re-tokenized with
+  another split, or a retried request), the server rolls back to a mark taken
+  at the end of the last sync (`p36_session_mark` /
+  `p36_session_rollback_to_mark`, two marks, 35.8 MB GPU each) and prefills
+  only the rest. Seen as a 61 s stall at 20K context. Gate:
+  `tests/test_qwen4_vision_rollback` (bitwise logits vs control).
 
 ### llama.cpp drop-in, `/health`, API keys
 

@@ -378,6 +378,12 @@ p36_session_rewrite_result p36_session_rewrite_from_common(
         p36_session *s, const p36_tokens *prompt, int common,
         char *err, size_t errlen);
 int p36_session_common_prefix(p36_session *s, const p36_tokens *prompt);
+/* Cheap rewind for a whole local Qwen4 session, vision included (core_qwen4_stage_snap.inc).  MARK snapshots the
+ * state at the session position (0 or -errno; refused while an image reaches it).  ROLLBACK returns to the mark when
+ * it is at or before max_pos and the session still holds its tokens: the restored position, or -errno (no mark,
+ * stale, or another engine kind).  A session reset voids the mark. */
+int p36_session_mark(p36_session *s, char *err, size_t errlen);
+int p36_session_rollback_to_mark(p36_session *s, int max_pos, char *err, size_t errlen);
 int p36_session_argmax(p36_session *s);
 int p36_session_argmax_excluding(p36_session *s, int excluded_id);
 int p36_session_sample(p36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);

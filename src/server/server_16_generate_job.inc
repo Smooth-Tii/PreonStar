@@ -208,6 +208,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     p36_session_set_progress(slot->session, NULL, NULL);
     p36_session_set_cancel(slot->session, NULL, NULL);
+    /* Read now: decode steps sync this slot again and overwrite it.  A vision
+     * mark rollback reuses more than the request's cache lookup saw. */
+    const int prompt_reused = multimodal && slot->vision_reused > cached ? slot->vision_reused : cached;
     if (cold_store_len == prompt_for_sync->len) {
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(slot, cold_store_len);
@@ -1118,7 +1121,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                        prompt_tokens, completion);
     }
     log_request_done(ctx_span, final_finish, err, &parsed_calls,
-                     prompt_tokens - cached, j->req.prefill_s,
+                     prompt_tokens - prompt_reused, j->req.prefill_s,
                      completion, thinking_tokens, j->req.decode_s, now_sec() - t0);
     /* Deliver TCP FIN immediately so the client receives [DONE] and can start
      * running tool calls while checkpoint canonicalization finishes on the slot.

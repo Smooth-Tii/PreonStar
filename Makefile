@@ -1804,6 +1804,11 @@ tests/test_qs_sample: tests/test_qs_sample.c p36_qstage_proto.h p36_qstage_sampl
 tests/test_q4snap_fmt: tests/test_q4snap_fmt.c src/core/p36_q4snap_fmt.h
 	$(CC) $(GPU_CFLAGS) -o $@ tests/test_q4snap_fmt.c $(LDLIBS)
 
+# Qwen4 vision session mark/rollback model gate (not in check):
+#   P36_TEST_MODEL=<bcq dir> P36_TEST_VISION=<mmproj.gguf> ./tests/test_qwen4_vision_rollback
+tests/test_qwen4_vision_rollback: tests/test_qwen4_vision_rollback.c rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_qwen4_vision_rollback.c rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+
 # Qwen4 stage snapshot model gate (not in check): P36_TEST_MODEL=<bcq dir> ./tests/test_qwen4_stage_snap [--config 0|1|2]
 tests/test_qwen4_stage_snap.o: tests/test_qwen4_stage_snap.c p36.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<

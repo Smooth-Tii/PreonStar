@@ -469,11 +469,31 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
     int common = p36_session_common_prefix(slot->session, prompt);
     int done = common == live && prompt->len >= live &&
                p36_session_vision_prefix_matches(slot->session, images, count) ? live : 0;
+    /* Recurrent state cannot rewind, so a prompt that leaves the live tokens
+     * (a sampled tool reply re-tokenized with another split) used to replay the
+     * whole conversation from token 0.  Every vision sync below ends with a mark
+     * (Qwen4): roll back to it when the prompt still shares it, and prefill only
+     * the rest.  The image check runs after the rollback, because a new image
+     * may start below the old live end but above the mark. */
+    int rolled_back = 0;
+    if (live > 0 && done == 0 && common > 0) {
+        char rerr[160] = {0};
+        int pos = p36_session_rollback_to_mark(slot->session, common, rerr, sizeof(rerr));
+        if (pos > 0 && p36_session_vision_prefix_matches(slot->session, images, count))
+            done = rolled_back = pos;
+        else if (g_log_level >= 2)
+            server_log(P36_LOG_KVCACHE, "vision: no usable mark (%s)", pos > 0 ? "images differ" : rerr);
+    }
     pthread_mutex_unlock(&s->inference_mu);
+    if (rolled_back)
+        server_log(P36_LOG_KVCACHE,
+                   "vision: rolled back to the mark at %d (live=%d common=%d); prefilling %d of %d tokens",
+                   rolled_back, live, common, prompt->len - rolled_back, prompt->len);
     /* Recurrent state cannot rewind: this replays the whole context.  Say so,
      * or a long rebuild after a tool call looks like a frozen server. */
     /* Only a rebuild that throws away a mostly shared prefix is news; a new
      * conversation replacing an unrelated one is an ordinary cold prefill. */
+    slot->vision_reused = done;
     const bool rebuild = live > 0 && done == 0 && common * 2 >= prompt->len;
     const double rebuild_t0 = now_sec();
     if (rebuild)
@@ -513,7 +533,15 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
     if (rebuild && !g_stop_requested)
         server_log(P36_LOG_WARNING, "WARN vision: rebuild done, %d tokens in %.1fs",
                    prompt->len, now_sec() - rebuild_t0);
-    return g_stop_requested ? P36_SESSION_SYNC_INTERRUPTED : 0;
+    if (g_stop_requested) return P36_SESSION_SYNC_INTERRUPTED;
+    /* Mark the prompt end for the rollback above.  A GPU copy of the recurrent
+     * state recorded into the command stream; other engines refuse it cheaply. */
+    char merr[160] = {0};
+    pthread_mutex_lock(&s->inference_mu);
+    const int mrc = p36_session_mark(slot->session, merr, sizeof(merr));
+    pthread_mutex_unlock(&s->inference_mu);
+    if (mrc && g_log_level >= 2) server_log(P36_LOG_KVCACHE, "vision: mark skipped (%s)", merr);
+    return 0;
 }
 
 static void server_generation_enter(server *s) {

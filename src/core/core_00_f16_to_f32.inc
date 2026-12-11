@@ -1067,6 +1067,7 @@ typedef struct {
     uint64_t bytes;
     uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
     uint32_t pos, lo, hi, gen;
+    uint64_t mark_seq;     /* p36_session_mark: write order, so the oldest of the two marks is replaced */
     bool valid;
     bool logits_valid;
 } p36_q4_snap_slot;

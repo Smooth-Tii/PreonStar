@@ -572,6 +572,7 @@ struct server_slot {
     server *srv;
     int id;
     p36_session *session;
+    int vision_reused;   /* tokens the last multimodal sync kept (live prefix or mark rollback); for the log */
     char **pending_ids;
     size_t pending_count;
     int pending_pos;
