@@ -54,7 +54,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
     char *disk_cache_path = NULL;
-    if (cached == 0 && !j->req.cache_prompt_off) {
+    /* Inkling-2 reuses only an exact token prefix.  The text-prefix match
+     * strips the reasoning block of the last turn and then keeps its sampled
+     * tokens in the KV, so the reply reads reasoning that the prompt does not
+     * have (for example after a tool result). */
+    const bool text_reuse = !p36_engine_is_inkling2(s->engine);
+    if (cached == 0 && !j->req.cache_prompt_off && text_reuse) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
             cached = text_cached;
@@ -358,6 +363,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     int spec_t0 = -1, spec_close_rank = 0, spec_n_draft = 0;   /* the cycle's next t0, its think-close rank, its draft count */
     int spec_drafts[P36_POOL_SPEC_MAX_DRAFT];
     uint64_t spec_rng_acc = 0, spec_rng_smp = 0;   /* rng before / after S_last sampled spec_t0 */
+    /* response_format. json_mode 0 leaves every line below on its old path. */
+    p36_json_state json_st;
+    p36_json_init(&json_st);
+    bool json_done = false;
+    if (j->req.json_mode)
+        server_log(P36_LOG_GENERATION, "p36-server: response_format %s%s", j->req.json_mode == 2 ? "json_schema" : "json_object",
+                   j->req.json_mode == 2 ? ": schema NOT enforced, constraining to a valid JSON object only" : "");
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            p36_session_pos(slot->session) + (pend >= 0 ? 1 : 0) < p36_session_ctx(slot->session)) {
@@ -365,6 +377,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             finish = "error";
             snprintf(err, sizeof(err), "client disconnected");
             trace_event(s, trace_id, "client disconnected after %d generated tokens", completion);
+            break;
+        }
+        if (head_remote && j->req.json_mode) {
+            /* response_format picks each token against the logits on this engine. With --qpool the logits stay on
+             * the last stage, so the request is refused instead of answered unconstrained. */
+            finish = "error";
+            snprintf(err, sizeof(err), "response_format is not supported with --qpool (the sampler runs on the last stage)");
             break;
         }
         qwen_tool_decode_state qwen_tool_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
@@ -477,6 +496,29 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                     generated_tokens.v, generated_tokens.len,
                     presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
         }
+        const bool json_active = !head_remote && j->req.json_mode && !p36_session_in_think(slot->session) && !hard_think_close &&
+                                 close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
+        if (json_active) {
+            int how = 0;
+            const int jt = p36_session_json_pick(slot->session, token, &json_st, &how);
+            if (jt < 0) {
+                finish = "error";
+                snprintf(err, sizeof(err), "json mode: no logits");
+                break;
+            }
+            if (how == 3 && !p36_json_complete(&json_st)) {
+                /* No token continues the object: ending here would hand the client a truncated object
+                 * with finish "stop", so report it as an error instead. */
+                finish = "error";
+                snprintf(err, sizeof(err), "json mode: no token continues the JSON object");
+                break;
+            }
+            if (how != 0)
+                trace_event(s, trace_id, "json mode: sampler token rejected, picked %d (%s)", jt,
+                            how == 1 ? "top64" : how == 2 ? "full scan" : "end of answer");
+            token = jt;
+            if (p36_json_complete(&json_st)) json_done = true;
+        }
         const int sel_token = token;   /* the drafts follow this token; a replacement below drops them */
         if (hard_think_close && think_loop_close)
             trace_event(s, trace_id, "thinking loop close at thinking_tokens=%d",
@@ -540,7 +582,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         /* Sampling, penalties and logit_bias are verified exactly inside the
          * speculative step (rejection sampling + GPU penalty/bias rows), so MTP
          * no longer needs plain greedy.  Without an MTP head only prompt lookup
-         * drafts, and that is greedy-only: sample plainly then. */
+         * drafts, and that is greedy-only: sample plainly then.  JSON mode picks
+         * every token on the host (p36_session_json_pick), so it never speculates. */
         const bool plain_greedy = temperature <= 0.0f &&
             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
             repeat_penalty == 1.0f && bias.n == 0;
@@ -594,7 +637,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             pend = token;
             toks[0] = token;
             ntok = 1;
-        } else if (!multimodal && !s->batched_mode &&
+        } else if (!multimodal && !s->batched_mode && !j->req.json_mode &&
             (plain_greedy || p36_engine_has_mtp(s->engine)) &&
             p36_engine_spec_enabled(s->engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL)
@@ -905,6 +948,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
              * tokens, 0.3 s/token of tool-call decode in practice. */
         }
         if (head_remote && kept == 0 && !spec_cycle_ran) pend = -1;   /* the token was not kept: nothing to evaluate */
+        if (json_done && kept > 0 && strcmp(finish, "error")) {   /* the top-level object closed: end the answer */
+            finish = "stop";
+            stop_decode = true;
+        }
         /* A plain remote step has nothing to rewind (its token is still pending). A spec cycle has committed ntok
          * tokens on every stage, so a cut inside the block rewinds like the local spec path does; the cycle's next t0 and
          * drafts followed the dropped tokens and are void. */
@@ -1027,6 +1074,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
 
     slot_remember_vision_tools(s, slot, &j->req, &parsed_calls);
+
+    /* From here the client has its answer and may send the next turn while
+     * this slot still canonicalizes its checkpoint.  dispatch_jobs_locked()
+     * waits for a finishing slot that holds that conversation. */
+    pthread_mutex_lock(&s->mu);
+    slot->finishing = true;
+    pthread_mutex_unlock(&s->mu);
 
     if (j->req.stream) {
         bool response_ok = true;
@@ -1163,11 +1217,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_tokens_free(&effective_prompt);
 }
 
+/* A shared prefix shorter than this is a chat-template header, not shared
+ * conversation state: reusing the slot for it would evict a live
+ * conversation to save a few tokens of prefill. */
+#define SERVER_SLOT_MIN_REUSE 16
+
 static int job_slot_score_values(bool busy, bool assigned,
                                  int common, int live) {
     if (busy || assigned) return INT_MIN;
     if (common == live && live > 0) return INT_MAX / 2 + live;
-    return common;
+    if (common >= SERVER_SLOT_MIN_REUSE) return common;
+    /* No useful prefix: an empty slot first, then the live slot with the
+     * least state, so a new conversation does not evict a long one. */
+    return live == 0 ? 0 : common - SERVER_SLOT_MIN_REUSE - live;
 }
 
 static int job_slot_score(server_slot *slot, const job *j) {
@@ -1180,6 +1242,34 @@ static int job_slot_score(server_slot *slot, const job *j) {
     return job_slot_score_values(
             false, false, common,
             p36_session_pos(slot->session));
+}
+
+static int tokens_common_prefix(const p36_tokens *a, const p36_tokens *b) {
+    if (!a || !b) return 0;
+    const int n = a->len < b->len ? a->len : b->len;
+    int i = 0;
+    while (i < n && a->v[i] == b->v[i]) i++;
+    return i;
+}
+
+/* A busy slot that is finishing (its client has the answer, the slot still
+ * canonicalizes its checkpoint) will hold the conversation that the next
+ * turn extends.  Wait for it when its prompt shares clearly more with the
+ * job than the best free slot does.  Written so that it cannot overflow
+ * for the INT_MAX scores of job_slot_score(). */
+static bool job_wait_for_finishing_slot(int finishing_common, int best_score) {
+    return finishing_common - SERVER_SLOT_MIN_REUSE > best_score;
+}
+
+static bool job_finishing_slot_holds_locked(const server *s, const job *j, int best_score) {
+    for (int i = 0; i < s->slot_count; i++) {
+        const server_slot *o = &s->slots[i];
+        if (!o->busy || !o->finishing || !o->active_prompt) continue;
+        if (job_wait_for_finishing_slot(tokens_common_prefix(o->active_prompt, &j->req.prompt),
+                                        best_score))
+            return true;
+    }
+    return false;
 }
 
 static void dispatch_jobs_locked(server *s) {
@@ -1198,6 +1288,9 @@ static void dispatch_jobs_locked(server *s) {
                     best = &s->slots[i];
                 }
             }
+            /* The job stays queued; the finishing slot dispatches again
+             * when it is free. */
+            if (best && job_finishing_slot_holds_locked(s, j, best_score)) continue;
             if (best) {
                 chosen = j;
                 chosen_prev = prev;
@@ -1211,6 +1304,8 @@ static void dispatch_jobs_locked(server *s) {
         if (s->tail == chosen) s->tail = chosen_prev;
         chosen->next = NULL;
         chosen_slot->assigned = chosen;
+        chosen_slot->active_prompt = &chosen->req.prompt;
+        chosen_slot->finishing = false;
         chosen_slot->busy = true;
         s->active_requests++;
         telemetry_mark_processing(s, chosen_slot, &chosen->req);
@@ -1264,6 +1359,7 @@ static void *worker_main(void *arg) {
         generate_job(s, &s->slots[0], j);
         telemetry_finish_request(s, &s->slots[0]);
         pthread_mutex_lock(&s->mu);
+        s->slots[0].finishing = false;
         s->slots[0].busy = false;
         if (s->active_requests > 0) s->active_requests--;
         pthread_mutex_unlock(&s->mu);
@@ -1292,16 +1388,22 @@ static void *slot_worker_main(void *arg) {
 
         generate_job(s, slot, j);
         telemetry_finish_request(s, slot);
+        /* Free the slot before the job completes.  Completion lets the HTTP
+         * thread close the connection, and a client that sends its next turn
+         * at once must find this slot free, or it is given another slot and
+         * prefills the whole conversation again. */
+        pthread_mutex_lock(&s->mu);
+        if (s->active_requests > 0) s->active_requests--;
+        slot->active_prompt = NULL;   /* the job's request is freed after j->done */
+        slot->finishing = false;
+        slot->busy = false;
+        dispatch_jobs_locked(s);
+        pthread_mutex_unlock(&s->mu);
+
         pthread_mutex_lock(&j->mu);
         j->done = true;
         pthread_cond_signal(&j->cv);
         pthread_mutex_unlock(&j->mu);
-
-        pthread_mutex_lock(&s->mu);
-        if (s->active_requests > 0) s->active_requests--;
-        slot->busy = false;
-        dispatch_jobs_locked(s);
-        pthread_mutex_unlock(&s->mu);
     }
     return NULL;
 }

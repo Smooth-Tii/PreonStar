@@ -1,6 +1,6 @@
 /* Sampling on the last stage and the STEP frame code of the Qwen4 BCQ stage wire. Pure header, unit test
  * tests/test_qs_sample.c. Ported from an earlier p36_qstage_sample.h (protocol v3, head on the last stage)
- * without the JSON mode (this tree has no p36_json_mode.h: QS_SF_JSON is refused) and with the hidden
+ * without the JSON mode (the stage wire carries no JSON state: QS_SF_JSON is refused) and with the hidden
  * state replaced by a p36_rpc_boundary message. The pooled MTP structs (qs_spec_req / qs_spec_res) are here too. */
 #ifndef P36_QSTAGE_SAMPLE_H
 #define P36_QSTAGE_SAMPLE_H
@@ -13,7 +13,7 @@
 #error "include p36_qstage_proto.h first"
 #endif
 
-/* ---- sampling request (earlier protocol v3, without the JSON mode: this tree has no p36_json_mode.h) ---- */
+/* ---- sampling request (earlier protocol v3, without the JSON mode: no JSON state on the stage wire) ---- */
 #define QS_MAX_BIAS 1536u
 #define QS_SF_IGNORE_EOS 1u        /* an EOS sample is replaced by the penalized argmax without EOS */
 #define QS_SF_USE_BIAS 2u          /* apply the slot's stored logit bias */
