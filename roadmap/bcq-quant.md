@@ -412,6 +412,15 @@ What that changes in the ordered levers above (measured, not modelled):
   never only the prefill frontier dump.** The 2.8 % throughput number is void — it was measured on wrong
   output. Second lesson from the same session: the `P36_VK_KERNEL` write-mask argument is binding-indexed
   and easy to get wrong (`bcq_moe_dn_slot` first shipped with `1u << 4` = A4, a read, instead of `1u << 5` = Y).
+  **RE-LANDED 2026-12-11 (fixed).** Root cause of the wrong outputs: the split write multiplied by `topk_wts`
+  again although the slot loop already does `total += wt * acc`, so every expert's down output was scaled by
+  `wt²`. Fixed together with the write mask (`1u << 5`). Gate on `…-u8-hb995ml995`, fused (`dc0b08f`) vs split,
+  full eval6: assistant KL **0.0655 → 0.0658**, paired CI of split−fused **[−0.0005, +0.0010]** (noise, within
+  the +0.001 bar); raw KL 0.3203 → 0.3200, CI [−0.0032, +0.0026]; top-1 92.81 → 92.78 %. The first scored
+  position is bit-identical in every chunk (prefill is untouched); per-position NLL drift grows from
+  ~1e-3 nats to a ~0.03 median plateau, i.e. summation order carried through the recurrent state, no race.
+  Speed, 3 interleaved reps, 2K: **M=1 94.1 → 96.3 t/s (+2.4 %)**, **MTP 142.3 → 151.9 t/s (+6.7 %)**, every
+  split rep above every fused rep. Affects BCQ MoE decode (`M < 16`) only; GGUF models never reach `bcq_moe_*`.
   **Rejected in the same session:** the same 4× workgroup trick on `gate_up` (`-DLSIZE=64`, 2 rows/WG,
   512 → 2048 WGs) measured **93.59 vs 93.73 = flat**, logits bit-identical — so `gate_up` at 198 GB/s is not
   waiting on workgroup count; its remaining cost is the pair-VQ decode itself (`dot_pv` is 2 shuffles per 2

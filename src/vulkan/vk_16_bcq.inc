@@ -37,7 +37,8 @@ typedef struct {
     p36_gpu_tensor *signs_buf; /* optional per-layer signs override (e.g. MTP layer 40) */
     uint32_t K;            /* hidden_size (2048) */
     uint32_t I;            /* moe_intermediate_size (512) */
-    /* Per-layer codec totals over all 256 experts, profiler accounting only. */
+    /* Per-layer codec totals over all 256 experts, for the profiler only: one expert's gu (or dn)
+     * matrix is these / 256, so a dispatch that touches `slots` experts reads slots * avg. */
     uint64_t gu_bytes;
     uint64_t dn_bytes;
     uint32_t gu_signs_off;
@@ -105,6 +106,8 @@ static struct {
     p36_vk_kernel moe_gu_grp;
     p36_vk_kernel moe_dn_grp;
     p36_vk_kernel moe_reduce;
+    p36_vk_kernel moe_dn_slot;      /* down split across slots (M < 16) */
+    p36_vk_kernel moe_reduce_tail;  /* reduce + shared-expert add */
 
     p36_vk_bcq_arena_block *arena;
     p36_vk_bcq_arena_block *arena_cur;
@@ -208,6 +211,8 @@ static void p36_vk_bcq_init_kernels_unlocked(void) {
     p36_vk_bcq.moe_gu_grp        = P36_VK_KERNEL("vulkan/bcq_moe_gate_up_grp.spv",   8, 16, 1u << 6);
     p36_vk_bcq.moe_dn_grp        = P36_VK_KERNEL("vulkan/bcq_moe_down_grp.spv",      9, 16, 1u << 7);
     p36_vk_bcq.moe_reduce        = P36_VK_KERNEL("vulkan/bcq_moe_reduce.spv",        2, 16, 1u << 1);
+    p36_vk_bcq.moe_dn_slot       = P36_VK_KERNEL("vulkan/bcq_moe_down_slot.spv",     7, 16, 1u << 5); /* writes dtmp (binding 5) */
+    p36_vk_bcq.moe_reduce_tail   = P36_VK_KERNEL("vulkan/bcq_moe_reduce_tail.spv",   4, 16, 1u << 1);
     p36_vk_bcq.kernels_inited = true;
 }
 
@@ -325,6 +330,8 @@ static void p36_vk_bcq_cleanup_unlocked(void) {
     p36_vk_kernel_destroy(&p36_vk_bcq.moe_gu_grp);
     p36_vk_kernel_destroy(&p36_vk_bcq.moe_dn_grp);
     p36_vk_kernel_destroy(&p36_vk_bcq.moe_reduce);
+    p36_vk_kernel_destroy(&p36_vk_bcq.moe_dn_slot);
+    p36_vk_kernel_destroy(&p36_vk_bcq.moe_reduce_tail);
     p36_vk_bcq.kernels_inited = false;
 }
 
@@ -1076,23 +1083,36 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
         ok = p36_vk_run_unlocked("bcq_wht32_dn", &p36_vk_bcq.wht32, wb, &wpc, sizeof(wpc),
                                  (n_blk + 7u) >> 3u, 1u, 1u);
     }
+    /* Down projection split across slots. The fused one-WG-per-token form had a serialised
+     * expert-table -> weight dependency chain and only N/32 workgroups for M=1 (64, i.e. 1.6 waves),
+     * which measured 84 GB/s against 324 for the dense GEMVs; one dispatch per slot is 8x the
+     * workgroups. The router weight goes into dtmp, so the reduce is a plain slot sum (same shape
+     * as the grouped path's). The shared-expert add stays fused in the reduce variant. */
     if (ok) {
-        struct { uint32_t M, N, K, top_k; } dpc = { M, l->K, l->I, top_k };
-        if (shared_out && shared_scalar) {
-            const p36_gpu_tensor *db[9] = {
-                l->blob, l->et, topk_ids, topk_wts, p36_vk_bcq.mid16_buf, out, p36_vk_bcq.cb_dn,
-                shared_out, shared_scalar
-            };
-            p36_vk_prof_next_bytes = (uint64_t)M * top_k * (l->dn_bytes / 256u);
-            ok = p36_vk_run_unlocked("bcq_moe_dn_tail", &p36_vk_bcq.moe_dn_tail, db, &dpc, sizeof(dpc),
-                                     (l->K + 31u) >> 5u, M, 1u);
-        } else {
+        ok = p36_vk_bcq_ensure_grp_scratch_unlocked(0u, 0u, (uint64_t)M * top_k * l->K * sizeof(float));
+        if (ok) {
+            struct { uint32_t M, N, K, top_k; } dpc = { M, l->K, l->I, top_k };
             const p36_gpu_tensor *db[7] = {
-                l->blob, l->et, topk_ids, topk_wts, p36_vk_bcq.mid16_buf, out, p36_vk_bcq.cb_dn
+                l->blob, l->et, topk_ids, topk_wts, p36_vk_bcq.mid16_buf, p36_vk_bcq.dtmp_buf,
+                p36_vk_bcq.cb_dn
             };
             p36_vk_prof_next_bytes = (uint64_t)M * top_k * (l->dn_bytes / 256u);
-            ok = p36_vk_run_unlocked("bcq_moe_dn", &p36_vk_bcq.moe_dn, db, &dpc, sizeof(dpc),
-                                     (l->K + 31u) >> 5u, M, 1u);
+            ok = p36_vk_run_unlocked("bcq_moe_dn_slot", &p36_vk_bcq.moe_dn_slot, db, &dpc, sizeof(dpc),
+                                     (l->K + 31u) >> 5u, M, top_k);
+        }
+        if (ok) {
+            struct { uint32_t M, N, top_k, _pad; } rpc = { M, l->K, top_k, 0u };
+            if (shared_out && shared_scalar) {
+                const p36_gpu_tensor *rb[4] = {
+                    p36_vk_bcq.dtmp_buf, out, shared_out, shared_scalar
+                };
+                ok = p36_vk_run_unlocked("bcq_moe_reduce_tail", &p36_vk_bcq.moe_reduce_tail,
+                                         rb, &rpc, sizeof(rpc), (l->K + 255u) >> 8u, M, 1u);
+            } else {
+                const p36_gpu_tensor *rb[2] = { p36_vk_bcq.dtmp_buf, out };
+                ok = p36_vk_run_unlocked("bcq_moe_reduce", &p36_vk_bcq.moe_reduce, rb, &rpc, sizeof(rpc),
+                                         (l->K + 255u) >> 8u, M, 1u);
+            }
         }
     }
     pthread_mutex_unlock(&p36_vk_mu);
