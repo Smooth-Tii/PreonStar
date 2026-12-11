@@ -32,7 +32,9 @@ static bool final_response(int fd, const request *r, const char *id, const char 
     buf_printf(&b, "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}",
                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
     append_usage_ext(&b, r, completion_tokens);
-    buf_puts(&b, "}}\n");
+    buf_putc(&b, '}');
+    append_llama_timings(&b, r);
+    buf_puts(&b, "}\n");
     bool ok = http_response(fd, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;

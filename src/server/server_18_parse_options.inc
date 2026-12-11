@@ -109,6 +109,67 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
     return true;
 }
 
+/* llama-server flags with no p36 equivalent (device split, batch sizes, mmap,
+ * ...) are accepted with a note; ones that already match p36's behavior are
+ * accepted silently.  Typos still fail as unknown options. */
+static bool llama_noop_flag(int *i, int argc, char **argv) {
+    static const char *const with_value[] = {
+        "-b", "--batch-size", "-ub", "--ubatch-size", "--fit", "--fit-target",
+        "-sm", "--split-mode", "-mg", "--main-gpu", "-ts", "--tensor-split", "-dev", "--device",
+        "-tb", "--threads-batch", "--reasoning-format", "-to", "--timeout", NULL};
+    static const char *const bare[] = {
+        "--no-mmap", "--mlock", "-nocb", "--no-cont-batching", "--context-shift", "--no-webui",
+        "--swa-full", "-kvu", "--kv-unified", "--no-warmup", "--spec-default", "--log-disable", NULL};
+    /* Already how p36 behaves: accepted silently. */
+    static const char *const same_value[] = {"--cache-reuse", NULL};
+    static const char *const same_bare[] = {"--no-context-shift", "-cb", "--cont-batching", NULL};
+    const char *a = argv[*i];
+    for (const char *const *f = same_value; *f; f++)
+        if (!strcmp(a, *f) && *i + 1 < argc) { (*i)++; return true; }
+    for (const char *const *f = same_bare; *f; f++)
+        if (!strcmp(a, *f)) return true;
+    if (!strcmp(a, "-ngl") || !strcmp(a, "--n-gpu-layers") || !strcmp(a, "--gpu-layers")) {
+        /* p36 always runs the whole model on the GPU. */
+        if (*i + 1 >= argc) return false;
+        const char *v = argv[++(*i)];
+        if (!strcmp(v, "0"))
+            server_log(P36_LOG_DEFAULT, "p36-server: %s 0 ignored: p36 runs the whole model on the GPU (use --cpu for the CPU reference path)", a);
+        return true;
+    }
+    for (const char *const *f = with_value; *f; f++) {
+        if (strcmp(a, *f)) continue;
+        if (*i + 1 >= argc) return false;  /* let the unknown-option path report it */
+        server_log(P36_LOG_DEFAULT, "p36-server: ignoring llama.cpp option %s %s", a, argv[*i + 1]);
+        (*i)++;
+        return true;
+    }
+    for (const char *const *f = bare; *f; f++) {
+        if (strcmp(a, *f)) continue;
+        server_log(P36_LOG_DEFAULT, "p36-server: ignoring llama.cpp option %s", a);
+        return true;
+    }
+    if (!strcmp(a, "-fa") || !strcmp(a, "--flash-attn")) {
+        /* bare in older llama.cpp, on|off|auto in newer */
+        const char *v = *i + 1 < argc ? argv[*i + 1] : "";
+        bool has_v = !strcmp(v, "on") || !strcmp(v, "off") || !strcmp(v, "auto");
+        /* p36's attention is always fused; only "off" asks for something else. */
+        if (!strcmp(v, "off"))
+            server_log(P36_LOG_DEFAULT, "p36-server: %s off ignored: p36 attention is always fused", a);
+        if (has_v) (*i)++;
+        return true;
+    }
+    return false;
+}
+
+static void server_add_api_key(const char *k) {
+    if (!*k) return;
+    if (g_n_api_keys >= P36_MAX_API_KEYS) {
+        server_log(P36_LOG_DEFAULT, "p36-server: more than %d API keys", P36_MAX_API_KEYS);
+        exit(2);
+    }
+    g_api_keys[g_n_api_keys++] = xstrdup(k);
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -183,9 +244,9 @@ static server_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--parity")) {
             c.engine.qpool_parity = true;
-        } else if (!strcmp(arg, "--chat-template")) {
+        } else if (!strcmp(arg, "--chat-template") || !strcmp(arg, "--chat-template-file")) {
             c.engine.chat_template = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--vision")) {
+        } else if (!strcmp(arg, "--vision") || !strcmp(arg, "--mmproj")) {
             c.engine.vision_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp")) {
             c.engine.mtp_path = need_arg(&i, argc, argv, arg);
@@ -197,8 +258,10 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.lookup_order = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--lookup-k")) {
             c.engine.lookup_k = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
-            c.ctx_size = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx") || !strcmp(arg, "--ctx-size")) {
+            /* llama.cpp: 0 = the model's own context; keep p36's default. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strcmp(v, "0")) c.ctx_size = parse_int_arg(v, arg);
         } else if (!strcmp(arg, "-ctk") || !strcmp(arg, "--cache-type-k")) {
             if (!p36_parse_kv_cache_type(need_arg(&i, argc, argv, arg), &c.engine.cache_type_k)) {
                 server_log(P36_LOG_DEFAULT, "p36-server: invalid cache type for %s", arg);
@@ -211,8 +274,11 @@ static server_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             cache_type_v_set = true;
-        } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens") || !strcmp(arg, "--default-tokens")) {
-            c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens") || !strcmp(arg, "--default-tokens") ||
+                   !strcmp(arg, "--n-predict") || !strcmp(arg, "--predict")) {
+            /* llama.cpp: -1 = unlimited, -2 = until context is full; keep p36's default. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strcmp(v, "-1") && strcmp(v, "-2")) c.default_tokens = parse_int_arg(v, arg);
         } else if (!strcmp(arg, "--presence-penalty") || !strcmp(arg, "--default-presence-penalty")) {
             c.default_presence_penalty = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
             c.default_presence_penalty_set = true;
@@ -276,6 +342,27 @@ static server_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--api-key")) {
+            /* Comma-separated, as llama-server takes it. */
+            char *keys = xstrdup(need_arg(&i, argc, argv, arg));
+            for (char *k = strtok(keys, ","); k; k = strtok(NULL, ",")) server_add_api_key(k);
+        } else if (!strcmp(arg, "--api-key-file")) {
+            const char *path = need_arg(&i, argc, argv, arg);
+            FILE *fp = fopen(path, "r");
+            if (!fp) {
+                server_log(P36_LOG_DEFAULT, "p36-server: cannot read %s: %s", path, strerror(errno));
+                exit(2);
+            }
+            char line[512];
+            while (fgets(line, sizeof(line), fp)) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (line[0]) server_add_api_key(line);
+            }
+            fclose(fp);
+            if (g_n_api_keys == 0) {
+                server_log(P36_LOG_DEFAULT, "p36-server: %s holds no API key", path);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--metrics")) {
@@ -376,6 +463,54 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.backend = parse_backend_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cpu")) {
             c.engine.backend = P36_BACKEND_CPU;
+        } else if (!strcmp(arg, "--jinja")) {
+            c.engine.use_model_template = true;
+        } else if (!strcmp(arg, "--no-jinja")) {
+            c.engine.use_model_template = false;
+        } else if (!strcmp(arg, "-s") || !strcmp(arg, "--seed")) {
+            /* llama.cpp: -1 = random, which is p36's per-request default. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            char *end = NULL;
+            errno = 0;
+            unsigned long long seed = strtoull(v, &end, 10);
+            if (!strcmp(v, "-1")) c.default_seed = 0;
+            else if (v[0] == '-' || !v[0] || *end || errno) {
+                server_log(P36_LOG_DEFAULT, "p36-server: invalid value for %s: %s", arg, v);
+                exit(2);
+            } else c.default_seed = seed ? (uint64_t)seed : 1;  /* 0 would mean random */
+        } else if (!strcmp(arg, "-a") || !strcmp(arg, "--alias")) {
+            /* llama.cpp allows a comma-separated list; the first is the id. */
+            char *alias = xstrdup(need_arg(&i, argc, argv, arg));
+            alias[strcspn(alias, ",")] = '\0';
+            g_model_alias = alias[0] ? alias : NULL;
+        } else if (!strcmp(arg, "-np") || !strcmp(arg, "--parallel")) {
+            /* llama.cpp slots = p36 batched sessions; 1 and -1 (auto) keep one. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strcmp(v, "-1") && strcmp(v, "1")) {
+                int n = parse_int_arg(v, arg);
+                if (!c.batched_sessions) c.batched_sessions = c.llama_parallel = n;
+            }
+        } else if (!strcmp(arg, "--chat-template-kwargs")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            request probe = {0};
+            bool te = true, gt = false, pt = false;
+            p36_think_mode eff = P36_THINK_HIGH;
+            const char *q = v;
+            bool ok = parse_chat_template_kwargs_ex(&q, &te, &gt, &pt, &eff, &probe);
+            request_free(&probe);
+            if (!ok) {
+                server_log(P36_LOG_DEFAULT, "p36-server: %s needs a JSON object: %s", arg, v);
+                exit(2);
+            }
+            g_default_tmpl_kwargs = v;
+        } else if (!strcmp(arg, "--reasoning-budget")) {
+            /* llama.cpp: -1 unlimited (default), 0 thinking off, N token cap. */
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "0")) g_default_thinking_off = true;
+            else if (strcmp(v, "-1")) g_default_thinking_budget = parse_int_arg(v, arg);
+        } else if (llama_noop_flag(&i, argc, argv)) {
+            /* llama.cpp flag with no meaning here; accepted so llama-server
+             * command lines run unchanged. */
         } else if (!strcmp(arg, "--cuda")) {
             server_log(P36_LOG_DEFAULT, "p36-server: %s is not supported; use --vulkan or --cpu", arg);
             exit(2);
@@ -408,6 +543,10 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    /* llama.cpp's -c is the total across -np slots; p36 gives each batched
+     * session its own -c, so split it to keep llama.cpp's memory footprint. */
+    if (c.llama_parallel > 1 && c.batched_sessions == c.llama_parallel)
+        c.ctx_size = c.ctx_size / c.llama_parallel > 0 ? c.ctx_size / c.llama_parallel : 1;
     if (!show_help) {
         char qerr[256];
         if (!server_qpool_check(&c, getenv("P36_SERVER_CONTINUOUS"), getenv("P36_QPOOL_HOP_F16"), qerr, sizeof(qerr))) {
@@ -472,6 +611,10 @@ int main(int argc, char **argv) {
 
     server_config cfg = parse_options(argc, argv);
     g_enable_cors = cfg.enable_cors;
+    if (g_model_alias && cfg.n_models_dirs) {
+        server_log(P36_LOG_DEFAULT, "p36-server: --alias is ignored with --models-dir (catalog ids are used)");
+        g_model_alias = NULL;
+    }
     if (cfg.n_models_dirs && cfg.batched_sessions > 0) {
         server_log(P36_LOG_DEFAULT, "p36-server: --models-dir cannot be combined with --batched-session");
         return 2;
@@ -558,6 +701,7 @@ int main(int argc, char **argv) {
     s.default_top_p_set = cfg.default_top_p_set;
     s.default_min_p_set = cfg.default_min_p_set;
     s.default_repeat_penalty_set = cfg.default_repeat_penalty_set;
+    s.default_seed = cfg.default_seed;
     memcpy(s.ban_text, cfg.ban_text, sizeof(s.ban_text));
     s.n_ban_text = cfg.n_ban_text;
     server_scan_bans(&s);
@@ -4605,6 +4749,27 @@ static void test_cors_headers_are_opt_in(void) {
     close(sv[1]);
 }
 
+static void test_api_key_auth(void) {
+    char k[256];
+    const char h1[] = "GET /v1/models HTTP/1.1\r\nHost: x\r\nauthorization: Bearer  sek,ret \r\n\r\n";
+    header_api_key(h1, sizeof(h1) - 1, k, sizeof(k));
+    TEST_ASSERT(!strcmp(k, "sek,ret"));
+    const char h2[] = "GET / HTTP/1.1\r\nX-Api-Key: abc\r\n\r\n";
+    header_api_key(h2, sizeof(h2) - 1, k, sizeof(k));
+    TEST_ASSERT(!strcmp(k, "abc"));
+    const char h3[] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    header_api_key(h3, sizeof(h3) - 1, k, sizeof(k));
+    TEST_ASSERT(k[0] == '\0');
+
+    int old_n = g_n_api_keys;
+    TEST_ASSERT(old_n == 0);
+    TEST_ASSERT(api_key_ok(""));          /* no keys configured: open */
+    g_api_keys[0] = "abc"; g_api_keys[1] = "xyz"; g_n_api_keys = 2;
+    TEST_ASSERT(api_key_ok("abc") && api_key_ok("xyz"));
+    TEST_ASSERT(!api_key_ok("") && !api_key_ok("ab") && !api_key_ok("abcd") && !api_key_ok("abd"));
+    g_n_api_keys = old_n;
+}
+
 static void test_http_response_ex_extra_headers(void) {
     int sv[2] = {-1, -1};
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -4983,6 +5148,69 @@ static void test_telemetry_flags_parse(void) {
     char *no_slots_argv[] = {"p36-server", "--no-slots"};
     c = parse_options(2, no_slots_argv);
     TEST_ASSERT(!c.enable_slots);
+}
+
+static void test_llama_flag_spellings(void) {
+    char *argv[] = {"p36-server", "-m", "x.gguf", "--ctx-size", "8192", "--mmproj", "mm.gguf",
+                    "--chat-template-file", "t.jinja", "--n-predict", "-1", "-ngl", "99",
+                    "-fa", "on", "--jinja", "-fa", "--alias", "foo,bar", "--no-mmap", "-np", "4",
+                    "--seed", "1234", "--reasoning-budget", "0",
+                    "--chat-template-kwargs", "{\"enable_thinking\":true,\"custom\":\"x\"}"};
+    server_config c = parse_options((int)(sizeof(argv) / sizeof(argv[0])), argv);
+    TEST_ASSERT(c.engine.use_model_template);
+    TEST_ASSERT(c.default_seed == 1234);
+    TEST_ASSERT(c.batched_sessions == 4);
+    TEST_ASSERT(g_model_alias && !strcmp(g_model_alias, "foo"));
+    TEST_ASSERT(g_default_thinking_off);
+    TEST_ASSERT(g_default_tmpl_kwargs != NULL);
+    {
+        /* defaults apply first; the kwargs re-enable thinking and add "custom" */
+        request r = {0};
+        bool te = true, gt = false;
+        p36_think_mode eff = P36_THINK_HIGH;
+        apply_server_template_defaults(&r, &te, &gt, &eff);
+        TEST_ASSERT(te && gt);
+        TEST_ASSERT(r.tmpl_kwarg_count == 1 && !strcmp(r.tmpl_kwargs[0].name, "custom"));
+        request_free(&r);
+    }
+    g_model_alias = NULL;
+    g_default_thinking_off = false;
+    g_default_tmpl_kwargs = NULL;
+    char *seed_argv[] = {"p36-server", "--seed", "-1", "--reasoning-budget", "256", "-np", "1"};
+    server_config sd = parse_options(7, seed_argv);
+    TEST_ASSERT(sd.default_seed == 0 && sd.batched_sessions == 0);
+    TEST_ASSERT(g_default_thinking_budget == 256);
+    g_default_thinking_budget = 0;
+    TEST_ASSERT(c.ctx_size == 2048);   /* 8192 split across -np 4, as llama.cpp does */
+    TEST_ASSERT(c.engine.vision_path && !strcmp(c.engine.vision_path, "mm.gguf"));
+    TEST_ASSERT(c.engine.chat_template && !strcmp(c.engine.chat_template, "t.jinja"));
+    char *def_argv[] = {"p36-server"};
+    server_config d = parse_options(1, def_argv);
+    TEST_ASSERT(c.default_tokens == d.default_tokens);   /* -1 keeps the default */
+    char *zero_argv[] = {"p36-server", "-c", "0"};
+    server_config z = parse_options(3, zero_argv);
+    TEST_ASSERT(z.ctx_size == d.ctx_size);               /* 0 keeps the default */
+}
+
+static void test_llama_timings_json(void) {
+    request r = {0};
+    r.api = API_OPENAI;
+    r.cached_tokens = 100;
+    r.timing_prompt_tokens = 300;
+    r.timing_completion_tokens = 50;
+    r.prefill_s = 0.5;
+    r.decode_s = 1.0;
+    buf b = {0};
+    append_llama_timings(&b, &r);
+    TEST_ASSERT(b.ptr && strstr(b.ptr, "\"cache_n\":100,\"prompt_n\":200,\"prompt_ms\":500.000"));
+    TEST_ASSERT(strstr(b.ptr, "\"prompt_per_second\":400.000"));
+    TEST_ASSERT(strstr(b.ptr, "\"predicted_n\":50,\"predicted_ms\":1000.000"));
+    TEST_ASSERT(strstr(b.ptr, "\"predicted_per_second\":50.000"));
+    buf_free(&b);
+    r.api = API_ANTHROPIC;                               /* OpenAI shapes only */
+    append_llama_timings(&b, &r);
+    TEST_ASSERT(b.len == 0);
+    buf_free(&b);
 }
 
 static void test_server_streaming_options(void) {
@@ -6187,6 +6415,9 @@ static void p36_server_unit_tests_run(void) {
     test_context_length_error_uses_protocol_standard_shape();
     test_cors_headers_are_opt_in();
     test_http_response_ex_extra_headers();
+    test_api_key_auth();
+    test_llama_flag_spellings();
+    test_llama_timings_json();
     test_http_error_not_supported_shape();
     test_telemetry_progress_values();
     test_telemetry_metrics_golden();

@@ -9,6 +9,7 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
     bool got_thinking = false;
     bool thinking_enabled = true;
     p36_think_mode reasoning_effort = P36_THINK_HIGH;
+    apply_server_template_defaults(r, &thinking_enabled, &got_thinking, &reasoning_effort);
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
 
@@ -467,6 +468,7 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
     bool got_thinking = false;
     bool thinking_enabled = true;
     p36_think_mode reasoning_effort = P36_THINK_HIGH;
+    apply_server_template_defaults(r, &thinking_enabled, &got_thinking, &reasoning_effort);
     chat_msgs msgs = {0};
     char *instructions = NULL;
     char *tool_schemas = NULL;

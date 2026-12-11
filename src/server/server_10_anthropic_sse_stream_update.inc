@@ -464,6 +464,7 @@ struct server {
     server_model *models;
     int model_count;
     int model_current;
+    uint64_t default_seed;
     int model_initial;
     pthread_rwlock_t swap_lock;
     p36_engine_options engine_opt;
@@ -485,6 +486,7 @@ static void request_apply_default_penalties(request *r, server *s) {
     if (s->default_top_p_set) { r->top_p = s->default_top_p; r->top_p_set = true; }
     if (s->default_min_p_set) { r->min_p = s->default_min_p; r->min_p_set = true; }
     if (s->default_repeat_penalty_set) r->repeat_penalty = s->default_repeat_penalty;
+    if (s->default_seed) r->seed = s->default_seed;  /* --seed; 0 = random per request */
     for (int i = 0; i < s->n_ban_ids; i++) request_set_bias(r, s->ban_ids[i], -100.0f);
 }
 

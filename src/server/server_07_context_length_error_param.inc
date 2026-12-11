@@ -58,6 +58,35 @@ static bool sse_headers(int fd) {
     return ok;
 }
 
+/* llama-server's top-level "timings" object (OpenAI chat/completions only), so
+ * llama.cpp-aware clients (Unsloth Studio, llama.cpp webui) show speed.  Prompt
+ * figures cover only the tokens actually prefilled, not the reused cache. */
+static void append_llama_timings(buf *b, const request *r) {
+    if (r->api != API_OPENAI || r->decode_s <= 0.0) return;
+    int cache_n = r->cached_tokens;
+    int prompt_n = r->timing_prompt_tokens - cache_n;
+    if (prompt_n < 0) prompt_n = 0;
+    int pred_n = r->timing_completion_tokens;
+    double pms = r->prefill_s * 1000.0, dms = r->decode_s * 1000.0;
+    buf_printf(b,
+        ",\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.3f,"
+        "\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.3f,"
+        "\"predicted_n\":%d,\"predicted_ms\":%.3f,"
+        "\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.3f}",
+        cache_n, prompt_n, pms,
+        prompt_n ? pms / prompt_n : 0.0, pms > 0.0 ? prompt_n / (pms / 1000.0) : 0.0,
+        pred_n, dms,
+        pred_n ? dms / pred_n : 0.0, pred_n / (dms / 1000.0));
+}
+
+/* Close a streamed finish chunk.  llama-server puts timings on the last chunk:
+ * this one, unless a usage chunk follows (stream_options.include_usage). */
+static void close_finish_chunk(buf *b, const request *r) {
+    buf_puts(b, "}]");
+    if (!r->stream_include_usage) append_llama_timings(b, r);
+    buf_puts(b, "}\n\n");
+}
+
 static bool sse_chunk(int fd, const request *r, const char *id, const char *text, const char *finish) {
     buf b = {0};
     long now = (long)time(NULL);
@@ -74,7 +103,7 @@ static bool sse_chunk(int fd, const request *r, const char *id, const char *text
         }
         buf_puts(&b, ",\"finish_reason\":");
         if (finish) json_escape(&b, finish); else buf_puts(&b, "null");
-        buf_puts(&b, "}]}\n\n");
+        if (finish) close_finish_chunk(&b, r); else buf_puts(&b, "}]}\n\n");
     } else {
         buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
@@ -82,7 +111,7 @@ static bool sse_chunk(int fd, const request *r, const char *id, const char *text
         json_escape(&b, text ? text : "");
         buf_puts(&b, ",\"index\":0,\"finish_reason\":");
         if (finish) json_escape(&b, finish); else buf_puts(&b, "null");
-        buf_puts(&b, "}]}\n\n");
+        if (finish) close_finish_chunk(&b, r); else buf_puts(&b, "}]}\n\n");
     }
     bool ok = send_all(fd, b.ptr, b.len);
     buf_free(&b);
@@ -124,7 +153,9 @@ static bool sse_usage_chunk(int fd, const request *r, const char *id,
                "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}",
                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
     append_usage_ext(&b, r, completion_tokens);
-    buf_puts(&b, "}}\n\n");
+    buf_putc(&b, '}');
+    append_llama_timings(&b, r);
+    buf_puts(&b, "}\n\n");
 
     bool ok = send_all(fd, b.ptr, b.len);
     buf_free(&b);
@@ -170,7 +201,7 @@ static bool sse_chat_finish(int fd, const request *r, const char *id, const char
     buf_puts(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
     json_escape(&b, finish);
     if (r->incomplete_tool_call) buf_puts(&b, ",\"incomplete_tool_call\":true");
-    buf_puts(&b, "}]}\n\n");
+    close_finish_chunk(&b, r);
 
     bool ok = send_all(fd, b.ptr, b.len) &&
               sse_done(fd, r, id, prompt_tokens, completion_tokens);

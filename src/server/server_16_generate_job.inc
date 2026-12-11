@@ -1043,6 +1043,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     j->req.reasoning_tokens = thinking_tokens;
     j->req.prefill_s = decode_t0 - t0;
     j->req.decode_s = now_sec() - decode_t0;
+    j->req.timing_prompt_tokens = prompt_tokens;
+    j->req.timing_completion_tokens = completion;
     telemetry_record_request(s, slot, &j->req, prompt_tokens, completion);
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
@@ -1476,6 +1478,7 @@ typedef struct {
     size_t body_len;
     bool chunked;   /* Transfer-Encoding: chunked seen; body left unread */
     bool uri_too_long;
+    char api_key[256]; /* Authorization: Bearer <k> or X-Api-Key: <k> */
 } http_request;
 
 static void http_request_free(http_request *r) {
@@ -1527,6 +1530,45 @@ static bool header_is_chunked(const char *h, size_t n) {
         if (p < end) p++;
     }
     return false;
+}
+
+/* Copy the client's API key from `Authorization: Bearer` or `X-Api-Key`. */
+static void header_api_key(const char *h, size_t n, char *out, size_t outlen) {
+    const char *p = h, *end = h + n;
+    out[0] = '\0';
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        const char *v = NULL;
+        if (len >= 21 && strncasecmp(line, "Authorization: Bearer", 21) == 0) v = line + 21;
+        else if (len >= 10 && strncasecmp(line, "X-Api-Key:", 10) == 0) v = line + 10;
+        if (v) {
+            const char *lend = line + len;
+            while (v < lend && (*v == ' ' || *v == '\t')) v++;
+            while (lend > v && (lend[-1] == ' ' || lend[-1] == '\t')) lend--;
+            size_t vl = (size_t)(lend - v);
+            if (vl < outlen) { memcpy(out, v, vl); out[vl] = '\0'; }
+            return;
+        }
+        if (p < end) p++;
+    }
+}
+
+/* Constant-time over the configured keys so timing does not leak a prefix. */
+static bool api_key_ok(const char *got) {
+    if (g_n_api_keys == 0) return true;
+    size_t gl = strlen(got);
+    bool ok = false;
+    for (int i = 0; i < g_n_api_keys; i++) {
+        const char *k = g_api_keys[i];
+        size_t kl = strlen(k);
+        unsigned char diff = (unsigned char)(kl != gl);
+        for (size_t j = 0; j < kl; j++) diff |= (unsigned char)(k[j] ^ (j < gl ? got[j] : 0));
+        ok |= diff == 0;
+    }
+    return ok;
 }
 
 static long content_length(const char *h, size_t n) {

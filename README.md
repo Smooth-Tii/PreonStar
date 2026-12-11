@@ -185,6 +185,13 @@ These flags cover most use. The rest are in [configuration.md](docs/configuratio
 Hardware-specific flags (prefill chunk width, cache sizing, CU occupancy hints)
 are documented with the backend they affect.
 
+### llama.cpp drop-in (optional)
+
+`make llama-compat` builds `compat/llama-server`, so UIs that run a llama.cpp
+folder (Unsloth Studio and others) can run `p36-server` instead. BCQ models load
+through a small pointer GGUF (`scripts/bcq_gguf_pointer.py`). Setup, the flag
+mapping and the limits are in [docs/llama-compat.md](docs/llama-compat.md).
+
 ## Performance
 
 All numbers come from one BC-250 (16 GB UMA, RADV) with greedy decoding and a
@@ -450,6 +457,7 @@ shaped this way and what each module owns.
 - [Server](docs/server.md) and [Agent](docs/agent.md): the two long-running programs.
 - [Backends](docs/backends.md): Vulkan and CPU requirements.
 - [Benchmarks](docs/benchmarks.md): how to measure and report results, including perplexity and KL divergence.
+- [llama.cpp drop-in](docs/llama-compat.md): optional `compat/llama-server` for UIs that run a llama.cpp folder (Unsloth Studio), BCQ included.
 - [Distributed inference](docs/distributed-inference.md): experimental, Inkling-2-Mini over two machines.
 - [Streaming](docs/streaming.md): running models larger than memory.
 - [Models](docs/models.md): supported families, quants, vision.

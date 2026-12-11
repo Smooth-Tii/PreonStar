@@ -11,6 +11,7 @@ running. Everything else lives here.
 | [server.md](server.md) | HTTP server, OpenAI and Anthropic endpoints, SSE, tool calls, client setup |
 | [agent.md](agent.md) | the native coding agent, its tools, budgets and session model |
 | [models.md](models.md) | supported model families, quants, vision support, where weights come from |
+| [llama-compat.md](llama-compat.md) | optional `compat/llama-server` drop-in for UIs that run a llama.cpp folder; BCQ pointer GGUFs |
 | [streaming.md](streaming.md) | running models that do not fit in memory |
 
 ## Running it well

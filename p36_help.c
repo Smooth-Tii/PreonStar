@@ -334,10 +334,13 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     para(fp, c, "ignore_eos=true requires explicit temperature=0 and generates to the output limit unless stopped.");
     opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
     opt(fp, c, "--port N", "Bind port. Default: 8000");
+    opt(fp, c, "--api-key KEY[,KEY]", "Require Authorization: Bearer KEY (or X-Api-Key) on every route but /health.");
+    opt(fp, c, "--api-key-file FILE", "Same, keys read one per line from FILE.");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
     para(fp, c, "The model ID follows the loaded GGUF: qwen3.6-35b-a3b or kat-coder-v2.5-dev.");
+    para(fp, c, "llama-server flags work with their llama.cpp meaning: --ctx-size, --mmproj, --chat-template-file, --n-predict, --jinja, --seed, --alias, -np/--parallel (-c split across slots), --chat-template-kwargs, --reasoning-budget; device/batch flags (-ngl, -fa, -b, -ub, ...) are accepted. Responses carry llama.cpp timings.");
     fputc('\n', fp);
 }
 
