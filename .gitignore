@@ -122,3 +122,4 @@ __pycache__/
 /tests/test_state_machine
 /tests/test_vk_state
 /tests/test_web_state
+/tests/test_qwen4_batched_decode
