@@ -31,9 +31,24 @@ static p36_q4sc_geom geom(int f16) {
 static p36_q4sc_hdr hdr(uint32_t lo, uint32_t hi, uint32_t rows, uint32_t from, uint32_t parts, uint32_t flags) {
     p36_q4sc_hdr h;
     memset(&h, 0, sizeof(h));
-    h.magic = P36_Q4SC_MAGIC; h.version = P36_Q4SC_VERSION; h.il_start = lo; h.il_end = hi; h.rows = rows;
+    h.magic = P36_Q4SC_MAGIC; h.version = P36_Q4SC_VERSION_1; h.il_start = lo; h.il_end = hi; h.rows = rows;
     h.kv_from = from; h.type_k = 8; h.type_v = 8; h.parts = parts; h.flags = flags; h.ctx = 4096; h.prefill_cap = 1024;
     h.cfg_hash = 0x0123456789abcdefull;
+    return h;
+}
+
+/* field-wise compare (the struct has tail padding since mtp_end, so memcmp would read indeterminate bytes) */
+static int hdr_eq(const p36_q4sc_hdr *a, const p36_q4sc_hdr *b) {
+    return a->magic == b->magic && a->version == b->version && a->il_start == b->il_start && a->il_end == b->il_end &&
+           a->rows == b->rows && a->kv_from == b->kv_from && a->type_k == b->type_k && a->type_v == b->type_v &&
+           a->parts == b->parts && a->flags == b->flags && a->ctx == b->ctx && a->prefill_cap == b->prefill_cap &&
+           a->cfg_hash == b->cfg_hash && a->mtp_end == b->mtp_end;
+}
+
+/* card #280: the same header as version 2 with an MTP KV watermark */
+static p36_q4sc_hdr v2(p36_q4sc_hdr h, uint32_t mtp_end) {
+    h.version = P36_Q4SC_VERSION_2;
+    h.mtp_end = mtp_end;
     return h;
 }
 
@@ -49,7 +64,7 @@ int main(void) {
         uint32_t w[P36_Q4SC_HDR_WORDS];
         p36_q4sc_hdr_pack(&a, w);
         p36_q4sc_hdr_unpack(w, &b);
-        CHECK(memcmp(&a, &b, sizeof(a)) == 0, "header pack/unpack round trip");
+        CHECK(hdr_eq(&a, &b), "header pack/unpack round trip");
         CHECK(w[12] == 0x89abcdefu && w[13] == 0x01234567u, "config hash words %08x %08x", w[12], w[13]);
         CHECK(p36_q4sc_hdr_check(&a, 40) == NULL, "valid last-stage header rejected: %s", p36_q4sc_hdr_check(&a, 40));
     }
@@ -98,7 +113,7 @@ int main(void) {
         int n = 0;
         p36_q4sc_hdr ok = hdr(0, 20, 2006, 0, KT, P36_Q4SC_F_QSA);
         bad[n].what = "magic"; bad[n].h = ok; bad[n++].h.magic = 0;
-        bad[n].what = "version"; bad[n].h = ok; bad[n++].h.version = 2;
+        bad[n].what = "version"; bad[n].h = ok; bad[n++].h.version = 3;
         bad[n].what = "empty range"; bad[n].h = ok; bad[n++].h.il_end = 0;
         bad[n].what = "range past n_layer"; bad[n].h = ok; bad[n].h.il_end = 41; bad[n++].h.flags |= P36_Q4SC_F_LAST;
         bad[n].what = "no parts"; bad[n].h = ok; bad[n++].h.parts = 0;
@@ -126,6 +141,98 @@ int main(void) {
         x = got; x.type_v = 2;                        CHECK(p36_q4sc_hdr_match(&x, &want) != NULL, "KV type mismatch accepted");
         x = got; x.prefill_cap = 512;                 CHECK(p36_q4sc_hdr_match(&x, &want) != NULL, "prefill cap mismatch accepted");
         x = got; x.flags &= ~(uint32_t)P36_Q4SC_F_STATE_F16; CHECK(p36_q4sc_hdr_match(&x, &want) != NULL, "GDN precision mismatch accepted");
+    }
+    /* ---- card #280: version 2 = + MTP KV watermark ---- */
+    const uint64_t MTP_ROW = 544u + 544u;   /* MTP K + V row */
+    /* header + extension round trip; the extension is read only for version 2 */
+    {
+        p36_q4sc_hdr a = v2(hdr(20, 40, 2006, 0, KT, LASTF), 1999), b;
+        uint32_t w[P36_Q4SC_HDR_WORDS + P36_Q4SC_EXT_WORDS];
+        p36_q4sc_hdr_pack(&a, w);
+        p36_q4sc_ext_pack(&a, w + P36_Q4SC_HDR_WORDS);
+        p36_q4sc_hdr_unpack(w, &b);
+        CHECK(b.mtp_end == 0u, "unpack of the 14 header words alone leaves mtp_end 0");
+        CHECK(p36_q4sc_ext_words(b.version) == 4u && p36_q4sc_ext_words(P36_Q4SC_VERSION_1) == 0u, "extension words by version");
+        CHECK(p36_q4sc_ext_unpack(w + P36_Q4SC_HDR_WORDS, &b) == NULL, "valid extension rejected");
+        CHECK(hdr_eq(&a, &b), "v2 header + extension round trip");
+        CHECK(w[P36_Q4SC_HDR_WORDS] == 1999u, "extension word 0 = mtp_end (%u)", w[P36_Q4SC_HDR_WORDS]);
+        CHECK(p36_q4sc_hdr_check(&b, 40) == NULL, "valid v2 header rejected: %s", p36_q4sc_hdr_check(&b, 40));
+        w[P36_Q4SC_HDR_WORDS + 2] = 7u;
+        CHECK(p36_q4sc_ext_unpack(w + P36_Q4SC_HDR_WORDS, &b) != NULL, "non-zero reserved extension word accepted");
+        CHECK(p36_q4sc_hdr_bytes(&a) == 72u && p36_q4sc_hdr_bytes(&b) == 72u, "v2 header bytes");
+        p36_q4sc_hdr c1 = hdr(20, 40, 2006, 0, KT, LASTF);
+        CHECK(p36_q4sc_hdr_bytes(&c1) == 56u, "v1 header bytes unchanged");
+    }
+    /* size accounting: the v2 MTP KV holds rows [kv_from, mtp_end) only; everything else as v1 */
+    {
+        p36_q4sc_hdr h1 = hdr(20, 40, 2006, 0, KT, LASTF);
+        p36_q4sc_hdr h = v2(h1, 2006);   /* complete MTP KV: v1 bytes + 16 B extension */
+        CHECK(p36_q4sc_mtp_rows(&h1) == 2006u && p36_q4sc_mtp_rows(&h) == 2006u, "MTP rows complete");
+        CHECK(p36_q4sc_kv_bytes(&h, &g) == 13492752ull, "v2 [20,40) KV %llu", (unsigned long long)p36_q4sc_kv_bytes(&h, &g));
+        CHECK(p36_q4sc_bytes(&h, &g) == 31750728ull + 16ull, "v2 [20,40) total %llu", (unsigned long long)p36_q4sc_bytes(&h, &g));
+        h = v2(h1, 1000);                /* hole at 1000: 1006 MTP rows fewer */
+        CHECK(p36_q4sc_mtp_rows(&h) == 1000u, "MTP rows to the watermark");
+        CHECK(p36_q4sc_bytes(&h, &g) == 31750744ull - 1006ull * MTP_ROW, "v2 hole total %llu", (unsigned long long)p36_q4sc_bytes(&h, &g));
+        CHECK(p36_q4sc_bytes(&h, &g) == 30656216ull, "v2 hole total by hand");
+        h = v2(h1, 0);                   /* watermark 0: no MTP rows at all */
+        CHECK(p36_q4sc_bytes(&h, &g) == 29568216ull, "v2 watermark 0 total %llu", (unsigned long long)p36_q4sc_bytes(&h, &g));
+        p36_q4sc_hdr d1 = hdr(20, 40, 2006, 1984, P36_Q4SC_PART_KV, LASTF);
+        p36_q4sc_hdr d = v2(d1, 2006);   /* KV delta from 1984 */
+        CHECK(p36_q4sc_bytes(&d, &g) == 148424ull + 16ull, "v2 delta %llu", (unsigned long long)p36_q4sc_bytes(&d, &g));
+        d = v2(d1, 1990);
+        CHECK(p36_q4sc_bytes(&d, &g) == 131032ull, "v2 delta, watermark 1990: %llu", (unsigned long long)p36_q4sc_bytes(&d, &g));
+        d = v2(d1, 1000);                /* watermark below kv_from: no MTP rows in this part */
+        CHECK(p36_q4sc_mtp_rows(&d) == 0u && p36_q4sc_bytes(&d, &g) == 124504ull, "v2 delta, watermark below kv_from: %llu",
+              (unsigned long long)p36_q4sc_bytes(&d, &g));
+        p36_q4sc_hdr t = v2(hdr(20, 40, 2006, 0, P36_Q4SC_PART_TAIL, LASTF), 2006);   /* tail only: + extension */
+        p36_q4sc_hdr t1 = hdr(20, 40, 2006, 0, P36_Q4SC_PART_TAIL, LASTF);
+        CHECK(p36_q4sc_bytes(&t, &g) == p36_q4sc_bytes(&t1, &g) + 16ull, "v2 tail = v1 tail + 16");
+        p36_q4sc_hdr s1 = hdr(0, 20, 2006, 0, KT, P36_Q4SC_F_QSA | P36_Q4SC_F_STATE_F16 | P36_Q4SC_F_PLE);
+        CHECK(p36_q4sc_bytes(&s1, &g) == 28752368ull, "S1 record (no MTP, written as v1) unchanged");
+    }
+    /* v2 refusals */
+    {
+        p36_q4sc_hdr x = hdr(20, 40, 2006, 0, KT, LASTF);
+        x.mtp_end = 5;
+        CHECK(p36_q4sc_hdr_check(&x, 40) != NULL, "watermark in a v1 record accepted");
+        x = v2(hdr(20, 40, 2006, 0, KT, LASTF), 2007);
+        CHECK(p36_q4sc_hdr_check(&x, 40) != NULL, "watermark past rows accepted");
+        x = v2(hdr(20, 40, 2006, 0, KT, P36_Q4SC_F_LAST | P36_Q4SC_F_QSA), 100);
+        CHECK(p36_q4sc_hdr_check(&x, 40) != NULL, "watermark without an MTP KV accepted");
+        x = v2(hdr(20, 40, 2006, 0, KT, P36_Q4SC_F_LAST | P36_Q4SC_F_QSA), 0);
+        CHECK(p36_q4sc_hdr_check(&x, 40) == NULL, "v2 without MTP and watermark 0 rejected");
+    }
+    /* watermark after a load: old records give a hole, chains give min(tail, restored prefix) */
+    {
+        p36_q4sc_hdr o = hdr(20, 40, 2006, 0, KT, LASTF);   /* a record written before card #280 */
+        uint32_t cov = p36_q4sc_mtp_cov_after_kv(777u, &o);
+        CHECK(cov == 0u && p36_q4sc_mtp_end_after_tail(cov, &o) == 0u, "v1 record: hole recorded (watermark 0)");
+        p36_q4sc_hdr a = v2(o, 2006);
+        cov = p36_q4sc_mtp_cov_after_kv(0u, &a);
+        CHECK(p36_q4sc_mtp_end_after_tail(cov, &a) == 2006u, "v2 complete: watermark = rows");
+        a = v2(o, 1000);
+        cov = p36_q4sc_mtp_cov_after_kv(0u, &a);
+        CHECK(p36_q4sc_mtp_end_after_tail(cov, &a) == 1000u, "v2 with a hole: the hole is kept");
+        /* p36_ckpt chain: KV from 0 at 1984, KV delta from 1984 at 2006, tail at 2006 */
+        p36_q4sc_hdr kA = v2(hdr(20, 40, 1984, 0, P36_Q4SC_PART_KV, LASTF), 1984);
+        p36_q4sc_hdr kB = v2(hdr(20, 40, 2006, 1984, P36_Q4SC_PART_KV, LASTF), 2006);
+        p36_q4sc_hdr tl = v2(hdr(20, 40, 2006, 0, P36_Q4SC_PART_TAIL, LASTF), 2006);
+        cov = p36_q4sc_mtp_cov_after_kv(p36_q4sc_mtp_cov_after_kv(0u, &kA), &kB);
+        CHECK(cov == 2006u && p36_q4sc_mtp_cov_after_kv(cov, &tl) == 2006u && p36_q4sc_mtp_end_after_tail(cov, &tl) == 2006u,
+              "chain: watermark 2006 (cov %u)", cov);
+        p36_q4sc_hdr kA1 = hdr(20, 40, 1984, 0, P36_Q4SC_PART_KV, LASTF);   /* old base part, new delta */
+        cov = p36_q4sc_mtp_cov_after_kv(p36_q4sc_mtp_cov_after_kv(0u, &kA1), &kB);
+        CHECK(p36_q4sc_mtp_end_after_tail(cov, &tl) == 0u, "chain on a v1 base: hole (cov %u)", cov);
+        p36_q4sc_hdr kAh = v2(hdr(20, 40, 1984, 0, P36_Q4SC_PART_KV, LASTF), 1000);   /* base with a hole at 1000 */
+        p36_q4sc_hdr kBh = v2(hdr(20, 40, 2006, 1984, P36_Q4SC_PART_KV, LASTF), 2006);
+        cov = p36_q4sc_mtp_cov_after_kv(p36_q4sc_mtp_cov_after_kv(0u, &kAh), &kBh);
+        CHECK(p36_q4sc_mtp_end_after_tail(cov, &tl) == 1000u, "chain: a tail never claims rows no part brought (%u)",
+              p36_q4sc_mtp_end_after_tail(cov, &tl));
+        p36_q4sc_hdr kBc = v2(hdr(20, 40, 2006, 1984, P36_Q4SC_PART_KV, LASTF), 1500);   /* cut below the delta */
+        p36_q4sc_hdr tc = v2(hdr(20, 40, 2006, 0, P36_Q4SC_PART_TAIL, LASTF), 1500);
+        cov = p36_q4sc_mtp_cov_after_kv(p36_q4sc_mtp_cov_after_kv(0u, &kA), &kBc);
+        CHECK(cov == 1984u && p36_q4sc_mtp_end_after_tail(cov, &tc) == 1500u, "chain: watermark cut below the delta (cov %u)", cov);
+        CHECK(p36_q4sc_mtp_end_after_tail(0u, &tl) == 0u, "tail alone (no KV part loaded): hole");
     }
     printf("test_q4snap_fmt: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -560,6 +560,11 @@ uint64_t p36_qwen4_stage_save_bytes(p36_session *s, uint32_t il_start, uint32_t 
 int p36_qwen4_stage_load(p36_session *s, uint32_t il_start, uint32_t il_end, FILE *fp, uint64_t bytes,
                          uint32_t *rows_out, uint32_t *parts_out, char *err, size_t errlen);
 int p36_qwen4_stage_load_finish(p36_session *s, const int32_t *tokens, uint32_t n, char *err, size_t errlen);
+/* Card #280: the last stage's MTP KV watermark (positions [0, end) have MTP KV rows), owned by the caller (the p36-stage
+ * worker).  Set it before SNAPSHOT and SAVE; read it after ROLLBACK (the snapshot's watermark: combine with the live
+ * one, qs_mtp_kv_after_rollback) and after a LOAD that ended with a tail (a version 1 record gives 0: a hole). */
+void p36_qwen4_stage_set_mtp_end(p36_session *s, uint32_t end);
+uint32_t p36_qwen4_stage_mtp_end(const p36_session *s);
 /* p36_ckpt store wrappers with the contract of p36_inkling2_ckpt_take / _restore (below). */
 struct p36_ckpt_store;
 int p36_qwen4_ckpt_take(p36_session *s, struct p36_ckpt_store *st, uint32_t il_start, uint32_t il_end,

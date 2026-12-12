@@ -2,6 +2,7 @@
  * round trip with a real p36_rpc_boundary message, the refusals (reserved flags, vision, fp16, verify flag on the wire vs
  * the boundary, head flags on the wrong stage, parity), reply sizes, ids, the penalty-history window and the bias hash.
  * Ported from an earlier tests/test_qs_sample.c, JSON parts dropped. */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +260,20 @@ int main(void) {
         CHECK(qs_mtp_kv_ready(1025u, 1025u) && !qs_mtp_kv_ready(1025u, 1026u), "a spec cycle needs end == pos");
         CHECK(qs_mtp_kv_rewind(110u, 100u, 3u) == 103u && qs_mtp_kv_rewind(101u, 100u, 3u) == 101u && qs_mtp_kv_rewind(100u, 100u, 0u) == 100u,
               "a rewind cuts the watermark to the kept rows");
+        /* card #280: WP7 ROLLBACK restores the snapshot's watermark, cut to the live one when that went lower since */
+        CHECK(qs_mtp_kv_after_rollback(3000u, 2048u, 2048u) == 2048u, "rollback after decoding on: the snapshot's watermark");
+        CHECK(qs_mtp_kv_after_rollback(1500u, 1500u, 2048u) == 1500u, "a snapshot taken over a hole keeps the hole");
+        CHECK(qs_mtp_kv_after_rollback(1024u, 2048u, 2048u) == 1024u,
+              "live watermark cut below the snapshot's (rollback to a lower snapshot since): the hole stays");
+        CHECK(qs_mtp_kv_after_rollback(4096u, 1500u, 2048u) == 1500u,
+              "refilled past the snapshot after a cut: still the snapshot's watermark, never more");
+        CHECK(qs_mtp_kv_ready(qs_mtp_kv_after_rollback(3000u, 2048u, 2048u), 2048u) &&
+              !qs_mtp_kv_ready(qs_mtp_kv_after_rollback(3000u, 1500u, 2048u), 2048u),
+              "the first draft after a rollback needs restored watermark == restored position");
+        qs_load_res lr;
+        memset(&lr, 0, sizeof(lr));
+        CHECK(sizeof(lr) == 16u && offsetof(qs_load_res, mtp_end) == 12u && lr.mtp_end == 0u,
+              "qs_load_res.mtp_end sits in the former pad (an older worker's 0 = hole)");
     }
     /* LOGITS_OUT is a parity-only flag on the last stage (every kind of step) */
     {

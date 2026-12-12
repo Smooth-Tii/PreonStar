@@ -7,7 +7,12 @@
  *   last_h_raw, the MTP QSA tail, the logits.  SAVE also writes full-attention KV rows, the QSA pooled keys and
  *   the MTP KV.  SNAPSHOT does not copy KV or pooled keys: rows >= pos are rewritten by the next forward and the
  *   pool kernel recomputes every block from pos0 using the raw-key tail (the same reason the spec snapshot skips them).
- * Record format: p36_q4snap_fmt.h (unit test tests/test_q4snap_fmt.c). */
+ * Record format: p36_q4snap_fmt.h (unit test tests/test_q4snap_fmt.c).
+ *
+ * Card #280 (rebase/mtp_slot/DESIGN.md): the last stage's MTP KV watermark (s->q4_mtp_end, set by its owner, the
+ * p36-stage worker) goes with the state.  SNAPSHOT keeps it in the slot, ROLLBACK hands it back; SAVE writes a version 2
+ * record (watermark + MTP KV rows [kv_from, watermark)) when the runtime has an MTP KV; LOAD restores it (a version 1
+ * record restores 0: a hole). */
 
 #include "p36_q4snap_fmt.h"
 
@@ -55,8 +60,10 @@ static void q4w_geom(const p36_session *s, const p36_vulkan_runtime *rt, p36_q4s
     g->logits_bytes = (uint64_t)P36_N_VOCAB * sizeof(float);
 }
 
-/* Layout flags this runtime implies for [lo, hi).  LOGITS is added by the writer. */
-static uint32_t q4w_flags(const p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi) {
+/* Layout flags this runtime implies for [lo, hi) in a record of `version`.  LOGITS is added by the writer.
+ * F_MTP: version 1 = the per-call fill switch was on at the save (WP7 as shipped, kept so old records load as before);
+ * version 2 = the runtime has an MTP KV at all (the fill switch changes per step and says nothing about the state). */
+static uint32_t q4w_flags(const p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi, uint32_t version) {
     const bool last = hi == P36_N_LAYER;
     uint32_t f = 0;
     if (rt->qsa_max_blocks) f |= P36_Q4SC_F_QSA;
@@ -64,7 +71,7 @@ static uint32_t q4w_flags(const p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi
     if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER) && rt->q4_ple_state) f |= P36_Q4SC_F_PLE;
     if (last) {
         f |= P36_Q4SC_F_LAST;
-        if (rt->mtp_enabled && rt->mtp_full.k) f |= P36_Q4SC_F_MTP;
+        if ((version >= P36_Q4SC_VERSION_2 || rt->mtp_enabled) && rt->mtp_full.k) f |= P36_Q4SC_F_MTP;
         if (rt->qsa_max_blocks && rt->qsa_kpool_q8[P36_N_LAYER]) f |= P36_Q4SC_F_QSA_MTP;
         if (rt->last_h_raw) f |= P36_Q4SC_F_LAST_H_RAW;
     }
@@ -179,10 +186,11 @@ int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, u
     sl->gen = rt->q4_snap_gen;
     sl->tok_hash = q4w_tok_hash(s, pos);
     sl->logits_valid = with_logits;
+    sl->mtp_end = (last && rt->mtp_full.k) ? (s->q4_mtp_end < pos ? s->q4_mtp_end : pos) : 0u;   /* card #280 */
     sl->valid = true;
     if (getenv("P36_SNAP_PROF"))
-        fprintf(stderr, "p36 q4 snap [%u,%u) id=%u pos=%u bytes=%llu\n", il_start, il_end, snap_id, pos,
-                (unsigned long long)total);
+        fprintf(stderr, "p36 q4 snap [%u,%u) id=%u pos=%u bytes=%llu mtp_end=%u\n", il_start, il_end, snap_id, pos,
+                (unsigned long long)total, sl->mtp_end);
 done:
     return ret;
 }
@@ -233,18 +241,26 @@ int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, u
     s->checkpoint_valid = true;
     q4w_after_restore(s, rt);
     s->logits_stale = !(il_end == P36_N_LAYER && sl->logits_valid);
+    /* card #280: the snapshot's MTP KV watermark.  The MTP KV rows below it are not copied (same rule as the KV: rows
+     * < pos are not rewritten while the prefix hash holds); the owner combines this with its live watermark, which
+     * catches the one case where they were (qs_mtp_kv_after_rollback). */
+    s->q4_mtp_end = sl->mtp_end;
 done:
     return ret;
 }
 
 /* ---- SAVE / LOAD (records, p36_q4snap_fmt.h) ---- */
 
-/* The header this session would write (flags without LOGITS) for [lo, hi) at rows / kv_from / parts. */
+/* The header this session would write (flags without LOGITS) for [lo, hi) at rows / kv_from / parts.
+ * version 0 = the writer's choice: version 2 (MTP KV watermark) when the last stage has an MTP KV, else version 1 (the
+ * same bytes as before card #280, so a record without MTP still loads in an older build).  Else the record's version
+ * (a loader building the header it expects).  mtp_end (version 2 writer): s->q4_mtp_end, capped at rows. */
 static void q4w_hdr(p36_session *s, p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi, uint32_t rows,
-                    uint32_t kv_from, uint32_t parts, p36_q4sc_hdr *h) {
+                    uint32_t kv_from, uint32_t parts, uint32_t version, p36_q4sc_hdr *h) {
     memset(h, 0, sizeof(*h));
+    if (!version) version = (hi == P36_N_LAYER && rt->mtp_full.k) ? P36_Q4SC_VERSION_2 : P36_Q4SC_VERSION_1;
     h->magic = P36_Q4SC_MAGIC;
-    h->version = P36_Q4SC_VERSION;
+    h->version = version;
     h->il_start = lo;
     h->il_end = hi;
     h->rows = rows;
@@ -252,10 +268,12 @@ static void q4w_hdr(p36_session *s, p36_vulkan_runtime *rt, uint32_t lo, uint32_
     h->type_k = (uint32_t)s->engine->cache_type_k;
     h->type_v = (uint32_t)s->engine->cache_type_v;
     h->parts = parts;
-    h->flags = q4w_flags(rt, lo, hi);
+    h->flags = q4w_flags(rt, lo, hi, version);
     h->ctx = (uint32_t)s->ctx_size;
     h->prefill_cap = rt->prefill_cap;
     h->cfg_hash = p36_qwen4_stage_config_hash(s);
+    if (version >= P36_Q4SC_VERSION_2 && (h->flags & P36_Q4SC_F_MTP))
+        h->mtp_end = s->q4_mtp_end < rows ? s->q4_mtp_end : rows;
 }
 
 uint64_t p36_qwen4_stage_save_bytes(p36_session *s, uint32_t il_start, uint32_t il_end, uint32_t kv_from, uint32_t parts) {
@@ -263,7 +281,7 @@ uint64_t p36_qwen4_stage_save_bytes(p36_session *s, uint32_t il_start, uint32_t 
     p36_q4sc_hdr h;
     p36_q4sc_geom g;
     if (q4w_check(s, il_start, il_end, &rt, NULL, 0) != 0 || !s->checkpoint_valid) return 0;
-    q4w_hdr(s, rt, il_start, il_end, (uint32_t)s->checkpoint.len, kv_from, parts, &h);
+    q4w_hdr(s, rt, il_start, il_end, (uint32_t)s->checkpoint.len, kv_from, parts, 0u, &h);
     if ((parts & P36_Q4SC_PART_TAIL) && il_end == P36_N_LAYER && !s->logits_stale) h.flags |= P36_Q4SC_F_LOGITS;
     if (p36_q4sc_hdr_check(&h, P36_N_LAYER)) return 0;
     q4w_geom(s, rt, &g);
@@ -302,13 +320,15 @@ static int q4w_body(p36_vulkan_runtime *rt, const p36_q4sc_hdr *h, bool write, F
             }
         }
         if (h->flags & P36_Q4SC_F_MTP) {
+            /* v1: rows [from, rows).  v2 (card #280): rows [from, mtp_end), the rows below the watermark */
             p36_vulkan_full_attn_cache *c = &rt->mtp_full;
-            if (!c->k || !c->v || c->cap < rows) {
+            const uint32_t mn = p36_q4sc_mtp_rows(h);
+            if (!c->k || !c->v || (mn && c->cap < from + mn)) {
                 p36_payload_set_err(err, errlen, "qwen4 stage ckpt: MTP KV cache is shorter than the checkpoint");
                 return 1;
             }
-            if (Q4W_IO(c->k, (uint64_t)from * c->k_row_bytes, (uint64_t)(rows - from) * c->k_row_bytes) != 0 ||
-                Q4W_IO(c->v, (uint64_t)from * c->v_row_bytes, (uint64_t)(rows - from) * c->v_row_bytes) != 0)
+            if (mn && (Q4W_IO(c->k, (uint64_t)from * c->k_row_bytes, (uint64_t)mn * c->k_row_bytes) != 0 ||
+                       Q4W_IO(c->v, (uint64_t)from * c->v_row_bytes, (uint64_t)mn * c->v_row_bytes) != 0))
                 return 1;
         }
         if (h->flags & P36_Q4SC_F_QSA_MTP) {
@@ -361,13 +381,15 @@ int p36_qwen4_stage_save(p36_session *s, uint32_t il_start, uint32_t il_end, uin
     if (!fp) Q4W_FAIL(-EINVAL, "qwen4 stage_save: no file");
     if (!s->checkpoint_valid || s->checkpoint.len <= 0) Q4W_FAIL(-EINVAL, "qwen4 stage_save: session has no valid checkpoint");
     if (q4w_verify_pending(s)) Q4W_FAIL(-EBUSY, "qwen4 stage_save: an MTP verify is pending, commit it first");
-    q4w_hdr(s, rt, il_start, il_end, (uint32_t)s->checkpoint.len, kv_from, parts, &h);
+    q4w_hdr(s, rt, il_start, il_end, (uint32_t)s->checkpoint.len, kv_from, parts, 0u, &h);
     if ((parts & P36_Q4SC_PART_TAIL) && il_end == P36_N_LAYER && q4w_logits_current(s, rt)) h.flags |= P36_Q4SC_F_LOGITS;
     const char *why = p36_q4sc_hdr_check(&h, P36_N_LAYER);
     if (why) Q4W_FAIL(-EINVAL, "qwen4 stage_save: %s (rows %u, kv_from %u, parts %u)", why, h.rows, kv_from, parts);
-    uint32_t w[P36_Q4SC_HDR_WORDS];
+    uint32_t w[P36_Q4SC_HDR_WORDS + P36_Q4SC_EXT_WORDS];
     p36_q4sc_hdr_pack(&h, w);
-    for (uint32_t i = 0; i < P36_Q4SC_HDR_WORDS; i++)
+    p36_q4sc_ext_pack(&h, w + P36_Q4SC_HDR_WORDS);
+    const uint32_t nw = P36_Q4SC_HDR_WORDS + p36_q4sc_ext_words(h.version);
+    for (uint32_t i = 0; i < nw; i++)
         if (p36_payload_write_u32(fp, w[i], err, errlen) != 0) Q4W_FAIL(-EIO, "qwen4 stage_save: header write failed");
     if (q4w_body(rt, &h, true, fp, NULL, err, errlen) != 0) { ret = -EIO; goto done; }
 done:
@@ -388,24 +410,46 @@ int p36_qwen4_stage_load(p36_session *s, uint32_t il_start, uint32_t il_end, FIL
     for (uint32_t i = 0; i < P36_Q4SC_HDR_WORDS; i++)
         if (p36_payload_read_u32(fp, &w[i], &remaining, err, errlen) != 0) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: short header");
     p36_q4sc_hdr_unpack(w, &h);
+    if (h.version == P36_Q4SC_VERSION_2) {   /* card #280: the extension (MTP KV watermark) follows the header */
+        uint32_t x[P36_Q4SC_EXT_WORDS];
+        for (uint32_t i = 0; i < P36_Q4SC_EXT_WORDS; i++)
+            if (p36_payload_read_u32(fp, &x[i], &remaining, err, errlen) != 0) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: short header");
+        const char *xw = p36_q4sc_ext_unpack(x, &h);
+        if (xw) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: %s", xw);
+    }
     const char *why = p36_q4sc_hdr_check(&h, P36_N_LAYER);
     if (why) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: %s", why);
-    q4w_hdr(s, rt, il_start, il_end, h.rows, h.kv_from, h.parts, &want);
+    q4w_hdr(s, rt, il_start, il_end, h.rows, h.kv_from, h.parts, h.version, &want);
     if ((why = p36_q4sc_hdr_match(&h, &want)) != NULL) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: %s", why);
     q4w_geom(s, rt, &g);
     if (p36_q4sc_bytes(&h, &g) != bytes)
         Q4W_FAIL(-EBADMSG, "qwen4 stage_load: record is %llu bytes, its header says %llu", (unsigned long long)bytes,
                  (unsigned long long)p36_q4sc_bytes(&h, &g));
-    if ((h.parts & P36_Q4SC_PART_KV) && !p36_session_reserve_kv(s, h.rows, h.kv_from))
-        Q4W_FAIL(-ENOMEM, "qwen4 stage_load: failed to grow the KV cache to %u", h.rows);
+    if (h.parts & P36_Q4SC_PART_KV) {
+        /* the MTP KV grows only while the per-call fill switch is on (p36_vulkan_runtime_reserve_kv): a record with
+         * MTP rows needs it on for the reserve, whatever the last step of this session did */
+        const bool mtp_on = rt->mtp_enabled;
+        if ((h.flags & P36_Q4SC_F_MTP) && rt->mtp_full.k) rt->mtp_enabled = true;
+        const bool ok = p36_session_reserve_kv(s, h.rows, h.kv_from);
+        rt->mtp_enabled = mtp_on;
+        if (!ok) Q4W_FAIL(-ENOMEM, "qwen4 stage_load: failed to grow the KV cache to %u", h.rows);
+    }
     rt->q4_snap_gen++;   /* the state no longer matches any snapshot slot */
     if (q4w_body(rt, &h, false, fp, &remaining, err, errlen) != 0) {
         s->checkpoint_valid = false;
+        s->q4_mtp_end = s->q4_mtp_cov = 0u;
         ret = -EIO;
         goto done;
     }
     if (remaining != 0) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: trailing bytes");
     q4w_after_restore(s, rt);
+    /* card #280: MTP KV watermark.  KV parts extend the restored prefix, the tail sets the watermark (0 for a v1 record:
+     * a hole, so no draft until the request refills) and ends the chain. */
+    s->q4_mtp_cov = p36_q4sc_mtp_cov_after_kv(s->q4_mtp_cov, &h);
+    if (h.parts & P36_Q4SC_PART_TAIL) {
+        s->q4_mtp_end = p36_q4sc_mtp_end_after_tail(s->q4_mtp_cov, &h);
+        s->q4_mtp_cov = 0u;
+    }
     if (h.parts & P36_Q4SC_PART_TAIL) {
         if (h.flags & P36_Q4SC_F_LOGITS) {
             if (!p36_gpu_tensor_read(rt->logits, 0, s->logits, (uint64_t)P36_N_VOCAB * sizeof(float)))
@@ -576,3 +620,11 @@ int p36_qwen4_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint
     return -1;
 }
 #endif
+
+/* Card #280: the MTP KV watermark that SNAPSHOT / SAVE take and ROLLBACK / LOAD give back (both builds). */
+void p36_qwen4_stage_set_mtp_end(p36_session *s, uint32_t end) {
+    if (s) s->q4_mtp_end = end;
+}
+uint32_t p36_qwen4_stage_mtp_end(const p36_session *s) {
+    return s ? s->q4_mtp_end : 0u;
+}

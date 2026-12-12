@@ -132,8 +132,10 @@ typedef struct { uint32_t slot, snap_id, pos, pad; } qs_snap;
 typedef struct { uint32_t slot, rows; uint64_t key; } qs_save;
 typedef struct { int32_t status; uint32_t pad; uint64_t bytes; } qs_save_res;
 typedef struct { uint32_t slot, n_tok; uint64_t key; } qs_load;
-/* logits = 1: the record held the last stage's logits for position rows (a sample-only STEP at rows is served). */
-typedef struct { int32_t status; uint32_t rows, logits, pad; } qs_load_res;
+/* logits = 1: the record held the last stage's logits for position rows (a sample-only STEP at rows is served).
+ * mtp_end (card #280, PROPOSED, was pad = 0): the last stage's MTP KV watermark after the load (version 2 record), <= rows.
+ * 0 = a hole: a version 1 record, a stage without MTP, or a worker from before card #280 (which sends 0 here). */
+typedef struct { int32_t status; uint32_t rows, logits, mtp_end; } qs_load_res;
 /* Record file name of a stage (worker side). */
 static inline int qs_ckpt_name(char *out, size_t cap, const char *dir, uint64_t key, uint32_t lo, uint32_t hi) {
     return snprintf(out, cap, "%s/q4p-%016llx-%u-%u.q4sc", dir, (unsigned long long)key, lo, hi);
@@ -353,5 +355,12 @@ static inline uint32_t qs_mtp_kv_rewind(uint32_t end, uint32_t start_pos, uint32
 }
 /* A speculative cycle may start at pos only when the MTP KV is complete up to it. */
 static inline int qs_mtp_kv_ready(uint32_t end, uint32_t pos) { return end == pos; }
+/* Card #280. WP7 ROLLBACK to a snapshot at pos taken with watermark snap_end (<= pos): the snapshot's watermark, unless
+ * the live one was cut below it since (a rollback to a lower snapshot, after which a draft may have written MTP KV rows
+ * under snap_end): then the hole stays at the live value. Coordinator mirror and worker use the same rule. */
+static inline uint32_t qs_mtp_kv_after_rollback(uint32_t live_end, uint32_t snap_end, uint32_t pos) {
+    uint32_t e = snap_end < pos ? snap_end : pos;
+    return live_end < e ? live_end : e;
+}
 
 #endif

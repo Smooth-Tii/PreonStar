@@ -656,12 +656,17 @@ static int q4w_snap(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_t 
     int32_t rc;
     if (!sl) { rc = -ENOENT; snprintf(err, sizeof(err), "slot does not exist"); }
     else if (sl->v_pending) { rc = -EBUSY; snprintf(err, sizeof(err), "a verify is pending (commit or rewind it first)"); }
-    else if (type == QS_SNAPSHOT) rc = p36_qwen4_stage_snapshot(W->e, sl->s, W->lo, W->hi, q.snap_id, q.pos, err, sizeof(err));
-    else {
+    else if (type == QS_SNAPSHOT) {
+        p36_qwen4_stage_set_mtp_end(sl->s, sl->mtp_kv_end);   /* card #280: the snapshot keeps the watermark */
+        rc = p36_qwen4_stage_snapshot(W->e, sl->s, W->lo, W->hi, q.snap_id, q.pos, err, sizeof(err));
+    } else {
         rc = p36_qwen4_stage_rollback(W->e, sl->s, W->lo, W->hi, q.snap_id, q.pos, err, sizeof(err));
         if (rc == 0) {
-            sl->mtp_kv_end = qs_mtp_kv_rewind(sl->mtp_kv_end, q.pos, 0u);
+            /* card #280: the snapshot's watermark, cut to the live one if that went below it since */
+            sl->mtp_kv_end = qs_mtp_kv_after_rollback(sl->mtp_kv_end, p36_qwen4_stage_mtp_end(sl->s), q.pos);
             sl->logits_pos = UINT32_MAX;   /* the coordinator evaluates at least one token after a rollback */
+            if (sl->spec) p36_qwen4_stage_spec_drop(sl->s, sl->spec);   /* a held cycle belongs to another position */
+            sl->nd_pending = false;
         }
     }
     if (rc != 0) fprintf(stderr, "worker: %s slot %u pos %u id %u: %d %s\n", type == QS_SNAPSHOT ? "snapshot" : "rollback",
@@ -718,6 +723,7 @@ static int q4w_save(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         FILE *f = fopen(tmp, "wb");
         if (!f) { r.status = -errno; snprintf(err, sizeof(err), "cannot create %s: %s", tmp, strerror(errno)); }
         else {
+            p36_qwen4_stage_set_mtp_end(sl->s, sl->mtp_kv_end);   /* card #280: a version 2 record carries it */
             int rc = p36_qwen4_stage_save(sl->s, W->lo, W->hi, 0u, P36_CKPT_KV | P36_CKPT_TAIL, f, err, sizeof(err));
             if (fflush(f) != 0 && rc == 0) { rc = -EIO; snprintf(err, sizeof(err), "write %s: %s", tmp, strerror(errno)); }
             if (fclose(f) != 0 && rc == 0) { rc = -EIO; snprintf(err, sizeof(err), "close %s: %s", tmp, strerror(errno)); }
@@ -730,6 +736,8 @@ static int q4w_save(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         }
     }
     if (r.status != 0) fprintf(stderr, "worker: save slot %u rows %u: %d %s\n", q.slot, q.rows, (int)r.status, err);
+    else fprintf(stderr, "worker: saved slot %u rows %u bytes %llu mtp_end %u\n", q.slot, q.rows, (unsigned long long)r.bytes,
+                 sl ? sl->mtp_kv_end : 0u);
     return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
 }
 
@@ -780,10 +788,18 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         } else {
             (void)utime(path, NULL);   /* recently used: last to be evicted */
             sl->v_pending = false;
-            sl->mtp_kv_end = 0u;       /* the record does not say where the MTP KV ends: no MTP cycle until a new fill */
+            if (sl->spec) p36_qwen4_stage_spec_drop(sl->s, sl->spec);   /* a held cycle is not slot state */
+            sl->nd_pending = false;
+            /* card #280: a version 2 record restores its MTP KV watermark; a version 1 record gives 0 (the hole stays:
+             * no MTP cycle until the request refills). The draft guard (qs_mtp_kv_ready) needs it == the position. */
+            const uint32_t me = W->last && W->mtp_cap ? p36_qwen4_stage_mtp_end(sl->s) : 0u;
+            sl->mtp_kv_end = me <= rows ? me : 0u;
             r.rows = rows;
             r.logits = (W->last && (h.flags & P36_Q4SC_F_LOGITS)) ? 1u : 0u;
+            r.mtp_end = sl->mtp_kv_end;   /* PROPOSED wire (was pad = 0): the coordinator's mirror */
             sl->logits_pos = r.logits ? rows : UINT32_MAX;
+            fprintf(stderr, "worker: loaded slot %u rows %u record v%u mtp_end %u%s\n", q.slot, rows, h.version, sl->mtp_kv_end,
+                    sl->mtp_kv_end == rows ? "" : " (MTP KV hole: no draft until refilled)");
         }
         r.status = rc;
     }

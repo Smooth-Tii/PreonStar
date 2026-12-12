@@ -168,8 +168,14 @@ static bool same_draft(const char *what, int d0, float m0, int d1, float m1) {
     return false;
 }
 
+/* Card #280: this test fills the MTP KV on every row (the engine opens with the fill on and never turns it off), so
+ * the last stage's watermark is its position.  Set it before every snapshot/save the way the p36-stage worker does. */
+static void mtp_mark(chain *c, bool mtp) {
+    if (mtp) p36_qwen4_stage_set_mtp_end(c->s[c->n - 1], c->pos);
+}
+
 /* Save/load part.  Returns failed comparisons. */
-static int run_saveload(chain *c, uint32_t chunk, const float *last_logits) {
+static int run_saveload(chain *c, uint32_t chunk, const float *last_logits, bool mtp) {
     int fails = 0;
     char err[256] = {0}, root[256];
     const size_t vb = (size_t)g_nv * sizeof(float);
@@ -185,6 +191,7 @@ static int run_saveload(chain *c, uint32_t chunk, const float *last_logits) {
         if (!st[k]) { printf("    ckpt open stage %d: %s\n", k, err); fails++; goto out; }
     }
     const uint32_t A = c->pos;
+    mtp_mark(c, mtp);
     for (int k = 0; k < c->n; k++) {
         if (p36_qwen4_ckpt_take(c->s[k], st[k], c->b[k], c->b[k + 1], err, sizeof(err)) != 0 || p36_ckpt_wait(st[k]) != 0) {
             printf("    ckpt take A stage %d: %s / %s\n", k, err, p36_ckpt_last_err(st[k])); fails++; goto out;
@@ -193,6 +200,7 @@ static int run_saveload(chain *c, uint32_t chunk, const float *last_logits) {
     if (chain_steps(c, 16, NULL, toks16, last_logits, rows) != 0) { fails++; goto out; }
     const uint32_t B = c->pos;
     memcpy(lb, rows + (size_t)15 * g_nv, vb);
+    mtp_mark(c, mtp);
     for (int k = 0; k < c->n; k++) {
         if (p36_qwen4_ckpt_take(c->s[k], st[k], c->b[k], c->b[k + 1], err, sizeof(err)) != 0 || p36_ckpt_wait(st[k]) != 0) {
             printf("    ckpt take B stage %d: %s / %s\n", k, err, p36_ckpt_last_err(st[k])); fails++; goto out;
@@ -220,6 +228,11 @@ static int run_saveload(chain *c, uint32_t chunk, const float *last_logits) {
         printf("    stage %d direct record %llu bytes, snapshot slot %llu bytes\n", k, (unsigned long long)want,
                (unsigned long long)p36_qwen4_stage_snapshot_bytes(c->s[k], c->b[k], c->b[k + 1]));
     }
+    /* card #280: the live MTP draft at B (it attends the MTP KV rows [0, B)); a restore must give the same bits */
+    const int tB = argmax_row(lb, g_nv);
+    int dB = -1, dr = -1;
+    float mB = 0.0f, mr = 0.0f;
+    if (mtp && mtp_draft(c, tB, &dB, &mB) != 0) { printf("    MTP draft at B failed\n"); fails++; goto out; }
     if (chain_steps(c, N_STEP, NULL, toksz, lb, lz) != 0) { fails++; goto out; }
     int32_t histB[MAX_HIST];
     memcpy(histB, c->hist, (size_t)B * sizeof(int32_t));
@@ -250,6 +263,12 @@ static int run_saveload(chain *c, uint32_t chunk, const float *last_logits) {
         char what[96];
         snprintf(what, sizeof(what), "%s: logits at %u", how, B);
         if (!rl || !same_rows(what, lb, rl, (size_t)g_nv)) fails++;
+        if (mtp) {   /* card #280: watermark restored (version 2 record) and the MTP KV gives the live draft */
+            const uint32_t me = p36_qwen4_stage_mtp_end(c->s[c->n - 1]);
+            if (me != B) { printf("    %s: MTP watermark %u after the restore, want %u\n", how, me, B); fails++; }
+            snprintf(what, sizeof(what), "%s: MTP draft at %u", how, B);
+            if (mtp_draft(c, tB, &dr, &mr) != 0 || !same_draft(what, dB, mB, dr, mr)) fails++;
+        }
         if (chain_steps(c, N_STEP, toksz, NULL, NULL, rows) != 0) { fails++; goto out; }
         int bad = 0;
         for (int i = 0; i < N_STEP; i++) {
@@ -359,7 +378,7 @@ static int run_chain(chain *c, const p36_tokens *corpus, uint32_t chunk, bool mt
         memcpy(got, rows + (size_t)(N_STEP - 1) * g_nv, vb);
     }
     printf("    refusals checked\n");
-    fails += run_saveload(c, chunk, got);
+    fails += run_saveload(c, chunk, got, mtp);
 out:
     chain_close(c);
     free(pre); free(la); free(got); free(l1); free(lb); free(rows);

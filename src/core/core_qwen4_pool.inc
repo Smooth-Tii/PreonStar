@@ -129,6 +129,7 @@ typedef struct {
     bool bias_known[QS_MAX_SLOTS];
     /* snap_pos[slot][k]: position of snapshot slot k on EVERY stage (S1 and each worker took it), UINT32_MAX = none */
     uint32_t snap_pos[QS_MAX_SLOTS][2];
+    uint32_t snap_mtp[QS_MAX_SLOTS][2]; /* card #280: mtp_end mirror when snapshot k was issued (= the worker's at the snapshot) */
     bool snap_on;                       /* P36_QPOOL_SNAP != 0: snapshot at the end of a prompt (rollback target) */
     bool snap_legacy;                   /* P36_QPOOL_SNAP=legacy: the old rule (every slice end, behind a full drain) */
     bool snap_ok;                       /* every worker answered a SNAPSHOT with 0 once: ordered snapshots are safe */
@@ -1135,6 +1136,9 @@ static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     const bool ordered = Q->nw == 1 && Q->snap_ok && !Q->snap_legacy;
     pthread_mutex_lock(&Q->mu);
     const uint32_t ring_open = Q->tail - Q->head;
+    /* card #280: the mirror advances when a step is sent, and the worker runs the SNAPSHOT after every step sent before
+     * it, so this is the worker's watermark at its snapshot */
+    Q->snap_mtp[slot][snap_id] = Q->mtp_end[slot];
     pthread_mutex_unlock(&Q->mu);
     const double t0 = q4p_now_ms();
     if (!ordered && !q4p_quiesce(Q)) return -EIO;
@@ -1208,7 +1212,7 @@ static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     }
     Q->remote_len[slot] = pos;
     Q->logits_pos[slot] = UINT32_MAX;
-    Q->mtp_end[slot] = qs_mtp_kv_rewind(Q->mtp_end[slot], pos, 0u);
+    Q->mtp_end[slot] = qs_mtp_kv_after_rollback(Q->mtp_end[slot], Q->snap_mtp[slot][snap_id], pos);   /* card #280: = worker */
     s->logits_stale = false;   /* S1 holds no logits; the pool's own mirror is logits_pos */
     s->q4p_pref_valid = false;
     s->q4p_logits_deferred = false;
@@ -1291,9 +1295,10 @@ static int q4pool_save_disk(q4p_pool *Q, p36_session *s, uint64_t key, FILE *fp,
 }
 
 /* LOAD: every worker loads its record of `key`; S1 loads its own from fp (rec bytes). On success every stage stands at
- * tokens[0..rows) and *logits says whether the last stage holds the logits of position rows. */
+ * tokens[0..rows) and *logits says whether the last stage holds the logits of position rows. *mtp_end = the last
+ * stage's MTP KV watermark after the load (card #280; 0 = hole, also from a worker that predates it). */
 static int q4pool_load_disk(q4p_pool *Q, p36_session *s, uint32_t rows, uint64_t key, const int32_t *tokens, FILE *fp,
-                            uint64_t rec, bool *logits, char *err, size_t errlen) {
+                            uint64_t rec, bool *logits, uint32_t *mtp_end, char *err, size_t errlen) {
     const uint32_t slot = (uint32_t)s->q4p_slot;
     const size_t fl = sizeof(qs_load) + (size_t)rows * 4u;
     uint8_t *frame = (uint8_t *)malloc(fl);
@@ -1322,6 +1327,7 @@ static int q4pool_load_disk(q4p_pool *Q, p36_session *s, uint32_t rows, uint64_t
     if (lrc == 0) lrc = p36_qwen4_stage_load_finish(s, tokens, rows, err, errlen);
     int rc = 0;
     *logits = false;
+    *mtp_end = 0u;
     for (int k = 0; k < Q->nw; k++) {
         uint32_t t = 0;
         size_t len = 0;
@@ -1347,7 +1353,10 @@ static int q4pool_load_disk(q4p_pool *Q, p36_session *s, uint32_t rows, uint64_t
             rc = lr.status ? lr.status : -EBADMSG;
             if (err && errlen) snprintf(err, errlen, "%s could not load its stage record: %d", q4p_who(Q, k), (int)lr.status);
         }
-        if (k == Q->nw - 1 && lr.status == 0) *logits = lr.logits != 0u;
+        if (k == Q->nw - 1 && lr.status == 0) {
+            *logits = lr.logits != 0u;
+            *mtp_end = lr.mtp_end <= rows ? lr.mtp_end : 0u;   /* card #280 (PROPOSED wire: was pad = 0) */
+        }
     }
     if (lrc != 0 && rc == 0) rc = lrc;
     return rc;
@@ -1442,7 +1451,8 @@ static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *e
     if (q4p_is_broken(Q) && !q4p_try_reconnect(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
     if (!q4p_quiesce(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
     Q->snap_pos[sl][0] = Q->snap_pos[sl][1] = UINT32_MAX;   /* a load moves every stage off its snapshots */
-    rc = q4pool_load_disk(Q, s, rows, key, tok, fp, rec, &logits, err, errlen);
+    uint32_t mtp_end = 0u;
+    rc = q4pool_load_disk(Q, s, rows, key, tok, fp, rec, &logits, &mtp_end, err, errlen);
     if (rc != 0) {
         p36_session_invalidate(s);   /* S1 and the workers may disagree: the next forward restarts every stage at 0 */
         Q->logits_pos[sl] = UINT32_MAX;
@@ -1450,13 +1460,13 @@ static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *e
     }
     Q->remote_len[sl] = rows;
     Q->logits_pos[sl] = logits ? rows : UINT32_MAX;
-    Q->mtp_end[sl] = 0u;           /* the worker does not know where the MTP KV ends after a load */
+    Q->mtp_end[sl] = mtp_end;      /* card #280: the worker's restored watermark (0 = hole: v1 record or older worker) */
     s->logits_stale = false;       /* S1 holds no logits; the pool mirror is logits_pos */
     s->q4p_pref_valid = false;
     s->q4p_logits_deferred = false;
     if (getenv("P36_SNAP_PROF"))
-        fprintf(stderr, "p36 qpool: slot %d loaded %u rows (key %016llx), last stage logits %s\n", sl, rows,
-                (unsigned long long)key, logits ? "restored" : "absent");
+        fprintf(stderr, "p36 qpool: slot %d loaded %u rows (key %016llx), last stage logits %s, mtp_end %u\n", sl, rows,
+                (unsigned long long)key, logits ? "restored" : "absent", mtp_end);
 out:
     pthread_mutex_unlock(&Q->op_mu);
     free(tok);

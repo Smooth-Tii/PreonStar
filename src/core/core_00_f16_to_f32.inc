@@ -941,6 +941,11 @@ struct p36_session {
     uint8_t *q4p_extra;         /* qs_sample_req + bias pairs for the last stage */
     uint32_t q4p_extra_len;
     uint64_t q4p_bias_hash;
+    /* Card #280: the last stage's MTP KV watermark carried through WP7 (core_qwen4_stage_snap.inc). The owner of the
+     * watermark (the p36-stage worker) sets q4_mtp_end before a SNAPSHOT or SAVE and reads it after a ROLLBACK or LOAD
+     * (p36_qwen4_stage_set_mtp_end / _mtp_end). q4_mtp_cov: MTP KV rows [0, cov) restored by the KV parts loaded so far. */
+    uint32_t q4_mtp_end;
+    uint32_t q4_mtp_cov;
 };
 
 /* Qwen4 BCQ pool coordinator entry points used by the engine, the session and the forward (core_qwen4_pool.inc). */
@@ -1068,6 +1073,7 @@ typedef struct {
     uint64_t bytes;
     uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
     uint32_t pos, lo, hi, gen;
+    uint32_t mtp_end;      /* card #280: the session's MTP KV watermark at the snapshot (<= pos) */
     bool valid;
     bool logits_valid;
 } p36_q4_snap_slot;
