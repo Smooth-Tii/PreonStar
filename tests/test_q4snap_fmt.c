@@ -234,6 +234,49 @@ int main(void) {
         CHECK(cov == 1984u && p36_q4sc_mtp_end_after_tail(cov, &tc) == 1500u, "chain: watermark cut below the delta (cov %u)", cov);
         CHECK(p36_q4sc_mtp_end_after_tail(0u, &tl) == 0u, "tail alone (no KV part loaded): hole");
     }
+    /* card #280 fix (gate run_20261212-074545 phase C): a v1 record written by 0188bae4 with the OLD F_MTP meaning (the
+     * fill switch at the save) goes through the loader's steps of p36_qwen4_stage_load: header words -> unpack ->
+     * check -> match against the loader's want (F_MTP = the runtime has an MTP KV) -> size -> watermark. */
+    {
+        const uint32_t BASE = P36_Q4SC_F_QSA | P36_Q4SC_F_STATE_F16 | P36_Q4SC_F_LAST | P36_Q4SC_F_QSA_MTP |
+                              P36_Q4SC_F_LAST_H_RAW;
+        p36_q4sc_hdr want = hdr(22, 40, 30720, 0, KT, BASE | P36_Q4SC_F_MTP);   /* MTP worker, any fill switch state */
+        want.version = P36_Q4SC_VERSION_2;
+        p36_q4sc_hdr want_nomtp = hdr(22, 40, 30720, 0, KT, BASE);              /* --no-mtp worker */
+        want_nomtp.version = P36_Q4SC_VERSION_2;
+        want.ctx = want_nomtp.ctx = 131072;   /* the gate's ctx: 30720 rows need ctx > rows */
+        for (int with_mtp = 0; with_mtp < 2; with_mtp++) {
+            /* the old writer: F_MTP only when the last step had the fill on; LOGITS present */
+            p36_q4sc_hdr old = hdr(22, 40, 30720, 0, KT, BASE | P36_Q4SC_F_LOGITS | (with_mtp ? P36_Q4SC_F_MTP : 0u));
+            old.ctx = 131072;
+            uint32_t w[P36_Q4SC_HDR_WORDS];
+            p36_q4sc_hdr_pack(&old, w);
+            p36_q4sc_hdr got;
+            p36_q4sc_hdr_unpack(w, &got);
+            CHECK(p36_q4sc_ext_words(got.version) == 0u, "v1: no extension to read");
+            CHECK(p36_q4sc_hdr_check(&got, 40) == NULL, "v1 (fill %s at save) rejected by the check", with_mtp ? "on" : "off");
+            const char *m = p36_q4sc_hdr_match(&got, &want);
+            CHECK(m == NULL, "v1 record (fill %s at save) refused by an MTP worker: %s", with_mtp ? "on" : "off", m ? m : "");
+            CHECK(p36_q4sc_bytes(&got, &g) == p36_q4sc_bytes(&old, &g), "v1 size from the words");
+            CHECK(p36_q4sc_mtp_rows(&got) == (with_mtp ? 30720u : 0u), "v1 MTP rows read: %u", p36_q4sc_mtp_rows(&got));
+            const uint32_t cov = p36_q4sc_mtp_cov_after_kv(0u, &got);
+            CHECK(p36_q4sc_mtp_end_after_tail(cov, &got) == 0u, "v1 load gives watermark 0 (hole recorded)");
+            const char *n = p36_q4sc_hdr_match(&got, &want_nomtp);
+            if (with_mtp) CHECK(n != NULL, "v1 record with MTP rows accepted by a runtime without an MTP KV");
+            else CHECK(n == NULL, "v1 record without MTP refused by a --no-mtp worker: %s", n ? n : "");
+        }
+        /* v1 never relaxes anything else */
+        p36_q4sc_hdr x = hdr(22, 40, 30720, 0, KT, (BASE | P36_Q4SC_F_MTP) & ~(uint32_t)P36_Q4SC_F_STATE_F16);
+        x.ctx = 131072;
+        CHECK(p36_q4sc_hdr_match(&x, &want) != NULL, "v1: GDN precision mismatch accepted");
+        /* v2 stays strict on F_MTP: a v2 record and the runtime agree on the allocation */
+        p36_q4sc_hdr v = v2(hdr(22, 40, 30720, 0, KT, BASE), 0);
+        v.ctx = 131072;
+        CHECK(p36_q4sc_hdr_match(&v, &want) != NULL, "v2 without MTP accepted by an MTP runtime");
+        v = v2(hdr(22, 40, 30720, 0, KT, BASE | P36_Q4SC_F_MTP), 30720);
+        v.ctx = 131072;
+        CHECK(p36_q4sc_hdr_match(&v, &want) == NULL, "v2 with MTP refused by an MTP runtime");
+    }
     printf("test_q4snap_fmt: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

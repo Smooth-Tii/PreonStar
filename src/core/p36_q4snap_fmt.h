@@ -183,14 +183,25 @@ static inline uint64_t p36_q4sc_bytes(const p36_q4sc_hdr *h, const p36_q4sc_geom
 }
 
 /* Does a stored header fit the session that loads it?  `want` carries the loader's range, cache types, ctx, prefill cap,
- * config hash and the flags its runtime implies (LOGITS is the writer's choice and is not compared).  NULL if it fits. */
+ * config hash and the flags its runtime implies, with F_MTP = "the runtime has an MTP KV" (the version 2 meaning).
+ * LOGITS is the writer's choice and is not compared.  NULL if it fits.
+ * Version 1 records (card #280 fix): their F_MTP followed the per-call fill switch at the save, which says nothing about
+ * the layout, so it is not compared.  A v1 record without F_MTP (saved after a step without fill) loads into a runtime
+ * with an MTP KV: no MTP rows to read, and the watermark becomes 0 anyway (p36_q4sc_mtp_end_after_tail).  A v1 record
+ * WITH F_MTP still needs an MTP KV to read its rows into. */
 static inline const char *p36_q4sc_hdr_match(const p36_q4sc_hdr *got, const p36_q4sc_hdr *want) {
     if (got->il_start != want->il_start || got->il_end != want->il_end) return "layer range differs";
     if (got->type_k != want->type_k || got->type_v != want->type_v) return "KV cache types differ";
     if (got->ctx != want->ctx) return "context size differs (QSA block count)";
     if (got->prefill_cap != want->prefill_cap) return "prefill cap differs";
     if (got->cfg_hash != want->cfg_hash) return "stage config hash differs";
-    if ((got->flags & ~(uint32_t)P36_Q4SC_F_LOGITS) != (want->flags & ~(uint32_t)P36_Q4SC_F_LOGITS))
+    uint32_t ign = P36_Q4SC_F_LOGITS;
+    if (got->version < P36_Q4SC_VERSION_2) {
+        if ((got->flags & P36_Q4SC_F_MTP) && !(want->flags & P36_Q4SC_F_MTP))
+            return "the record holds MTP KV rows, this runtime has no MTP KV";
+        ign |= P36_Q4SC_F_MTP;
+    }
+    if ((got->flags & ~ign) != (want->flags & ~ign))
         return "runtime layout flags differ (QSA, MTP, GDN precision, PLE)";
     return NULL;
 }

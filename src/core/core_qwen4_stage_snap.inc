@@ -61,8 +61,9 @@ static void q4w_geom(const p36_session *s, const p36_vulkan_runtime *rt, p36_q4s
 }
 
 /* Layout flags this runtime implies for [lo, hi) in a record of `version`.  LOGITS is added by the writer.
- * F_MTP: version 1 = the per-call fill switch was on at the save (WP7 as shipped, kept so old records load as before);
- * version 2 = the runtime has an MTP KV at all (the fill switch changes per step and says nothing about the state). */
+ * F_MTP: version 1 = the per-call fill switch was on at the save (WP7 as shipped; only a v1 writer uses it, and a v1
+ * writer runs only without an MTP KV, so it is 0 there); version 2 = the runtime has an MTP KV at all (the fill switch
+ * changes per step and says nothing about the state).  The loader always builds `want` with the version 2 meaning. */
 static uint32_t q4w_flags(const p36_vulkan_runtime *rt, uint32_t lo, uint32_t hi, uint32_t version) {
     const bool last = hi == P36_N_LAYER;
     uint32_t f = 0;
@@ -419,7 +420,9 @@ int p36_qwen4_stage_load(p36_session *s, uint32_t il_start, uint32_t il_end, FIL
     }
     const char *why = p36_q4sc_hdr_check(&h, P36_N_LAYER);
     if (why) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: %s", why);
-    q4w_hdr(s, rt, il_start, il_end, h.rows, h.kv_from, h.parts, h.version, &want);
+    /* want: F_MTP = the runtime has an MTP KV, for every record version; p36_q4sc_hdr_match does not compare a v1
+     * record's F_MTP (it followed the fill switch at the save), so a v1 record loads whatever the switch is now */
+    q4w_hdr(s, rt, il_start, il_end, h.rows, h.kv_from, h.parts, P36_Q4SC_VERSION_2, &want);
     if ((why = p36_q4sc_hdr_match(&h, &want)) != NULL) Q4W_FAIL(-EBADMSG, "qwen4 stage_load: %s", why);
     q4w_geom(s, rt, &g);
     if (p36_q4sc_bytes(&h, &g) != bytes)
