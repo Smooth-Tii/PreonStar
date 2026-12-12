@@ -16,14 +16,21 @@ static void test_table(void) {
     p36_mtp_load_table t;
     char err[128], txt[160];
     CHECK(p36_mtp_load_parse("default", &t, err, sizeof(err)) == 0 && t.on, "default parses");
-    CHECK(p36_mtp_load_k(&t, 1) == P36_MTP_LOAD_D && p36_mtp_load_k(&t, 2) == P36_MTP_LOAD_D &&
-          p36_mtp_load_k(&t, 3) == P36_MTP_LOAD_D && p36_mtp_load_k(&t, 4) == 0 && p36_mtp_load_k(&t, 8) == 0,
-          "default: 1..3 streams d, 4+ plain");
+    for (int n = 1; n <= P36_MTP_LOAD_MAX_N; n++)
+        CHECK(p36_mtp_load_k(&t, n) == P36_MTP_LOAD_D, "default: MTP (d) at every stream count (SPEED_2NODE v3.0)");
     CHECK(p36_mtp_load_k(&t, 0) == P36_MTP_LOAD_D && p36_mtp_load_k(&t, -3) == P36_MTP_LOAD_D, "n < 1 reads as 1");
-    CHECK(p36_mtp_load_k(&t, 99) == 0, "n above the table reads as the largest entry");
+    CHECK(p36_mtp_load_k(&t, 99) == P36_MTP_LOAD_D, "n above the table reads as the largest entry");
     p36_mtp_load_format(&t, txt, sizeof(txt));
-    CHECK(!strcmp(txt, "1:d,4:0"), "format merges runs");
+    CHECK(!strcmp(txt, "1:d"), "default formats as 1:d");
     p36_mtp_load_table t2;
+    CHECK(p36_mtp_load_parse("1:d,2:d,3:d,4:d", &t2, err, sizeof(err)) == 0 && !memcmp(&t, &t2, sizeof(t)),
+          "default == 1:d,2:d,3:d,4:d");
+    CHECK(p36_mtp_load_parse("strong", &t2, err, sizeof(err)) == 0 && !memcmp(&t, &t2, sizeof(t)), "strong == default");
+    CHECK(p36_mtp_load_parse("weak", &t, err, sizeof(err)) == 0 && t.on && p36_mtp_load_k(&t, 1) == P36_MTP_LOAD_D &&
+          p36_mtp_load_k(&t, 2) == 0 && p36_mtp_load_k(&t, 4) == 0 && p36_mtp_load_k(&t, 16) == 0,
+          "weak (nf4b-class): MTP at 1 stream, plain batched from 2");
+    p36_mtp_load_format(&t, txt, sizeof(txt));
+    CHECK(!strcmp(txt, "1:d,2:0"), "weak formats as 1:d,2:0");
     CHECK(p36_mtp_load_parse(txt, &t2, err, sizeof(err)) == 0 && !memcmp(&t, &t2, sizeof(t)), "format round trip");
 
     CHECK(p36_mtp_load_parse("1:3,2:2,4:0", &t, err, sizeof(err)) == 0, "explicit table parses");

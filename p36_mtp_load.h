@@ -8,7 +8,8 @@
  * Table syntax (--qpool-mtp-load): "N:V[,N:V...]". N = stream count 1..P36_MTP_LOAD_MAX_N, strictly increasing, the
  * first N is 1; an entry holds from its N up to the next N - 1, the last one up to every larger count. V = "d" (the
  * worker's own draft depth, exactly the fixed-mode MTP path) or 0..P36_MTP_LOAD_MAX_K. "fixed" = the feature is off
- * (a request is MTP or not for its whole life, as before). "default" = P36_MTP_LOAD_DEFAULT. */
+ * (a request is MTP or not for its whole life, as before). "default" / "strong" = P36_MTP_LOAD_DEFAULT (MTP at every
+ * load), "weak" = P36_MTP_LOAD_WEAK (an nf4b-class head: MTP at 1 stream only). */
 #ifndef P36_MTP_LOAD_H
 #define P36_MTP_LOAD_H
 
@@ -20,10 +21,14 @@
 #define P36_MTP_LOAD_MAX_N 16
 #define P36_MTP_LOAD_MAX_K 16
 #define P36_MTP_LOAD_D (-1)
-/* Proposed default, evidence in DESIGN.md section 5: his BCQ on 2 nodes, np1 MTP 1.25-1.48x, np2 aggregate MTP on
- * +12.0% (151.3 vs 135.1), np2 batching forms no group (G = 1), np4 batching 1.34x (nf4b). np3 is unmeasured: the
- * estimate (MTP about np2's 151, batching {2}+{1} about 136) is a hypothesis the gate's np3 arm decides. nf4b: 2:0. */
-#define P36_MTP_LOAD_DEFAULT "1:d,2:d,3:d,4:0"
+/* Presets (DESIGN.md section 5). "default" = "strong" = MTP at every load: stock BCQ v3.0 on 2 nodes, cut 22
+ * (SPEED_2NODE.md), aggregate decode median t/s, fixed MTP-on vs fixed MTP-off: np1 109.8 vs 71.4, np2 192.1 vs 137.5,
+ * np4 200.4 vs 189.3 (batched); the old default's 4:0 gave 187.8 at np4. "weak" = an nf4b-class MTP head: np2 MTP on was
+ * -3.4% on nf4b (POOL_INT_STATUS.md), batching wins from 2 streams. bcq.json has no optional metadata slot to carry the
+ * class, so the server does not guess it: "default" applies whenever the last stage reports QS_CAP_MTP (without it no
+ * request runs MTP anyway) and an nf4b-class model is started with --qpool-mtp-load weak. */
+#define P36_MTP_LOAD_DEFAULT "1:d"
+#define P36_MTP_LOAD_WEAK "1:d,2:0"
 
 typedef struct {
     int on;                             /* 0 = fixed mode (legacy) */
@@ -38,7 +43,8 @@ static inline int p36_mtp_load_parse(const char *spec, p36_mtp_load_table *t, ch
     if (err && errlen) err[0] = '\0';
     if (!spec || !spec[0]) { if (err && errlen) snprintf(err, errlen, "empty MTP load table"); return -1; }
     if (!strcmp(spec, "fixed") || !strcmp(spec, "off")) return 0;
-    if (!strcmp(spec, "default")) spec = P36_MTP_LOAD_DEFAULT;
+    if (!strcmp(spec, "default") || !strcmp(spec, "strong")) spec = P36_MTP_LOAD_DEFAULT;
+    else if (!strcmp(spec, "weak")) spec = P36_MTP_LOAD_WEAK;
     int keys[P36_MTP_LOAD_MAX_N], vals[P36_MTP_LOAD_MAX_N], n = 0;
     const char *p = spec;
     while (*p) {
