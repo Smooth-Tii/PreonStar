@@ -26,8 +26,10 @@
 enum { Q4S_MODE_NORMAL = 0, Q4S_MODE_VERIFY = 1, Q4S_MODE_CLOVER = 2 };
 
 /* Common checks of every stage call.  Fills *rt_out. */
-static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
+/* allow_vision: only the whole-model mark/rollback (core_qwen4_stage_snap.inc) takes vision sessions; the stage
+ * forward cannot carry image rows. */
+static int q4s_check_vis(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                         p36_vulkan_runtime **rt_out, char *err, size_t errlen, bool allow_vision) {
     if (!e || e->variant != P36_VARIANT_QWEN4EXP || !p36_engine_uses_vulkan_runtime(e)) {
         if (err && errlen) snprintf(err, errlen, "qwen4 stage: needs a Qwen4 engine on the Vulkan backend");
         return -EINVAL;
@@ -46,12 +48,17 @@ static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t 
                      il_start, il_end, elo, ehi, rt->layer_lo, rt->layer_hi);
         return -EINVAL;
     }
-    if (s->vision_state) {
+    if (s->vision_state && !allow_vision) {
         if (err && errlen) snprintf(err, errlen, "qwen4 stage: vision sessions are not supported in stage mode");
         return -ENOTSUP;
     }
     *rt_out = rt;
     return 0;
+}
+
+static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
+    return q4s_check_vis(e, s, il_start, il_end, rt_out, err, errlen, false);
 }
 
 /* One stage forward of n_tok rows of one session at pos0.  in_x (il_start > 0) and out_x

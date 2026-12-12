@@ -338,6 +338,8 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--api-key-file FILE", "Same, keys read one per line from FILE.");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
+    opt(fp, c, "-v, --verbose", "Also log prefill/decode progress lines and image cache hits.");
+    opt(fp, c, "--debug", "Log everything: -v, every generated token, and (without --trace) the full trace on stderr.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
     para(fp, c, "The model ID follows the loaded GGUF: qwen3.6-35b-a3b or kat-coder-v2.5-dev.");
     para(fp, c, "llama-server flags work with their llama.cpp meaning: --ctx-size, --mmproj, --chat-template-file, --n-predict, --jinja, --seed, --alias, -np/--parallel (-c split across slots), --chat-template-kwargs, --reasoning-budget; device/batch flags (-ngl, -fa, -b, -ub, ...) are accepted. Responses carry llama.cpp timings.");

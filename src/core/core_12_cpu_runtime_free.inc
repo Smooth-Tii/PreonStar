@@ -408,6 +408,7 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->top2[0]);
     p36_gpu_tensor_free(rt->top2[1]);
     p36_gpu_tensor_free(rt->topk8);
+    p36_gpu_tensor_free(rt->topk64);
     p36_gpu_tensor_free(rt->minp_pack);
     p36_gpu_tensor_free(rt->scores);
     p36_gpu_tensor_free(rt->mtp_full.k);
@@ -728,6 +729,7 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     rt->top2[0] = p36_gpu_tensor_alloc(2u * sizeof(int32_t));
     rt->top2[1] = p36_gpu_tensor_alloc(2u * sizeof(int32_t));
     rt->topk8 = p36_gpu_tensor_alloc(8u * (sizeof(int32_t) + sizeof(float)));
+    rt->topk64 = p36_gpu_tensor_alloc(64u * (sizeof(int32_t) + sizeof(float)));
     rt->minp_pack = p36_gpu_tensor_alloc(P36_GPU_MINP_BYTES(P36_N_VOCAB));
     if (!rt->logits || !rt->top2[0] || !rt->top2[1] || !rt->topk8 || !rt->minp_pack) goto fail;
     if (enable_mtp) {

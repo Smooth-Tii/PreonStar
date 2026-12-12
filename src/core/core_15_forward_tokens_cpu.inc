@@ -732,7 +732,31 @@ static bool p36_vulkan_prepare_attn_heads(p36_gpu_tensor *dst,
  * sequence (rt's own scratch in the single-session forward, row views of the batch scratch in the
  * Qwen4 batched decode).  Everything stateful (KV, QSA pool, scores, qsa_* scratch) comes
  * from rt, so a batched row runs exactly the calls of its own n_tok = 1 forward. */
+/* M-RoPE position (t, h, w) of KV row `row` in a vision session: an image row sits on its
+ * grid, a text row at row + the rope_delta of the images before it (the layout
+ * p36_session_sync_vision feeds the forward).  vision_open counts the image being prefilled. */
+static void p36_session_row_mrope(const p36_session *s, uint32_t row, uint32_t out[3]) {
+    int32_t delta = 0;
+    const size_t n = s->vision_spans ? s->vision_count + (s->vision_open ? 1u : 0u) : 0u;
+    for (size_t k = 0; k < n; k++) {
+        const p36_vision_span *sp = &s->vision_spans[k];
+        const uint32_t start = sp->token_start, end = start + sp->embedding.token_count;
+        const uint32_t gw = sp->embedding.grid_width, gh = sp->embedding.grid_height;
+        if (row < start) break;
+        const uint32_t base = (uint32_t)((int32_t)start + delta);
+        if (row < end) {
+            out[0] = base;
+            out[1] = base + (row - start) / gw;
+            out[2] = base + (row - start) % gw;
+            return;
+        }
+        delta = (int32_t)(base + (gw > gh ? gw : gh)) - (int32_t)end;
+    }
+    out[0] = out[1] = out[2] = (uint32_t)((int32_t)row + delta);
+}
+
 static bool p36_full_attn_core_vulkan(p36_vulkan_runtime *rt,
+                                      const p36_session *vs,
                                       const p36_model *m,
                                       const p36_layer_weights *l,
                                       p36_vulkan_full_attn_cache *cache,
@@ -804,7 +828,17 @@ static bool p36_full_attn_core_vulkan(p36_vulkan_runtime *rt,
                        g_p36_qwen4.layer[il].idx_q_proj != NULL &&
                        g_p36_qwen4.layer[il].idx_q_norm != NULL &&
                        g_p36_qwen4.layer[il].idx_k_norm != NULL &&
-                       !positions && rope_pos0 == pos0 && !quality && !rt->clover_preview);
+                       (vs && vs->vision_state ? true : !positions && rope_pos0 == pos0) &&
+                       !quality && !rt->clover_preview);
+    /* Vision session: the indexer rotates with the main attention's M-RoPE positions. */
+    p36_qsa_rope qrope = {0}, *qrope_p = NULL;
+    if (qsa_active && vs && vs->vision_state) {
+        qrope.rope_pos0 = rope_pos0;
+        qrope.mpos = positions;
+        for (uint32_t p = pos0 & ~3u; p < pos0; p++)
+            p36_session_row_mrope(vs, p, qrope.pre + 3u * (p - (pos0 & ~3u)));
+        qrope_p = &qrope;
+    }
     bool attn_ok = true;
     if (qsa_active) {
         const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];
@@ -840,7 +874,7 @@ static bool p36_full_attn_core_vulkan(p36_vulkan_runtime *rt,
                           q_in, k_in, m->map, m->size,
                           ql->idx_q_norm->abs_offset, ql->idx_k_norm->abs_offset,
                           pos0, n_tok, q_stride, k_stride, k_off,
-                          (qsa_need_sparse && !kv_only) ? 1u : 0u, P36_RMS_EPS) != 0;
+                          (qsa_need_sparse && !kv_only) ? 1u : 0u, P36_RMS_EPS, qrope_p) != 0;
         }
         if (kv_only) {
             /* pooled index keys and kraw_tail are updated: done */
@@ -894,6 +928,7 @@ static bool p36_full_attn_core_vulkan(p36_vulkan_runtime *rt,
 }
 
 static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
+                                               const p36_session *vs,
                                                const p36_model *m,
                                                const p36_layer_weights *l,
                                                p36_vulkan_full_attn_cache *cache,
@@ -944,7 +979,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         fprintf(stderr, "p36: full_attn attn_v failed at layer=%u pos=%u\n", il, pos0);
         return false;
     }
-    if (!p36_full_attn_core_vulkan(rt, m, l, cache, quality, il, pos0, rope_pos0, positions, n_tok,
+    if (!p36_full_attn_core_vulkan(rt, vs, m, l, cache, quality, il, pos0, rope_pos0, positions, n_tok,
                                    qkv_in, kv_only, rt->attn_qg, rt->attn_q, rt->attn_k, rt->attn_v,
                                    rt->attn_out)) {
         return false;
@@ -981,6 +1016,7 @@ static bool p36_forward_full_attn_vulkan(p36_session *s,
     e = s->engine;
     rt = (p36_vulkan_runtime *)s->runtime;
     return p36_forward_full_attn_vulkan_model(rt,
+                                              s,
                                               &e->model,
                                               l,
                                               &rt->full[il],
@@ -1567,7 +1603,7 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
     /* kv_only (prompt KV fill, post-commit refresh): the MTP layer's K/V and QSA keys are all
      * these rows leave behind; the next draft starts from q4_last_h, not q4_mtp_cur. */
     rt->attn_kv_only = kv_only;
-    const bool attn_ok = p36_forward_full_attn_vulkan_model(rt, &e->model, ml, &rt->mtp_full,
+    const bool attn_ok = p36_forward_full_attn_vulkan_model(rt, s, &e->model, ml, &rt->mtp_full,
                                             e->quality, P36_N_LAYER, pos0,
                                             (uint32_t)((int32_t)pos0 + s->rope_delta),
                                             NULL, n_tok, rt->norm, rt->next_hidden);
@@ -2625,7 +2661,7 @@ static bool p36_qwen4_batch_full_attn(p36_engine *e, p36_vulkan_runtime *b, cons
         p36_gpu_tensor *ao = p36_vulkan_row(b->attn_out, r, P36_N_SSM_INNER);
         const uint32_t pos = row[r].pos;
         bool ok = in && qg && q && k && v && ao &&
-                  p36_full_attn_core_vulkan(rt, m, l, &rt->full[il], e->quality, il, pos,
+                  p36_full_attn_core_vulkan(rt, row[r].s, m, l, &rt->full[il], e->quality, il, pos,
                                             (uint32_t)((int32_t)pos + row[r].s->rope_delta), NULL, 1u,
                                             in, false, qg, q, k, v, ao);
         p36_gpu_tensor_free(ao);
@@ -3269,12 +3305,21 @@ static bool p36_vulkan_spec_commit_partial_range(p36_session *s, uint32_t commit
                 const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];
                 uint32_t k_stride = ql->idx_k_proj ? 128u : 640u;
                 uint32_t k_off    = ql->idx_k_proj ? 0u   : 512u;
+                /* a verify runs on text rows only: they sit at pos + rope_delta */
+                p36_qsa_rope qrope = {0};
+                if (s->vision_state) {
+                    const uint32_t p0 = rt->qsa_spec_pos0;
+                    qrope.rope_pos0 = (uint32_t)((int32_t)p0 + s->rope_delta);
+                    for (uint32_t p = p0 & ~3u; p < p0; p++)
+                        p36_session_row_mrope(s, p, qrope.pre + 3u * (p - (p0 & ~3u)));
+                }
                 if (!p36_gpu_qsa_pool_qrope_tensor(
                         rt->qsa_q, rt->qsa_kraw_tail[il], rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
                         rt->qsa_spec_qk_rows[il], rt->qsa_spec_qk_rows[il],
                         e->model.map, e->model.size,
                         ql->idx_q_norm->abs_offset, ql->idx_k_norm->abs_offset,
-                        rt->qsa_spec_pos0, commit_n, k_stride, k_stride, k_off, 0u, P36_RMS_EPS)) {
+                        rt->qsa_spec_pos0, commit_n, k_stride, k_stride, k_off, 0u, P36_RMS_EPS,
+                        s->vision_state ? &qrope : NULL)) {
                     return false;
                 }
             }
@@ -3435,6 +3480,7 @@ static bool p36_mtp_forward_vulkan(p36_session *s,
                                              1,
                                              P36_RMS_EPS)) return false;
     if (!p36_forward_full_attn_vulkan_model(rt,
+                                            s,
                                             &e->mtp_model,
                                             l,
                                             &rt->mtp_full,

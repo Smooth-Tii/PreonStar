@@ -1029,6 +1029,46 @@ int p36_gpu_topk8_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *logits,
     return ok;
 }
 
+/* topk64.comp: tile passes of TILE pairs -> K pairs until one tile is left.
+ * Pairs ping-pong between [0, n_a) and [n_a, n_a + n_b) of one scratch buffer. */
+int p36_gpu_topk64_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *logits,
+                          uint32_t count) {
+    enum { TILE = 1024u, K = 64u };
+    if (!p36_vk_env_default_on("P36_VK_TOPK64")) return 0;
+    if (count == 0u ||
+        !p36_gpu_tensor_range_ok(logits, 0, (uint64_t)count * sizeof(float)) ||
+        !p36_gpu_tensor_range_ok(out, 0, K * (sizeof(int32_t) + sizeof(float)))) return 0;
+    const uint32_t n_a = (count + TILE - 1u) / TILE * K;
+    const uint32_t n_b = (n_a + TILE - 1u) / TILE * K;
+    const uint64_t bytes = (uint64_t)(n_a + n_b) * 2u * sizeof(uint32_t);
+
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.topk64_part || p36_vk.topk64_part_bytes < bytes) {
+        p36_vk_tensor_release_unlocked(p36_vk.topk64_part);
+        p36_vk.topk64_part = p36_vk_tensor_alloc_scratch_unlocked(bytes);
+        p36_vk.topk64_part_bytes = p36_vk.topk64_part ? bytes : 0;
+    }
+    int ok = p36_vk.topk64_part != NULL;
+    const p36_gpu_tensor *bindings[3] = { logits, p36_vk.topk64_part, out };
+    struct { uint32_t count, src, dst, mode; } push = { count, 0u, 0u, 0u };
+    while (ok) {
+        const uint32_t groups = (push.count + TILE - 1u) / TILE;
+        if (groups == 1u) {
+            push.mode |= 2u;
+            ok = p36_vk_run_unlocked("topk64_final", &p36_vk.topk64, bindings, &push, sizeof(push), 1, 1, 1);
+            break;
+        }
+        /* pass 0 reads the logits and writes region A; later passes write the region they do not read */
+        push.dst = (push.mode & 1u) && push.src == 0u ? n_a : 0u;
+        ok = p36_vk_run_unlocked("topk64_tile", &p36_vk.topk64, bindings, &push, sizeof(push), groups, 1, 1);
+        push.src = push.dst;
+        push.count = groups * K;
+        push.mode = 1u;
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
 int p36_gpu_recurrent_norm_gate_tensor(
         p36_gpu_tensor *state, const p36_gpu_tensor *gate,
         const void *model_map, uint64_t model_size,

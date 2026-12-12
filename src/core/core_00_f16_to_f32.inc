@@ -900,6 +900,7 @@ struct p36_session {
     int32_t *spec_pen_map;      /* lazy [P36_N_VOCAB] map initialized to -1 */
     bool logits_stale;          /* state rolled back without recomputing logits */
     bool vision_state;
+    bool vision_open;   /* sync_vision is prefilling vision_spans[vision_count] (row M-RoPE for the QSA indexer) */
     p36_vision_span *vision_spans;
     size_t vision_count;
     int32_t rope_delta;
@@ -1074,6 +1075,7 @@ typedef struct {
     uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
     uint32_t pos, lo, hi, gen;
     uint32_t mtp_end;      /* card #280: the session's MTP KV watermark at the snapshot (<= pos) */
+    uint64_t mark_seq;     /* p36_session_mark: write order, so the oldest of the two marks is replaced */
     bool valid;
     bool logits_valid;
 } p36_q4_snap_slot;
@@ -1132,6 +1134,7 @@ typedef struct {
     p36_gpu_tensor *top2[2];
     uint32_t top2_flip;
     p36_gpu_tensor *topk8;
+    p36_gpu_tensor *topk64;   /* optional: NULL keeps 8 < top_k on the host path */
     p36_gpu_tensor *minp_pack;
     p36_gpu_tensor *scores;
     p36_vulkan_full_attn_cache mtp_full;

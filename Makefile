@@ -138,6 +138,7 @@ VULKAN_SHADERS := \
 	vulkan/logits_penalize_rows.spv \
 	vulkan/spec_logits_pack.spv \
 	vulkan/topk8.spv \
+	vulkan/topk64.spv \
 	vulkan/logits_minp_pack.spv \
 	vulkan/moe_gate_up_f32b.spv \
 	vulkan/moe_gate_up_f32b_iq2s.spv \
@@ -987,6 +988,9 @@ vulkan/spec_logits_pack.spv: vulkan/spec_logits_pack.comp
 vulkan/topk8.spv: vulkan/topk8.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
+vulkan/topk64.spv: vulkan/topk64.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
 vulkan/logits_minp_pack.spv: vulkan/logits_minp_pack.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
@@ -1822,6 +1826,11 @@ tests/test_mtp_load: tests/test_mtp_load.c p36_mtp_load.h p36_qstage_proto.h p36
 # Qwen4 stage checkpoint record format (no model, no GPU). In check via test-distributed.
 tests/test_q4snap_fmt: tests/test_q4snap_fmt.c src/core/p36_q4snap_fmt.h
 	$(CC) $(GPU_CFLAGS) -o $@ tests/test_q4snap_fmt.c $(LDLIBS)
+
+# Qwen4 vision session mark/rollback model gate (not in check):
+#   P36_TEST_MODEL=<bcq dir> P36_TEST_VISION=<mmproj.gguf> ./tests/test_qwen4_vision_rollback
+tests/test_qwen4_vision_rollback: tests/test_qwen4_vision_rollback.c rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_qwen4_vision_rollback.c rax.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 # Qwen4 stage snapshot model gate (not in check): P36_TEST_MODEL=<bcq dir> ./tests/test_qwen4_stage_snap [--config 0|1|2]
 tests/test_qwen4_stage_snap.o: tests/test_qwen4_stage_snap.c p36.h

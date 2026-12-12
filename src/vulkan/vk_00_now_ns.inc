@@ -259,6 +259,7 @@ typedef struct {
     p36_vk_kernel logits_penalize_rows;
     p36_vk_kernel spec_logits_pack;
     p36_vk_kernel topk8;
+    p36_vk_kernel topk64;
     p36_vk_kernel logits_minp;
     p36_vk_kernel moe_gate_up_f32b;
     p36_vk_kernel moe_gate_up_f32b_iq2s;
@@ -480,6 +481,8 @@ typedef struct {
     uint64_t spec_pack_part_bytes;
     p36_gpu_tensor *topk8_part;
     uint64_t topk8_part_bytes;
+    p36_gpu_tensor *topk64_part;
+    uint64_t topk64_part_bytes;
 } p36_vulkan_runtime;
 
 enum {

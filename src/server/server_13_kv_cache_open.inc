@@ -988,6 +988,22 @@ static void trace_write_cache_diag(
     }
 }
 
+/* --debug without --trace FILE traces to stderr: hold the stderr lock too, so
+ * a multi-line trace block never interleaves with log lines or the status row.
+ * Lock order is trace_mu, then stderr; server_log only takes stderr. */
+static void trace_lock(server *s) {
+    pthread_mutex_lock(&s->trace_mu);
+    if (s->trace == stderr) {
+        flockfile(stderr);
+        log_status_clear_locked();
+    }
+}
+
+static void trace_unlock(server *s) {
+    if (s->trace == stderr) funlockfile(stderr);
+    pthread_mutex_unlock(&s->trace_mu);
+}
+
 static void trace_time(FILE *fp) {
     time_t now = time(NULL);
     struct tm tm;
@@ -1008,7 +1024,7 @@ static uint64_t trace_begin(
         const char *disk_path) {
     if (!s->trace) return 0;
 
-    pthread_mutex_lock(&s->trace_mu);
+    trace_lock(s);
     uint64_t id = ++s->trace_seq;
     fprintf(s->trace, "\n===== request %llu ", (unsigned long long)id);
     trace_time(s->trace);
@@ -1053,15 +1069,16 @@ static uint64_t trace_begin(
     }
     fputs("\n--- generated text ---\n", s->trace);
     fflush(s->trace);
-    pthread_mutex_unlock(&s->trace_mu);
+    trace_unlock(s);
     return id;
 }
 
 static void trace_piece(server *s, uint64_t id, const char *piece, size_t len) {
-    if (!s->trace || !id || !piece || !len) return;
-    pthread_mutex_lock(&s->trace_mu);
+    /* On stderr the --debug per-token lines already carry every piece. */
+    if (!s->trace || s->trace == stderr || !id || !piece || !len) return;
+    trace_lock(s);
     fwrite(piece, 1, len, s->trace);
     fflush(s->trace);
-    pthread_mutex_unlock(&s->trace_mu);
+    trace_unlock(s);
 }
 

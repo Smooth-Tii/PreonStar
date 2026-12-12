@@ -44,7 +44,7 @@ static void p36_vk_qwen4_init_kernels_unlocked(void) {
     p36_vk_q4_sigmoid_mul  = P36_VK_KERNEL("vulkan/qwen4_sigmoid_mul.spv", 3, 4, 1u << 2);
     p36_vk_q4_ple_gate     = P36_VK_KERNEL("vulkan/qwen4_ple_gate.spv", 8, 12, (1u << 6) | (1u << 7));
     p36_vk_q4_ple_conv     = P36_VK_KERNEL("vulkan/qwen4_ple_conv.spv", 4, 12, 1u << 3);
-    p36_vk_qsa_pool_qrope  = P36_VK_KERNEL("vulkan/qsa_pool_qrope.spv", 8, 32, (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7));
+    p36_vk_qsa_pool_qrope  = P36_VK_KERNEL("vulkan/qsa_pool_qrope.spv", 9, 72, (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7));
     p36_vk_qsa_score_m1    = P36_VK_KERNEL("vulkan/qsa_score_m1.spv", 4, 32, 1u << 3);
     p36_vk_qsa_score_m8    = P36_VK_KERNEL("vulkan/qsa_score_m8.spv", 4, 32, 1u << 3);
     p36_vk_qsa_topk        = P36_VK_KERNEL("vulkan/qsa_topk.spv", 2, 16, 1u << 1);
@@ -263,8 +263,19 @@ int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
                                   uint64_t q_norm_off, uint64_t k_norm_off,
                                   uint32_t pos0, uint32_t n_tok,
                                   uint32_t q_stride, uint32_t k_stride, uint32_t k_off,
-                                  uint32_t do_q, float eps) {
+                                  uint32_t do_q, float eps,
+                                  const p36_qsa_rope *rope) {
     if (!n_tok || !q_out || !kraw_tail || !kpool_q8 || !kpool_sc || !q_in || !k_in) return 0;
+    /* image rows: a fresh buffer, so the host write never waits on queued work */
+    p36_gpu_tensor *gpos = NULL;
+    if (rope && rope->mpos) {
+        const uint64_t nb = (uint64_t)n_tok * 3u * sizeof(uint32_t);
+        gpos = p36_gpu_tensor_alloc(nb);
+        if (!gpos || !p36_gpu_tensor_write(gpos, 0, rope->mpos, nb)) {
+            p36_gpu_tensor_free(gpos);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
     const uint64_t nb = 128u * sizeof(float);
@@ -280,13 +291,17 @@ int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
         struct {
             uint32_t pos0, n_tok, q_stride, k_stride, k_off, do_q;
             float eps;
-            uint32_t pad;
-        } pc = { pos0, n_tok, q_stride, k_stride, k_off, do_q, eps, 0u };
-        const p36_gpu_tensor *b[8] = { q_in, k_in, qn, kn, kraw_tail, kpool_q8, kpool_sc, q_out };
+            uint32_t mode, rope_pos0, pre[9];
+        } pc = { pos0, n_tok, q_stride, k_stride, k_off, do_q, eps,
+                 rope ? (gpos ? 2u : 1u) : 0u, rope ? rope->rope_pos0 : 0u, {0} };
+        if (rope) memcpy(pc.pre, rope->pre, sizeof(pc.pre));
+        const p36_gpu_tensor *b[9] = { q_in, k_in, qn, kn, kraw_tail, kpool_q8, kpool_sc, q_out,
+                                       gpos ? gpos : q_in };
         ok = p36_vk_run_unlocked("qsa_pool_qrope", &p36_vk_qsa_pool_qrope, b, &pc, sizeof(pc),
                                  n_pool_wgs + n_q_wgs, 1u, 1u);
     }
     pthread_mutex_unlock(&p36_vk_mu);
+    p36_gpu_tensor_free(gpos);
     return ok;
 }
 

@@ -339,6 +339,10 @@ static server_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "-v") || !strcmp(arg, "--verbose") || !strcmp(arg, "--log-verbose")) {
+            if (g_log_level < 1) g_log_level = 1;
+        } else if (!strcmp(arg, "--debug")) {
+            g_log_level = 2;
         } else if (!strcmp(arg, "--batched-session")) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--image-max-tokens")) {
@@ -808,7 +812,12 @@ int main(int argc, char **argv) {
         }
         setvbuf(s.trace, NULL, _IONBF, 0);
         server_log(P36_LOG_DEFAULT, "p36-server: tracing session to %s", cfg.trace_path);
+    } else if (g_log_level >= 2) {
+        s.trace = stderr;   /* --debug alone: the full trace goes to the console */
     }
+    if (g_log_level >= 2)
+        server_log(P36_LOG_DEFAULT, "p36-server: debug logging: per-token lines%s",
+                   s.trace == stderr ? ", full request trace on stderr" : "");
 
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;

@@ -2,6 +2,59 @@
 
 ## 2026-12-11
 
+### MTP drafts again when sampling (packs without FlashHead)
+
+- **Sampled MTP never drafted:** on the full-lm_head draft path (BCQ packs
+  without FlashHead, GGUF MTP heads) the sampling branch left the draft margin
+  at 0, so `--mtp-margin` (CLI default 3.0) rejected every draft: each token
+  paid for an MTP forward and decoded plainly. The margin is now the top-1 /
+  top-2 logit gap of the draft distribution, `T * ln(p1 / p2)`, as on the
+  FlashHead and greedy paths. Qwen4 BCQ (unbound pack), 2K bench text, temp
+  0.6 / top-p 0.95 / top-k 20: 81 -> 87-100 t/s (3 seeds, accept 63-72%);
+  sampled decode without MTP is ~91 t/s. Greedy unchanged.
+
+### GPU top-k for sampling with 8 < top_k <= 64
+
+- **Sampled decode no longer copies the logits to the CPU:** with top-k 9..64
+  (Qwen's top-k 20, llama.cpp's 40) `p36_session_sample` read the whole
+  ~1 MB logits row and scanned it on the host, 0.55 ms per token. A new exact
+  top-64 kernel (`vulkan/topk64.comp`, bitonic tile sort, 3 passes over the
+  vocab) leaves 0.21 ms. Temp 0.6 / top-p 0.95 / top-k 20, same tokens for
+  the same seed: Qwen4 BCQ decode 96.6 -> 100.0 t/s (interleaved pairs),
+  Axion-35B 26.0 -> 32.7 t/s. `P36_VK_TOPK64=0`
+  restores the host path. Test: `tests/test_topk8` (now K = 8 and 64).
+
+### QSA sparse attention in image sessions
+
+- **Qwen4 QSA now runs in vision sessions:** the indexer used the KV row as its
+  RoPE position, so p36 fell back to dense attention from the first image on.
+  The indexer Q and pooled keys now take the main attention's M-RoPE positions
+  (pooled key at its block's first row, as llama.cpp `qwen4exp`). 23K-token
+  session with 5 images: prefill 92.2 s -> 27.1 s, decode 36.7 -> 96.9 t/s
+  (`--mtp-draft 5`). Text sessions bit-identical. Kernel test in
+  `tests/test_qwen4_kernels`.
+
+### `p36-server` log and vision sessions
+
+- **Readable `p36-server` log:** two lines per request (`#N ←` start, `#N →`
+  finish with tool names, prefill/decode totals and thinking tokens) instead of
+  a line per 50 tokens; live progress as one rewritten row on a terminal;
+  `WARN` for costly events. `-v` brings back progress lines, `--debug` adds a
+  line per token and the full trace on stderr. See [docs/server.md](docs/server.md).
+- **Vision sessions no longer replay from token 0 after a tool turn:** when the
+  next prompt leaves the live tokens (a sampled Qwen4 reply re-tokenized with
+  another split, or a retried request), the server rolls back to a mark taken
+  at the end of the last sync (`p36_session_mark` /
+  `p36_session_rollback_to_mark`, two marks, 35.8 MB GPU each) and prefills
+  only the rest. Seen as a 61 s stall at 20K context. Gate:
+  `tests/test_qwen4_vision_rollback` (bitwise logits vs control).
+- **Speculative decoding with images:** `p36_session_rewind` keeps a vision
+  session (cheap spec-tail rewind, else the mark) instead of dropping it, so the
+  server no longer turns speculation off for requests with images. With
+  `--mtp-draft 3` an image request decodes at 97-101 t/s instead of 77-80.
+  Greedy text with speculation differs from plain decode at near-ties, as it
+  already did for text-only requests.
+
 ### llama.cpp drop-in, `/health`, API keys
 
 - **`compat/llama-server` (optional, `make llama-compat`):** a launcher for UIs

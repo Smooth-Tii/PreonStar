@@ -145,12 +145,16 @@ void p36_gpu_cleanup(void) {
     p36_vk_tensor_free_unlocked(p36_vk.topk8_part);
     p36_vk.topk8_part = NULL;
     p36_vk.topk8_part_bytes = 0;
+    p36_vk_tensor_free_unlocked(p36_vk.topk64_part);
+    p36_vk.topk64_part = NULL;
+    p36_vk.topk64_part_bytes = 0;
     p36_vk_kernel_destroy(&p36_vk.ffn_tail);
     p36_vk_kernel_destroy(&p36_vk.top2);
     p36_vk_kernel_destroy(&p36_vk.argmax_rows);
     p36_vk_kernel_destroy(&p36_vk.logits_penalize_rows);
     p36_vk_kernel_destroy(&p36_vk.spec_logits_pack);
     p36_vk_kernel_destroy(&p36_vk.topk8);
+    p36_vk_kernel_destroy(&p36_vk.topk64);
     p36_vk_kernel_destroy(&p36_vk.logits_minp);
     p36_vk_kernel_destroy(&p36_gdn_front);
     p36_vk_inkling2_cleanup_unlocked();

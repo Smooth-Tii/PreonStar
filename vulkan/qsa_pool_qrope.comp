@@ -15,6 +15,12 @@
  *   - wg >= n_pool_wgs (when do_q != 0):
  *       qi = wg - n_pool_wgs -> tok = qi >> 2, head = qi & 3 (4 indexer Q heads of dim 128).
  *       RMSNorm with q_norm + NeoX RoPE (n_rot = 64, theta = 1e7) at pos0 + tok -> q_out.
+ *
+ * mode != 0 (vision sessions): RoPE is the interleaved M-RoPE of the main attention (sections
+ * 11/11/10 over t/h/w), at the token's (t, h, w) for Q and at the block's first member for a
+ * pooled key (llama.cpp qwen4exp new_pool_pos).  Row p >= pos0 sits at rope_pos0 + (p - pos0) on
+ * every axis (mode 1) or at mpos[3 * (p - pos0)] (mode 2, image rows); the up to 3 rows of block
+ * b0 below pos0 come from pre[].  mode 0 is the text path, unchanged.
  */
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -35,14 +41,30 @@ layout(push_constant) uniform Push {
     uint k_off;     /* float offset of K within k_in row (512 for fused BCQ, 0 for split) */
     uint do_q;      /* non-zero: also norm+RoPE indexer Q into q_out [n_tok, 4, 128] */
     float eps;
-    uint pad;
+    uint mode;
+    uint rope_pos0;
+    uint pre[9];
 } pc;
+
+layout(set = 0, binding = 8) readonly buffer MPos { uint mpos[]; };
 
 shared float sh_v[128];
 shared float sh_red[128];
 shared uint  sh_q8[128];
 
-void apply_rms_rope_128(float v, float w_val, uint pos, uint d) {
+uvec3 row_pos(uint p) {
+    if (p < pc.pos0) {
+        const uint i = 3u * (p - ((pc.pos0 >> 2u) << 2u));
+        return uvec3(pc.pre[i], pc.pre[i + 1u], pc.pre[i + 2u]);
+    }
+    if (pc.mode == 2u) {
+        const uint i = 3u * (p - pc.pos0);
+        return uvec3(mpos[i], mpos[i + 1u], mpos[i + 2u]);
+    }
+    return uvec3(pc.rope_pos0 + (p - pc.pos0));
+}
+
+void apply_rms_rope_128(float v, float w_val, uvec3 pos3, uint d) {
     sh_red[d] = v * v;
     barrier();
     for (uint s = 64u; s > 0u; s >>= 1u) {
@@ -53,6 +75,9 @@ void apply_rms_rope_128(float v, float w_val, uint pos, uint d) {
     sh_v[d] = v * inv * w_val;
     barrier();
     if (d < 32u) {
+        /* pair d -> axis, as p36_apply_rope_axes with sections {11, 11, 10, 0} */
+        const uint m3 = d % 3u;
+        const uint pos = (m3 == 1u) ? pos3.y : (m3 == 2u && d < 30u) ? pos3.z : pos3.x;
         float theta = float(pos) * pow(10000000.0, -2.0 * float(d) / 64.0);
         float c = cos(theta);
         float s = sin(theta);
@@ -89,7 +114,7 @@ void main(void) {
                 }
                 sum += kv;
             }
-            apply_rms_rope_128(sum * 0.25, k_norm[d], p_base, d);
+            apply_rms_rope_128(sum * 0.25, k_norm[d], pc.mode != 0u ? row_pos(p_base) : uvec3(p_base), d);
 
             /* Quantize sh_v[0..127] to symmetric Q8 (128 int8 + 1 f32 scale) */
             sh_red[d] = abs(sh_v[d]);
@@ -133,6 +158,6 @@ void main(void) {
     if (tok >= pc.n_tok) return;
 
     const float qv = q_in[tok * pc.q_stride + head * 128u + d];
-    apply_rms_rope_128(qv, q_norm[d], pc.pos0 + tok, d);
+    apply_rms_rope_128(qv, q_norm[d], pc.mode != 0u ? row_pos(pc.pos0 + tok) : uvec3(pc.pos0 + tok), d);
     q_out[(tok * 4u + head) * 128u + d] = sh_v[d];
 }

@@ -272,6 +272,7 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     free(s->vision_spans);
     s->vision_spans = NULL;
     s->vision_count = 0;
+    s->vision_open = false;
     s->rope_delta = 0;
     s->mtp_draft_valid = false;
     s->mtp_draft_token = -1;
@@ -366,9 +367,14 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
         }
         uint32_t done = 0;
         p36_vulkan_runtime *rt = s->runtime;
+        /* the forward reads the grid of the image in flight (QSA indexer positions) */
+        s->vision_spans[k] = *span;
+        s->vision_spans[k].embedding.data = NULL;
+        s->vision_open = true;
         while (done < span->embedding.token_count) {
             if (s->cancel && s->cancel(s->cancel_ud)) {
                 if (err && errlen) snprintf(err, errlen, "interrupted");
+                s->vision_open = false;
                 free(positions);
                 return P36_SESSION_SYNC_INTERRUPTED;
             }
@@ -385,6 +391,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
                 if (err && errlen) snprintf(err, errlen,
                                              "vision prefill failed at token %d", pos);
                 s->checkpoint_valid = false;
+                s->vision_open = false;
                 free(positions);
                 return 1;
             }
@@ -397,6 +404,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
             if (s->display_progress) s->display_progress(s->display_progress_ud, "prefill_chunk", pos, prompt->len);
         }
         free(positions);
+        s->vision_open = false;
         if (s->engine->variant == P36_VARIANT_INKLING2_LOOP) {
             s->rope_delta = 0;
         } else {
@@ -675,6 +683,21 @@ int p36_session_sample(p36_session *s, float temperature, int top_k, float top_p
             /* The GPU always returns the true top-8; a smaller requested
              * top_k just takes the prefix, since it's already sorted
              * descending and top_k <= 8 here. */
+            return p36_sample_from_sorted_topk(ids, vals, top_k, temperature,
+                                               top_p <= 0.0f || top_p > 1.0f ? 1.0f : top_p,
+                                               min_p < 0.0f ? 0.0f : min_p, rng);
+        }
+    }
+    /* Same for 8 < top_k <= 64 (Qwen's top-k 20, llama.cpp's 40): the host
+     * path read the whole ~1 MB logits row and scanned it, ~0.45 ms/token. */
+    if (top_k > 8 && top_k <= 64 && p36_engine_uses_vulkan_runtime(s->engine)) {
+        p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+        struct { int32_t ids[64]; float vals[64]; } topk;
+        if (rt && rt->topk64 && p36_gpu_topk64_tensor(rt->topk64, rt->logits, P36_N_VOCAB) &&
+            p36_gpu_tensor_read(rt->topk64, 0, &topk, sizeof(topk))) {
+            int ids[64];
+            float vals[64];
+            for (int i = 0; i < 64; i++) { ids[i] = topk.ids[i]; vals[i] = topk.vals[i]; }
             return p36_sample_from_sorted_topk(ids, vals, top_k, temperature,
                                                top_p <= 0.0f || top_p > 1.0f ? 1.0f : top_p,
                                                min_p < 0.0f ? 0.0f : min_p, rng);

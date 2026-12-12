@@ -136,13 +136,13 @@ uint64_t p36_qwen4_stage_snapshot_bytes(p36_session *s, uint32_t il_start, uint3
     return n < 0 ? 0 : q4w_pieces_bytes(p, n);
 }
 
-int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen) {
+static int q4w_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                        uint32_t snap_id, uint32_t pos, char *err, size_t errlen, bool allow_vision) {
     int ret = 0;
     p36_vulkan_runtime *rt = NULL;
     q4w_piece p[Q4W_MAX_PIECES];
     if (err && errlen) err[0] = '\0';
-    if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
+    if ((ret = q4s_check_vis(e, s, il_start, il_end, &rt, err, errlen, allow_vision)) != 0) return ret;
     if (snap_id >= P36_Q4_SNAP_SLOTS) Q4W_FAIL(-EINVAL, "qwen4 stage_snapshot: slot %u (max %u)", snap_id, P36_Q4_SNAP_SLOTS - 1u);
     if (!s->checkpoint_valid || (uint32_t)s->checkpoint.len != pos)
         Q4W_FAIL(-ESTALE, "qwen4 stage_snapshot: pos %u != session position %d", pos, s->checkpoint.len);
@@ -154,6 +154,7 @@ int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, u
     const uint64_t total = q4w_pieces_bytes(p, n);
     p36_q4_snap_slot *sl = &rt->q4_snap[snap_id];
     sl->valid = false;
+    sl->mark_seq = 0;   /* p36_session_mark stamps its own slots after this returns */
     if (!sl->buf || sl->bytes < total) {
         p36_gpu_tensor_free(sl->buf);
         sl->buf = p36_gpu_tensor_alloc(total ? total : 256u);
@@ -196,6 +197,11 @@ done:
     return ret;
 }
 
+int p36_qwen4_stage_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen) {
+    return q4w_snapshot(e, s, il_start, il_end, snap_id, pos, err, errlen, false);
+}
+
 /* Session flags after the state moved to a new position without a forward (rollback, load). */
 static void q4w_after_restore(p36_session *s, p36_vulkan_runtime *rt) {
     s->spec_tail_valid = false;
@@ -211,13 +217,13 @@ static void q4w_after_restore(p36_session *s, p36_vulkan_runtime *rt) {
     rt->q4_mtp_fh_want_topk = false;
 }
 
-int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen) {
+static int q4w_rollback(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                        uint32_t snap_id, uint32_t pos, char *err, size_t errlen, bool allow_vision) {
     int ret = 0;
     p36_vulkan_runtime *rt = NULL;
     q4w_piece p[Q4W_MAX_PIECES];
     if (err && errlen) err[0] = '\0';
-    if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
+    if ((ret = q4s_check_vis(e, s, il_start, il_end, &rt, err, errlen, allow_vision)) != 0) return ret;
     if (snap_id >= P36_Q4_SNAP_SLOTS) Q4W_FAIL(-EINVAL, "qwen4 stage_rollback: slot %u (max %u)", snap_id, P36_Q4_SNAP_SLOTS - 1u);
     p36_q4_snap_slot *sl = &rt->q4_snap[snap_id];
     if (!sl->valid || sl->gen != rt->q4_snap_gen)
@@ -248,6 +254,91 @@ int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, u
     s->q4_mtp_end = sl->mtp_end;
 done:
     return ret;
+}
+
+int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                             uint32_t snap_id, uint32_t pos, char *err, size_t errlen) {
+    return q4w_rollback(e, s, il_start, il_end, snap_id, pos, err, errlen, false);
+}
+
+/* ---- Session mark: the server's cheap rewind for Qwen4 vision sessions ----
+ * A vision session cannot rewind (the recurrent state only moves forward), so when the next prompt diverges from
+ * the live tokens (a sampled tool reply re-tokenized with another split) the server used to replay the whole
+ * conversation from token 0.  MARK snapshots the whole-model state at the session position into slot 0; ROLLBACK
+ * returns to it.  Vision is safe here, unlike in the stage forward: image rows live in KV below the mark, which
+ * a rollback never touches, and rope_delta only changes at an image, so the mark is refused while an image
+ * reaches past it.  A session reset (every image-set change goes through one) bumps q4_snap_gen and voids it. */
+static bool q4w_whole_range(p36_session *s, uint32_t *lo, uint32_t *hi) {
+    p36_qwen4_engine_range(s->engine, lo, hi);
+    return *lo == 0u && *hi == P36_N_LAYER && !s->engine->qpool;
+}
+
+int p36_session_mark(p36_session *s, char *err, size_t errlen) {
+    uint32_t lo = 0, hi = 0;
+    if (err && errlen) err[0] = '\0';
+    if (!s || !s->engine || s->engine->variant != P36_VARIANT_QWEN4EXP || !q4w_whole_range(s, &lo, &hi)) {
+        if (err && errlen) snprintf(err, errlen, "session mark: needs a whole local Qwen4 engine");
+        return -ENOTSUP;
+    }
+    for (size_t k = 0; k < s->vision_count; k++)
+        if ((uint64_t)s->vision_spans[k].token_start + s->vision_spans[k].embedding.token_count >=
+            (uint64_t)s->checkpoint.len) {
+            if (err && errlen) snprintf(err, errlen, "session mark: an image reaches the session position");
+            return -EINVAL;
+        }
+    /* Two marks: the newest prompt end survives the canonical-reply mark that follows it, so a retried
+     * request and a diverging tool turn both find one.  Replace the older (or a void) slot. */
+    p36_vulkan_runtime *rt = s->runtime;
+    if (!rt) return -EINVAL;
+    const uint32_t at = (uint32_t)s->checkpoint.len;
+    for (uint32_t i = 0; i < P36_Q4_SNAP_SLOTS; i++) {   /* already marked here: keep the other mark */
+        const p36_q4_snap_slot *sl = &rt->q4_snap[i];
+        if (sl->valid && sl->gen == rt->q4_snap_gen && sl->mark_seq && sl->pos == at && s->checkpoint_valid &&
+            sl->tok_hash == q4w_tok_hash(s, at)) return 0;
+    }
+    uint32_t id = 0;
+    uint64_t newest = 0;
+    for (uint32_t i = 0; i < P36_Q4_SNAP_SLOTS; i++) {
+        const p36_q4_snap_slot *sl = &rt->q4_snap[i];
+        const bool live = sl->valid && sl->gen == rt->q4_snap_gen;
+        if (live && sl->mark_seq > newest) newest = sl->mark_seq;
+        if (!live) id = i;
+        else if (rt->q4_snap[id].valid && rt->q4_snap[id].gen == rt->q4_snap_gen &&
+                 sl->mark_seq < rt->q4_snap[id].mark_seq) id = i;
+    }
+    int rc = q4w_snapshot(s->engine, s, lo, hi, id, at, err, errlen, true);
+    if (rc == 0) rt->q4_snap[id].mark_seq = newest + 1u;
+    return rc;
+}
+
+int p36_session_rollback_to_mark(p36_session *s, int max_pos, char *err, size_t errlen) {
+    uint32_t lo = 0, hi = 0;
+    if (err && errlen) err[0] = '\0';
+    if (!s || !s->engine || s->engine->variant != P36_VARIANT_QWEN4EXP || !s->runtime ||
+        !q4w_whole_range(s, &lo, &hi)) {
+        if (err && errlen) snprintf(err, errlen, "session mark: needs a whole local Qwen4 engine");
+        return -ENOTSUP;
+    }
+    /* The furthest usable mark first: q4w_rollback refuses one whose tokens the session no longer holds. */
+    const p36_vulkan_runtime *rt = s->runtime;
+    int rc = -ESTALE;
+    if (err && errlen) snprintf(err, errlen, "session mark: no mark at or before %d", max_pos);
+    for (int tries = 0; tries < (int)P36_Q4_SNAP_SLOTS; tries++) {
+        int best = -1;
+        for (uint32_t i = 0; i < P36_Q4_SNAP_SLOTS; i++) {
+            const p36_q4_snap_slot *sl = &rt->q4_snap[i];
+            if (!sl->valid || sl->gen != rt->q4_snap_gen || !sl->mark_seq || sl->lo != lo || sl->hi != hi ||
+                (int)sl->pos > max_pos) continue;
+            if (best < 0 || sl->pos > rt->q4_snap[best].pos) best = (int)i;
+        }
+        if (best < 0) break;
+        const uint32_t pos = rt->q4_snap[best].pos;
+        rc = q4w_rollback(s->engine, s, lo, hi, (uint32_t)best, pos, err, errlen, true);
+        if (rc == 0) return (int)pos;
+        if (rc != -ESTALE) return rc;
+        max_pos = (int)pos - 1;   /* that mark's tokens are gone; try an earlier one */
+    }
+    return rc;
 }
 
 /* ---- SAVE / LOAD (records, p36_q4snap_fmt.h) ---- */
@@ -621,6 +712,16 @@ int p36_qwen4_ckpt_restore(p36_session *s, const char *root, uint32_t slot, uint
     (void)reset; (void)rows_out;
     p36_payload_set_err(err, errlen, "needs the Vulkan backend");
     return -1;
+}
+int p36_session_mark(p36_session *s, char *err, size_t errlen) {
+    (void)s;
+    if (err && errlen) snprintf(err, errlen, "session mark needs the Vulkan backend");
+    return -ENOTSUP;
+}
+int p36_session_rollback_to_mark(p36_session *s, int max_pos, char *err, size_t errlen) {
+    (void)s; (void)max_pos;
+    if (err && errlen) snprintf(err, errlen, "session mark needs the Vulkan backend");
+    return -ENOTSUP;
 }
 #endif
 

@@ -1,5 +1,6 @@
-/* Self-check for p36_gpu_topk8_tensor (vulkan/topk8.comp): the exact top-8
- * F32 selection used by p36_session_sample's GPU fast path for top_k<=8.
+/* Self-check for p36_gpu_topk8_tensor (vulkan/topk8.comp) and
+ * p36_gpu_topk64_tensor (vulkan/topk64.comp): the exact top-K F32 selection
+ * used by p36_session_sample's GPU fast paths for top_k<=8 and top_k<=64.
  * No model load needed — just p36_gpu_init() plus synthetic tensors.
  * Verifies against a CPU reference over random arrays and a set of edge
  * cases (ties, negatives, small counts, all-equal, sizes that don't divide
@@ -17,15 +18,17 @@ static int better(float av, int ai, float bv, int bi) {
     return av > bv || (av == bv && ai < bi);
 }
 
-/* Mirrors topk8.comp's insert_topk exactly, so this is a genuine reference,
- * not a restatement of the same code under test. */
-static void cpu_topk8(const float *x, int n, int ids[8], float vals[8]) {
+/* Sequential insertion (the CPU sampler's scan), not the shaders' parallel
+ * merge, so this is a genuine reference.  K = 64 follows topk64.comp's
+ * contract: non-finite values count as -inf, padding ids are INT32_MAX. */
+static void cpu_topk(const float *x, int n, int K, int *ids, float *vals) {
     int m = 0;
-    for (int k = 0; k < 8; k++) { vals[k] = -INFINITY; ids[k] = -1; }
+    for (int k = 0; k < K; k++) { vals[k] = -INFINITY; ids[k] = K == 64 ? INT32_MAX : -1; }
     for (int i = 0; i < n; i++) {
         float v = x[i];
-        if (m == 8 && !better(v, i, vals[7], ids[7])) continue;
-        int j = m < 8 ? m++ : 7;
+        if (K == 64 && !isfinite(v)) v = -INFINITY;
+        if (m == K && !better(v, i, vals[K - 1], ids[K - 1])) continue;
+        int j = m < K ? m++ : K - 1;
         while (j > 0 && better(v, i, vals[j - 1], ids[j - 1])) {
             vals[j] = vals[j - 1];
             ids[j] = ids[j - 1];
@@ -36,9 +39,9 @@ static void cpu_topk8(const float *x, int n, int ids[8], float vals[8]) {
     }
 }
 
-static int run_case(const char *name, const float *x, uint32_t n) {
+static int run_case_k(const char *name, const float *x, uint32_t n, int K) {
     p36_gpu_tensor *logits = p36_gpu_tensor_alloc((uint64_t)n * sizeof(float));
-    p36_gpu_tensor *out = p36_gpu_tensor_alloc(8u * (sizeof(int32_t) + sizeof(float)));
+    p36_gpu_tensor *out = p36_gpu_tensor_alloc((uint64_t)K * (sizeof(int32_t) + sizeof(float)));
     if (!logits || !out) {
         fprintf(stderr, "%s: tensor alloc failed\n", name);
         return 1;
@@ -47,34 +50,39 @@ static int run_case(const char *name, const float *x, uint32_t n) {
         fprintf(stderr, "%s: tensor write failed\n", name);
         return 1;
     }
-    if (!p36_gpu_topk8_tensor(out, logits, n)) {
-        fprintf(stderr, "%s: p36_gpu_topk8_tensor reported unsupported/failed\n", name);
+    if (!(K == 64 ? p36_gpu_topk64_tensor(out, logits, n) : p36_gpu_topk8_tensor(out, logits, n))) {
+        fprintf(stderr, "%s K=%d: GPU top-k reported unsupported/failed\n", name, K);
         p36_gpu_tensor_free(logits);
         p36_gpu_tensor_free(out);
         return 1;
     }
-    struct { int32_t ids[8]; float vals[8]; } gpu;
-    if (!p36_gpu_tensor_read(out, 0, &gpu, sizeof(gpu))) {
+    struct { int32_t ids[64]; float vals[64]; } gpu;
+    if (!p36_gpu_tensor_read(out, 0, gpu.ids, (uint64_t)K * sizeof(int32_t)) ||
+        !p36_gpu_tensor_read(out, (uint64_t)K * sizeof(int32_t), gpu.vals, (uint64_t)K * sizeof(float))) {
         fprintf(stderr, "%s: readback failed\n", name);
         return 1;
     }
     p36_gpu_tensor_free(logits);
     p36_gpu_tensor_free(out);
 
-    int ref_ids[8];
-    float ref_vals[8];
-    cpu_topk8(x, (int)n, ref_ids, ref_vals);
+    int ref_ids[64];
+    float ref_vals[64];
+    cpu_topk(x, (int)n, K, ref_ids, ref_vals);
 
     int fail = 0;
-    for (int k = 0; k < 8; k++) {
+    for (int k = 0; k < K; k++) {
         if (gpu.ids[k] != ref_ids[k] || gpu.vals[k] != ref_vals[k]) {
-            fprintf(stderr, "%s: slot %d mismatch: gpu (id=%d v=%.9g) ref (id=%d v=%.9g)\n",
-                    name, k, gpu.ids[k], gpu.vals[k], ref_ids[k], ref_vals[k]);
+            fprintf(stderr, "%s K=%d: slot %d mismatch: gpu (id=%d v=%.9g) ref (id=%d v=%.9g)\n",
+                    name, K, k, gpu.ids[k], gpu.vals[k], ref_ids[k], ref_vals[k]);
             fail = 1;
         }
     }
-    if (!fail) printf("%s: OK\n", name);
+    if (!fail) printf("%s K=%d: OK\n", name, K);
     return fail;
+}
+
+static int run_case(const char *name, const float *x, uint32_t n) {
+    return run_case_k(name, x, n, 8) + run_case_k(name, x, n, 64);
 }
 
 int main(int argc, char **argv) {
@@ -89,7 +97,8 @@ int main(int argc, char **argv) {
     uint64_t seed = 12345;
 
     /* Random arrays at vocab-like and off-grid sizes. */
-    uint32_t sizes[] = { 8, 9, 100, 255, 256, 257, 1000, 4096, 65535, 65536, 248320, 300000 };
+    uint32_t sizes[] = { 8, 9, 64, 65, 100, 255, 256, 257, 1000, 1024, 1025, 4096, 16385,
+                         65535, 65536, 248320, 300000, 1100000 };
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
         uint32_t n = sizes[s];
         float *x = malloc((size_t)n * sizeof(float));
@@ -132,6 +141,16 @@ int main(int argc, char **argv) {
             x[i] = (i % 3 == 0) ? -INFINITY : (float)((int64_t)(seed >> 40) % 1000) / 10.0f;
         }
         failures += run_case("with -inf", x, n);
+        free(x);
+    }
+
+    /* NaN and +inf: topk64 treats them as -inf (the CPU sampler skips them). */
+    {
+        uint32_t n = 3000;
+        float *x = malloc((size_t)n * sizeof(float));
+        for (uint32_t i = 0; i < n; i++) x[i] = (float)(i % 500) / 7.0f;
+        for (uint32_t i = 0; i < n; i += 11) x[i] = (i % 2) ? NAN : INFINITY;
+        failures += run_case_k("nan/+inf", x, n, 64);
         free(x);
     }
 

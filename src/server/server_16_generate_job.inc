@@ -117,26 +117,20 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
     free(disk_cache_path);
-    char ctx_span[48];
-    request_ctx_span(ctx_span, sizeof(ctx_span), cached, prompt_tokens);
+    /* Every console line of this request starts with its tag, "#57". */
+    static unsigned request_seq;
+    char ctx_span[16];
+    snprintf(ctx_span, sizeof(ctx_span), "#%u", __atomic_add_fetch(&request_seq, 1u, __ATOMIC_RELAXED));
     server_prefill_progress progress = {
         .srv = s,
         .slot = slot,
         .kind = j->req.kind,
         .prompt_tokens = prompt_tokens,
         .cached_tokens = cached,
-        .has_tools = j->req.has_tools,
         .t0 = t0,
     };
-    snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
-    char req_flags[64];
-    log_flags(req_flags, sizeof(req_flags), j->req.has_tools, false, false, false);
-    server_log(P36_LOG_PREFILL,
-               "p36-server: %s ctx=%s%s%s prompt start",
-               j->req.kind == REQ_CHAT ? "chat" : "completion",
-               ctx_span,
-               req_flags[0] ? " " : "",
-               req_flags);
+    snprintf(progress.tag, sizeof(progress.tag), "%s", ctx_span);
+    log_request_start(ctx_span, &j->req, prompt_tokens, cached);
     p36_session_set_progress(slot->session, server_progress_cb, &progress);
     p36_session_set_cancel(slot->session, server_job_cancel_cb, &j->fd);
 
@@ -215,13 +209,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     p36_session_set_progress(slot->session, NULL, NULL);
     p36_session_set_cancel(slot->session, NULL, NULL);
-    server_log(P36_LOG_PREFILL,
-               "p36-server: %s ctx=%s%s%s prompt done %.3fs",
-               j->req.kind == REQ_CHAT ? "chat" : "completion",
-               ctx_span,
-               req_flags[0] ? " " : "",
-               req_flags,
-               now_sec() - t0);
+    /* Read now: decode steps sync this slot again and overwrite it.  A vision
+     * mark rollback reuses more than the request's cache lookup saw. */
+    const int prompt_reused = multimodal && slot->vision_reused > cached ? slot->vision_reused : cached;
     if (cold_store_len == prompt_for_sync->len) {
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(slot, cold_store_len);
@@ -241,7 +231,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const bool openai_live_chat = request_uses_openai_live_stream(&j->req);
     if (j->req.stream) {
         if (!sse_headers(j->fd)) {
-            server_log(P36_LOG_GENERATION, "p36-server: %s ctx=%s sse headers failed", j->req.kind == REQ_CHAT ? "chat" : "completion", ctx_span);
+            server_log(P36_LOG_GENERATION, "%s WARN sse headers failed", ctx_span);
             p36_tokens_free(&effective_prompt);
             telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
@@ -249,14 +239,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (j->req.api == API_ANTHROPIC &&
             !anthropic_sse_start_live(j->fd, &j->req, id,
                                       prompt_tokens, &anthropic_live)) {
-            server_log(P36_LOG_GENERATION, "p36-server: chat ctx=%s anthropic stream start failed", ctx_span);
+            server_log(P36_LOG_GENERATION, "%s WARN anthropic stream start failed", ctx_span);
             p36_tokens_free(&effective_prompt);
             telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
         if (j->req.api == API_OPENAI && j->req.kind == REQ_CHAT &&
             !sse_chunk(j->fd, &j->req, id, NULL, NULL)) {
-            server_log(P36_LOG_GENERATION, "p36-server: chat ctx=%s openai role chunk failed", ctx_span);
+            server_log(P36_LOG_GENERATION, "%s WARN openai role chunk failed", ctx_span);
             p36_tokens_free(&effective_prompt);
             telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
@@ -287,6 +277,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
     const double decode_t0 = now_sec();
     double last_decode_log_t = decode_t0;
+    double debug_last_tok_t = decode_t0;
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     /* Agent controls: independent thinking and action phases, and an
@@ -724,7 +715,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             pend = token;
             toks[0] = token;
             ntok = 1;
-        } else if (!multimodal && !s->batched_mode && !j->req.json_mode &&
+        } else if (!s->batched_mode && !j->req.json_mode &&   /* images too: a cut rewinds via the session mark */
             (plain_greedy || p36_engine_has_mtp(s->engine)) &&
             p36_engine_spec_enabled(s->engine) &&
             getenv("P36_MTP_SPEC_DISABLE") == NULL)
@@ -779,6 +770,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             p36_tokens_push(&generated_tokens, token);
 
             trace_piece(s, trace_id, piece, piece_len);
+            if (g_log_level >= 2) {
+                const double tnow = now_sec();
+                log_debug_token(ctx_span, completion, token, piece, piece_len,
+                                (tnow - debug_last_tok_t) * 1000.0,
+                                thinking.inside ? "think" : saw_tool_start ? "tool" : "text");
+                debug_last_tok_t = tnow;
+            }
             if (j->req.inkling2 && j->req.kind == REQ_CHAT) {
                 const char *emit_str = NULL;
                 if (piece_len == 17 && !memcmp(piece, "<|message_model|>", 17)) {
@@ -958,7 +956,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                         finish = "tool_calls";
                         stop_decode = true;
                         server_log(P36_LOG_WARNING,
-                                   "p36-server: chat ctx=%s recovered a complete tool call "
+                                   "%s WARN recovered a complete tool call "
                                    "from unclosed reasoning after %d generated tokens",
                                    ctx_span, completion);
                         trace_event(s, trace_id,
@@ -986,7 +984,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                     if (orphan_end && !saw_orphan_tool_end) {
                         saw_orphan_tool_end = true;
                         server_log(P36_LOG_WARNING,
-                                   "p36-server: chat ctx=%s ignored orphan tool-call end marker after %d generated tokens",
+                                   "%s WARN ignored orphan tool-call end marker after %d generated tokens",
                                    ctx_span,
                                    completion);
                         trace_event(s, trace_id,
@@ -1016,14 +1014,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             }
 
             if (completion >= next_decode_log) {
-                log_decode_progress(j->req.kind, ctx_span, completion,
-                                    j->req.has_tools,
-                                    thinking.inside,
-                                    saw_tool_start,
-                                    saw_tool_end,
-                                    decode_t0,
-                                    &last_decode_log_t,
-                                    &last_decode_log_completion);
+                log_decode_progress(ctx_span, completion, thinking.inside, saw_tool_start,
+                                    decode_t0, &last_decode_log_t, &last_decode_log_completion);
                 next_decode_log += 50;
             }
 
@@ -1085,15 +1077,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         trace_event(s, trace_id, "incomplete tool: finish=%s generated=%d limit=%d context_room=%d",
                     finish, completion, j->req.max_tokens, room);
 
-    if (completion > last_decode_log_completion) {
-        log_decode_progress(j->req.kind, ctx_span, completion,
-                            j->req.has_tools,
-                            thinking.inside,
-                            saw_tool_start,
-                            saw_tool_end,
-                            decode_t0,
-                            &last_decode_log_t,
-                            &last_decode_log_completion);
+    if (g_log_level >= 1 && completion > last_decode_log_completion) {
+        log_decode_progress(ctx_span, completion, thinking.inside, saw_tool_start,
+                            decode_t0, &last_decode_log_t, &last_decode_log_completion);
     }
 
     if (j->req.stream && !structured_stream && text.len > plain_stream_pos) {
@@ -1129,7 +1115,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                         final_finish, parsed_calls.len);
         if (!parsed_ok && recovered_tool_parse_failure) {
             server_log(P36_LOG_WARNING,
-                       "p36-server: chat ctx=%s invalid tool call returned as assistant text finish=%s",
+                       "%s WARN invalid tool call returned as assistant text finish=%s",
                        ctx_span,
                        final_finish);
             trace_event(s, trace_id,
@@ -1158,7 +1144,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             final_finish = "tool_calls";
         }
     }
-    log_tool_calls_summary(ctx_span, &parsed_calls);
 
     trace_finish(s, trace_id, &j->req, final_finish, completion,
                  saw_tool_start, saw_tool_end,
@@ -1203,8 +1188,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         if (!response_ok) {
             server_log(P36_LOG_DEFAULT,
-                       "p36-server: %s ctx=%s final stream failed",
-                       j->req.kind == REQ_CHAT ? "chat" : "completion",
+                       "%s WARN final stream failed (client gone?)",
                        ctx_span);
         }
     } else if (j->req.api == API_RESPONSES) {
@@ -1226,63 +1210,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                        &parsed_calls, final_finish,
                        prompt_tokens, completion);
     }
-    if (j->req.kind == REQ_CHAT && j->req.has_tools) {
-        char flags[80];
-        log_flags(flags, sizeof(flags),
-                  true,
-                  thinking.inside,
-                  saw_tool_start,
-                  saw_tool_end);
-        if (!strcmp(final_finish, "error") && err[0]) {
-            server_log(P36_LOG_GENERATION,
-                       "p36-server: chat ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs",
-                       ctx_span,
-                       completion,
-                       flags[0] ? " " : "",
-                       flags,
-                       final_finish,
-                       err,
-                       now_sec() - t0);
-        } else {
-            server_log(P36_LOG_GENERATION,
-                       "p36-server: chat ctx=%s gen=%d%s%s finish=%s %.3fs",
-                       ctx_span,
-                       completion,
-                       flags[0] ? " " : "",
-                       flags,
-                       final_finish,
-                       now_sec() - t0);
-        }
-    } else {
-        char flags[80];
-        log_flags(flags, sizeof(flags),
-                  j->req.has_tools,
-                  thinking.inside,
-                  false,
-                  false);
-        if (!strcmp(final_finish, "error") && err[0]) {
-            server_log(P36_LOG_GENERATION,
-                       "p36-server: %s ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs",
-                       j->req.kind == REQ_CHAT ? "chat" : "completion",
-                       ctx_span,
-                       completion,
-                       flags[0] ? " " : "",
-                       flags,
-                       final_finish,
-                       err,
-                       now_sec() - t0);
-        } else {
-            server_log(P36_LOG_GENERATION,
-                       "p36-server: %s ctx=%s gen=%d%s%s finish=%s %.3fs",
-                       j->req.kind == REQ_CHAT ? "chat" : "completion",
-                       ctx_span,
-                       completion,
-                       flags[0] ? " " : "",
-                       flags,
-                       final_finish,
-                       now_sec() - t0);
-        }
-    }
+    log_request_done(ctx_span, final_finish, err, &parsed_calls,
+                     prompt_tokens - prompt_reused, j->req.prefill_s,
+                     completion, thinking_tokens, j->req.decode_s, now_sec() - t0);
     /* Deliver TCP FIN immediately so the client receives [DONE] and can start
      * running tool calls while checkpoint canonicalization finishes on the slot.
      * Clear the client-disconnect cancel hook first so the client closing its

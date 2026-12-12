@@ -774,6 +774,7 @@ static void p36_inkling2_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->top2[0]);
     p36_gpu_tensor_free(rt->top2[1]);
     p36_gpu_tensor_free(rt->topk8);
+    p36_gpu_tensor_free(rt->topk64);
     p36_gpu_tensor_free(rt->minp_pack);
     free(rt);
 }
@@ -805,6 +806,7 @@ static p36_vulkan_runtime *p36_inkling2_vulkan_runtime_create(int ctx_size, uint
     rt->top2[0] = p36_gpu_tensor_alloc(2u * sizeof(uint32_t));
     rt->top2[1] = p36_gpu_tensor_alloc(2u * sizeof(uint32_t));
     rt->topk8 = p36_gpu_tensor_alloc(16u * sizeof(float));
+    rt->topk64 = p36_gpu_tensor_alloc(128u * sizeof(float));
     rt->minp_pack = p36_gpu_tensor_alloc(((uint64_t)P36_N_VOCAB * 2u + 4u) * sizeof(uint32_t));
     if (!rt->embed_stage[0] || !rt->embed_stage[1] || !rt->last_h ||
         !rt->logits || !rt->top2[0] || !rt->top2[1] || !rt->topk8 || !rt->minp_pack) {
