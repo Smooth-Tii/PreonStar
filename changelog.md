@@ -2,6 +2,17 @@
 
 ## 2026-12-11
 
+### GPU top-k for sampling with 8 < top_k <= 64
+
+- **Sampled decode no longer copies the logits to the CPU:** with top-k 9..64
+  (Qwen's top-k 20, llama.cpp's 40) `p36_session_sample` read the whole
+  ~1 MB logits row and scanned it on the host, 0.55 ms per token. A new exact
+  top-64 kernel (`vulkan/topk64.comp`, bitonic tile sort, 3 passes over the
+  vocab) leaves 0.21 ms. Temp 0.6 / top-p 0.95 / top-k 20, same tokens for
+  the same seed: Qwen4 BCQ decode 96.6 -> 100.0 t/s (interleaved pairs),
+  Axion-35B 26.0 -> 32.7 t/s. `P36_VK_TOPK64=0`
+  restores the host path. Test: `tests/test_topk8` (now K = 8 and 64).
+
 ### QSA sparse attention in image sessions
 
 - **Qwen4 QSA now runs in vision sessions:** the indexer used the KV row as its

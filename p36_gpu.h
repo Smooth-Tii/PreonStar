@@ -969,6 +969,13 @@ int p36_gpu_topk8_tensor(
         p36_gpu_tensor       *out,
         const p36_gpu_tensor *logits,
         uint32_t              count);
+/* Exact top-64 (vulkan/topk64.comp), same order: int32 ids[64] at offset 0,
+ * float32 vals[64] at offset 256 (512-byte `out`).  Non-finite values rank
+ * as -inf; padding ids are INT32_MAX.  Off with P36_VK_TOPK64=0. */
+int p36_gpu_topk64_tensor(
+        p36_gpu_tensor       *out,
+        const p36_gpu_tensor *logits,
+        uint32_t              count);
 
 /* GPU min-p prefilter for the default sampler (vulkan/logits_minp_pack.comp).
  * Writes, per `P36_GPU_MINP_BLOCK`-logit block, the ascending-index survivors

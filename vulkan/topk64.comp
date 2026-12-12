@@ -1,0 +1,98 @@
+#version 460
+
+/* Exact top-64 over an F32 array, for the sampler's 8 < top_k <= 64 path.
+ * topk8.comp's per-thread sorted lists do not scale to K = 64 (the private
+ * arrays spill to scratch: 2.8 ms/token), so this is a tile reduction:
+ * each workgroup bitonic-sorts a TILE of (value, index) pairs in shared
+ * memory and keeps the first K.  The host repeats the pass over the kept
+ * pairs (TILE/K = 16x fewer each time) until one tile remains, which writes
+ * the Output block.  A tile's top-K contains every element of the tile that
+ * can be in the global top-K, so the reduction is exact.
+ *
+ * Order matches the CPU top-k scan (p36_sample_top_p_min_p): higher value
+ * first, equal values by lower index.  The CPU skips non-finite logits; here
+ * they load as -inf and sort below every finite value, so the top-K agree
+ * whenever the array holds at least K finite values.  Padding is
+ * (-inf, 0x7fffffff), which sorts last. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint TILE = 1024u;
+const uint K = 64u;
+const uint PAD = 0x7fffffffu;
+
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+/* Pairs as uint: [2p] = float bits, [2p + 1] = index. */
+layout(set = 0, binding = 1) buffer Pairs { uint pairs[]; };
+layout(set = 0, binding = 2) writeonly buffer Output {
+    int   ids[K];
+    float vals[K];
+} outp;
+
+layout(push_constant) uniform Push {
+    uint count;     /* input elements (floats on pass 0, pairs after) */
+    uint src;       /* first input pair (pairs passes) */
+    uint dst;       /* first output pair (non-final passes) */
+    uint mode;      /* bit 0: input is pairs; bit 1: final, write Output */
+} pc;
+
+shared float sv[TILE];
+shared uint  si[TILE];
+
+bool better(float av, uint ai, float bv, uint bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint base = gl_WorkGroupID.x * TILE;
+    const float ninf = uintBitsToFloat(0xff800000u);
+
+    for (uint t = lid; t < TILE; t += 256u) {
+        uint g = base + t;
+        float v = ninf;
+        uint i = PAD;
+        if (g < pc.count) {
+            if ((pc.mode & 1u) != 0u) {
+                v = uintBitsToFloat(pairs[2u * (pc.src + g)]);
+                i = pairs[2u * (pc.src + g) + 1u];
+            } else {
+                v = x[g];
+                i = g;
+                if (isnan(v) || isinf(v)) v = ninf;
+            }
+        }
+        sv[t] = v;
+        si[t] = i;
+    }
+    barrier();
+
+    /* Bitonic sort, best first. */
+    for (uint k = 2u; k <= TILE; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint p = lid; p < TILE / 2u; p += 256u) {
+                uint a = 2u * j * (p / j) + (p % j);
+                uint b = a + j;
+                bool best_first = (a & k) == 0u;
+                float av = sv[a], bv = sv[b];
+                uint ai = si[a], bi = si[b];
+                bool swap = best_first ? better(bv, bi, av, ai) : better(av, ai, bv, bi);
+                if (swap) {
+                    sv[a] = bv; si[a] = bi;
+                    sv[b] = av; si[b] = ai;
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (lid >= K) return;
+    if ((pc.mode & 2u) != 0u) {
+        outp.ids[lid] = int(si[lid]);
+        outp.vals[lid] = sv[lid];
+    } else {
+        uint o = pc.dst + gl_WorkGroupID.x * K + lid;
+        pairs[2u * o] = floatBitsToUint(sv[lid]);
+        pairs[2u * o + 1u] = si[lid];
+    }
+}

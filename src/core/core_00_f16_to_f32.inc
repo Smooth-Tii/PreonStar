@@ -1127,6 +1127,7 @@ typedef struct {
     p36_gpu_tensor *top2[2];
     uint32_t top2_flip;
     p36_gpu_tensor *topk8;
+    p36_gpu_tensor *topk64;   /* optional: NULL keeps 8 < top_k on the host path */
     p36_gpu_tensor *minp_pack;
     p36_gpu_tensor *scores;
     p36_vulkan_full_attn_cache mtp_full;

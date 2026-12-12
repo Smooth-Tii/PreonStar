@@ -138,6 +138,7 @@ VULKAN_SHADERS := \
 	vulkan/logits_penalize_rows.spv \
 	vulkan/spec_logits_pack.spv \
 	vulkan/topk8.spv \
+	vulkan/topk64.spv \
 	vulkan/logits_minp_pack.spv \
 	vulkan/moe_gate_up_f32b.spv \
 	vulkan/moe_gate_up_f32b_iq2s.spv \
@@ -985,6 +986,9 @@ vulkan/spec_logits_pack.spv: vulkan/spec_logits_pack.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/topk8.spv: vulkan/topk8.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/topk64.spv: vulkan/topk64.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/logits_minp_pack.spv: vulkan/logits_minp_pack.comp

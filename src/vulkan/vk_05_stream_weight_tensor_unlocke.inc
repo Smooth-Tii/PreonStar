@@ -338,6 +338,7 @@ int p36_gpu_init(void) {
     p36_vk.spec_logits_pack = P36_VK_KERNEL("vulkan/spec_logits_pack.spv", 3, 32,
                                             (1u << 1) | (1u << 2));
     p36_vk.topk8 = P36_VK_KERNEL("vulkan/topk8.spv", 3, 12, (1u << 1) | (1u << 2));
+    p36_vk.topk64 = P36_VK_KERNEL("vulkan/topk64.spv", 3, 16, (1u << 1) | (1u << 2));
     p36_vk.logits_minp = P36_VK_KERNEL("vulkan/logits_minp_pack.spv", 2, 24, (1u << 1));
     p36_vk.copy_rows = P36_VK_KERNEL("vulkan/copy_rows.spv", 2, 20, 1u << 1);
     p36_vk.embed_row = P36_VK_KERNEL("vulkan/embed_row.spv", 3, 24, 1u << 2);
