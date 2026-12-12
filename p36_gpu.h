@@ -1646,6 +1646,15 @@ int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
                              uint64_t norm_key_off, uint64_t norm_query_off,
                              uint64_t norm_conv_off, uint64_t conv_w_off,
                              uint32_t n_tok, float eps);
+/* M-RoPE positions for the QSA indexer in a vision session (NULL: text, row p at p).
+ * Rows >= pos0 sit at mpos[3 * (p - pos0)] (t, h, w) when mpos is set, else at
+ * rope_pos0 + (p - pos0) on every axis; pre[] holds the rows of block pos0 / 4
+ * below pos0 (first member at pre[0..2]). */
+typedef struct {
+    uint32_t rope_pos0;
+    uint32_t pre[9];
+    const uint32_t *mpos;
+} p36_qsa_rope;
 int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
                                   p36_gpu_tensor *kraw_tail,
                                   p36_gpu_tensor *kpool_q8,
@@ -1656,7 +1665,8 @@ int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
                                   uint64_t q_norm_off, uint64_t k_norm_off,
                                   uint32_t pos0, uint32_t n_tok,
                                   uint32_t q_stride, uint32_t k_stride, uint32_t k_off,
-                                  uint32_t do_q, float eps);
+                                  uint32_t do_q, float eps,
+                                  const p36_qsa_rope *rope);
 int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                                        p36_gpu_tensor *scores_buf,
                                        p36_gpu_tensor *sel_blk,

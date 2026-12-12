@@ -1451,6 +1451,7 @@ void p36_session_invalidate(p36_session *s) {
     free(s->vision_spans);
     s->vision_spans = NULL;
     s->vision_count = 0;
+    s->vision_open = false;
     s->rope_delta = 0;
     P36_SESSION_ASSERT(s, "invalidate");
 }

@@ -900,6 +900,7 @@ struct p36_session {
     int32_t *spec_pen_map;      /* lazy [P36_N_VOCAB] map initialized to -1 */
     bool logits_stale;          /* state rolled back without recomputing logits */
     bool vision_state;
+    bool vision_open;   /* sync_vision is prefilling vision_spans[vision_count] (row M-RoPE for the QSA indexer) */
     p36_vision_span *vision_spans;
     size_t vision_count;
     int32_t rope_delta;

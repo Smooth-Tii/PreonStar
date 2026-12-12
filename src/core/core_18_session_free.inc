@@ -272,6 +272,7 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     free(s->vision_spans);
     s->vision_spans = NULL;
     s->vision_count = 0;
+    s->vision_open = false;
     s->rope_delta = 0;
     s->mtp_draft_valid = false;
     s->mtp_draft_token = -1;
@@ -366,9 +367,14 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
         }
         uint32_t done = 0;
         p36_vulkan_runtime *rt = s->runtime;
+        /* the forward reads the grid of the image in flight (QSA indexer positions) */
+        s->vision_spans[k] = *span;
+        s->vision_spans[k].embedding.data = NULL;
+        s->vision_open = true;
         while (done < span->embedding.token_count) {
             if (s->cancel && s->cancel(s->cancel_ud)) {
                 if (err && errlen) snprintf(err, errlen, "interrupted");
+                s->vision_open = false;
                 free(positions);
                 return P36_SESSION_SYNC_INTERRUPTED;
             }
@@ -385,6 +391,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
                 if (err && errlen) snprintf(err, errlen,
                                              "vision prefill failed at token %d", pos);
                 s->checkpoint_valid = false;
+                s->vision_open = false;
                 free(positions);
                 return 1;
             }
@@ -397,6 +404,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
             if (s->display_progress) s->display_progress(s->display_progress_ud, "prefill_chunk", pos, prompt->len);
         }
         free(positions);
+        s->vision_open = false;
         if (s->engine->variant == P36_VARIANT_INKLING2_LOOP) {
             s->rope_delta = 0;
         } else {

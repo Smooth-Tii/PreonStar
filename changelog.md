@@ -2,6 +2,16 @@
 
 ## 2026-12-11
 
+### QSA sparse attention in image sessions
+
+- **Qwen4 QSA now runs in vision sessions:** the indexer used the KV row as its
+  RoPE position, so p36 fell back to dense attention from the first image on.
+  The indexer Q and pooled keys now take the main attention's M-RoPE positions
+  (pooled key at its block's first row, as llama.cpp `qwen4exp`). 23K-token
+  session with 5 images: prefill 92.2 s -> 27.1 s, decode 36.7 -> 96.9 t/s
+  (`--mtp-draft 5`). Text sessions bit-identical. Kernel test in
+  `tests/test_qwen4_kernels`.
+
 ### `p36-server` log and vision sessions
 
 - **Readable `p36-server` log:** two lines per request (`#N ←` start, `#N →`

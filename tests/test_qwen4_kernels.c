@@ -277,6 +277,87 @@ static int test_gates(void) {
     return ok;
 }
 
+/* QSA indexer: pooled keys (mean of 4 rows -> RMSNorm -> RoPE at the block's first row ->
+ * Q8) and indexer Q (RMSNorm -> RoPE at the token).  RoPE is llama.cpp's interleaved
+ * M-RoPE (ggml imrope, sections 11/11/10 over t/h/w, n_rot 64 of 128, theta 1e7); a text
+ * row has t = h = w.  pos0 = 4k + 2, so block k's first two rows come from the last chunk. */
+static void ref_norm_rope(double *y, const float *x, const float *w, const uint32_t p[3]) {
+    double ss = 0;
+    for (int d = 0; d < 128; d++) ss += (double)x[d] * x[d];
+    const double inv = 1.0 / sqrt(ss / 128.0 + EPS);
+    for (int d = 0; d < 128; d++) y[d] = x[d] * inv * w[d];
+    for (int i = 0; i < 32; i++) {
+        const int s = i % 32;
+        const uint32_t pos = (s % 3 == 1 && s < 33) ? p[1] : (s % 3 == 2 && s < 30) ? p[2] : p[0];
+        const double th = pos * pow(1e7, -2.0 * i / 64.0);
+        const double x0 = y[i], x1 = y[i + 32];
+        y[i] = x0 * cos(th) - x1 * sin(th);
+        y[i + 32] = x0 * sin(th) + x1 * cos(th);
+    }
+}
+
+static int test_qsa_qrope(int mode) {
+    const uint32_t pos0 = 5002, N = 13, b0 = pos0 / 4, b_end = (pos0 + N) / 4;
+    static const char *names[3] = { "qsa_pool_qrope text", "qsa_pool_qrope shifted text", "qsa_pool_qrope image rows" };
+    float *q = rand_vec((size_t)N * 512, 2.0f, 0.0f), *k = rand_vec((size_t)N * 128, 2.0f, 0.0f);
+    float *tail = rand_vec(4 * 128, 2.0f, 0.0f);
+    /* one map for every mode: the GPU caches model weights by host address */
+    static float map[256];
+    float *qn = map, *kn = map + 128;
+    if (mode == 0) for (int d = 0; d < 128; d++) { qn[d] = 1.0f + frand(0.5f); kn[d] = 1.0f + frand(0.5f); }
+    /* positions of rows 4 * b0 .. pos0 + N - 1 */
+    uint32_t rp[16][3], mpos[13 * 3];
+    for (uint32_t r = 4 * b0; r < pos0 + N; r++) {
+        uint32_t *o = rp[r - 4 * b0];
+        if (mode == 0) o[0] = o[1] = o[2] = r;
+        else if (r < pos0) { o[0] = 3000 + r % 7; o[1] = 3010 + r % 5; o[2] = 3020 + r % 3; }   /* image rows of the last chunk */
+        else if (mode == 1) o[0] = o[1] = o[2] = r - 1700;
+        else { const uint32_t i = r - pos0 + 40; o[0] = 3100; o[1] = 3100 + i / 9; o[2] = 3100 + i % 9; }
+        if (r >= pos0) memcpy(mpos + 3 * (r - pos0), o, sizeof(uint32_t) * 3);
+    }
+    p36_qsa_rope rope = { .rope_pos0 = pos0 - 1700, .mpos = mode == 2 ? mpos : NULL };
+    for (uint32_t r = 4 * b0; r < pos0; r++) memcpy(rope.pre + 3 * (r - 4 * b0), rp[r - 4 * b0], sizeof(uint32_t) * 3);
+
+    p36_gpu_tensor *gq = up(q, (size_t)N * 512), *gk = up(k, (size_t)N * 128);
+    float *tail_slots = calloc(4 * 128, sizeof(float));
+    for (uint32_t r = 4 * b0; r < pos0; r++) memcpy(tail_slots + (r & 3) * 128, tail + (r & 3) * 128, 128 * sizeof(float));
+    p36_gpu_tensor *gt = up(tail_slots, 4 * 128);
+    p36_gpu_tensor *kq8 = p36_gpu_tensor_alloc((size_t)b_end * 128), *ksc = p36_gpu_tensor_alloc((size_t)b_end * 4);
+    p36_gpu_tensor *qo = p36_gpu_tensor_alloc((size_t)N * 512 * 4);
+    int ok = p36_gpu_qsa_pool_qrope_tensor(qo, gt, kq8, ksc, gq, gk, map, 2 * 128 * sizeof(float), 0, 128 * sizeof(float),
+                                           pos0, N, 512, 128, 0, 1, EPS, mode ? &rope : NULL);
+    if (!ok) { printf("%-34s dispatch failed FAIL\n", names[mode]); return 0; }
+
+    double *rq = malloc((size_t)N * 512 * sizeof(double));
+    for (uint32_t t = 0; t < N; t++)
+        for (int h = 0; h < 4; h++) ref_norm_rope(rq + ((size_t)t * 4 + h) * 128, q + (size_t)t * 512 + h * 128, qn, rp[pos0 + t - 4 * b0]);
+    float *gotq = down(qo, (size_t)N * 512);
+    ok &= check(names[mode], gotq, rq, (size_t)N * 512, 1e-3);   /* fp32 theta at row ~5000 */
+
+    const uint32_t nb = b_end - b0;
+    double *rk = malloc((size_t)nb * 128 * sizeof(double));
+    for (uint32_t b = b0; b < b_end; b++) {
+        float mean[128];
+        for (int d = 0; d < 128; d++) {
+            double s = 0;
+            for (uint32_t r = 4 * b; r < 4 * b + 4; r++) s += r < pos0 ? tail[(r & 3) * 128 + d] : k[(size_t)(r - pos0) * 128 + d];
+            mean[d] = (float)(s * 0.25);
+        }
+        ref_norm_rope(rk + (size_t)(b - b0) * 128, mean, kn, rp[4 * b - 4 * b0]);
+    }
+    int8_t *q8 = malloc((size_t)b_end * 128); float *sc = malloc((size_t)b_end * 4), *gotk = malloc((size_t)nb * 128 * 4);
+    p36_gpu_synchronize();
+    p36_gpu_tensor_read(kq8, 0, q8, (size_t)b_end * 128); p36_gpu_tensor_read(ksc, 0, sc, (size_t)b_end * 4);
+    for (uint32_t b = b0; b < b_end; b++)
+        for (int d = 0; d < 128; d++) gotk[(b - b0) * 128 + d] = q8[(size_t)b * 128 + d] * sc[b];
+    char nm[64]; snprintf(nm, sizeof nm, "  pooled keys (Q8)");
+    ok &= check(nm, gotk, rk, (size_t)nb * 128, 1e-2);
+    free(q); free(k); free(tail); free(tail_slots); free(rq); free(rk); free(gotq); free(q8); free(sc); free(gotk);
+    p36_gpu_tensor_free(gq); p36_gpu_tensor_free(gk); p36_gpu_tensor_free(gt);
+    p36_gpu_tensor_free(kq8); p36_gpu_tensor_free(ksc); p36_gpu_tensor_free(qo);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     int cli_rc = p36_cli_require_no_arguments(argc, argv, "test_qwen4_kernels");
     if (cli_rc) return cli_rc;
@@ -296,6 +377,7 @@ int main(int argc, char **argv) {
     memcpy(pw->map + pw->off_w, pw->wbf, sizeof(pw->wbf));
     ok &= test_ple(pw);
     ok &= test_gates();
+    for (int mode = 0; mode < 3; mode++) ok &= test_qsa_qrope(mode);
 
     printf(ok ? "ALL QWEN4 KERNEL TESTS PASSED\n" : "QWEN4 KERNEL TESTS FAILED\n");
     free(gamma); free(pw->map); free(pw);
