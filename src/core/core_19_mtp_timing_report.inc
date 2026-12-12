@@ -558,6 +558,18 @@ static int p36_mtp_pick_spec(p36_session *s,
         }
     }
     if (!got_dist) return -1;
+    if (margin) {
+        /* The draft gate (--mtp-margin) wants the raw top-1 minus top-2 logit gap, as the
+         * FlashHead and greedy paths give it: p ~ exp(l / T), so the gap is T * ln(p1 / p2).
+         * Left at 0 here, the gate refused every sampled draft on packs without FlashHead. */
+        float p1 = 0.0f, p2 = 0.0f;
+        for (int i = 0; i < out_dist->n; i++) {
+            const float p = out_dist->probs[i];
+            if (p > p1) { p2 = p1; p1 = p; }
+            else if (p > p2) p2 = p;
+        }
+        *margin = p2 > 0.0f ? sp->temperature * logf(p1 / p2) : FLT_MAX;
+    }
     int tok = p36_spec_dist_sample(out_dist, sp->rng);
     p36_spec_dist_sort_by_id(out_dist);
     return tok;

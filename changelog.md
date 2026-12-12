@@ -2,6 +2,17 @@
 
 ## 2026-12-11
 
+### MTP drafts again when sampling (packs without FlashHead)
+
+- **Sampled MTP never drafted:** on the full-lm_head draft path (BCQ packs
+  without FlashHead, GGUF MTP heads) the sampling branch left the draft margin
+  at 0, so `--mtp-margin` (CLI default 3.0) rejected every draft: each token
+  paid for an MTP forward and decoded plainly. The margin is now the top-1 /
+  top-2 logit gap of the draft distribution, `T * ln(p1 / p2)`, as on the
+  FlashHead and greedy paths. Qwen4 BCQ (unbound pack), 2K bench text, temp
+  0.6 / top-p 0.95 / top-k 20: 81 -> 87-100 t/s (3 seeds, accept 63-72%);
+  sampled decode without MTP is ~91 t/s. Greedy unchanged.
+
 ### GPU top-k for sampling with 8 < top_k <= 64
 
 - **Sampled decode no longer copies the logits to the CPU:** with top-k 9..64
