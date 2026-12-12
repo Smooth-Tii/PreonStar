@@ -14,6 +14,8 @@
 
 /* Forward helper p36_tensor_is_bcq is defined in core_00_f16_to_f32.inc. */
 
+#include "p36_bcq_ple_check.h"
+
 static bool p36_bcq_is_dir(const char *path) {
     struct stat st;
     if (!path || !path[0]) return false;
@@ -1293,6 +1295,25 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         free(mf.tensors);
         return false;
     }
+    /* The PLE n-gram table: a declared table that this load needs (full load, or a stage holding layer 1) must be
+     * on disk with the declared size.  Without it the model runs with a degraded PLE layer and prints nothing. */
+    p36_bcq_ple_verdict ple_verdict = P36_BCQ_PLE_NOT_NEEDED;
+    {
+        char ple_check_path[4096];
+        char ple_msg[4352];
+        snprintf(ple_check_path, sizeof(ple_check_path), "%s/%s", dir, mf.ple_file);
+        ple_verdict = p36_bcq_ple_check(mf.has_ple, st_ple, ple_check_path, mf.ple_size_bytes, mf.ple_rows,
+                                        mf.ple_row_bytes, p36_bcq_ple_allow_missing(), ple_msg, sizeof(ple_msg));
+        if (ple_verdict == P36_BCQ_PLE_REFUSED) {
+            fprintf(stderr, "p36: BCQ: %s\np36: BCQ: refusing to load without it. Restore the file, or set "
+                            "P36_BCQ_ALLOW_MISSING_PLE=1 to load without the table (quality loss).\n", ple_msg);
+            free(mf.tensors);
+            return false;
+        }
+        if (ple_verdict == P36_BCQ_PLE_ALLOWED)
+            fprintf(stderr, "p36: BCQ: WARNING: %s\np36: BCQ: WARNING: P36_BCQ_ALLOW_MISSING_PLE=1 is set: loading "
+                            "WITHOUT the PLE n-gram table. Output quality is degraded.\n", ple_msg);
+    }
     if (st_ranged)
         fprintf(stderr, "p36: BCQ stage: layers [%u,%u)%s%s%s\n", st_lo, st_hi, st_first ? ", embedding" : "",
                 st_ple ? ", PLE" : "", st_last ? ", output head + FlashHead + MTP" : "");
@@ -2064,7 +2085,7 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     e->mtp_expert_weights_scale = 1.0f;
 
     /* Map optional ple_ngram.bin (host-only random mmap), stage with the PLE layer only */
-    if (mf.has_ple && st_ple) {
+    if (mf.has_ple && st_ple && ple_verdict == P36_BCQ_PLE_OK) {
         char *ppath = xmalloc(dlen + 64);
         snprintf(ppath, dlen + 64, "%s/%s", dir, mf.ple_file);
         int pfd = open(ppath, O_RDONLY);
@@ -2098,10 +2119,17 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                             mf.ple_codec, mf.ple_rows, (double)mf.ple_size_bytes / 1073741824.0);
                 } else {
                     close(pfd);
+                    fprintf(stderr, "p36: BCQ: cannot mmap %s\n", ppath);
+                    if (!p36_bcq_ple_allow_missing()) { free(ppath); free(mf.tensors); return false; }
                 }
             } else {
                 close(pfd);
+                fprintf(stderr, "p36: BCQ: %s changed size after the check\n", ppath);
+                if (!p36_bcq_ple_allow_missing()) { free(ppath); free(mf.tensors); return false; }
             }
+        } else {
+            fprintf(stderr, "p36: BCQ: cannot open %s\n", ppath);
+            if (!p36_bcq_ple_allow_missing()) { free(ppath); free(mf.tensors); return false; }
         }
         free(ppath);
     }
