@@ -458,6 +458,13 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 goto bad;
             }
             r->cache_prompt_off = !on;
+        } else if (!strcmp(key, "disk_cache")) {
+            bool on = true;
+            if (!json_bool(&p, &on)) {
+                free(key);
+                goto bad;
+            }
+            r->disk_cache_off = !on;
         } else if (!strcmp(key, "stream")) {
             if (!json_bool(&p, &r->stream)) {
                 free(key);

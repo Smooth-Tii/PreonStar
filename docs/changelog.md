@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Server: per-request `disk_cache`
+
+- `"disk_cache": false` keeps a conversation out of `--kv-disk-dir` and still
+  reuses its prefix in memory. A checkpoint file holds the prompt text, so this
+  lets a client opt private chats out without giving up multi-turn reuse.
+
 ### Server: `"cache_prompt": false` also bypasses the disk KV cache
 
 - With `--kv-disk-dir`, a request with `"cache_prompt": false` still restored
