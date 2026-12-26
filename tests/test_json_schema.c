@@ -130,6 +130,21 @@ static void test_compile_reject(void) {
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":[]}}}",             /* empty type array */
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"properties\":{\"b\":{}}}", /* dup keyword */
         "{\"type\":\"object\",\"properties\":{\"a\":{},\"a\":{}}}",               /* dup property */
+        "{\"type\":\"object\\u0000extra\"}",
+        "{\"type\\u0000extra\":\"object\"}",
+        "{\"properties\":{\"한\":{},\"\\ud55c\":{}}}",                          /* same decoded name */
+        "{\"title\":\"\\ud800\"}",
+        "{\"title\":\"\\udc00\"}",
+        "{\"title\":\"\xc0\x80\"}",                                             /* overlong UTF-8 */
+        "{\"title\":\"\xed\xa0\x80\"}",                                         /* encoded surrogate */
+        "{\"title\":\"\xf4\x90\x80\x80\"}",                                     /* above U+10FFFF */
+        "{\"title\":\"\xe2\x82\"}",                                             /* truncated UTF-8 */
+        "{\"type\":\"object\", }",
+        "{\"properties\":{\"x\":{}, }}",
+        "{\"properties\":{\"x\":{}},\"required\":[\"x\", ]}",
+        "{\"properties\":{\"x\":{\"enum\":[\"x\", ]}}}",
+        "{\"default\": [true, ]}",
+        "{\"examples\": [1e+, 2]}",
         "{\"type\":\"object\",\"properties\":{\"a\\nb\":{}}}",                    /* name needing escape */
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"x\\ny\"]}}}", /* enum string needing escape */
         "{\"type\":\"object\",\"properties\":{\"a\":{}},\"items\":{}}",          /* items on object type */
@@ -140,6 +155,15 @@ static void test_compile_reject(void) {
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         CHECK(!compiles(bad[i]), "unsupported schema rejected");
+    /* The caller supplies a byte span, with no sentinel after the last digit. */
+    const char truncated[sizeof("{\"title\":\"\\ud800\\udc0") - 1] = "{\"title\":\"\\ud800\\udc0";
+    p36_js_schema sch;
+    CHECK(!p36_js_compile(truncated, sizeof(truncated), &sch), "truncated low surrogate");
+    p36_js_schema_free(&sch);
+    const char *missing = "{\"required\":[\"x\"],\"properties\":{\"other\":{}}}";
+    CHECK(!p36_js_compile(missing, strlen(missing), &sch) && strstr(sch.err, "\"x\""),
+          "missing property diagnostic stops at the end of the name");
+    p36_js_schema_free(&sch);
     /* cap: 65 properties */
     {
         char big[4096];
@@ -174,6 +198,26 @@ static void test_compile_reject(void) {
         strcat(lng, "\"]}}}");
         CHECK(!compiles(lng), "over-long enum string rejected");
     }
+}
+
+static void test_schema_strings(void) {
+    const char *S = "{\"required\":[\"\\uc774\\ub984\"],\"properties\":{"
+        "\"이름\":{\"enum\":[\"한\", \"한국\", \"\\ud83c\\udf19\"]}},\"additionalProperties\":false}";
+    CHECK(run_done(S, "{\"이름\":\"한\"}"), "raw UTF-8 matches escaped required name and short enum");
+    CHECK(run_done(S, "{\"이름\":\"한국\"}"), "longer UTF-8 enum with the same prefix");
+    CHECK(run_done(S, "{\"이름\":\"🌙\"}"), "schema surrogate pair matches raw UTF-8");
+    CHECK(!run(S, "{\"이름\":\"한국어\"}", NULL), "UTF-8 enum suffix rejected");
+    CHECK(run_done("{\"properties\":{\"🌙\":{\"const\":\"값\"}},\"required\":[\"🌙\"]}",
+                   "{\"🌙\":\"값\"}"), "four-byte name and raw UTF-8 const");
+    CHECK(run_done("{\"properties\":{\"k\":{\"type\":[\"string\", \"null\"]}}}",
+                   "{\"k\":null}"), "space after comma in type");
+    CHECK(compiles("{\"examples\":[{\"x\":true, \n \"y\":[1, -2.5e+1, null]}]}"),
+          "space after comma in an annotation object");
+    CHECK(run_done(" \n { \"type\" : [ \"object\" ,\t\r\n \"null\" ], "
+                   "\"properties\" : { \"a\" : { \"enum\" : [ \"x\" , \"y\" ] }, "
+                   "\"b\" : { \"items\" : { \"type\" : [ \"null\", \"string\" ] } } }, "
+                   "\"required\" : [ \"b\" , \"a\" ], \"additionalProperties\" : false } \t",
+                   "{\"b\":[null,\"\"],\"a\":\"y\"}"), "whitespace across schema delimiters");
 }
 
 static void test_fsm_valid(void) {
@@ -460,6 +504,7 @@ static void test_try_consistency(void) {
 int main(void) {
     test_compile_accept();
     test_compile_reject();
+    test_schema_strings();
     test_fsm_valid();
     test_fsm_invalid();
     test_pick();

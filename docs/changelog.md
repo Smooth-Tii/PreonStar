@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Strict JSON Schema decoding preserves UTF-8 names and values and accepts
+  whitespace after commas in type arrays and annotation objects.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)
