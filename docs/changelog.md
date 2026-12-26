@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Local Qwen4 sessions release oversized KV allocations after a reset for a short new prompt.
+  With Q8/Q4 KV and MTP, switching from 114,688 rows to the initial 32,768 returns 715 MiB.
+  A live prefix, paged KV and distributed stages keep their allocations.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)

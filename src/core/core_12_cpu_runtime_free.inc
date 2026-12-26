@@ -1029,10 +1029,10 @@ fail:
     return NULL;
 }
 
-static bool p36_vulkan_cache_reserve(p36_vulkan_full_attn_cache *c,
+static bool p36_vulkan_cache_resize(p36_vulkan_full_attn_cache *c,
                                      uint32_t cap, uint32_t rows) {
     p36_gpu_tensor *k, *v;
-    if (!c || rows > c->cap || cap <= c->cap) return false;
+    if (!c || !cap || cap == c->cap || rows > c->cap || rows > cap) return false;
     p36_gpu_trim_scratch();
     const bool sk = p36_kv_is_sealkv(c->type_k);
     /* SealKV: header + high-precision rows + the blocks of the first `rows` positions, a prefix */
@@ -1072,12 +1072,12 @@ static bool p36_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
         cap = p36_kv_next_cap(c->cap, need, limit);
         if (!cap) return false;
         /* Tight heap: retry with the exact need instead of the 1.25x step. */
-        if (!p36_vulkan_cache_reserve(c, cap, rows) &&
-            (need == cap || !p36_vulkan_cache_reserve(c, need, rows))) return false;
+        if (!p36_vulkan_cache_resize(c, cap, rows) &&
+            (need == cap || !p36_vulkan_cache_resize(c, need, rows))) return false;
     }
     if (rt->mtp_enabled && !rt->mtp_full.paged && need > rt->mtp_full.cap) {
         uint32_t cap = p36_kv_next_cap(rt->mtp_full.cap, need, limit);
-        if (!cap || !p36_vulkan_cache_reserve(&rt->mtp_full, cap, rows)) return false;
+        if (!cap || !p36_vulkan_cache_resize(&rt->mtp_full, cap, rows)) return false;
     }
     return true;
 }
