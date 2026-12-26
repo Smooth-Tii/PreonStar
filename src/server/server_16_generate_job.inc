@@ -225,6 +225,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    /* Prefer a resident mark even over a potentially longer disk hit: no eviction or payload I/O. */
+    if (cached == 0) {
+        cached = server_text_rollback(s, slot, &j->req, old_pos, common);
+        if (cached > 0) cache_source = "memory-mark";
+    }
     if (cached == 0) slot->continued_last_store_tokens = 0;
     if (!multimodal && kv_on && cached == 0 && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the resident slot. Persist the
@@ -413,13 +418,16 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (built_boundary && cold_store_len <= built_boundary) cold_store_len = 0;
     }
 
+    int mark = j->req.kind == REQ_CHAT && text_marks_enabled(&j->req, s->qpool) &&
+               prompt_tokens < p36_session_ctx(slot->session) ? request_text_mark(s, prompt_for_sync) : 0;
+    if (mark <= cached) mark = 0;   /* never back up just to take a mark */
     if (kv_on &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
         p36_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+        if (server_session_sync_marked(s, slot, &prefix, mark, err, sizeof(err)) != 0) {
             p36_tokens_free(&prefix);
             p36_tokens_free(&effective_prompt);
             p36_session_set_progress(slot->session, NULL, NULL);
@@ -440,14 +448,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
+        if (mark <= cold_store_len) mark = 0;
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(slot, cold_store_len);
         }
         p36_tokens_free(&prefix);
     }
 
-    if (server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count, err, sizeof(err)) != 0) {
+    int sync_rc = multimodal ? server_session_sync_multimodal(s, slot, prompt_for_sync,
+                                   j->req.images, j->req.image_count, err, sizeof(err)) :
+                               server_session_sync_marked(s, slot, prompt_for_sync, mark, err, sizeof(err));
+    if (sync_rc != 0) {
         p36_tokens_free(&effective_prompt);
         p36_session_set_progress(slot->session, NULL, NULL);
     p36_session_set_cancel(slot->session, NULL, NULL);

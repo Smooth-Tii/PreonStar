@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Local Qwen4 text chats can roll back to the end of a user message or tool
+  result when the next turn drops a system reminder, saving a full prefill.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)

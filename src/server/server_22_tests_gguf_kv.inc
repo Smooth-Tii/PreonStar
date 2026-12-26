@@ -286,6 +286,38 @@ static void test_system_boundary_tokens(void) {
     TEST_ASSERT(system_boundary_tokens(&t, START, SYS, END, NL) == 13);  /* Qwen4: its own turn, then the request's */
 }
 
+static void test_text_marks(void) {
+    enum { START = 1, USER, NL, END, TOOL, SYS, ASST, X };
+    int turns[] = {START, USER, NL, X, END, NL, START, ASST, NL, X, END, NL,
+                   START, USER, NL, X, END, NL, START, SYS, NL, X, END, NL, START, ASST, NL};
+    p36_tokens t = {.v = turns, .len = 9};
+    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 0);  /* no reminder */
+    t.len = (int)(sizeof(turns) / sizeof(turns[0]));
+    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 17);
+    turns[13] = TOOL;   /* Qwen4 renders a tool result as a turn of its own */
+    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 17);
+    int literal[] = {START, USER, NL, '<','|','i','m','_','e','n','d','|','>', END, NL,
+                     START, SYS, NL, X, END, NL, START, ASST, NL};
+    t.v = literal; t.len = (int)(sizeof(literal) / sizeof(literal[0]));
+    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 14);
+    literal[3] = START;   /* an actual nested special token is ambiguous */
+    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 0);
+    int long_hint[262] = {START, USER, NL, X, END, NL, START, SYS, NL,
+                          [257] = END, NL, START, ASST, NL};
+    t.v = long_hint; t.len = 262;
+    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 0);
+
+    request r = {.qwen4 = true};
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 17);
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 55) == 0);  /* extend live tokens */
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 0) == 0);
+    TEST_ASSERT(text_mark_limit(&r, true, 55, 17) == 0);   /* pool owns its snapshots */
+    r.cache_prompt_off = true;
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 0);
+    r.cache_prompt_off = false; r.image_count = 1;
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 0);
+}
+
 static void test_kv_cache_store_len_uses_configured_boundary(void) {
     kv_disk_cache kc = {0};
     kc.opt = kv_cache_default_options();
