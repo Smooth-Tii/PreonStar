@@ -375,7 +375,9 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "thinking_budget")) {
+        } else if (!strcmp(key, "thinking_budget") ||
+                   !strcmp(key, "thinking_budget_tokens") ||     /* llama-server names */
+                   !strcmp(key, "reasoning_budget_tokens")) {
             if (!json_int(&p, &r->thinking_budget)) {
                 free(key);
                 goto bad;

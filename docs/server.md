@@ -675,7 +675,8 @@ All fields are optional and ignored unless sent:
   field for exact transcription, multilingual text, or code that must be
   copied verbatim.
 - `thinking_budget` (int): hard cap. `</think>` is forced at N reasoning
-  tokens.
+  tokens. The llama-server names `thinking_budget_tokens` and
+  `reasoning_budget_tokens` are accepted too.
 - `action_budget` (int): leak abort as above. The reply ends with
   `finish_reason: "action_budget"`.
 - `repetition_guard` (boolean, default `false`, Chat Completions only):
