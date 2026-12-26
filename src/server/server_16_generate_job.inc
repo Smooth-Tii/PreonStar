@@ -1154,10 +1154,16 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 generated_tokens.v, (int)generated_tokens.len,
                 presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng,
             };
+            /* The hard close is chosen at the start of the next cycle. */
+            int spec_limit = max_tokens - completion;
+            if (in_think_now && think_close_id >= 0 && effective_thinking_budget_hard &&
+                thinking_tokens < effective_thinking_budget &&
+                effective_thinking_budget - thinking_tokens < spec_limit)
+                spec_limit = effective_thinking_budget - thinking_tokens;
             pthread_mutex_lock(&s->inference_mu);
             ntok = p36_session_eval_speculative(slot->session,
                                                 token,
-                                                max_tokens - completion,
+                                                spec_limit,
                                                 p36_token_eos(s->engine),
                                                 &sp,
                                                 toks,
