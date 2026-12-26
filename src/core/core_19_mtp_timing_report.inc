@@ -1141,7 +1141,9 @@ static int p36_spec_draft_rows(p36_session *s, int first_token,
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     int lookup[P36_MTP_MAX_DRAFT];
     int mtp_cap = e->mtp_draft_tokens - 1;
-    int draft_cap = mtp_cap;
+    /* A retry can leave just one token of budget. Combine both sources
+     * before clamping so lookup cannot grow the block past that boundary. */
+    int draft_cap = e->lookup_k > mtp_cap ? e->lookup_k : mtp_cap;
     int lookup_n = 0;
     int prev_token;
 
@@ -1165,10 +1167,6 @@ static int p36_spec_draft_rows(p36_session *s, int first_token,
     if (draft_cap > max_tokens) draft_cap = max_tokens;
     if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
     if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
-    if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-    /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
-     * for free, so the row budget is whichever source asks for more. */
-    if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
     if (mtp_cap > draft_cap) mtp_cap = draft_cap;
     if (first_token == eos_token || draft_cap <= 1) return P36_DR_PLAIN;
     c->start_pos = (uint32_t)s->checkpoint.len;

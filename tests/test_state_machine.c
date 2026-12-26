@@ -311,6 +311,19 @@ static void test_recur_state_precision(void) {
     CHECK(!p36_recur_state_f16_select(qwen4, false, false, true, "1"));
 }
 
+/* A language retry can resume with just one slot left. Lookup must not grow
+ * the MTP block past that slot, even when the history would allow a match. */
+static void test_spec_last_slot(void) {
+    p36_engine e = {.mtp_draft_tokens = 5, .lookup_k = 8};
+    p36_vulkan_runtime rt = {0};
+    p36_session s = {.engine = &e, .runtime = &rt, .ctx_size = 16};
+    p36_spec_cycle cycle;
+    s.checkpoint.len = 15;
+    /* Non-null sentinels only. A one-row step must return before KV allocation. */
+    rt.last_h = rt.logits = (p36_gpu_tensor *)&rt;
+    CHECK(p36_spec_draft_rows(&s, 1, 1, 2, NULL, 17, &cycle, NULL, 0) == P36_DR_PLAIN);
+}
+
 int main(void) {
     test_rewrite_from_common();
     test_invariants();
@@ -321,6 +334,7 @@ int main(void) {
     test_bcq_chat_template_discovery();
     test_hotlist_long_line();
     test_recur_state_precision();
+    test_spec_last_slot();
     if (failures) {
         fprintf(stderr, "state-machine tests: %d failure(s)\n", failures);
         return 1;
