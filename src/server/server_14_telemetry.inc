@@ -891,12 +891,14 @@ static void telemetry_snapshot_free(telemetry_snapshot *snap) {
     memset(snap, 0, sizeof(*snap));
 }
 
+/* 15 digits: %.6g rounds a token counter to 10 at 1M and to 1000 at 100M, so
+ * small increases vanish from a long-running server.  0.1 still prints as 0.1. */
 static void telemetry_metric(buf *b, const char *type, const char *name,
                              const char *help, double value) {
     buf_printf(b,
                "# HELP llamacpp:%s %s\n"
                "# TYPE llamacpp:%s %s\n"
-               "llamacpp:%s %.6g\n",
+               "llamacpp:%s %.15g\n",
                name, help, name, type, name, value);
 }
 
