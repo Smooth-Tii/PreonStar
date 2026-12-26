@@ -1695,8 +1695,11 @@ static int p36_payload_read_u32(FILE *fp, uint32_t *v, uint64_t *remaining,
 }
 
 #ifndef P36_NO_GPU
-static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
-                                    uint64_t bytes, char *err, size_t errlen) {
+/* Keep the checkpoint layout, but never persist unused slots from another
+ * request. Read only the live prefix of each span and zero its padding. */
+static int p36_payload_write_span(FILE *fp, const p36_gpu_tensor *tensor,
+                                  uint64_t start, uint64_t live, uint64_t bytes,
+                                  char *err, size_t errlen) {
     unsigned char *buf = malloc(P36_KV_IO_CHUNK);
     uint64_t off = 0;
     static int prof = -1;
@@ -1711,7 +1714,10 @@ static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
         uint64_t n = bytes - off;
         if (n > P36_KV_IO_CHUNK) n = P36_KV_IO_CHUNK;
         if (prof) clock_gettime(CLOCK_MONOTONIC, &ta);
-        const bool rd = p36_gpu_tensor_read(tensor, off, buf, n);
+        uint64_t take = off < live ? live - off : 0;
+        if (take > n) take = n;
+        const bool rd = !take || p36_gpu_tensor_read(tensor, start + off, buf, take);
+        if (take < n) memset(buf + take, 0, (size_t)(n - take));
         if (prof) clock_gettime(CLOCK_MONOTONIC, &tb);
         if (!rd || fwrite(buf, 1, (size_t)n, fp) != n)
         {
@@ -1730,6 +1736,23 @@ static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
     if (prof && bytes >= (1u << 20))
         fprintf(stderr, "payload prof tensor %.2f MiB read %.1f ms write %.1f ms\n", (double)bytes / 1048576.0, t_read, t_write);
     return 0;
+}
+
+static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
+                                    uint64_t bytes, char *err, size_t errlen) {
+    return p36_payload_write_span(fp, tensor, 0, bytes, bytes, err, errlen);
+}
+
+static int p36_payload_write_sealkv(FILE *fp, const p36_gpu_tensor *t, p36_kv_cache_type type,
+                                    uint32_t ring, uint32_t rows, char *err, size_t errlen) {
+    /* The first pass fills sink and ring in order. After wrap, every slot
+     * belongs to this prompt. Blocks are only initialized through bound. */
+    const uint64_t blocks = 4ull * p36_sealkv_blk_off(ring);
+    const uint64_t filled = 4ull * (P36_SEALKV_HDR_WORDS + (uint64_t)rows * 256u);
+    const uint64_t bound = p36_sealkv_bytes(type, ring, p36_sealkv_bound(rows));
+    const uint64_t size = p36_sealkv_bytes(type, ring, rows);
+    return p36_payload_write_span(fp, t, 0, filled < blocks ? filled : blocks, blocks, err, errlen) ||
+           p36_payload_write_span(fp, t, blocks, bound - blocks, size - blocks, err, errlen);
 }
 
 static int p36_payload_read_tensor(p36_gpu_tensor *tensor, FILE *fp,
@@ -1872,7 +1895,10 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
 
     const uint32_t nblk_all = (rows + 3u) / 4u;
     const uint32_t nblk = nblk_all < rt->qsa_max_blocks ? nblk_all : rt->qsa_max_blocks;
-    struct { p36_gpu_tensor *t; uint64_t n; } part[8 + 3 * (P36_MAX_LAYER + 1)];
+    /* QSA only writes complete groups of four. Its partial group lives in
+     * kraw_tail, not in the last on-disk index slot. */
+    const uint32_t pad = nblk > rows / 4u;
+    struct { p36_gpu_tensor *t; uint64_t n; uint32_t pad; } part[8 + 3 * (P36_MAX_LAYER + 1)] = {0};
     int np = 0;
     part[np].t = rt->q4_ple_state; part[np++].n = p36_gpu_tensor_bytes(rt->q4_ple_state);
     part[np].t = rt->q4_last_h;    part[np++].n = p36_gpu_tensor_bytes(rt->q4_last_h);
@@ -1880,7 +1906,9 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
     if (rt->last_h_raw) { part[np].t = rt->last_h_raw; part[np++].n = (uint64_t)P36_N_EMBD * sizeof(float); }
     for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
         if (!rt->qsa_kpool_q8[il]) continue;
+        part[np].pad = pad * 128u;
         part[np].t = rt->qsa_kpool_q8[il];  part[np++].n = (uint64_t)nblk * 128u;
+        part[np].pad = pad * sizeof(float);
         part[np].t = rt->qsa_kpool_sc[il];  part[np++].n = (uint64_t)nblk * sizeof(float);
         part[np].t = rt->qsa_kraw_tail[il]; part[np++].n = 4u * 128u * sizeof(float);
     }
@@ -1903,7 +1931,8 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
         }
         if (mode == P36_Q4W_SIZE) *bytes += part[i].n;
         else if (mode == P36_Q4W_WRITE) {
-            if (p36_payload_write_tensor(fp, part[i].t, part[i].n, err, errlen) != 0) return 1;
+            if (p36_payload_write_span(fp, part[i].t, 0, part[i].n - part[i].pad,
+                                       part[i].n, err, errlen) != 0) return 1;
         } else if (p36_payload_read_tensor(part[i].t, fp, part[i].n, remaining, err, errlen) != 0) {
             return 1;
         }
@@ -2227,14 +2256,10 @@ static int p36_session_save_payload_body(p36_session *s, FILE *fp, char *err, si
                 return 1;
             }
             if (sealkv) {
-                /* The tensor prefix as it is: header, sink rows, the whole ring (the unsealed window
-                 * [bound(rows), rows) is in it), and the sealed blocks with their mean records.  Blocks
-                 * past bound(rows) and ring slots outside the window are dead bytes the attention never
-                 * reads; copying them keeps the restored tensor byte-identical. */
                 if (p36_payload_write_u32(fp, rows, err, errlen) != 0 ||
                     p36_payload_write_u32(fp, c->ring, err, errlen) != 0 ||
-                    p36_payload_write_tensor(fp, c->k, p36_sealkv_bytes(c->type_k, c->ring, rows), err, errlen) != 0 ||
-                    p36_payload_write_tensor(fp, c->v, p36_sealkv_bytes(c->type_v, c->ring, rows), err, errlen) != 0)
+                    p36_payload_write_sealkv(fp, c->k, c->type_k, c->ring, rows, err, errlen) != 0 ||
+                    p36_payload_write_sealkv(fp, c->v, c->type_v, c->ring, rows, err, errlen) != 0)
                     return 1;
                 continue;
             }
