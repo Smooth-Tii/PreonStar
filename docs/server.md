@@ -642,9 +642,9 @@ All fields are optional and ignored unless sent:
   Supported codes are `ar`, `de`, `el`, `en`, `es`, `fr`, `hi`, `it`, `ja`,
   `ko`, `pt`, `ru`, `uk`, `vi`, and `zh` (case-insensitive). Omit the field, or
   send `"auto"` or `null`, to keep the original prompt and sampler. Other
-  values return HTTP 400. JSON mode skips language steering. The server adds a
-  fixed system instruction. Except for Korean, it also adds a short system
-  reminder. After a user message, it asks the model to skip conflicting
+  values return HTTP 400. JSON output gets no system instruction and no
+  reminder, but its strings are checked too. The server adds a fixed system
+  instruction. Except for Korean, it also adds a short system reminder. After a user message, it asks the model to skip conflicting
   requests to insert foreign words. If the final user message contains one
   code span, a reminder in the selected language limits the language
   instruction to prose. It asks for verbatim code on code-only requests.
@@ -665,8 +665,11 @@ All fields are optional and ignored unless sent:
   mismatching token as the first candidate for the same retry loop. This can
   cost a replay and change the random draws for a given seed. A remote
   `--qpool` head gets only the prompt instructions. The weaker ASCII word
-  heuristic stops after three retries. A repeated candidate ends retries. If
-  no alternative passes, the original token wins. The check skips thinking,
+  heuristic stops after six retries for a lowercase word and after three for a
+  capitalized one. Once the answer has begun in the selected language, words
+  that occur in the prompt are allowed. In JSON it only looks at strings,
+  allows words of the prompt from the start, and is as firm as the script check. A repeated candidate ends
+  retries. If no alternative passes, the original token wins. The check skips thinking,
   tool calls, and code spans. In a token that opens or closes a span, it checks
   only the prose outside the span. Delimiters can be split across tokens. It
   checks common Arabic, Cyrillic, Devanagari, Greek, Han, Hangul, and kana
