@@ -37,8 +37,6 @@ void main(void) {
     const uint nsub = gl_NumSubgroups;
     const bool wave64 = (nsub == 4u);
 
-    if (lid < 32u) sh_sel[lid] = 0xffffffffu;
-
     const bool active_tok = (tok < pc.n_tok);
     const uint base = tok * pc.n_expert;
     float v0 = (active_tok && tlid        < pc.n_expert) ? logits[base + tlid]        : -1.0 / 0.0;
@@ -95,7 +93,7 @@ void main(void) {
     if (wave64) {
         for (uint i = 0u; i < pc.n_used; i++) sum += double(subgroupShuffle(my_exp, i));
     } else {
-        if (active_tok && tlid < pc.n_used) sh_exp[tok][tlid] = my_exp;
+        if (tlid < pc.n_used) sh_exp[tok][tlid] = my_exp;
         barrier();
         for (uint i = 0u; i < pc.n_used; i++) sum += double(sh_exp[tok][i]);
     }
@@ -104,6 +102,8 @@ void main(void) {
         const uint p = tok * pc.n_used + tlid;
         selected[p] = my_win;
         wout[p] = float(double(my_exp) / sum) * pc.route_scale;
+        /* Each live slot has one writer. Clearing slots from wave 0 would
+         * race the other waves on wave64, where no earlier barrier runs. */
         sh_sel[p] = my_win;
     }
     barrier();
