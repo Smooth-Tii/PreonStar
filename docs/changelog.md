@@ -4,6 +4,8 @@
 
 - Qwen4 reuses attention and recurrent scratch after HC and PLE finish.
   This saves 72 MiB at a prefill capacity of 1,024 rows or 36 MiB at 512 on a full model.
+- Grouped BCQ MoE can reuse its down-projection destination for the float gate output
+  before conversion to half precision, avoiding up to 16 MiB of temporary storage at 1,024 rows.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 

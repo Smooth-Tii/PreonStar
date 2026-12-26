@@ -1370,11 +1370,17 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
     const uint64_t x16_need    = (uint64_t)M * l->K * sizeof(uint16_t);
     const uint64_t mid_need    = (uint64_t)M * top_k * l->I * sizeof(float);
     const uint64_t mid16_need  = (uint64_t)M * top_k * l->I * sizeof(uint16_t);
+    const bool use_grp = (M >= 16u && top_k <= 16u);
+    /* Grouped GU -> WHT -> down -> reduce. WHT is the last reader
+     * of the float intermediate. Down reads its separate half output,
+     * so the down destination can hold the float intermediate first.
+     * Keep the same root for the WAR edge, alongside WHT's RAW edge. */
+    const bool reuse_down = use_grp && l->I <= l->K && M <= UINT32_MAX / top_k;
     int ok = p36_gpu_tensor_range_ok(x, 0, x_bytes) &&
              p36_gpu_tensor_range_ok(out, 0, x_bytes) &&
              p36_gpu_tensor_range_ok(topk_ids, 0, tk_bytes) &&
              p36_gpu_tensor_range_ok(topk_wts, 0, tk_bytes) &&
-             p36_vk_bcq_ensure_scratch_unlocked(x16_need, mid_need, mid16_need);
+             p36_vk_bcq_ensure_scratch_unlocked(x16_need, reuse_down ? 0 : mid_need, mid16_need);
     const p36_gpu_tensor *sgn = l->signs_buf ? l->signs_buf : (p36_vk_bcq.signs ? p36_vk_bcq.signs : p36_vk_bcq.cb_gu);
     if (ok) {
         if (l->signs_buf) {
@@ -1389,7 +1395,6 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
             ok = p36_vk_bcq_prep_x16_unlocked(x, M, l->K, l->gu_rot ? 1u : 0u, l->gu_signs_off, "bcq_wht32_gu");
         }
     }
-    const bool use_grp = (M >= 16u && top_k <= 16u);
     if (ok && use_grp) {
         const uint32_t n_pairs = M * top_k;
         uint32_t max_tiles = ((n_pairs + 63u) >> 6u) + 256u;
@@ -1398,6 +1403,7 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
             (uint64_t)n_pairs * sizeof(uint32_t),
             (uint64_t)max_tiles * 16u,
             (uint64_t)n_pairs * l->K * sizeof(float));
+        const p36_gpu_tensor *mid = reuse_down ? p36_vk_bcq.dtmp_buf : p36_vk_bcq.mid_buf;
         if (ok) {
             struct { uint32_t M, top_k, n_experts, _pad; } tpc = { M, top_k, 256u, 0u };
             const p36_gpu_tensor *tb[4] = {
@@ -1409,7 +1415,7 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
             struct { uint32_t M, K, I, top_k; } gpc = { M, l->K, l->I, top_k };
             const p36_gpu_tensor *gb[8] = {
                 l->blob, l->et, p36_vk_bcq.sp_buf, p36_vk_bcq.tm_buf, p36_vk_bcq.thdr_buf,
-                p36_vk_bcq.x16_buf, p36_vk_bcq.mid_buf, p36_vk_bcq.cb_gu
+                p36_vk_bcq.x16_buf, mid, p36_vk_bcq.cb_gu
             };
             p36_vk_prof_next_bytes = (uint64_t)M * top_k * (l->gu_bytes / 256u);
             ok = p36_vk_run_unlocked("bcq_moe_gu_grp", &p36_vk_bcq.moe_gu_grp, gb, &gpc, sizeof(gpc),
@@ -1419,7 +1425,7 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
             struct { uint32_t M, K, do_rot, signs_off; } wpc = {
                 M * top_k, l->I, l->dn_rot ? 1u : 0u, l->dn_signs_off
             };
-            const p36_gpu_tensor *wb[3] = { p36_vk_bcq.mid_buf, sgn, p36_vk_bcq.mid16_buf };
+            const p36_gpu_tensor *wb[3] = { mid, sgn, p36_vk_bcq.mid16_buf };
             uint32_t n_blk = M * top_k * (l->I >> 5u);
             ok = p36_vk_run_unlocked("bcq_wht32_dn", &p36_vk_bcq.wht32, wb, &wpc, sizeof(wpc),
                                      (n_blk + 7u) >> 3u, 1u, 1u);
