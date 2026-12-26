@@ -4,6 +4,8 @@
 
 - Strict JSON Schema decoding preserves UTF-8 names and values and accepts
   whitespace after commas in type arrays and annotation objects.
+- Strict JSON Schema decoding rejects repeated declared keys and prevents
+  another comma once a closed object has used all its properties.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 

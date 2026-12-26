@@ -53,7 +53,8 @@
  * Runtime notes:
  *   - Output nesting deeper than P36_JS_MAX_DEPTH open containers is rejected
  *     (the generic mode allows 64; the schema cursor stack is smaller).
- *   - Duplicate object keys are allowed (last value wins, as in JSON).
+ *   - Each declared property can occur once per object. Unlisted names in
+ *     open objects are unconstrained and are not tracked for duplicates.
  *   - Unconstrained positions (no subschema, additionalProperties default,
  *     items absent) accept any JSON value.
  *
@@ -845,7 +846,7 @@ typedef struct {
     uint32_t node;       /* schema node of this container, P36_JS_NODE_ANY = unconstrained */
     uint32_t pend_node;  /* node of the value expected / in progress */
     uint64_t cand;       /* PH_KEY: property candidates; PH_STR: enum candidates */
-    uint64_t seen;       /* object frames: required properties already emitted */
+    uint64_t seen;       /* object frames: all declared properties already emitted */
     uint16_t pend_len;   /* bytes matched so far in the key / enum string */
     uint8_t  phase;
     uint8_t  flags;
@@ -880,7 +881,7 @@ static inline void p36_js_init(p36_js_state *st, const p36_js_schema *sch) {
 }
 
 static inline bool p36_js_complete(const p36_js_state *st) {
-    return st->g.st == P36_JS_DONE;
+    return !st->bad && st->g.st == P36_JS_DONE;
 }
 
 static inline uint64_t p36_js_bits(uint32_t n) {
@@ -894,12 +895,19 @@ static inline void p36_js_esc_byte(p36_js_frame *f, unsigned char c) {
     else f->esc_left--;
 }
 
+static inline bool p36_js_keys_exhausted(const p36_js_frame *f, const p36_js_node *nd) {
+    return nd && nd->additional == 2 && f->seen == p36_js_bits(nd->props_n);
+}
+
 static inline void p36_js_key_start(p36_js_frame *f, const p36_js_node *nd) {
     f->phase = P36_JS_PH_KEY;
     f->pend_len = 0;
     f->esc_left = 0;
     f->flags &= (uint8_t)~(P36_JS_F_KEY_ESC | P36_JS_F_KEY_OTHER);
     f->cand = nd ? p36_js_bits(nd->props_n) : 0;
+    /* In open objects a seen name may prefix an unlisted key. Keep it
+     * recognizable until the quote so it cannot pass as unlisted itself. */
+    if (nd && nd->additional == 2) f->cand &= ~f->seen;
 }
 
 static inline void p36_js_key_byte(p36_js_state *st, p36_js_frame *f,
@@ -935,6 +943,7 @@ static inline bool p36_js_key_end(p36_js_state *st, p36_js_frame *f, const p36_j
         }
     }
     if (prop != UINT32_MAX) {
+        if (f->seen & (1ull << prop)) { st->bad = 1; return false; }
         f->pend_node = st->sch->props[nd->props_off + prop].node;
         f->seen |= 1ull << prop;
     } else if (!nd || nd->additional != 2) {
@@ -1071,8 +1080,8 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
             break;
         case P36_JS_PH_OBJ_FIRST:
             if (p36_json_ws(c)) return true;
-            if (c == '"') { p36_js_key_start(f, nd); return true; }
             if (c == '}') return p36_js_close(st, f, nd);
+            if (c == '"' && !p36_js_keys_exhausted(f, nd)) { p36_js_key_start(f, nd); return true; }
             break;
         case P36_JS_PH_OBJ_KEY:
             if (p36_json_ws(c)) return true;
@@ -1093,7 +1102,7 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
             return p36_js_begin_value(st, f, c);
         case P36_JS_PH_OBJ_AFTER:
             if (p36_json_ws(c)) return true;
-            if (c == ',') { f->phase = P36_JS_PH_OBJ_KEY; return true; }
+            if (c == ',' && !p36_js_keys_exhausted(f, nd)) { f->phase = P36_JS_PH_OBJ_KEY; return true; }
             if (c == '}') return p36_js_close(st, f, nd);
             break;
         case P36_JS_PH_ARR_FIRST:

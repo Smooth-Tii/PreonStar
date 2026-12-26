@@ -235,7 +235,7 @@ static void test_fsm_valid(void) {
     CHECK(run_done(S, "{\"a\":-3,\"b\":\"y\"}"), "negative integer, enum y");
     CHECK(run_done(S, "{\"a\":0,\"c\":[]}"), "empty array");
     CHECK(run_done(S, "{\"a\":1,\"f\":\"txt\"}"), "multi-type string branch");
-    CHECK(run(S, "{\"a\":1,\"a\":2}", &done) && done, "duplicate key allowed");
+    CHECK(!run(S, "{\"a\":1,\"a\":2}", &done) && !done, "duplicate declared key rejected");
     CHECK(run(S, "  {\"a\":1}  \n", &done) && done, "leading/trailing ws");
     CHECK(run(S, "{\"a\":1,\"g\":\"x\\n\\u00e9\\\\\\\"\"}", NULL), "escapes in unconstrained string");
     CHECK(run(S, "{\"a\":1,\"g\":\"\xe2\x82\xac\"}", &done) && done, "raw utf-8 in string");
@@ -297,6 +297,54 @@ static void test_fsm_invalid(void) {
     CHECK(!run(U, "{\"a\":\"s\"}", NULL), "listed key still constrained");
 }
 
+static void test_object_keys(void) {
+    const char *S = "{\"properties\":{\"name\":{},\"name2\":{},\"age\":{}},"
+                    "\"required\":[\"age\",\"name\"],\"additionalProperties\":false}";
+    CHECK(!run(S, "{\"age\":37,\"a", NULL), "remove a used name at its first unique byte");
+    CHECK(!run(S, "{\"name\":1,\"name\"", NULL), "cannot close a repeated prefix");
+    CHECK(!run(S, "{\"name2\":1,\"name2", NULL), "remove a used longer name");
+    CHECK(run_done(S, "{\"name\":1,\"name2\":2,\"age\":37}"), "longer key still available");
+    CHECK(run_done(S, "{\"name2\":2,\"name\":1,\"age\":37}"), "shorter key still available");
+    CHECK(!run(S, "{\"name\":1,\"name2\":2,\"age\":37 ,", NULL), "no comma after last key");
+    CHECK(!run("{\"additionalProperties\":false}", "{\"", NULL), "no first key in a closed empty object");
+    CHECK(run_done("{\"additionalProperties\":false}", "{ }"), "empty closed object");
+    CHECK(!run("{\"properties\":{\"\":{}}}", "{\"\":1,\"\"", NULL), "duplicate empty key");
+
+    const char *open = "{\"properties\":{\"age\":{\"type\":\"integer\"}},\"additionalProperties\":true}";
+    CHECK(!run(open, "{\"age\":37,\"age\"", NULL), "open object still rejects listed duplicates");
+    CHECK(run_done(open, "{\"age\":37,\"ages\":true,\"extra\":1,\"extra\":2}"),
+          "unlisted keys may extend a listed name and repeat");
+    CHECK(!run("{\"properties\":{\"x\":{}}}", "{\"x\":1,\"x\"", NULL), "default-open duplicate");
+    const char *nested = "{\"properties\":{\"x\":{\"items\":{\"properties\":{\"x\":{}},"
+                         "\"required\":[\"x\"],\"additionalProperties\":false}}}}";
+    CHECK(run_done(nested, "{\"x\":[{\"x\":1},{\"x\":2}]}"), "independent keys in sibling objects");
+    CHECK(!run(nested, "{\"x\":[{\"x\":1},{}]}", NULL), "required bits reset between siblings");
+
+    p36_js_schema sch;
+    CHECK(p36_js_compile(S, strlen(S), &sch), "required schema compiles");
+    p36_js_state st;
+    p36_js_init(&st, &sch);
+    CHECK(!feed_str(&st, "{\"age\":37}") && st.bad && !p36_js_complete(&st),
+          "a rejected root close cannot signal completion");
+    p36_js_schema_free(&sch);
+
+    char schema[2048] = "{\"additionalProperties\":false,\"required\":[\"k63\"],\"properties\":{";
+    char output[2048] = "{";
+    for (int i = 0; i < 64; ++i) {
+        char part[32];
+        snprintf(part, sizeof(part), "%s\"k%d\":{}", i ? "," : "", i);
+        strcat(schema, part);
+        strcat(output, part);
+    }
+    strcat(schema, "}}");
+    CHECK(!run(schema, "{\"k63\":1,\"k63\"", NULL), "duplicate at bit 63");
+    CHECK(!run_done(schema, "{\"k0\":1}"), "required bit 63");
+    strcat(output, ",");
+    CHECK(!run(schema, output, NULL), "all 64 bits used");
+    output[strlen(output) - 1] = '}';
+    CHECK(run_done(schema, output), "all 64 keys accepted once");
+}
+
 static void test_pick(void) {
     const char *S = "{\"type\":\"object\",\"properties\":{"
         "\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\",\"enum\":[\"x\",\"y\"]}"
@@ -327,8 +375,9 @@ static void test_pick(void) {
     t = p36_js_pick(logits, NV, idx(","), &st, fake_text, NULL, -1, &next, &how);
     CHECK(t == idx(",") && how == 0, "comma kept");
     st = next;
-    t = p36_js_pick(logits, NV, idx("\"b\""), &st, fake_text, NULL, -1, &next, &how);
-    CHECK(t == idx("\"b\"") && how == 0, "second key kept");
+    logits[idx("\"b\"")] = logits[idx("\"a\"")] - 0.5f;  /* ahead of whitespace */
+    t = p36_js_pick(logits, NV, idx("\"a\""), &st, fake_text, NULL, -1, &next, &how);
+    CHECK(t == idx("\"b\"") && how == 1, "repeated preferred key replaced by remaining key");
     st = next;
     t = p36_js_pick(logits, NV, idx(":"), &st, fake_text, NULL, -1, &next, &how);
     CHECK(t == idx(":"), "colon 2 kept");
@@ -337,8 +386,8 @@ static void test_pick(void) {
     t = p36_js_pick(logits, NV, idx("\"z\""), &st, fake_text, NULL, -1, &next, &how);
     CHECK((t == idx("\"x\"") || t == idx("\"y\"")) && how != 0, "enum constraint on pick");
     st = next;
-    t = p36_js_pick(logits, NV, idx("}"), &st, fake_text, NULL, -1, &next, &how);
-    CHECK(t == idx("}") && how == 0, "closer kept");
+    t = p36_js_pick(logits, NV, idx(","), &st, fake_text, NULL, -1, &next, &how);
+    CHECK(t == idx("}") && how == 1, "comma replaced by closer when keys are exhausted");
     st = next;
     CHECK(p36_js_complete(&st), "pick sequence completes the object");
     p36_js_schema_free(&sch);
@@ -447,6 +496,8 @@ static void test_snapshot_rewind_pairing(void) {
         p36_js_state next2;
         CHECK(!p36_js_try(&fsm, ",\"c\":\"no\"}", strlen(",\"c\":\"no\"}"), &next2),
               "invalid continuation still rejected after rollback");
+        CHECK(!p36_js_try(&fsm, ",\"a\":1", strlen(",\"a\":1"), &next2),
+              "rollback preserves the set of used keys");
         /* a bogus snapshot is refused */
         p36_js_snapshot bogus;
         memset(&bogus, 0, sizeof(bogus));
@@ -507,6 +558,7 @@ int main(void) {
     test_schema_strings();
     test_fsm_valid();
     test_fsm_invalid();
+    test_object_keys();
     test_pick();
     test_snapshot_rewind_pairing();
     test_try_consistency();
