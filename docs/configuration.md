@@ -354,6 +354,7 @@ list of all `getenv()` variables in `src/`, see [env-vars.md](env-vars.md).
 | `P36_POWER_HINT` | `auto` | BC-250 CPU power hint: `auto`, `off`, `listener`, or `sysfs` (`P36_POWER_HINT_PORT` default `47800`, `P36_POWER_HINT_IDLE_S` default `60`, `P36_POWER_HINT_NAME`). |
 | `P36_VK_PIPELINE_CACHE` | off | `=1` enables loading/saving the persistent Vulkan `VkPipelineCache` under `$XDG_CACHE_HOME/p36/pipeline_cache.bin` (or `~/.cache/p36/`). |
 | `P36_MTP_HOT_HEAD` | on | `=0` disables hot-row-only drafting on bucketed BCQ `lm_head` (falls back to full `lm_head` for MTP draft). |
+| `P36_BCQ_VRAM_BLOCK_MIB` | off | Size of a weight block for the VRAM carve-out of an APU. The driver uses that memory only for buffers that fit as a whole, and the normal blocks of up to 2 GiB do not. The first weight between 75% and 100% of this size gets a block of its own. `320` suits a 384 MiB carve-out with Qwen4-35B-A3B. |
 | `P36_MTP_SCRIPT_HEAD` | on | `=0` disables per-session script filtering on bucketed BCQ `lm_head` (keeps all hot rows active). |
 | `P36_FH_DISABLE` | off | `=1` disables the BCQ-native FlashHead MTP draft path (`bcq_fh_*`) and falls back to bucketed/full `lm_head`. |
 | `P36_FH_TOPP` | `32` | FlashHead candidate shortlist width (`1..64`) when FlashHead is active. |

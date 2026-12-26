@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### BCQ: weight arena
+
+- The arena plan now covers the two permutation views of the bucketed output
+  head and the row list of the MTP draft head. Without them the arena opened an
+  extra 256 MiB block that stayed almost empty.
+- `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it
+  can go into the small VRAM carve-out of an APU. Off by default.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)
