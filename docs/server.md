@@ -704,6 +704,11 @@ All fields are optional and ignored unless sent:
   the answer. The guard can miss paraphrases and can stop intentional
   repetition. Leave it off for verbatim copying, encoded data and tasks
   that require repeated text.
+- `cache_prompt` (bool, default `true`, the llama-server field name): `false`
+  clears the slot and prefills the whole prompt, so the answer does not depend
+  on earlier requests. The request restores nothing from memory, the RAM pool
+  or the disk KV cache, and stores no disk checkpoint. `/v1/responses` also
+  accepts it.
 - `stop_after_tool_call` (bool): decoding ends at the first complete tool call.
 - `return_progress` (bool, default `false`): on streaming OpenAI endpoints
   (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), emits periodic

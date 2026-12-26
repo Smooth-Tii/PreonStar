@@ -316,7 +316,7 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                        const p36_tokens *tokens,
                                        int store_len, const char *reason) {
     kv_disk_cache *kc = &s->kv;
-    if (!kc->enabled || p36_session_has_vision_state(slot->session)) return false;
+    if (!kc->enabled || slot->kv_bypass || p36_session_has_vision_state(slot->session)) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
     const int original_len = tokens->len;
 
@@ -593,7 +593,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     if (loaded_path_out) *loaded_path_out = NULL;
     if (effective_prompt) effective_prompt->len = 0;
     kv_disk_cache *kc = &s->kv;
-    if (!kc->enabled || !prompt_text) return 0;
+    if (!kc->enabled || slot->kv_bypass || !prompt_text) return 0;
     const int quant_bits = p36_engine_routed_quant_bits(s->engine);
     if (!kv_quant_bits_valid(quant_bits)) {
         kv_disk_stats_note_miss();

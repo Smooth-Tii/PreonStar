@@ -232,6 +232,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
          * would silently discard the newer conversation state. */
         server_kv_store_current(s, slot, "evict");
     }
+    /* Set after the evict store above, which still sees the previous request's
+     * flag: the state a bypassed request left behind is not stored either. */
+    slot->kv_bypass = j->req.cache_prompt_off;
     const int sys_len = (!multimodal && kv_on && s->kv.opt.system_checkpoint &&
                          j->req.kind == REQ_CHAT) ? request_system_boundary(s, &j->req) : 0;
     j->req.sys_ckpt.enabled = kv_on && s->kv.opt.system_checkpoint && j->req.kind == REQ_CHAT;

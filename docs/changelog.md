@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Server: `"cache_prompt": false` also bypasses the disk KV cache
+
+- With `--kv-disk-dir`, a request with `"cache_prompt": false` still restored
+  a matching disk checkpoint, so `cached_tokens` was not 0 and the answer could
+  depend on earlier requests. It also wrote `continued` and `evict`
+  checkpoints. Such a request now reads and writes no disk checkpoint. Other
+  requests are unchanged.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)
