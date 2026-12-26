@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Server:** Keep `response_language` retries active with local speculative
+  decoding. Check verified drafts before streaming and handle EOS during
+  thinking like a locally sampled EOS.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)
