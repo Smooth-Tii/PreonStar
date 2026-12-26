@@ -2416,7 +2416,9 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         }
 
         /* Plan BCQ Vulkan arena blocks (exact sizing, <= 2 GiB per BO) */
-        uint64_t *plan = xmalloc((mf.n_tensors + P36_N_LAYER * 2u + 64u) * sizeof(uint64_t));
+        /* Codebooks, signs, both sets of head tables and the optional draft row list. */
+        const size_t plan_cap = (size_t)mf.n_tensors + 2u * P36_N_LAYER + mtp_st.n_entries + 8u;
+        uint64_t *plan = xmalloc(plan_cap * sizeof(*plan));
         uint32_t n_plan = 0;
         plan[n_plan++] = P36_BCQ_CB_WORDS * 4u; /* cb_gu */
         plan[n_plan++] = P36_BCQ_CB_WORDS * 4u; /* cb_dn */
@@ -2437,6 +2439,14 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
             plan[n_plan++] = sz;
             total_gpu_bytes += sz;
         }
+        /* register_head_bucket splits the permutation into two separately aligned
+         * views before the expert blobs. Missing even one view can shift every
+         * block boundary and force a 256 MiB fallback block. */
+        if (mf.has_hb && st_last) {
+            plan[n_plan++] = (uint64_t)mf.hb_n_hot * sizeof(uint32_t);
+            plan[n_plan++] = (uint64_t)(P36_N_VOCAB - mf.hb_n_hot) * sizeof(uint32_t);
+            total_gpu_bytes += (uint64_t)P36_N_VOCAB * sizeof(uint32_t);
+        }
         if (mf.has_fh && st_last) {
             plan[n_plan++] = (uint64_t)mf.fh_n_clusters * P36_N_EMBD * sizeof(uint16_t);
             plan[n_plan++] = (uint64_t)P36_N_VOCAB * sizeof(uint32_t);
@@ -2455,6 +2465,8 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 uint64_t sz = se->off_end - se->off_start;
                 if (sz > 0) plan[n_plan++] = sz;
             }
+            /* register_draft_scripts allocates the active hot rows on first use. */
+            if (mf.has_hb) plan[n_plan++] = (uint64_t)mf.hb_n_hot * sizeof(uint32_t);
         }
         if (!p36_gpu_bcq_arena_plan(plan, n_plan)) {
             free(plan); free(sign_tab); free(sign_words);

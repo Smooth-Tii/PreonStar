@@ -11,6 +11,7 @@
  *                         range-loaded engines in this process, [0,20) and [20,40): tensor hashes == full,
  *                         arena bytes per stage (vs P36_TEST_EXPECT_ARENA "full,lo,hi" when given), GTT
  *                         deltas, and the 2-stage script compared with the full reference.
+ * P36_TEST_MAX_ARENA_SLACK limits unused BCQ arena bytes in ref and ranged modes.
  * Script: prefill (chunks of the engine prefill cap), 32 greedy decode steps; with MTP loaded also a
  * 4-row verify with partial accept (2), one decode, a 3-row verify with full accept, one decode, then
  * q4_last_h and one MTP draft.  Every logits row is compared with memcmp; the first mismatch and the
@@ -324,6 +325,10 @@ static void arena_report(const char *label, uint64_t *used_out) {
     printf("ARENA %s alloc=%llu used=%llu blocks=%u gtt_used=%lld\n", label, (unsigned long long)a,
            (unsigned long long)u, nb, gtt_used());
     if (used_out) *used_out = u;
+    const char *limit = getenv("P36_TEST_MAX_ARENA_SLACK");
+    if (limit && *limit)
+        CHECK(nb && a >= u && a - u <= strtoull(limit, NULL, 10),
+              "%s BCQ arena slack exceeds %s bytes", label, limit);
 }
 #endif
 
@@ -370,7 +375,11 @@ int main(int argc, char **argv) {
     if (dump_path && !dump) { fprintf(stderr, "cannot write %s\n", dump_path); return 1; }
     if (run_reference(e, &sc, dump) != 0) return 1;
     if (dump) { fclose(dump); printf("RESULT OK: dumped %d logits rows to %s\n", 1 + N_DECODE, dump_path); }
-    if (!strcmp(mode, "ref")) { p36_engine_close(e); return 0; }
+#ifdef P36_QWEN4_BOUNDARY_DIM
+    /* Measure after draft script registration, which can grow the arena after load. */
+    if (!strcmp(mode, "ref")) arena_report("full", NULL);
+#endif
+    if (!strcmp(mode, "ref")) { p36_engine_close(e); return g_fail != 0; }
 
 #ifdef P36_QWEN4_BOUNDARY_DIM
     g_cap = (size_t)chunk * P36_QWEN4_BOUNDARY_DIM * sizeof(float) + 65536u;
