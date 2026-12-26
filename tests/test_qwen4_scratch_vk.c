@@ -36,6 +36,10 @@ int scratch_zero(p36_gpu_tensor *t, uint64_t off, uint64_t n) {
 
 void check_released(void) { CHECK(!live); }
 
+void check_mapped_root(p36_gpu_tensor *t) {
+    CHECK(t && !t->owner && !t->private_scratch);
+}
+
 void check_view(p36_gpu_tensor *view, p36_gpu_tensor *root, uint64_t off, uint64_t bytes) {
     uint64_t offset;
     VkDescriptorBufferInfo info;

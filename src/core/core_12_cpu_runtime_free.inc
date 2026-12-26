@@ -761,6 +761,10 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_F32(recur_beta, P36_N_SSM_DT_RANK);
         P36_GPU_ALLOC_F32(recur_gb, P36_N_SSM_DT_RANK * 2u);
     }
+    /* The CPU delta-QK fallback needs mapped outputs. */
+    const char *gpu_recur = getenv("P36_VK_GPU_RECURRENT");
+    const bool hc_qk = g_p36_shape.variant == P36_VARIANT_QWEN4EXP &&
+                       !quality && (!gpu_recur || gpu_recur[0] != '0');
     if (P36_MODEL_DENSE) {
         rt->recur_q = p36_gpu_tensor_view(rt->attn_qg, 0,
             (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float));
@@ -768,7 +772,7 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float),
             (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float));
         if (!rt->recur_q || !rt->recur_k) goto fail;
-    } else {
+    } else if (!hc_qk) {
         P36_GPU_ALLOC_F32(recur_q, P36_N_SSM_INNER);
         P36_GPU_ALLOC_F32(recur_k, P36_N_SSM_INNER);
     }
@@ -829,6 +833,15 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_F32(q4_inj, P36_Q4_HC);
         P36_GPU_ALLOC_F32(q4_e_stage[0], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
         P36_GPU_ALLOC_F32(q4_e_stage[1], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
+        if (hc_qk) {
+            /* Both the PLE gate and HC reduction have finished with xn.
+             * GDN writes disjoint Q and K, then consumes both in delta_net
+             * before the next HC normalization writes xn again. */
+            const uint64_t bytes = (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float);
+            rt->recur_q = p36_gpu_tensor_view(rt->q4_xn, 0, bytes);
+            rt->recur_k = p36_gpu_tensor_view(rt->q4_xn, bytes, bytes);
+            if (!rt->recur_q || !rt->recur_k) goto fail;
+        }
         /* conv history (9 rows, (kernel-1) * dilation 3) + this chunk.  PLE state only on the
          * stage that owns the PLE layer. */
         if (owns_ple) {
