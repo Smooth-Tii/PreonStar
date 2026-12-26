@@ -47,8 +47,8 @@
  * enum values per node, property names and enum strings <= P36_JS_MAX_STRLEN
  * bytes and must not contain bytes that need JSON escaping in the OUTPUT
  * ('"', '\\', < 0x20): the FSM byte-matches keys and enum strings, and an
- * escaped output key/string cannot be byte-matched (it is treated as an
- * unlisted "other" key when additionalProperties allows, else rejected).
+ * escape is allowed in an output key only after its prefix rules out all
+ * declared properties. Unconstrained strings may use any JSON escape.
  *
  * Runtime notes:
  *   - Output nesting deeper than P36_JS_MAX_DEPTH open containers is rejected
@@ -1090,7 +1090,14 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
         case P36_JS_PH_KEY:
             if (f->esc_left) { p36_js_esc_byte(f, c); return true; }
             if (c == '"') return p36_js_key_end(st, f, nd);
-            if (c == '\\') { f->esc_left = 1; f->flags |= P36_JS_F_KEY_ESC; return true; }
+            if (c == '\\') {
+                /* A closed key could never end. In an open object an escape
+                 * could disguise a declared key until its closing quote. */
+                if (f->cand || (nd && nd->additional == 2)) break;
+                f->esc_left = 1;
+                f->flags |= P36_JS_F_KEY_ESC;
+                return true;
+            }
             p36_js_key_byte(st, f, nd, c);
             return !st->bad;
         case P36_JS_PH_COLON:
@@ -1120,7 +1127,13 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
         case P36_JS_PH_STR:
             if (f->esc_left) { p36_js_esc_byte(f, c); return true; }
             if (c == '"') return p36_js_str_end(st, f);
-            if (c == '\\') { f->esc_left = 1; f->flags |= P36_JS_F_STR_ESC; return true; }
+            if (c == '\\') {
+                const p36_js_node *pn = p36_js_node_at(st->sch, f->pend_node);
+                if (pn && pn->enum_n) break;  /* p36_js_str_end cannot accept an escaped enum */
+                f->esc_left = 1;
+                f->flags |= P36_JS_F_STR_ESC;
+                return true;
+            }
             p36_js_str_byte(st, f, c);
             return !st->bad;
         case P36_JS_PH_NUM:

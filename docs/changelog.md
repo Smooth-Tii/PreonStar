@@ -6,6 +6,9 @@
   whitespace after commas in type arrays and annotation objects.
 - Strict JSON Schema decoding rejects repeated declared keys and prevents
   another comma once a closed object has used all its properties.
+- Strict JSON Schema decoding no longer lets a key of a closed object or an enum
+  string start a JSON escape. Neither could ever be completed. In an open object
+  an escape can no longer hide a declared name.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 

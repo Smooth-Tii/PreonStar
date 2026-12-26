@@ -236,6 +236,8 @@ static void test_fsm_valid(void) {
     CHECK(run_done(S, "{\"a\":0,\"c\":[]}"), "empty array");
     CHECK(run_done(S, "{\"a\":1,\"f\":\"txt\"}"), "multi-type string branch");
     CHECK(!run(S, "{\"a\":1,\"a\":2}", &done) && !done, "duplicate declared key rejected");
+    CHECK(!run(S, "{\"a\":1,\"\\", NULL), "a key of a closed object cannot start an escape");
+    CHECK(!run(S, "{\"a\":1,\"b\":\"\\", NULL), "an enum string cannot start an escape");
     CHECK(run(S, "  {\"a\":1}  \n", &done) && done, "leading/trailing ws");
     CHECK(run(S, "{\"a\":1,\"g\":\"x\\n\\u00e9\\\\\\\"\"}", NULL), "escapes in unconstrained string");
     CHECK(run(S, "{\"a\":1,\"g\":\"\xe2\x82\xac\"}", &done) && done, "raw utf-8 in string");
@@ -312,6 +314,8 @@ static void test_object_keys(void) {
 
     const char *open = "{\"properties\":{\"age\":{\"type\":\"integer\"}},\"additionalProperties\":true}";
     CHECK(!run(open, "{\"age\":37,\"age\"", NULL), "open object still rejects listed duplicates");
+    CHECK(!run(open, "{\"age\":37,\"\\u0061ge\"", NULL), "an escape cannot hide a listed name");
+    CHECK(run(open, "{\"age\":37,\"zip\\u0061\":1", NULL), "an unlisted key can still use escapes");
     CHECK(run_done(open, "{\"age\":37,\"ages\":true,\"extra\":1,\"extra\":2}"),
           "unlisted keys may extend a listed name and repeat");
     CHECK(!run("{\"properties\":{\"x\":{}}}", "{\"x\":1,\"x\"", NULL), "default-open duplicate");
