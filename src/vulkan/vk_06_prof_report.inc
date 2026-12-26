@@ -822,6 +822,39 @@ int p36_gpu_submit_async(void) {
     return ok;
 }
 
+/* Wait only for pending GPU submissions up to tensor->last_use_seq so a
+ * double-buffered staging slot can be refilled by the host while newer
+ * submissions keep executing on the GPU. */
+int p36_gpu_tensor_wait(const p36_gpu_tensor *tensor) {
+    uint64_t offset = 0;
+    const p36_gpu_tensor *root = p36_gpu_tensor_root(tensor, &offset);
+    if (!root) return 1;
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = 1;
+    if (!p36_vk.ready || p36_vk_device_lost) {
+        ok = 0;
+    } else if (root->last_use_seq > p36_vk_completed_seq) {
+        if (p36_vk_batch_recording && root->last_use_seq == p36_vk_submit_seq + 1) {
+            ok = p36_vk_submit_eager_unlocked();
+        }
+        while (ok && root->last_use_seq > p36_vk_completed_seq) {
+            int best = -1;
+            for (uint32_t i = 0; i < P36_VK_CB_RING; i++) {
+                if (!p36_vk_ring[i].pending) continue;
+                if (p36_vk_ring[i].seq <= root->last_use_seq &&
+                    (best < 0 || p36_vk_ring[i].seq < p36_vk_ring[best].seq)) {
+                    best = (int)i;
+                }
+            }
+            if (best < 0) break;
+            ok = p36_vk_slot_wait_unlocked(&p36_vk_ring[best]);
+        }
+        p36_vk_retired_sweep_unlocked();
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
 int p36_gpu_flush(void) {
     pthread_mutex_lock(&p36_vk_mu);
     if (!p36_vk.ready || p36_vk_device_lost) {

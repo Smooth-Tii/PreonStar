@@ -376,7 +376,8 @@ variables in launchers).
 | `P36_VK_BARRIER_SRC` | off | `=1` keeps `VK_ACCESS_SHADER_WRITE_BIT` in barrier source access mask | `vk_01_*:509` |
 | `P36_VK_SKIP_BARRIERS` | off | Any non-NULL value omits Vulkan compute barriers (unsafe, diagnostic only) | `vk_00_*:840` |
 | `P36_VK_FAULT_INJECT_LOST` | `0` | Injects `VK_ERROR_DEVICE_LOST` on the `N`-th `vkQueueSubmit` call | `vk_05_*:347` |
-| `P36_VISION_KEEP_CACHE` | off | `=1` keeps vision `mmproj` file pages in OS page cache instead of calling `MADV_DONTNEED` | `core_08_*:1557` |
+| `P36_VISION_KEEP_CACHE` | off | `=1` keeps vision `mmproj` file pages in OS page cache instead of calling `MADV_DONTNEED` | `core_08_*:1767` |
+| `P36_VISION_LAYER_STREAM` | on | `=0` disables async double-buffered layer streaming in staged Qwen3-VL/Qwen4-VL GPU vision (falls back to single-slot synchronous streaming) | `core_08_*:1240` |
 
 ---
 

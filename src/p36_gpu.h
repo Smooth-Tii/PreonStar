@@ -127,10 +127,13 @@ int p36_gpu_begin_commands(void);
 int p36_gpu_flush_commands(void);
 int p36_gpu_end_commands(void);
 int p36_gpu_submit_async(void);
+int p36_gpu_tensor_wait(const p36_gpu_tensor *tensor);
 int p36_gpu_flush(void);
 int p36_gpu_synchronize(void);
 /* Free idle pooled scratch so large one-off allocations (KV growth) fit. */
 void p36_gpu_trim_scratch(void);
+/* Free the BCQ F16/WHT activation scratch buffer (e.g. after high-row q6r vision). */
+void p36_gpu_bcq_trim_x16(void);
 
 /* True once the GPU context has been destroyed under us (an amdgpu ring
  * timeout is the usual cause).  Latched and one-way: every later GPU call

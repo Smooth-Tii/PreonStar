@@ -276,6 +276,24 @@ static void p36_vk_bcq_trim_scratch_unlocked(void) {
     p36_vk_bcq.dedup_ready = false;
 }
 
+void p36_gpu_bcq_trim_x16(void) {
+    if (!p36_vk.ready) return;
+    pthread_mutex_lock(&p36_vk_mu);
+    if (p36_vk_bcq.x16_buf) {
+        if (p36_vk_bcq.x16_buf->last_use_seq > p36_vk_completed_seq) {
+            if (!p36_vk_flush_reason_unlocked("bcq_trim_x16")) {
+                pthread_mutex_unlock(&p36_vk_mu);
+                return;
+            }
+        }
+        p36_vk_tensor_free_unlocked(p36_vk_bcq.x16_buf);
+        p36_vk_bcq.x16_buf = NULL;
+        p36_vk_bcq.x16_bytes = 0;
+        p36_vk_bcq.x16_src_root = NULL;
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+}
+
 static void p36_vk_bcq_reset_resources_unlocked(void) {
     for (uint32_t i = 0; i < p36_vk_bcq.n_dense; i++) {
         p36_vk_tensor_free_unlocked(p36_vk_bcq.dense[i].buf);

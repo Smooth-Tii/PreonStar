@@ -18,6 +18,7 @@
 #include "core_06_matmul_batch_worker.inc"
 #include "core_07_rms_norm_rows.inc"
 #include "p36_vision_resident.h"
+#include "p36_vision_stream.h"
 #include "core_08_model_open.inc"
 #include "core_09_weights_bind.inc"
 #include "core_10_hadamard_width_index.inc"
