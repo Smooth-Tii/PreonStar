@@ -381,6 +381,8 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->inp_q8);
     p36_gpu_tensor_free(rt->had_q8);
     p36_gpu_tensor_free(rt->had_signs);
+    p36_gpu_tensor_free(rt->q4_gate);
+    p36_gpu_tensor_free(rt->q4_v);
     p36_gpu_tensor_free(rt->attn_qg);
     p36_gpu_tensor_free(rt->attn_q);
     p36_gpu_tensor_free(rt->attn_k);
@@ -425,8 +427,8 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     p36_gpu_tensor_free(rt->mtp_next);
     p36_gpu_tensor_free(rt->mtp_head);
     p36_gpu_tensor_free(rt->mtp_logits);
-    p36_gpu_tensor *q4[] = {rt->q4_x, rt->q4_xn, rt->q4_gate, rt->q4_li, rt->q4_lo, rt->q4_inj,
-                            rt->q4_v, rt->q4_seq, rt->q4_ple_state, rt->q4_e_stage[0], rt->q4_e_stage[1],
+    p36_gpu_tensor *q4[] = {rt->q4_x, rt->q4_xn, rt->q4_li, rt->q4_lo, rt->q4_inj,
+                            rt->q4_seq, rt->q4_ple_state, rt->q4_e_stage[0], rt->q4_e_stage[1],
                             rt->qsa_qk, rt->qsa_k, rt->qsa_q, rt->qsa_scores, rt->qsa_sel_blk,
                             rt->q4_last_h, rt->q4_ple_spec_state, rt->q4_ple_spec_seq,
                             rt->q4_mtp_cur, rt->q4_mtp_x, rt->q4_mtp_h_in, rt->q4_mtp_e_proj,
@@ -738,8 +740,19 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     if (!rt->recur_qkv) goto fail;
     if (!rt->recur_conv_fused)
         P36_GPU_ALLOC_F32(recur_window, (uint64_t)P36_N_SSM_CONV * P36_N_SSM_CONV_DIM);
-    if (!P36_MODEL_DENSE)
+    /* PLE consumes the sequence and saves its history (and verify rows)
+     * before the layer mixer. Recurrent convolution can then overwrite it.
+     * Stages without PLE still need their own convolution scratch. */
+    if (g_p36_shape.variant == P36_VARIANT_QWEN4EXP && owns_ple) {
+        const uint64_t row = (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float);
+        rt->q4_seq = p36_gpu_tensor_alloc((9u + prefill_cap) * row);
+        if (!rt->q4_seq) goto fail;
+        rt->recur_conv = p36_gpu_tensor_view(rt->q4_seq, 0,
+            (uint64_t)P36_N_SSM_CONV_DIM * prefill_cap * sizeof(float));
+        if (!rt->recur_conv) goto fail;
+    } else if (!P36_MODEL_DENSE) {
         P36_GPU_ALLOC_F32(recur_conv, P36_N_SSM_CONV_DIM);
+    }
     rt->recur_z = p36_gpu_tensor_view(rt->attn_q, 0,
         (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float));
     if (!rt->recur_z) goto fail;
@@ -803,19 +816,24 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
         P36_GPU_ALLOC_F32(q4_x, hc_dim);
         P36_GPU_ALLOC_SCRATCH_F32(q4_xn, hc_dim);
-        P36_GPU_ALLOC_SCRATCH_F32(q4_gate, hc_dim);
+        /* In both the single and batched paths PLE and HC finish before
+         * attention/GDN starts. The next HC mix reads next_hidden, never
+         * QG/QKV or V. Keep the original roots for range hazard tracking. */
+        rt->q4_gate = p36_gpu_tensor_view(rt->attn_qg, 0,
+            (uint64_t)hc_dim * prefill_cap * sizeof(float));
+        rt->q4_v = p36_gpu_tensor_view(rt->recur_v, 0,
+            (uint64_t)P36_N_EMBD * prefill_cap * sizeof(float));
+        if (!rt->q4_gate || !rt->q4_v) goto fail;
         P36_GPU_ALLOC_F32(q4_li, P36_Q4_HC_LOW_RANK + P36_Q4_HC);
         P36_GPU_ALLOC_F32(q4_lo, P36_Q4_HC_LOW_RANK);
         P36_GPU_ALLOC_F32(q4_inj, P36_Q4_HC);
-        P36_GPU_ALLOC_F32(q4_v, P36_N_EMBD);
         P36_GPU_ALLOC_F32(q4_e_stage[0], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
         P36_GPU_ALLOC_F32(q4_e_stage[1], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
         /* conv history (9 rows, (kernel-1) * dilation 3) + this chunk.  PLE state only on the
          * stage that owns the PLE layer. */
         if (owns_ple) {
-            rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
             rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
-            if (!rt->q4_seq || !rt->q4_ple_state || !p36_gpu_tensor_zero(rt->q4_ple_state)) goto fail;
+            if (!rt->q4_ple_state || !p36_gpu_tensor_zero(rt->q4_ple_state)) goto fail;
         }
         rt->q4_last_h = p36_gpu_tensor_alloc((uint64_t)hc_dim * sizeof(float));
         if (!rt->q4_last_h || !p36_gpu_tensor_zero(rt->q4_last_h)) goto fail;

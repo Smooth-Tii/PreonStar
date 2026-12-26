@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Qwen4 reuses attention and recurrent scratch after HC and PLE finish.
+  This saves 72 MiB at a prefill capacity of 1,024 rows or 36 MiB at 512 on a full model.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)
