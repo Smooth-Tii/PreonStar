@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Server: responses are always valid UTF-8
+
+- `max_tokens` can end an answer inside a multi-byte character (Hangul,
+  emoji). The JSON body and the last SSE event then held the partial bytes,
+  and strict clients failed to decode the whole response. The server now
+  drops an incomplete character at the end of the text. Any other malformed
+  byte sequence is written as `U+FFFD`, also in `/tokenize` pieces and
+  `/detokenize`. Valid text is unchanged.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)

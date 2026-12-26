@@ -1590,6 +1590,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                             &last_decode_log_t, &last_decode_log_completion);
     }
 
+    /* max_tokens can end the answer inside a character.  The streams still hold
+     * that tail; drop it so no reply ends in part of a character. */
+    if (text.len) {
+        text.len = utf8_stream_safe_len(text.ptr, 0, text.len, false);
+        text.ptr[text.len] = '\0';
+    }
+
     if (j->req.stream && !structured_stream && text.len > plain_stream_pos) {
         char *tail = xstrndup(text.ptr + plain_stream_pos, text.len - plain_stream_pos);
         if (!sse_chunk(j->fd, &j->req, id, tail, NULL)) finish = "error";

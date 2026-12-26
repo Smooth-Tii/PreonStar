@@ -133,6 +133,7 @@ Supported endpoints:
 - `GET /expert-profile` (requires `--expert-profile FILE` or `P36_EXPERT_PROFILE`; see [expert-profiling.md](expert-profiling.md))
 - `GET /slots` (enabled by default)
 - `POST /tokenize` (`{"content": "...", "add_special": false, "parse_special": false, "with_pieces": false}` -> `{"tokens": [...]}`; caps: 8 MiB body, 1 MiB `content`)
+  With `with_pieces`, a token that holds only part of a UTF-8 character shows `U+FFFD` as its piece.
 - `POST /detokenize` (`{"tokens": [...]}` -> `{"content": "..."}`; caps: 4 MiB body, 131072 tokens, vocabulary-checked)
 - `POST /apply-template` (accepts a chat-completions JSON body, max 8 MiB, and returns the rendered `{"prompt": "..."}`)
 - `POST /v1/chat/completions`
@@ -726,6 +727,10 @@ the assembled call. Prose after a complete call is dropped. The remote agent
 treats a flagged call, or output cut off before any content, as a failed
 generation. It does not add it to the transcript and sends it through
 `--max-recoveries`, ending `BLOCKED:` rather than retrying forever.
+
+Responses are valid UTF-8. An incomplete character at the end of the text (the
+last token held only a part of it) is dropped. Any other malformed byte sequence
+is replaced with `U+FFFD`.
 
 Thinking self-loop guard (`p36_loopguard.h`): during thinking generation, the
 server watches the accumulated thinking window for short-period repetition
