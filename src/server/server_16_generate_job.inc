@@ -206,6 +206,19 @@ static void server_ramkv_capture(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->inference_mu);
 }
 
+/* Bytes of the reply that may be streamed now.  Text before a stop string is
+ * final, but a character cut right before the stop string is still partial:
+ * hold it, as the non-stream reply does (trim near the end of generate_job_inner). */
+static size_t stream_send_len(const stop_list *stops, const char *text, size_t text_len,
+                              size_t plain_pos, size_t scan_from,
+                              bool *hit_stop, size_t *stop_pos) {
+    size_t stop_len = 0;
+    *hit_stop = stop_list_find_from(stops, text, scan_from, stop_pos, &stop_len);
+    size_t n = *hit_stop ? *stop_pos : stop_list_stream_safe_len(stops, text_len);
+    if (n > text_len) n = text_len;
+    return utf8_stream_safe_len(text, plain_pos, n, false);
+}
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -277,9 +290,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * would silently discard the newer conversation state. */
         server_kv_store_current(s, slot, "evict");
     }
-    /* Set after the evict store above, which still sees the previous request's
-     * flag: the state a bypassed request left behind is not stored either. */
-    slot->kv_bypass = j->req.cache_prompt_off || j->req.disk_cache_off;
     const int sys_len = (!multimodal && kv_on && s->kv.opt.system_checkpoint &&
                          j->req.kind == REQ_CHAT) ? request_system_boundary(s, &j->req) : 0;
     j->req.sys_ckpt.enabled = kv_on && s->kv.opt.system_checkpoint && j->req.kind == REQ_CHAT;
@@ -1440,15 +1450,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                              thinking.inside, was_thinking);
             }
 
-            size_t stop_pos = 0, stop_len = 0;
-            bool hit_stop = stop_list_find_from(&j->req.stops, text.ptr,
-                                                stop_scan_from,
-                                                &stop_pos, &stop_len);
-            size_t stream_len = hit_stop ?
-                stop_pos : stop_list_stream_safe_len(&j->req.stops, text.len);
-            if (stream_len > text.len) stream_len = text.len;
-            stream_len = utf8_stream_safe_len(text.ptr, plain_stream_pos,
-                                              stream_len, hit_stop);
+            size_t stop_pos = 0;
+            bool hit_stop = false;
+            const size_t stream_len = stream_send_len(&j->req.stops, text.ptr, text.len,
+                                                      plain_stream_pos, stop_scan_from,
+                                                      &hit_stop, &stop_pos);
             if (!hit_stop && j->req.stops.max_len > 1) {
                 const size_t hold = j->req.stops.max_len - 1;
                 stop_scan_from = text.len > hold ? text.len - hold : 0;
@@ -1491,7 +1497,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
             if (stop_decode) break;
             if (hit_stop) {
-                (void)stop_len;
                 finish = "stop";
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
@@ -1853,8 +1858,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
 /* A slot that changes sides starts empty, so a conversation kept out of the disk
  * cache never continues one that may be stored, or the other way round. */
-static void generate_job(server *s, server_slot *slot, job *j) {
-    const bool bypass = j->req.cache_prompt_off || j->req.disk_cache_off;
+static void slot_set_kv_bypass(server *s, server_slot *slot, bool bypass) {
     if (slot->kv_bypass != bypass && s->kv.enabled) {
         server_kv_store_current(s, slot, "evict"); /* refused inside when the slot was kept out */
         pthread_mutex_lock(&s->inference_mu);
@@ -1864,6 +1868,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         slot->continued_last_store_tokens = 0;
     }
     slot->kv_bypass = bypass;
+}
+
+static void generate_job(server *s, server_slot *slot, job *j) {
+    slot_set_kv_bypass(s, slot, j->req.cache_prompt_off || j->req.disk_cache_off);
     generate_job_inner(s, slot, j);
 }
 

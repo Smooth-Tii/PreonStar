@@ -24,6 +24,54 @@ static void test_kv_bypass_skips_disk_lookup(void) {
     TEST_ASSERT(path == NULL && effective.len == 0);
 }
 
+/* Give the slot one pending tool id, so a test can see whether the side change cleared it. */
+static void test_slot_add_pending(server_slot *slot) {
+    slot->pending_ids = calloc(1, sizeof(char *));
+    TEST_ASSERT(slot->pending_ids != NULL);
+    slot->pending_ids[0] = strdup("call_1");
+    slot->pending_count = 1;
+    slot->continued_last_store_tokens = 7;
+}
+
+/* Normal -> bypass and bypass -> normal clear the slot; no change keeps it.
+ * No session exists without a model, so the invalidate call is a no-op here. */
+static void test_kv_bypass_transition_clears_slot(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    s.kv.enabled = true;
+    pthread_mutex_init(&s.kv_mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    server_slot slot;
+    memset(&slot, 0, sizeof(slot));
+
+    test_slot_add_pending(&slot);
+    slot_set_kv_bypass(&s, &slot, true);
+    TEST_ASSERT(slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 0 && slot.pending_ids == NULL);
+    TEST_ASSERT(slot.continued_last_store_tokens == 0);
+
+    test_slot_add_pending(&slot);
+    slot_set_kv_bypass(&s, &slot, true);
+    TEST_ASSERT(slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 1);
+    TEST_ASSERT(slot.continued_last_store_tokens == 7);
+
+    slot_set_kv_bypass(&s, &slot, false);
+    TEST_ASSERT(!slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 0 && slot.pending_ids == NULL);
+    TEST_ASSERT(slot.continued_last_store_tokens == 0);
+
+    test_slot_add_pending(&slot);
+    slot_set_kv_bypass(&s, &slot, false);
+    TEST_ASSERT(!slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 1);
+    TEST_ASSERT(slot.continued_last_store_tokens == 7);
+
+    slot_pending_clear(&slot);
+    pthread_mutex_destroy(&s.kv_mu);
+    pthread_mutex_destroy(&s.inference_mu);
+}
+
 static void test_gguf_counts_are_rejected_before_allocation(void) {
     char path[] = "/tmp/p36-bad-counts.XXXXXX";
     int fd = mkstemp(path);
