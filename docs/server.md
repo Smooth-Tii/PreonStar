@@ -643,6 +643,8 @@ costs one rewind + re-pick; greedy decoding without penalties is exact, while
 sampled decoding after a cut can deviate slightly from an uninterrupted decode
 (the restored logits row may carry the cycle's penalty finalization).
 
+A drafted EOS before the outer object closes goes back to the constrained pick without another draw.
+
 Deferred (not in this slice): pooled `--qpool` heads refuse strict schemas
 (the remote worker only serves the generic JSON pick); generic
 `json_object`/non-strict `json_schema` keep MTP off; tool-call argument
