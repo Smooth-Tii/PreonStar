@@ -153,3 +153,4 @@ __pycache__/
 /dist/
 /tests/test_kvstore_vision
 /tests/test_payload_vision
+/tests/test_kv_payload_padding

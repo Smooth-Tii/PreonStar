@@ -27,6 +27,9 @@
   two. Each slot now has a single writer.
 - A rewind that discarded every verified row did not restore the hidden row that
   the next draft starts from. It is now part of the snapshot.
+- Qwen4 session checkpoints now zero unused SealKV slots and incomplete QSA
+  index entries. This keeps data from an earlier request out of those bytes
+  without changing the payload format or the state needed to resume.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
