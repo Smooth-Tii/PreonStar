@@ -158,19 +158,6 @@ cd tools/packaging/aur/preonstar-git && makepkg -si
 
 ## Speed, models, and memory
 
-### Multi-GPU and NVIDIA results (Qwen4-35B-A3B BCQ-M)
-
-We measured Qwen4-35B-A3B BCQ-M on 2026-12-27 across a PC (RTX 3080 10 GiB) and an AMD BC-250 over 1 GbE. The PC runs layers `[0,cut)`. The BC-250 runs `[cut,40)`, the LM head, and MTP (`chunk=512`, `-ctk q8_0 -ctv q4_0`). Single-node BC-250 numbers provide a reference:
-
-| Configuration | 4K prefill | `c1` decode plain | `c1` decode MTP | `c2` / `c4` aggregate | PC VRAM |
-|---|---:|---:|---:|---:|---:|
-| **Standalone CUDA (`--cuda`, `cut=26`, `s1`)** | **2,609 t/s** *(2,474 MTP)* | 100.0 t/s | **134.5–162.0 t/s** | — | 9,451 MiB |
-| **Standalone CUDA (`--cuda`, `cut=24`, `s4`)** | 2,390 t/s | 99.7 t/s | — | **171.4 / 195.2 t/s** | 9,561 MiB |
-| **Generic Vulkan + CoopMat (`cut=24`, `s1`)** | 2,417 t/s | **107.8 t/s** | 127.9–152.4 t/s | `169.9 / 198.9` *(`cut=22`, `s4`)* | 8,713 MiB |
-| Single AMD BC-250 (`s1` ref) | 1,238 t/s | 103.7 t/s | 135.4 t/s | `123.0 / 168.5` *(`s4`)* | — |
-
-Greedy output is bit-identical across Standalone CUDA and Generic Vulkan (`sha12: 8990026cc564`).
-
 ### Single-board AMD BC-250 speed
 
 We measured these speeds on one AMD BC-250 (16 GB UMA, RADV, SMU governor active) with `p36-bench` (2048-token prefill, greedy decode). Without the governor, speed drops 20 to 28%.
@@ -185,6 +172,19 @@ We measured these speeds on one AMD BC-250 (16 GB UMA, RADV, SMU governor active
 | Inkling-2-Mini, MiniPlus-R2 *(2026-12-02, `Q4_1` KV)* | 793 / **859 t/s** | **78.9 t/s** | **121.5 t/s** *(4× concurrent)* |
 
 On the same board, `llama.cpp` Inkling-2 decodes Inkling-2-Mini at 47.1 t/s (`tg128`). PreonStar decodes it at 77.1 t/s under matching `tg128` conditions.
+
+### Multi-GPU and NVIDIA results (Qwen4-35B-A3B BCQ-M)
+
+We measured Qwen4-35B-A3B BCQ-M on 2026-12-27 across a PC (RTX 3080 10 GiB) and an AMD BC-250 over 1 GbE. The PC runs layers `[0,cut)`. The BC-250 runs `[cut,40)`, the LM head, and MTP (`chunk=512`, `-ctk q8_0 -ctv q4_0`). Single-node BC-250 numbers provide a reference:
+
+| Configuration | 4K prefill | `c1` decode plain | `c1` decode MTP | `c2` / `c4` aggregate | PC VRAM |
+|---|---:|---:|---:|---:|---:|
+| **Standalone CUDA (`--cuda`, `cut=26`, `s1`)** | **2,609 t/s** *(2,474 MTP)* | 100.0 t/s | **134.5–162.0 t/s** | — | 9,451 MiB |
+| **Standalone CUDA (`--cuda`, `cut=24`, `s4`)** | 2,390 t/s | 99.7 t/s | — | **171.4 / 195.2 t/s** | 9,561 MiB |
+| **Generic Vulkan + CoopMat (`cut=24`, `s1`)** | 2,417 t/s | **107.8 t/s** | 127.9–152.4 t/s | `169.9 / 198.9` *(`cut=22`, `s4`)* | 8,713 MiB |
+| Single AMD BC-250 (`s1` ref) | 1,238 t/s | 103.7 t/s | 135.4 t/s | `123.0 / 168.5` *(`s4`)* | — |
+
+Greedy output is bit-identical across Standalone CUDA and Generic Vulkan (`sha12: 8990026cc564`).
 
 ### BCQ native weight format
 
