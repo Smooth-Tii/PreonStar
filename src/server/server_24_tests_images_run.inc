@@ -671,14 +671,20 @@ static void test_spec_limit_hard_budget(void) {
     TEST_ASSERT(server_spec_limit(100, true, true, true, 60, 50) == 100);
 }
 
+static void test_reply_json_prefix(struct reply_language *lang, p36_json_state *st, const char *prefix) {
+    p36_json_init(st);
+    TEST_ASSERT(p36_json_try(st, prefix, strlen(prefix), st));
+    reply_note_output(lang, prefix, strlen(prefix));
+}
+
 static void test_response_language_speculative(void) {
     request r = {0};
     const char *p = "\"ko\"";
     TEST_ASSERT(parse_response_language(&p, &r) && r.response_language);
     struct reply_language own;
-    struct reply_language *lang = reply_sampling_language(&r, false, &own);
+    struct reply_language *lang = reply_sampling_language(&r, false, NULL, &own);
     TEST_ASSERT(lang == &own && !lang->json);
-    TEST_ASSERT(!reply_sampling_language(&r, true, &own));
+    TEST_ASSERT(!reply_sampling_language(&r, true, NULL, &own));
     r.repeat_penalty = 1.0f;
     TEST_ASSERT(!reply_sampler_changed(&r, true, false, 1.0f));
     r.temperature = 0.35f;
@@ -687,27 +693,44 @@ static void test_response_language_speculative(void) {
     TEST_ASSERT(reply_sampler_changed(&r, false, true, 1.0f));
     TEST_ASSERT(!reply_sampler_changed(&r, false, true, SERVER_THINK_LOOP_REPEAT_PENALTY));
     r.n_bias = 1;
-    TEST_ASSERT(!reply_sampling_language(&r, false, &own));
+    TEST_ASSERT(!reply_sampling_language(&r, false, NULL, &own));
     r.n_bias = 0;
     /* JSON: a word counts only inside a string and when the prompt does not have it. */
     struct reply_code none = {0};
     r.json_mode = P36_JSON_MODE_STRICT_SCHEMA;
-    r.prompt_text = "요약: Service nginx restarted. unknown {\"severity\":";
+    r.prompt_text = "요약: Service nginx restarted. unknown {\"severity\": \"\\talpha \\\\nbeta\"}";
     struct reply_language json;
-    struct reply_language *strings = reply_sampling_language(&r, false, &json);
+    p36_json_state syntax = {0};
+    struct reply_language *strings = reply_sampling_language(&r, false, &syntax, &json);
     TEST_ASSERT(strings == &json && strings->json);
     reply_note_output(strings, NULL, 0);
     TEST_ASSERT(!strings->in_string && !strings->word[0]);
-    reply_note_output(strings, "{\"a\":\"b\\\"ngi", 12);
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"b\\\"ngi");
     TEST_ASSERT(strings->in_string && !strcmp(strings->word, "ngi"));
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nxx", 2));      /* the rest of nginx */
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "nger", 4));      /* not a word of the prompt */
-    reply_note_output(strings, "{\"a\":", 5);
+    test_reply_json_prefix(strings, &syntax, "{\"a\":");
     TEST_ASSERT(!strings->in_string);
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "漢字", 6));
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "한글", 6));
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "true", 4));
-    strings->in_string = true;
+    /* A quote in the reasoning cannot turn a literal into a word, even in a draft. */
+    buf answer = {0};
+    buf_puts(&answer, "27\"</think>\n{\"a\":");
+    TEST_ASSERT(reply_keep_piece(strings, &none, false, QWEN_TOOL_DECODE_OUTSIDE, 1, &answer, " true", 5));
+    buf_free(&answer);
+    /* The escape is not part of the next prompt word. A literal backslash is different. */
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\n");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nginx", 5));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\tng");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "inx", 3));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nnginx", 6));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\\\n");
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "nginx", 5));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "alpha", 5));
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "beta", 4));
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "severity", 8)); /* a schema key */
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " occurs", 7));
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " nginx", 6));   /* in the prompt */
@@ -718,17 +741,22 @@ static void test_response_language_speculative(void) {
         request en = r;
         en.prompt_text = "Describe tea.";
         struct reply_language held;
-        struct reply_language *h = reply_sampling_language(&en, false, &held);
-        reply_note_output(h, "{\"a\":\"", 6);
+        struct reply_language *h = reply_sampling_language(&en, false, &syntax, &held);
+        p36_json_init(&syntax);
+        const char *hidden = "한\"</think>";
+        reply_note_output(h, hidden, strlen(hidden));
+        TEST_ASSERT(h->hold_words && h->from == strlen(hidden));
+        TEST_ASSERT(p36_json_try(&syntax, "{\"a\":\"", 6, &syntax));
+        reply_note_output(h, "한\"</think>{\"a\":\"", strlen(hidden) + 6);
         TEST_ASSERT(h->hold_words && h->in_string);
         TEST_ASSERT(!reply_piece_mismatch(h, none, "", 0, " occurs", 7));
         TEST_ASSERT(reply_piece_mismatch(h, none, "", 0, "漢字", 6));       /* scripts are always checked */
-        reply_note_output(h, "{\"a\":\"한", 9);
+        reply_note_output(h, "한\"</think>{\"a\":\"한", strlen(hidden) + 9);
         TEST_ASSERT(!h->hold_words);
         TEST_ASSERT(reply_piece_mismatch(h, none, "", 0, " occurs", 7));
     }
     /* A token that opens a string is checked like string text (in_string is only known at token start). */
-    reply_note_output(strings, "{\"a\":", 5);
+    test_reply_json_prefix(strings, &syntax, "{\"a\":");
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "\"blue", 5));
     /* JSON validity has priority: a retried candidate must also keep the JSON state valid. */
     p36_json_state jst, next;
@@ -744,15 +772,16 @@ static void test_response_language_speculative(void) {
     r.prompt_text = NULL;
     /* Prose: a prompt word passes once the answer has begun in the selected language. */
     r.json_mode = 0;
-    r.prompt_text = "Say that the keyword is nginx.";
-    lang = reply_sampling_language(&r, false, &own);
+    r.prompt_text = "Say that the keyword is nginx. \\talpha";
+    lang = reply_sampling_language(&r, false, NULL, &own);
     reply_note_output(lang, "", 0);
     TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "keyword", 7));
     reply_note_output(lang, "이름은 ", 10);
     TEST_ASSERT(lang->begun && !reply_piece_mismatch(lang, none, "", 0, "nginx", 5));
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "alpha", 5));
     r.prompt_text = NULL;
     /* Words glued to the text before them count in prose. */
-    lang = reply_sampling_language(&r, false, &own);
+    lang = reply_sampling_language(&r, false, NULL, &own);
     TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "-rich", 5));
     TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, ".action", 7));
     TEST_ASSERT(!reply_piece_mismatch(lang, none, "", 0, ".com", 4));

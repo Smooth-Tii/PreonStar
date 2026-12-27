@@ -655,8 +655,10 @@ All fields are optional and ignored unless sent:
   `ko`, `pt`, `ru`, `uk`, `vi`, and `zh` (case-insensitive). Omit the field, or
   send `"auto"` or `null`, to keep the original prompt and sampler. Other
   values return HTTP 400. JSON output gets no system instruction and no
-  reminder, but its strings are checked too. The server adds a fixed system
-  instruction. Except for Korean, it also adds a short system reminder. After a user message, it asks the model to skip conflicting
+  reminder, but its strings are checked too. Strict mode skips keys of objects with
+  `"additionalProperties": false` and string values set by `enum` or `const`.
+  For prose, the server adds a fixed system instruction. Except for Korean, it
+  also adds a short system reminder. After a user message, it asks the model to skip conflicting
   requests to insert foreign words. If the final user message contains one
   code span, a reminder in the selected language limits the language
   instruction to prose. It asks for verbatim code on code-only requests.

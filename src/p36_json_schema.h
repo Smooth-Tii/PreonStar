@@ -884,6 +884,21 @@ static inline bool p36_js_complete(const p36_js_state *st) {
     return !st->bad && st->g.st == P36_JS_DONE;
 }
 
+/* The next token can open or continue a string drawn from a fixed list.
+ * Open objects also admit unlisted keys. A string const is a one-value enum. */
+static inline bool p36_js_text_fixed(const p36_js_state *st) {
+    if (st->bad || !st->depth) return false;
+    const p36_js_frame *f = &st->stack[st->depth - 1];
+    if (f->phase == P36_JS_PH_OBJ_FIRST || f->phase == P36_JS_PH_OBJ_KEY || f->phase == P36_JS_PH_KEY) {
+        const p36_js_node *nd = p36_js_node_at(st->sch, f->node);
+        return nd && nd->additional == 2;
+    }
+    if (f->phase != P36_JS_PH_VALUE && f->phase != P36_JS_PH_ARR_FIRST &&
+        f->phase != P36_JS_PH_ARR_VALUE && f->phase != P36_JS_PH_STR) return false;
+    const p36_js_node *pn = p36_js_node_at(st->sch, f->pend_node);
+    return pn && pn->enum_n && pn->type_mask == P36_JS_T_STR;
+}
+
 static inline uint64_t p36_js_bits(uint32_t n) {
     return n >= 64 ? ~0ull : ((1ull << n) - 1u);
 }
