@@ -44,7 +44,16 @@
 - On the BC-250 (`unbound20-bcq-m`, `P36_VISION_RESIDENT=0`, exact 9/9 greedy OCR parity), staged Q6R vision sped up by `1.75x–2.21x` (`text_500`: `1,710 → 773 ms`, `text_775`: `1,430 → 753 ms`, `spatial_500`: `1,337 → 764 ms`) and staged GGUF Q8_0 by `1.17x–1.33x`.
 - [test_vision_stream.c](../tests/test_vision_stream.c) adds 28 unit and concurrency checks wired into `make check`, `check-asan`, and `check-tsan`.
 
-This section contains pull requests #49 to #72. **Thank you to
+### 2026-12-27 — Muse-Glimmer-1.5-30B
+
+- New model: Muse-Glimmer-1.5-30B, as a BCQ directory ([Trecto/Muse-Glimmer-1.5-30B-BCQ](https://huggingface.co/Trecto/Muse-Glimmer-1.5-30B-BCQ), 11.07 GiB of weights). Text only, Vulkan only. Get it with `./scripts/download_model.sh muse-glimmer-bcq`.
+- `p36-server` renders the prompt of this model natively. It supports reasoning, parallel tool calls, strict JSON schemas, prefix reuse, and the KV disk cache.
+- `p36-stage --muse-glimmer` splits the model over two or more machines. See [distributed-inference.md](distributed-inference.md). An NVIDIA GPU can use `--cuda` there.
+- The sliding-window KV cache now has 4096 rows, not 2048. With 2048 rows, a prefill chunk could overwrite rows that its first tokens still needed, after 2048 tokens of context. In the window check, chunk 256 was 0.121 away from the token-by-token result. It is now within 0.004 of chunk 32.
+- New checks: `tests/muse_glimmer_check.py` (GPU, reference logits and chunk sizes), `tests/muse_glimmer_render.py` (prompt against the official template), and a unit test in `p36_test --server`.
+- Limits: no images, no MTP, no `p36-agent`, no CPU backend.
+
+The sections below contain pull requests #49 to #72. **Thank you to
 [@renovys](https://github.com/renovys)**, who found, fixed, tested and documented all of this work.
 
 ### Server: private requests and prompt cache

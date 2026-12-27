@@ -214,6 +214,7 @@ with out.open('ab') as dst:
             'qwen4-bcq-thinkingcap',
             'qwen4-bcq-fable',
             'inkling2-bcq',
+            'muse-glimmer-bcq',
             'inkling2-miniplus-r2',
             '--dry-run',
         ):
@@ -228,6 +229,7 @@ with out.open('ab') as dst:
             'qwen4-bcq-thinkingcap': ('Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ', 'v3.0', 'ThinkingCap-Qwen4-35B-A3B-BCQ'),
             'qwen4-bcq-fable': ('Trecto/Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ', 'v3.0', 'Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ'),
             'inkling2-bcq': ('Trecto/Inkling-2-Mini-BCQ', None, 'Inkling-2-Mini-BCQ'),
+            'muse-glimmer-bcq': ('Trecto/Muse-Glimmer-1.5-30B-BCQ', None, 'Muse-Glimmer-1.5-30B-BCQ'),
             'inkling2-miniplus-r2': ('Trecto/Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF', None, 'Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF'),
         }
         for target, (repo, rev, subdir) in cases.items():

@@ -45,10 +45,10 @@ Select a backend with CLI flags or environment variables. See [backends.md](back
 | Flag | Backend | Supported binaries | Scope |
 | --- | --- | --- | --- |
 | `--vulkan` / `--backend vulkan` | Vulkan (default) | `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval` (`p36-stage` uses Vulkan by default) | BC-250 and generic Vulkan 1.1+ GPUs (`GGUF` and `BCQ`) |
-| `--cuda` | Standalone CUDA | `p36`, `p36-server`, `p36-bench`, `p36-stage --qwen4` | Secondary backend for distributed `Qwen4-35B-A3B` BCQ inference (`WITH_CUDA=1` build only) |
+| `--cuda` | Standalone CUDA | `p36`, `p36-server`, `p36-bench`, `p36-stage --qwen4`, `p36-stage --muse-glimmer` | Secondary backend for distributed Qwen4 and Muse-Glimmer BCQ inference (`WITH_CUDA=1` build only) |
 | `--cpu` / `--backend cpu` | CPU reference | `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval` | Reference and debug use |
 
-Run `./p36 --cuda`, `./p36-server --cuda`, `./p36-bench --cuda`, or `./p36-stage --qwen4 --cuda` to use standalone CUDA. `p36-agent` and `p36-eval` reject `--cuda`.
+Run `./p36 --cuda`, `./p36-server --cuda`, `./p36-bench --cuda`, or `./p36-stage --qwen4 --cuda` to use standalone CUDA. `p36-agent` and `p36-eval` reject `--cuda`. For Muse-Glimmer, only `p36-stage --muse-glimmer` accepts `--cuda`.
 
 Use these environment variables in [env-vars.md](env-vars.md#2-performance--kernel-tuning) to control which backend runs and how kernels execute:
 

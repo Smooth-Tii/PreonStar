@@ -80,13 +80,13 @@ depends on CU count, thermal headroom, and context.
 
 ## Standalone native CUDA backend
 
-> **Status: secondary, for distributed inference only.** This backend lets an NVIDIA GPU run part of a Qwen4 BCQ model next to a BC-250. See [distributed-inference.md](distributed-inference.md). The BC-250 Vulkan runtime is the main backend. It gets new features, tuning, and fixes first, and CUDA will not get the same attention. Use `--vulkan` for single-GPU work.
+> **Status: secondary, for distributed inference only.** This backend lets an NVIDIA GPU run part of a Qwen4 or Muse-Glimmer BCQ model next to a BC-250. See [distributed-inference.md](distributed-inference.md). The BC-250 Vulkan runtime is the main backend. It gets new features, tuning, and fixes first, and CUDA will not get the same attention. Use `--vulkan` for single-GPU work.
 
 PreonStar includes a standalone native CUDA backend in [p36_cuda.cu](../src/p36_cuda.cu) and [p36_cuda.h](../src/p36_cuda.h). When active, it skips Vulkan startup completely and avoids Vulkan-to-CUDA semaphore switches. It owns a dedicated CUDA stream, a `cuBLAS` handle, double-buffered host-to-device staging, and native CUDA kernels.
 
 ### Scope and error behavior
 
-The standalone CUDA backend supports `Qwen4-35B-A3B` BCQ models only. It does not support GGUF models or `Inkling-2-Mini`. If `--cuda` reaches a Vulkan-only or GGUF operation, it prints `p36: --cuda currently supports BCQ models; op '<op>' is Vulkan-only (use --vulkan)` to `stderr` and fails. Use `--vulkan` for GGUF models and `Inkling-2-Mini`.
+The standalone CUDA backend supports `Qwen4-35B-A3B` BCQ models. Muse-Glimmer BCQ has its own CUDA kernels in [p36_mg_cuda.cu](../src/p36_mg_cuda.cu). They run only in `p36-stage --muse-glimmer`. The same build (`WITH_CUDA=1`) and the same switches (`--cuda`, `P36_CUDA_BACKEND`, `P36_CUDA_DEVICE`) select them. `p36` and `p36-server` refuse `--cuda` with a Muse-Glimmer model. It does not support GGUF models or `Inkling-2-Mini`. If `--cuda` reaches a Vulkan-only or GGUF operation, it prints `p36: --cuda currently supports BCQ models; op '<op>' is Vulkan-only (use --vulkan)` to `stderr` and fails. Use `--vulkan` for GGUF models and `Inkling-2-Mini`.
 
 ### Build options
 

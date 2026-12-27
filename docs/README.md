@@ -24,7 +24,7 @@ Read the [main README](../README.md) first. It explains the engine and shows how
 | [benchmarks.md](benchmarks.md) | Throughput measurement steps, A/B protocol, perplexity, KL divergence, and result tables |
 | [troubleshooting.md](troubleshooting.md) | Steering, debug switches, and common failure fixes |
 | [hardware/bc250.md](hardware/bc250.md) | AMD BC-250 reference setup: RADV, UMA split, governor, and optional unlocks |
-| [distributed-inference.md](distributed-inference.md) | Experimental multi-machine inference for Qwen4-35B-A3B (`--qpool`, `p36-stage --qwen4`) and Inkling-2-Mini (`--pool-connect`, `p36-stage`) |
+| [distributed-inference.md](distributed-inference.md) | Experimental multi-machine inference for Qwen4-35B-A3B (`--qpool`, `p36-stage --qwen4`), Muse-Glimmer (`p36-stage --muse-glimmer`), and Inkling-2-Mini (`--pool-connect`, `p36-stage`) |
 
 ## Developing and testing
 

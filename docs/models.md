@@ -4,8 +4,8 @@ This implementation works with the Qwen3.6/3.8 35B-A3B MoE family, for example
 Axion-1.0-35B and Sage (both finetunes of Qwen3.6-35B-A3B). It also works with
 dense Qwen3.8-27B (Swift-1.5 IQ3_S) and Inkling-2-Mini (`inkling2_loop`:
 NanoPlus-V2.1, MiniPlus-V2.1, MiniPlus-R2, GSQ-RCO-IQ3_S, with mmproj vision
-sidecars) GGUFs. Native BCQ model directories work for Qwen4-35B-A3B and
-Inkling-2-Mini ([BCQ quants](#bcq-quants)). See [COMPAT.md](COMPAT.md) for the
+sidecars) GGUFs. Native BCQ model directories work for Qwen4-35B-A3B,
+Muse-Glimmer-1.5-30B, and Inkling-2-Mini ([BCQ quants](#bcq-quants)). See [COMPAT.md](COMPAT.md) for the
 supported quantization matrix.
 
 It is not a general GGUF loader. Arbitrary GGUF files will not have the tensor
@@ -123,13 +123,29 @@ are in [bcq-quant](https://github.com/Trecto34/bcq-quant).
 | [ThinkingCap-Qwen4-35B-A3B-BCQ](https://huggingface.co/Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ) (v3.0) | ThinkingCap-Qwen4-35B-A3B | 11.81 GiB |
 | [Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ](https://huggingface.co/Trecto/Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ) (v3.0) | Qwen4-35B-A3B-Fable-5-Coding-Distilled | 11.81 GiB |
 | [Inkling-2-Mini-BCQ](https://huggingface.co/Trecto/Inkling-2-Mini-BCQ) (v1.0) | Inkling-2-Mini + Adaptive-Harmonic sidecar | 11.63 GiB |
+| [Muse-Glimmer-1.5-30B-BCQ](https://huggingface.co/Trecto/Muse-Glimmer-1.5-30B-BCQ) | meta-models/Muse-Glimmer-1.5-30B (text only) | 11.07 GiB |
 
 The Qwen4 packs also need the 10.13 GiB q4 PLE n-gram table (`ple_ngram.bin`,
 mmap'd from disk) and optionally the MTP draft head. The Inkling-2 pack bundles
 the Adaptive-Harmonic Orbit-2 sidecar. Each model card states the minimum
 PreonStar commit. The bucketed-head v3.0 packs need `4882b3d` (tag `bcq-v3.0`),
-and the Inkling-2 pack needs `022569d`. Download one with
+the Inkling-2 pack needs `022569d`, and the Muse-Glimmer pack needs `v2026.12.27`. Download one with
 `hf download <repo> --local-dir <dir>` and pass the directory to `-m`.
+
+## Muse-Glimmer-1.5-30B (`muse_glimmer`)
+
+Muse-Glimmer-1.5-30B is a dense model with 52 layers. PreonStar runs its text part from a BCQ directory on Vulkan:
+
+```sh
+./scripts/download_model.sh muse-glimmer-bcq
+./p36-server --vulkan -m <dir>/Muse-Glimmer-1.5-30B-BCQ --ctx 8192
+```
+
+- `p36-server` supports chat, reasoning, parallel tool calls, strict JSON schemas, `/v1/messages`, `/v1/responses`, and the KV disk cache.
+- The server renders the prompt with its own code, not with `chat_template.jinja`.
+- Speed on one BC-250 (2026-12-26, `p36-bench`, before the KV correction): 206.9 t/s prefill and 24.3 t/s decode at 512 tokens, 160.6 and 20.8 t/s at 4096 tokens.
+- Limits: no images, no MTP, no `p36-agent`, no CPU backend, and no `--batched-session` test. The longest tested context is 4406 tokens.
+- To check a build on a GPU, run `python3 tests/muse_glimmer_check.py MODEL_DIR`.
 
 ## Inkling-2-Mini (`inkling2_loop`)
 

@@ -23,6 +23,7 @@ QWEN4_BCQ_SWIFT_REPO="Trecto/Swift-Qwen4-35B-A3B-BCQ"
 QWEN4_BCQ_THINKINGCAP_REPO="Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ"
 QWEN4_BCQ_FABLE_REPO="Trecto/Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ"
 INKLING2_BCQ_REPO="Trecto/Inkling-2-Mini-BCQ"
+MUSE_GLIMMER_BCQ_REPO="Trecto/Muse-Glimmer-1.5-30B-BCQ"
 INKLING2_MINIPLUS_R2_REPO="Trecto/Inkling-2-Mini-Unbound-v3.1-MiniPlus-R2-GGUF"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -61,6 +62,10 @@ Flagship BCQ & Inkling-2 Targets (directory download via hf / huggingface-cli):
   inkling2-bcq
        Inkling-2-Mini-BCQ (with Adaptive-Harmonic Orbit-2 sidecar) from
        $INKLING2_BCQ_REPO, about 11.63 GiB GPU-resident.
+
+  muse-glimmer-bcq
+       Muse-Glimmer-1.5-30B-BCQ (text only) from $MUSE_GLIMMER_BCQ_REPO,
+       about 11.07 GiB GPU-resident.
 
   inkling2-miniplus-r2
        Inkling-2-Mini MiniPlus-R2 GGUF from $INKLING2_MINIPLUS_R2_REPO,
@@ -200,6 +205,12 @@ case "$MODEL" in
         MODEL_REPO=$INKLING2_BCQ_REPO
         MODEL_DIR="Inkling-2-Mini-BCQ"
         ;;
+    muse-glimmer-bcq)
+        HF_DIR_MODE=1
+        LINK_MODEL=0
+        MODEL_REPO=$MUSE_GLIMMER_BCQ_REPO
+        MODEL_DIR="Muse-Glimmer-1.5-30B-BCQ"
+        ;;
     inkling2-miniplus-r2)
         HF_DIR_MODE=1
         LINK_MODEL=0
@@ -337,7 +348,7 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
             echo "Run with:"
             echo "  ./p36 -m $dest --mtp-draft 5 --mtp-margin 1.0"
             ;;
-        inkling2-bcq)
+        inkling2-bcq|muse-glimmer-bcq)
             echo
             echo "Run with:"
             echo "  ./p36 -m $dest"

@@ -1,6 +1,6 @@
 # Distributed inference
 
-PreonStar supports two distributed inference modes outside the single-node release gates in `docs/QA_BEFORE_RELEASES.md`. Use `--qpool` to run Qwen4-35B-A3B BCQ-M across two or three machines. Use `--pool-connect` to run Inkling-2-Mini across two machines.
+PreonStar supports three distributed inference modes outside the single-node release gates in `docs/QA_BEFORE_RELEASES.md`. Use `--qpool` to run Qwen4-35B-A3B BCQ-M across two or three machines. Use `--pool-connect` to run Inkling-2-Mini across two machines. Use `p36-stage --muse-glimmer` to run one prompt through Muse-Glimmer on two or more machines.
 
 ## Qwen4-35B-A3B BCQ-M (--qpool)
 
@@ -171,6 +171,38 @@ All Qwen4-35B-A3B BCQ-M gates ran on RTX 3080 10 GiB + AMD BC-250 (`ctx=8192`, `
 | Unit and build checks | `./tests/test_cuda`, `make WITH_CUDA=1 check`, `WITH_CUDA=0`, `sm_75`, `make cpu` | All pass with zero errors |
 
 See [benchmarks.md](benchmarks.md) for full throughput measurements.
+
+## Muse-Glimmer-1.5-30B (p36-stage --muse-glimmer)
+
+`p36-stage --muse-glimmer` runs one prompt over two or more machines. It is a command-line tool. `p36-server` does not use it. Every machine needs a copy of the model directory.
+
+- **Coordinator:** runs the embeddings and layers `[0, C)`, and prints the reply.
+- **Worker:** runs layers `[LO, HI)`. The last worker (`HI` = 52) also runs the `lm_head`. Another worker needs `--connect NEXT_IP NEXT_PORT`.
+
+The link has no authentication and no encryption. Use it only on a trusted network.
+
+Start the worker first. In this example a BC-250 runs layers 37 to 51, and a PC with an NVIDIA GPU runs layers 0 to 36:
+
+```sh
+# On the BC-250
+./p36-stage --muse-glimmer --role worker --listen 0.0.0.0 19060 \
+  -m Muse-Glimmer-1.5-30B-BCQ --range 37 52 --ctx 4096
+
+# On the PC (built with WITH_CUDA=1)
+./p36-stage --muse-glimmer --role coordinator --connect BC250_IP 19060 \
+  -m Muse-Glimmer-1.5-30B-BCQ --cut 37 --ctx 4096 --cuda --f16-wire -p "Hello" -n 128
+```
+
+Without `--cuda`, the coordinator uses Vulkan. `--f16-wire` sends half-precision values and halves the traffic.
+
+Measured on 2026-12-26 with an RTX 3080 and a BC-250 (`--cuda`, cut 37, `--f16-wire`, median of 3 runs):
+
+| Prompt tokens | Prefill | Decode |
+|---:|---:|---:|
+| 491 | 493.1 t/s | 32.8 t/s |
+| 3593 | 591.7 t/s | 31.2 t/s |
+
+These runs are from before the correction of the sliding-window KV cache (see the [changelog](changelog.md)). The distributed mode was not run again after it.
 
 ## Inkling-2-Mini (--pool-connect)
 

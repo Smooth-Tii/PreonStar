@@ -46,6 +46,7 @@ Large 35B-parameter MoE models usually need a datacenter card or a 24 GB GPU. Pr
 | **Qwen3.6-35B-A3B** (Sage, Axion) | GGUF | Sparse MoE (3B active, 256K context, vision) |
 | **Qwen3.8-27B** (Swift-1.5) | GGUF | Dense transformer (vision) |
 | **Inkling-2-Mini** | BCQ and GGUF | Thinking Machines `inkling2_loop` MoE (24 physical / 48 logical layers, 1M context, vision) |
+| **Muse-Glimmer-1.5-30B** | BCQ | Dense transformer (52 layers, sliding-window and global attention). Text only, Vulkan only. |
 
 Sage and Axion use the Qwen3.6-35B-A3B code path.
 
@@ -55,7 +56,7 @@ Sage and Axion use the Qwen3.6-35B-A3B code path.
 |---|---|---|
 | **Vulkan (Generic)** | Linux, Vulkan 1.1+ | Production path. Auto-enables `VK_KHR_cooperative_matrix` on NVIDIA, RDNA3+, and Intel Arc; auto-selects BC-250 kernels. |
 | **Vulkan (BC-250)** | Linux, Mesa/RADV | Tuned reference path. `make vulkan-bc250` checks the AMD BC-250 device ID at startup. |
-| **CUDA (Standalone)** | Linux, NVIDIA SM 7.5+ | **Secondary, for distributed inference only** (`make WITH_CUDA=1`, `--cuda`). Lets an NVIDIA GPU run part of a Qwen4 BCQ model next to a BC-250. It gets less attention than the BC-250 runtime. |
+| **CUDA (Standalone)** | Linux, NVIDIA SM 7.5+ | **Secondary, for distributed inference only** (`make WITH_CUDA=1`, `--cuda`). Lets an NVIDIA GPU run part of a Qwen4 or Muse-Glimmer BCQ model next to a BC-250. It gets less attention than the BC-250 runtime. |
 | **CPU** | Any C99 platform | Reference and debug backend only (`make cpu`, `--cpu`). |
 
 The build system does not support Windows or macOS.
@@ -82,7 +83,7 @@ Install the build tools. Clone the repository. Build the binaries and check your
 sudo apt-get update && sudo apt-get install -y build-essential glslang-tools libvulkan-dev
 git clone https://github.com/Trecto34/PreonStar.git && cd PreonStar
 make -j"$(nproc)" && ./p36 --doctor
-./scripts/download_model.sh qwen4-bcq    # or inkling2-bcq, or q2-imatrix (10 GB GGUF)
+./scripts/download_model.sh qwen4-bcq    # or inkling2-bcq, muse-glimmer-bcq, or q2-imatrix (10 GB GGUF)
 ```
 
 Use these commands to run a prompt, plan memory, start the server, or start the agent:
@@ -271,7 +272,7 @@ Rebuild all binaries (`make -j"$(nproc)"`) after source changes. Remove old file
 - [Server](docs/server.md) and [Agent](docs/agent.md): OpenAI/Anthropic HTTP APIs, `response_format` JSON mode, and coding agent tools.
 - [SealKV](docs/sealkv.md), [MFlashKV](docs/mflashkv.md), and [Streaming](docs/streaming.md): Memory extension modes.
 - [Models](docs/models.md), [COMPAT](docs/COMPAT.md), and [MODEL_CARD](docs/MODEL_CARD.md): Model families, quants, and limits.
-- [Distributed inference](docs/distributed-inference.md): Multi-node Inkling-2-Mini and Qwen4 BCQ setup.
+- [Distributed inference](docs/distributed-inference.md): Multi-node Inkling-2-Mini, Qwen4 BCQ, and Muse-Glimmer BCQ setup.
 - [Benchmarks](docs/benchmarks.md), [Troubleshooting](docs/troubleshooting.md), [Architecture](docs/architecture.md), and [Changelog](docs/changelog.md).
 
 ### Project layout
