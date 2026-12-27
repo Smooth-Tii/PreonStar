@@ -198,7 +198,7 @@ static void server_ramkv_capture(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->inference_mu);
 }
 
-static void generate_job(server *s, server_slot *slot, job *j) {
+static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
     bool continued_vision = request_continue_vision(s, slot, &j->req);
@@ -222,7 +222,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         p36_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
     }
-    const bool kv_on = s->kv.enabled && !j->req.cache_prompt_off;
+    const bool kv_on = s->kv.enabled && !j->req.cache_prompt_off && !j->req.disk_cache_off;
     const int old_pos = p36_session_pos(slot->session);
     const int common = p36_session_common_prefix(slot->session, &j->req.prompt);
     trace_cache_diag cache_diag = {0};
@@ -266,7 +266,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     /* Set after the evict store above, which still sees the previous request's
      * flag: the state a bypassed request left behind is not stored either. */
-    slot->kv_bypass = j->req.cache_prompt_off;
+    slot->kv_bypass = j->req.cache_prompt_off || j->req.disk_cache_off;
     const int sys_len = (!multimodal && kv_on && s->kv.opt.system_checkpoint &&
                          j->req.kind == REQ_CHAT) ? request_system_boundary(s, &j->req) : 0;
     j->req.sys_ckpt.enabled = kv_on && s->kv.opt.system_checkpoint && j->req.kind == REQ_CHAT;
@@ -1811,6 +1811,22 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     buf_free(&text);
     p36_tokens_free(&generated_tokens);
     p36_tokens_free(&effective_prompt);
+}
+
+/* A slot that changes sides starts empty, so a conversation kept out of the disk
+ * cache never continues one that may be stored, or the other way round. */
+static void generate_job(server *s, server_slot *slot, job *j) {
+    const bool bypass = j->req.cache_prompt_off || j->req.disk_cache_off;
+    if (slot->kv_bypass != bypass && s->kv.enabled) {
+        server_kv_store_current(s, slot, "evict"); /* refused inside when the slot was kept out */
+        pthread_mutex_lock(&s->inference_mu);
+        p36_session_invalidate(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+        slot_pending_clear(slot);
+        slot->continued_last_store_tokens = 0;
+    }
+    slot->kv_bypass = bypass;
+    generate_job_inner(s, slot, j);
 }
 
 /* A shared prefix shorter than this is a chat-template header, not shared

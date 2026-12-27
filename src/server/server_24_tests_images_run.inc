@@ -911,7 +911,19 @@ static void test_response_language(void) {
     TEST_ASSERT(!parse_response_language(&p, &r));
 }
 
+static void test_request_disk_cache(void) {
+    char err[160];
+    request r;
+    TEST_ASSERT(parse_chat_request(NULL, NULL,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"disk_cache\":false}", 64, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(r.disk_cache_off && !r.cache_prompt_off);
+    request_free(&r);
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"disk_cache\":\"no\"}", 64, 4096, &r, err, sizeof(err)));
+}
+
 static void p36_server_unit_tests_run(void) {
+    test_request_disk_cache();
     test_response_language();
     test_response_format_parse();
     test_qwen4_official_prompt();

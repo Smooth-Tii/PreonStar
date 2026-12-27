@@ -49,6 +49,12 @@
 - Local Qwen4 sessions release oversized KV allocations after a reset for a short new prompt.
   With Q8/Q4 KV and MTP, switching from 114,688 rows to the initial 32,768 returns 715 MiB.
   A live prefix, paged KV and distributed stages keep their allocations.
+### Server: per-request `disk_cache`
+
+- `"disk_cache": false` keeps a conversation out of `--kv-disk-dir` and still
+  reuses its prefix in memory. A checkpoint file holds the prompt text, so this
+  lets a client opt private chats out without giving up multi-turn reuse.
+
 ### Server: `"cache_prompt": false` also bypasses the disk KV cache
 
 - With `--kv-disk-dir`, a request with `"cache_prompt": false` still restored

@@ -720,6 +720,11 @@ All fields are optional and ignored unless sent:
   on earlier requests. The request restores nothing from memory, the RAM pool
   or the disk KV cache, and stores no disk checkpoint. `/v1/responses` also
   accepts it.
+- `disk_cache` (bool, default `true`, Chat Completions only): `false` reads and
+  writes no `--kv-disk-dir` checkpoint for this request. The prefix is still
+  reused in memory. Send it on every turn that must stay out: a later request
+  without it may store the history it carries. Existing checkpoints stay. A slot
+  that switches between the two kinds of request starts empty.
 - `stop_after_tool_call` (bool): decoding ends at the first complete tool call.
 - `return_progress` (bool, default `false`): on streaming OpenAI endpoints
   (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), emits periodic
