@@ -18,6 +18,13 @@ static int server_spec_limit(int rest, bool in_think, bool close_known, bool har
     return rest;
 }
 
+/* Carry an early EOS to the leading-token path without another draw.
+ * The schema pick replaces it with a valid continuation or reports an error. */
+static bool server_retry_draft_eos(const request *r, bool thinking, const p36_js_state *schema) {
+    if (schema) return !p36_js_complete(schema);
+    return !r->json_mode && (r->ignore_eos || thinking);
+}
+
 /* Repeat penalty applied once a thinking loop is detected. 1.1 is the value
  * measured on the Inkling-2 family to leave a degenerate "#? " cycle while
  * keeping the rest of the reasoning intact. */
@@ -1297,8 +1304,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 break;
             token = toks[ti];
             if (token == p36_token_eos(s->engine)) {
-                /* Let the leading-token path exclude EOS or turn it into a think close. */
-                if (ti > 0 && !head_remote && !j->req.json_mode && (j->req.ignore_eos || thinking.inside)) {
+                if (ti > 0 && !head_remote &&
+                    server_retry_draft_eos(&j->req, thinking.inside, js_spec_ran ? &js_st : NULL)) {
                     retry_token = token;
                     break;
                 }
@@ -1646,7 +1653,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             /* Lookup alone verifies AFTER t0. Keeping zero verified rows
              * restores state but leaves stale logits. Replay t0 in that case
              * so a retry samples from the prefix it actually follows. */
-            const bool replay_t0 = !stop_decode && (reply_lang || retry_token >= 0) &&
+            const bool replay_t0 = !stop_decode && (js_cut || reply_lang || retry_token >= 0) &&
                 kept == 1 && completion < max_tokens &&
                 p36_engine_lookup_k(s->engine) > 1 && p36_engine_mtp_draft_tokens(s->engine) <= 1;
             const int pos = block_start + kept - (replay_t0 ? 1 : 0);

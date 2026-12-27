@@ -658,6 +658,24 @@ static void test_server_audit_regressions(void) {
     chat_msgs_free(&amsgs);
 }
 
+static void test_draft_eos(void) {
+    request r = {.json_mode = P36_JSON_MODE_STRICT_SCHEMA};
+    p36_js_schema sch;
+    p36_js_state st;
+    TEST_ASSERT(p36_js_compile("{}", 2, &sch));
+    p36_js_init(&st, &sch);
+    TEST_ASSERT(p36_js_try(&st, "{\"a\":{}", 7, &st));
+    TEST_ASSERT(server_retry_draft_eos(&r, false, &st));
+    TEST_ASSERT(p36_js_feed(&st, '}'));
+    TEST_ASSERT(!server_retry_draft_eos(&r, false, &st));
+    p36_js_schema_free(&sch);
+    r.json_mode = 0;
+    TEST_ASSERT(!server_retry_draft_eos(&r, false, NULL));
+    TEST_ASSERT(server_retry_draft_eos(&r, true, NULL));
+    r.ignore_eos = true;
+    TEST_ASSERT(server_retry_draft_eos(&r, false, NULL));
+}
+
 /* Draft depth under a hard thinking budget (server_spec_limit): only a hard budget, while thinking, with the
  * think close known, and with budget left, cuts the draft below the rest of max_tokens. */
 static void test_spec_limit_hard_budget(void) {
@@ -1038,6 +1056,7 @@ static void p36_server_unit_tests_run(void) {
     test_explicit_sampling_wins_in_thinking_mode();
     test_response_language_speculative();
     test_spec_limit_hard_budget();
+    test_draft_eos();
     test_request_peek_model();
     test_reasoning_effort_mapping();
     test_qwen38_effort_prompt();

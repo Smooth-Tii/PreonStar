@@ -18,6 +18,8 @@ This section contains pull requests #49 to #64. **Thank you to
 
 ### Server: valid output
 
+- Strict JSON no longer stops on a drafted EOS before the outer object closes. With prompt lookup
+  alone, discarding the first draft now restores the logits for the next schema pick.
 - Responses are always valid UTF-8 (#50). `max_tokens` can end an answer inside a multi-byte
   character (Hangul, emoji). The server now drops an incomplete character at the end of the text,
   also directly before a stop string in a stream. Any other malformed byte sequence is written as
