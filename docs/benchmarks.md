@@ -171,7 +171,7 @@ make -j"$(nproc)" WITH_CUDA=1 p36-server p36-stage p36-bench p36
 2. Start the AMD BC-250 worker for Standalone CUDA `A26 s1` (`--range 26 40`).
 
 ```sh
-./p36-stage --qwen4 --role worker --listen 192.168.3.50 9921 \
+./p36-stage --qwen4 --role worker --listen 192.0.2.50 9921 \
   -m ~/bcq-models/qwen4-35b-bcq-m --range 26 40 \
   --ctx 8192 --prefill-chunk 512 --sessions 1 \
   -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
@@ -183,7 +183,7 @@ make -j"$(nproc)" WITH_CUDA=1 p36-server p36-stage p36-bench p36
 ./p36-server --cuda --host 0.0.0.0 --port 8010 \
   -c 8192 --prefill-chunk 512 -ctk q8_0 -ctv q4_0 --qpool-mtp on \
   -m ~/bcq/packed_qwen4_35b_bcq_m \
-  --qpool 192.168.3.50:9921 --qpool-cuts 26
+  --qpool 192.0.2.50:9921 --qpool-cuts 26
 ```
 
 4. For Generic Vulkan `A24 s1`, replace `--cuda` with `--vulkan` and set cut `24` (`--range 24 40` and `--qpool-cuts 24`).

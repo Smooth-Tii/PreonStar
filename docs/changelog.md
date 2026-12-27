@@ -33,6 +33,14 @@
   - Order A (`A24 s1`, Generic Vulkan + Cooperative Matrix): `2,417 t/s` `pp4096`, `107.8 t/s` plain decode, `127.9-152.4 t/s` MTP decode, `8,713 MiB` PC VRAM.
   - Order B (`B20`, BC-250 `[0,20)` + `--cuda` `[20,40)` with bucketed `lm_head` and MTP): `147-150 t/s` MTP decode, bit-identical greedy `128` output (`sha12: 8990026cc564`), and `3/3` needle checks at 50% and 95%.
 
+#### Vision layer streaming
+
+- [p36_vision_stream.h](../src/p36_vision_stream.h) and [core_08_model_open.inc](../src/core/core_08_model_open.inc) add 30-stage async double-buffered vision layer streaming for staged Qwen3-VL and Qwen4-VL GPU vision (`P36_VISION_LAYER_STREAM=1` default, `=0` legacy single-slot).
+- [vk_06_prof_report.inc](../src/vulkan/vk_06_prof_report.inc) adds `p36_gpu_tensor_wait()` so the prior slot refills while the current layer runs on the GPU.
+- [vk_16_bcq.inc](../src/vulkan/vk_16_bcq.inc) adds `p36_gpu_bcq_trim_x16()` to reclaim `x16_buf` immediately after vision encoding (`-26 MiB` at 775 tokens, up to `-136 MiB` at 4,096 tokens).
+- On the BC-250 (`unbound20-bcq-m`, `P36_VISION_RESIDENT=0`, exact 9/9 greedy OCR parity), staged Q6R vision sped up by `1.75x–2.21x` (`text_500`: `1,710 → 773 ms`, `text_775`: `1,430 → 753 ms`, `spatial_500`: `1,337 → 764 ms`) and staged GGUF Q8_0 by `1.17x–1.33x`.
+- [test_vision_stream.c](../tests/test_vision_stream.c) adds 28 unit and concurrency checks wired into `make check`, `check-asan`, and `check-tsan`.
+
 This section contains pull requests #49 to #72. **Thank you to
 [@renovys](https://github.com/renovys)**, who found, fixed, tested and documented all of this work.
 
