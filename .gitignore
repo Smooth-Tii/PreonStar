@@ -43,6 +43,7 @@ TODO.md
 /tests/test_quality_api
 /tests/test_json_mode
 /tests/test_vk_acc
+/tests/test_qwen4_scratch
 /tests/test_topk8
 /tests/test_ppl_kld
 /tests/test_attn_decode
