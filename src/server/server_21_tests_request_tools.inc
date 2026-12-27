@@ -55,9 +55,9 @@ static void test_request_thinking_budget_names(void) {
         char err[160];
         request r;
         TEST_ASSERT(!parse_chat_request(NULL, NULL,
-            "{\"messages\":[],\"thinking_budget_tokens\":\"7\"}", 64, 4096, &r, err, sizeof(err)));
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_budget_tokens\":\"7\"}", 64, 4096, &r, err, sizeof(err)));
         TEST_ASSERT(!parse_chat_request(NULL, NULL,
-            "{\"messages\":[],\"reasoning_budget_tokens\":3,\"thinking_budget\":\"7\"}", 64, 4096, &r, err, sizeof(err)));
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":3,\"thinking_budget\":\"7\"}", 64, 4096, &r, err, sizeof(err)));
     }
     /* The thinking object keeps its old rule: the later of the two writes wins. */
     {

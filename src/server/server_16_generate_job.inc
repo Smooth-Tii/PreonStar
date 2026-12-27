@@ -125,6 +125,9 @@ static struct reply_language *reply_sampling_language(const request *r, bool hea
     own->prompt = r->prompt_text;
     own->json = r->json_mode != 0;
     own->begun = own->json;
+    /* JSON gets no language instruction. When the prompt has no text in the selected language, the model
+     * may write English, and rejecting it word by word only garbles it. */
+    own->hold_words = own->json && !(own->prompt && reply_has_script(own->prompt, strlen(own->prompt), own->scripts));
     return own;
 }
 
@@ -1307,6 +1310,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
             size_t piece_len = 0;
             char *piece = p36_token_text(s->engine, token, &piece_len);
+            const struct reply_code code_before = reply_code;
             if (!reply_keep_piece(reply_lang, &reply_code, ti > 0 ? thinking.inside : in_think_now,
                                   qwen_tool_tracker.decode, ti, &text, piece, piece_len)) {
                 /* Rewind to this row's prefix before retrying. A fresh unbiased
@@ -1337,6 +1341,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                         break;
                     }
                     p36_js_snapshot_restore(&js_st, &js_snaps[ti]);
+                    reply_code = code_before;   /* the cut token is not part of the answer */
                     js_cut = true;
                     js_cut_pos = js_snaps[ti].pos;
                     js_blocked_at = block_start + ti;

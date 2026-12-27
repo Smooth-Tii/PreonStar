@@ -15,6 +15,7 @@ struct reply_language {
     bool json;            /* JSON output: ASCII words count only inside a string */
     bool in_string;       /* the token to check continues a JSON string */
     bool begun;           /* the output already has text of the selected script, or is JSON */
+    bool hold_words;      /* JSON, and neither prompt nor output has the selected script yet: no ASCII word check */
     char word[32];        /* ASCII letters the output ends in: the start of a split word */
 };
 
@@ -232,6 +233,18 @@ static bool reply_word_in_prompt(const char *prompt, const char *head, const cha
     return false;
 }
 
+static bool reply_has_script(const char *text, size_t len, unsigned scripts) {
+    for (size_t i = 0; i + 1 < len; i++) {
+        const unsigned char *p = (const unsigned char *)text + i;
+        const int need = utf8_expected_len(p[0]);
+        if (p[0] < 0xc2 || need < 2 || i + (size_t)need > len) continue;
+        unsigned cp = p[0] & (0x7fu >> need);
+        for (int k = 1; k < need; k++) cp = (cp << 6) | (p[k] & 0x3f);
+        if (reply_script_of(cp) & scripts) return true;
+    }
+    return false;
+}
+
 /* What the check needs to know about the output so far. */
 static void reply_note_output(struct reply_language *lang, const char *text, size_t len) {
     size_t n = 0;
@@ -242,14 +255,8 @@ static void reply_note_output(struct reply_language *lang, const char *text, siz
     lang->word[n] = '\0';
     lang->in_string = false;
     /* An answer that opens with words of a foreign prompt would go on in that language. */
-    for (size_t i = 0; !lang->json && !lang->begun && i + 1 < len; i++) {
-        const unsigned char *p = (const unsigned char *)text + i;
-        const int need = utf8_expected_len(p[0]);
-        if (p[0] < 0xc2 || need < 2 || i + (size_t)need > len) continue;
-        unsigned cp = p[0] & (0x7fu >> need);
-        for (int k = 1; k < need; k++) cp = (cp << 6) | (p[k] & 0x3f);
-        lang->begun = (reply_script_of(cp) & lang->scripts) != 0;
-    }
+    if (!lang->begun) lang->begun = reply_has_script(text, len, lang->scripts);
+    if (lang->hold_words) lang->hold_words = !reply_has_script(text, len, lang->scripts);
     if (!lang->json) return;
     for (size_t i = 0; i < len; i++) {
         if (lang->in_string && text[i] == '\\') i++;
@@ -270,7 +277,7 @@ static bool reply_script_mismatch(const struct reply_language *lang, const char 
             !(n == 3 && piece[0] == '.')) {   /* ".com", ".pdf" */
             size_t i = word[0] >= 'A' && word[0] <= 'Z' ? 1 : 0;
             while (i < n && word[i] >= 'a' && word[i] <= 'z') i++;
-            if (i == n && (!lang->json || lang->in_string || opens) &&
+            if (i == n && !lang->hold_words && (!lang->json || lang->in_string || opens) &&
                 !(lang->begun && reply_word_in_prompt(lang->prompt, start ? "" : lang->word, word, n))) return true;
         }
     }

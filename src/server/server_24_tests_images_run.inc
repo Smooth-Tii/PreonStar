@@ -692,7 +692,7 @@ static void test_response_language_speculative(void) {
     /* JSON: a word counts only inside a string and when the prompt does not have it. */
     struct reply_code none = {0};
     r.json_mode = P36_JSON_MODE_STRICT_SCHEMA;
-    r.prompt_text = "Service nginx restarted. unknown {\"severity\":";
+    r.prompt_text = "요약: Service nginx restarted. unknown {\"severity\":";
     struct reply_language json;
     struct reply_language *strings = reply_sampling_language(&r, false, &json);
     TEST_ASSERT(strings == &json && strings->json);
@@ -713,6 +713,20 @@ static void test_response_language_speculative(void) {
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " nginx", 6));   /* in the prompt */
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " ngin", 5));    /* its first piece */
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " known", 6));    /* only inside a word */
+    /* A prompt without the selected script: English words pass until the answer itself uses the script. */
+    {
+        request en = r;
+        en.prompt_text = "Describe tea.";
+        struct reply_language held;
+        struct reply_language *h = reply_sampling_language(&en, false, &held);
+        reply_note_output(h, "{\"a\":\"", 6);
+        TEST_ASSERT(h->hold_words && h->in_string);
+        TEST_ASSERT(!reply_piece_mismatch(h, none, "", 0, " occurs", 7));
+        TEST_ASSERT(reply_piece_mismatch(h, none, "", 0, "漢字", 6));       /* scripts are always checked */
+        reply_note_output(h, "{\"a\":\"한", 9);
+        TEST_ASSERT(!h->hold_words);
+        TEST_ASSERT(reply_piece_mismatch(h, none, "", 0, " occurs", 7));
+    }
     /* A token that opens a string is checked like string text (in_string is only known at token start). */
     reply_note_output(strings, "{\"a\":", 5);
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "\"blue", 5));
