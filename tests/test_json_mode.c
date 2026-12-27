@@ -53,6 +53,24 @@ int main(void) {
     CHECK(prefix_ok("{\"a\": [1, 2.5e+3, -0.1E-2, true, false, null, {\"b\": {}}], \"c\": \"x\\n\\\"\\u00e9\\\\\\/\"}"), "mixed");
     CHECK(complete("{\"a\":[1,{\"b\":null}]}  \n"), "complete with trailing ws");
     CHECK(complete("{}"), "empty object");
+    /* whitespace runs: room for pretty printing, but no endless newlines */
+    CHECK(prefix_ok("\n\n\n\n{") && !prefix_ok("\n\n\n\n\n"), "at most 4 before the object");
+    CHECK(prefix_ok("{\n           \"a\"") && !prefix_ok("{\n\n\n\n\n\n\n\n\n\n\n\n\n"), "at most 12 in one container");
+    CHECK(prefix_ok("{\"a\":[\n\n                  1") && !prefix_ok("{\"a\":[1                     "), "8 more per container");
+    CHECK(prefix_ok("{\"a\":\"                                        ") && prefix_ok("{ \"a\" : 1 , \"b\" : 2 , \"c\" : 3 , \"d\" : 4 }"),
+          "strings have no limit, and every other byte starts a new run");
+    CHECK(complete("{\"a\":1}                    \n\n"), "no limit after the object: the token that closes it may carry more");
+    {
+        p36_json_state j;
+        p36_json_init(&j);
+        bool ok = true;
+        for (int d = 0; d < P36_JSON_MAX_DEPTH; d++) {
+            for (int i = 0; ok && i <= 8 * d; i++) ok = p36_json_feed(&j, i ? ' ' : '\n');
+            const char *open = d ? "\"k\": {" : "{";
+            for (const char *p = open; ok && *p; p++) ok = p36_json_feed(&j, (unsigned char)*p);
+        }
+        CHECK(ok && j.depth == P36_JSON_MAX_DEPTH, "an indent of 8 at every depth");
+    }
     CHECK(!complete("{\"a\":1"), "open object is not complete");
     CHECK(prefix_ok("{\"a\":\"\xe2\x82\xac"), "raw utf-8 in a string");
     CHECK(prefix_ok("{\"a\":\"\xe2\x82"), "utf-8 split mid character");

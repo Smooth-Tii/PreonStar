@@ -5,6 +5,7 @@
  * whose top-level value is an object?"  It does not build a value.  Strings accept any byte >= 0x20
  * (UTF-8 is not validated, so a multi-byte character split over two tokens is fine), escapes and
  * \uXXXX are checked, numbers follow RFC 8259, nesting depth is capped at P36_JSON_MAX_DEPTH.
+ * One rule is stricter than JSON: a run of whitespace outside strings has a limit (p36_json_ws_cap).
  * Header-only so the server and the unit test share one copy. */
 #ifndef P36_JSON_MODE_H
 #define P36_JSON_MODE_H
@@ -41,6 +42,7 @@ typedef struct {
     uint8_t uni_left;       /* hex digits still owed in \uXXXX */
     uint8_t str_is_key;
     uint8_t lit_len, lit_pos;
+    uint16_t ws;            /* length of the current whitespace run outside strings */
     const char *lit;
     uint64_t is_obj;        /* bit i set: container i is an object (i = 0 outermost) */
 } p36_json_state;
@@ -50,6 +52,10 @@ static inline void p36_json_init(p36_json_state *j) { memset(j, 0, sizeof(*j)); 
 static inline bool p36_json_complete(const p36_json_state *j) { return j->st == P36_JS_DONE; }
 
 static inline bool p36_json_ws(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+/* JSON allows any amount of whitespace between tokens. A model that does not want to write JSON can take that
+ * way out and repeat newlines until max_tokens. A blank line and an indent of 8 per open container are enough. */
+static inline unsigned p36_json_ws_cap(unsigned depth) { return 4u + 8u * depth; }
 
 static inline bool p36_json_top_is_obj(const p36_json_state *j) {
     return j->depth > 0 && ((j->is_obj >> (j->depth - 1)) & 1u);
@@ -90,6 +96,9 @@ static inline bool p36_json_close(p36_json_state *j, unsigned char c) {
 
 /* Feed one byte. Returns false (and sets BAD) when the prefix is no longer valid. */
 static inline bool p36_json_feed(p36_json_state *j, unsigned char c) {
+    if (!p36_json_ws(c) || j->st == P36_JS_STR || j->st == P36_JS_DONE) j->ws = 0;
+    else if (j->ws >= p36_json_ws_cap(j->depth)) { j->st = P36_JS_BAD; return false; }
+    else j->ws++;
     for (;;) {
         switch (j->st) {
         case P36_JS_START:

@@ -986,6 +986,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 if (jres.json_how != 3) {
                     p36_json_state mine;
                     size_t tn = 0;
+                    json_st.ws = 0;   /* not on the wire: the worker cannot know the length of the whitespace run */
                     char *tt = p36_token_text(s->engine, token, &tn);
                     const bool ok = tt && p36_json_try(&json_st, tt, tn, &mine) && p36_json_state_eq(&mine, &jres.json_st);
                     free(tt);
