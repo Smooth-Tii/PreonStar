@@ -871,6 +871,30 @@ static void test_openai_tool_stream_handles_multiple_calls(void) {
     close(sv[1]);
 }
 
+/* A stop hit ends the reply, but a character cut right before the stop string
+ * must still be held, or the stream sends U+FFFD that the non-stream reply drops. */
+static void test_stop_hit_holds_partial_utf8(void) {
+    stop_list stops = {0};
+    const char *json = "[\"STOP\"]";
+    TEST_ASSERT(parse_stop(&json, &stops));
+
+    const char cut[] = {'h', 'i', ' ', (char)0xe4, (char)0xb8, 'S', 'T', 'O', 'P', 0};
+    const char done[] = {'h', 'i', ' ', (char)0xc3, (char)0xa9, 'S', 'T', 'O', 'P', 0};
+    bool hit = false;
+    size_t stop_pos = 0;
+
+    size_t n = stream_send_len(&stops, cut, strlen(cut), 0, 0, &hit, &stop_pos);
+    TEST_ASSERT(hit && stop_pos == strlen("hi \xe4\xb8"));
+    TEST_ASSERT(n == strlen("hi "));
+
+    n = stream_send_len(&stops, done, strlen(done), 0, 0, &hit, &stop_pos);
+    TEST_ASSERT(hit && stop_pos == strlen("hi \xc3\xa9"));
+    TEST_ASSERT(n == strlen("hi \xc3\xa9"));
+
+    stop_list_clear(&stops);
+    free(stops.v);
+}
+
 static void test_streaming_holds_partial_utf8(void) {
     const char partial[] = {'A', ' ', (char)0xf0, (char)0x9f, 0};
     const char complete[] = {'A', ' ', (char)0xf0, (char)0x9f,
