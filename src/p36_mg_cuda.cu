@@ -105,7 +105,7 @@ __device__ __forceinline__ half2 unpack_h2(uint32_t u) {
 
 /* ---------------- Norms & elementwise ---------------- */
 
-__global__ void k_rms_norm(const float4 * __restrict__ x4,
+static __global__ void k_rms_norm(const float4 * __restrict__ x4,
                            const float4 * __restrict__ w4,
                            float4 * __restrict__ y4,
                            uint32_t n, uint32_t has_weight, float eps) {
@@ -181,7 +181,7 @@ __global__ void k_rms_norm(const float4 * __restrict__ x4,
     }
 }
 
-__global__ void k_post_add_pre_norm(const float4 * __restrict__ p4,
+static __global__ void k_post_add_pre_norm(const float4 * __restrict__ p4,
                                     const float4 * __restrict__ wp4,
                                     float4 * __restrict__ h4,
                                     const float4 * __restrict__ wpre4,
@@ -257,7 +257,7 @@ __global__ void k_post_add_pre_norm(const float4 * __restrict__ p4,
     }
 }
 
-__global__ void k_wht32_f32_to_f16(const float * __restrict__ x_in,
+static __global__ void k_wht32_f32_to_f16(const float * __restrict__ x_in,
                                    const uint32_t * __restrict__ signs,
                                    half2 * __restrict__ x_out,
                                    uint32_t M, uint32_t K, uint32_t do_rot, uint32_t signs_off) {
@@ -286,7 +286,7 @@ __global__ void k_wht32_f32_to_f16(const float * __restrict__ x_in,
     }
 }
 
-__global__ void k_sigmoid_mul(float * __restrict__ out,
+static __global__ void k_sigmoid_mul(float * __restrict__ out,
                               const float * __restrict__ a,
                               const float * __restrict__ g, uint32_t n) {
     const uint32_t i = blockIdx.x * 256u + threadIdx.x;
@@ -296,7 +296,7 @@ __global__ void k_sigmoid_mul(float * __restrict__ out,
     }
 }
 
-__global__ void k_swiglu(float * __restrict__ out,
+static __global__ void k_swiglu(float * __restrict__ out,
                          const float * __restrict__ gate,
                          const float * __restrict__ up, uint32_t n) {
     const uint32_t i = blockIdx.x * 256u + threadIdx.x;
@@ -306,7 +306,7 @@ __global__ void k_swiglu(float * __restrict__ out,
     }
 }
 
-__global__ void k_logit_post(float * __restrict__ logits, uint32_t n, float mult, float softcap) {
+static __global__ void k_logit_post(float * __restrict__ logits, uint32_t n, float mult, float softcap) {
     const uint32_t i = blockIdx.x * 256u + threadIdx.x;
     if (i < n) {
         float x = logits[i] * mult;
@@ -315,7 +315,7 @@ __global__ void k_logit_post(float * __restrict__ logits, uint32_t n, float mult
     }
 }
 
-__global__ void k_argmax(const float * __restrict__ logits, uint32_t n, int32_t * __restrict__ out_id) {
+static __global__ void k_argmax(const float * __restrict__ logits, uint32_t n, int32_t * __restrict__ out_id) {
     __shared__ float sh_v[8];
     __shared__ int32_t sh_i[8];
     const uint32_t lid = threadIdx.x;
@@ -346,7 +346,7 @@ __global__ void k_argmax(const float * __restrict__ logits, uint32_t n, int32_t 
 
 /* ---------------- QK-Norm + RoPE + KV store & GQA-16 FlashAttention ---------------- */
 
-__global__ void k_qk_norm_rope_kv(float * __restrict__ q,
+static __global__ void k_qk_norm_rope_kv(float * __restrict__ q,
                                   const float * __restrict__ k_in,
                                   const float * __restrict__ v_in,
                                   half * __restrict__ k_cache,
@@ -402,7 +402,7 @@ __global__ void k_qk_norm_rope_kv(float * __restrict__ q,
 }
 
 template<bool SPLIT_K>
-__global__ void k_mg_attn(const float4 * __restrict__ q4,
+static __global__ void k_mg_attn(const float4 * __restrict__ q4,
                           const uint2 * __restrict__ kc4,
                           const uint2 * __restrict__ vc4,
                           float4 * __restrict__ out4,
@@ -549,7 +549,7 @@ __global__ void k_mg_attn(const float4 * __restrict__ q4,
     }
 }
 
-__global__ void k_mg_attn_combine(const float4 * __restrict__ part4,
+static __global__ void k_mg_attn_combine(const float4 * __restrict__ part4,
                                   float4 * __restrict__ out4,
                                   uint32_t n_q, uint32_t n_tok, uint32_t n_spans) {
     const uint32_t qh = blockIdx.x;
@@ -583,7 +583,7 @@ __global__ void k_mg_attn_combine(const float4 * __restrict__ part4,
 /* ---------------- BCQ Decode GEMV Kernels (M=1..15) ---------------- */
 
 template<uint32_t LPR>
-__global__ void k_gemv_pv3(const uint4 * __restrict__ w4,
+static __global__ void k_gemv_pv3(const uint4 * __restrict__ w4,
                            const uint32_t * __restrict__ w1,
                            const uint4 * __restrict__ x4,
                            const uint32_t * __restrict__ cb,
@@ -653,7 +653,7 @@ __global__ void k_gemv_pv3(const uint4 * __restrict__ w4,
 
 /* 2-row-per-warp pv3 (LPR=8, M>=1) sharing x4 loads + optional contiguous split-K (KS>=1) */
 template<uint32_t KS>
-__global__ void k_gemv_pv3_lpr8_2row(const uint4 * __restrict__ w4,
+static __global__ void k_gemv_pv3_lpr8_2row(const uint4 * __restrict__ w4,
                                      const uint32_t * __restrict__ w1,
                                      const uint4 * __restrict__ x4,
                                      const uint32_t * __restrict__ cb,
@@ -754,7 +754,7 @@ __global__ void k_gemv_pv3_lpr8_2row(const uint4 * __restrict__ w4,
 }
 
 /* Fused pv3 gate + up + SwiGLU for M=1 decode (shares x4 loads, skips gate/up intermediates) */
-__global__ void k_gemv_pv3_fused_gate_up_swiglu(const uint4 * __restrict__ wg4, const uint32_t * __restrict__ wg1,
+static __global__ void k_gemv_pv3_fused_gate_up_swiglu(const uint4 * __restrict__ wg4, const uint32_t * __restrict__ wg1,
                                                 const uint4 * __restrict__ wu4, const uint32_t * __restrict__ wu1,
                                                 const uint4 * __restrict__ x4, const uint32_t * __restrict__ cb,
                                                 float * __restrict__ y, uint32_t N, uint32_t K,
@@ -835,7 +835,7 @@ __global__ void k_gemv_pv3_fused_gate_up_swiglu(const uint4 * __restrict__ wg4, 
 }
 
 template<bool OUT_PERM, uint32_t LPR>
-__global__ void k_gemv_nf4b(const uint4 * __restrict__ w4,
+static __global__ void k_gemv_nf4b(const uint4 * __restrict__ w4,
                             const uint32_t * __restrict__ w1,
                             const uint4 * __restrict__ x4,
                             const uint32_t * __restrict__ cb,
@@ -902,7 +902,7 @@ __global__ void k_gemv_nf4b(const uint4 * __restrict__ w4,
 }
 
 template<uint32_t LPR>
-__global__ void k_gemv_q6r(const uint4 * __restrict__ w4,
+static __global__ void k_gemv_q6r(const uint4 * __restrict__ w4,
                            const uint2 * __restrict__ w2,
                            const uint32_t * __restrict__ w1,
                            const uint4 * __restrict__ x4,
@@ -962,7 +962,7 @@ __global__ void k_gemv_q6r(const uint4 * __restrict__ w4,
 }
 
 template<bool OUT_PERM>
-__global__ void k_gemv_q8r_f32(const uint4 * __restrict__ w4,
+static __global__ void k_gemv_q8r_f32(const uint4 * __restrict__ w4,
                                const uint32_t * __restrict__ w1,
                                const float4 * __restrict__ x4,
                                const uint32_t * __restrict__ perm,
@@ -1007,7 +1007,7 @@ __global__ void k_gemv_q8r_f32(const uint4 * __restrict__ w4,
 
 /* ---------------- Strip Dequantize to FP16 for cuBLAS Tensor Core Prefill ---------------- */
 
-__global__ void k_dequant_pv3_to_f16(const uint4 * __restrict__ w4,
+static __global__ void k_dequant_pv3_to_f16(const uint4 * __restrict__ w4,
                                      const uint32_t * __restrict__ w1,
                                      const uint32_t * __restrict__ cb,
                                      uint4 * __restrict__ out4,
@@ -1061,7 +1061,7 @@ __global__ void k_dequant_pv3_to_f16(const uint4 * __restrict__ w4,
     }
 }
 
-__global__ void k_dequant_nf4b_to_f16(const uint4 * __restrict__ w4,
+static __global__ void k_dequant_nf4b_to_f16(const uint4 * __restrict__ w4,
                                       const uint32_t * __restrict__ w1,
                                       const uint32_t * __restrict__ cb,
                                       uint4 * __restrict__ out4,
@@ -1103,7 +1103,7 @@ __global__ void k_dequant_nf4b_to_f16(const uint4 * __restrict__ w4,
     }
 }
 
-__global__ void k_dequant_q6r_to_f16(const uint4 * __restrict__ w4,
+static __global__ void k_dequant_q6r_to_f16(const uint4 * __restrict__ w4,
                                      const uint2 * __restrict__ w2,
                                      const uint32_t * __restrict__ w1,
                                      uint4 * __restrict__ out4,
@@ -1144,7 +1144,7 @@ __global__ void k_dequant_q6r_to_f16(const uint4 * __restrict__ w4,
     }
 }
 
-__global__ void k_dequant_q8r_to_f16(const uint4 * __restrict__ w4,
+static __global__ void k_dequant_q8r_to_f16(const uint4 * __restrict__ w4,
                                      const uint32_t * __restrict__ w1,
                                      uint4 * __restrict__ out4,
                                      uint32_t row0, uint32_t strip_N,
