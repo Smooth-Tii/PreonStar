@@ -202,7 +202,7 @@ Measured on 2026-12-26 with an RTX 3080 and a BC-250 (`--cuda`, cut 37, `--f16-w
 | 491 | 493.1 t/s | 32.8 t/s |
 | 3593 | 591.7 t/s | 31.2 t/s |
 
-These runs are from before the correction of the sliding-window KV cache (see the [changelog](changelog.md)). The distributed mode was not run again after it.
+These runs are from before the correction of the sliding-window KV cache (see the [changelog](changelog.md)). On 2026-12-27, the `v2026.12.27` build passed a check with `--cuda` and cut 34: the reference logits agreed within 0.005, and a 2,123-token prompt gave the correct answer. The speed table was not measured again.
 
 ## Inkling-2-Mini (--pool-connect)
 
