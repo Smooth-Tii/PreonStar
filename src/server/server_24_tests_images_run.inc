@@ -658,6 +658,53 @@ static void test_server_audit_regressions(void) {
     chat_msgs_free(&amsgs);
 }
 
+static void test_response_language_speculative(void) {
+    request r = {0};
+    const char *p = "\"ko\"";
+    TEST_ASSERT(parse_response_language(&p, &r) && r.response_language);
+    const struct reply_language *lang = reply_sampling_language(&r, false);
+    TEST_ASSERT(lang == r.response_language);
+    TEST_ASSERT(!reply_sampling_language(&r, true));
+    r.repeat_penalty = 1.0f;
+    TEST_ASSERT(!reply_sampler_changed(&r, true, false, 1.0f));
+    r.temperature = 0.35f;
+    TEST_ASSERT(reply_sampler_changed(&r, true, false, 1.0f));
+    TEST_ASSERT(!reply_sampler_changed(&r, false, false, 1.0f));
+    TEST_ASSERT(reply_sampler_changed(&r, false, true, 1.0f));
+    TEST_ASSERT(!reply_sampler_changed(&r, false, true, SERVER_THINK_LOOP_REPEAT_PENALTY));
+    r.n_bias = 1;
+    TEST_ASSERT(!reply_sampling_language(&r, false));
+    r.n_bias = 0;
+    r.json_mode = P36_JSON_MODE_STRICT_SCHEMA;
+    TEST_ASSERT(!reply_sampling_language(&r, false));
+
+    struct reply_code code = {0};
+    buf text = {0};
+    const qwen_tool_decode_state prose = QWEN_TOOL_DECODE_OUTSIDE;
+    /* Markers in hidden reasoning and tool arguments cannot open a code span. */
+    TEST_ASSERT(reply_keep_piece(lang, &code, true, prose, 1, &text, "`漢", 4));
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, QWEN_TOOL_DECODE_PAYLOAD, 2, &text, "`漢", 4));
+    TEST_ASSERT(!code.run && !code.open);
+    TEST_ASSERT(!reply_keep_piece(lang, &code, false, prose, 3, &text, " blue", 5));
+
+    /* A cut must not leak bytes or advance the delimiter state. Even if the
+     * same draft comes back as the retry fallback, depth zero always wins. */
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 0, &text, "`", 1));
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 1, &text, "漢", 3));
+    TEST_ASSERT(!reply_keep_piece(lang, &code, false, prose, 2, &text, "`漢", 4));
+    TEST_ASSERT(code.open && !code.run);
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 0, &text, "`漢", 4));
+    TEST_ASSERT(!code.open && !code.run);
+
+    /* A split character is checked against the kept prefix, including
+     * when that prefix came from an earlier draft in this block. */
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 1, &text, "漢", 2));
+    buf_append(&text, "漢", 2);
+    TEST_ASSERT(!reply_keep_piece(lang, &code, false, prose, 2, &text, "漢" + 2, 1));
+    TEST_ASSERT(reply_keep_piece(NULL, &code, false, prose, 2, &text, "漢" + 2, 1));
+    buf_free(&text);
+}
+
 /* Qwen4 renders the official encoder's prompt (encoding_qwen4.py). */
 static void test_qwen4_official_prompt(void) {
     chat_msgs msgs = {0};
@@ -897,6 +944,7 @@ static void p36_server_unit_tests_run(void) {
     test_request_defaults_match_qwen_api();
     test_request_thinking_budget_names();
     test_explicit_sampling_wins_in_thinking_mode();
+    test_response_language_speculative();
     test_request_peek_model();
     test_reasoning_effort_mapping();
     test_qwen38_effort_prompt();

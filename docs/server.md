@@ -663,8 +663,13 @@ All fields are optional and ignored unless sent:
   not guarantee exact copies. An unclosed span can stop steering for the rest
   of the answer. After a tool result, it asks the model to translate foreign
   words in the output. This can change prompt cache reuse, tool choice, and
-  wording. During local, non-speculative decoding without logit bias, the
-  sampler can retry a script mismatch up to eight times. The weaker ASCII word
+  wording. With a local sampling head and no logit bias, the sampler can
+  retry a script mismatch up to eight times, including during MTP and prompt
+  lookup. The server checks verified drafts before streaming them. On a
+  mismatch it keeps the preceding tokens, rewinds the session and uses the
+  mismatching token as the first candidate for the same retry loop. This can
+  cost a replay and change the random draws for a given seed. A remote
+  `--qpool` head gets only the prompt instructions. The weaker ASCII word
   heuristic stops after three retries. A repeated candidate ends retries. If
   no alternative passes, the original token wins. The check skips thinking,
   tool calls, and code spans. In a token that opens or closes a span, it checks

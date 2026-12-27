@@ -30,6 +30,9 @@
 - Qwen4 session checkpoints now zero unused SealKV slots and incomplete QSA
   index entries. This keeps data from an earlier request out of those bytes
   without changing the payload format or the state needed to resume.
+- **Server:** Keep `response_language` retries active with local speculative
+  decoding. Check verified drafts before streaming and handle EOS during
+  thinking like a locally sampled EOS.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
