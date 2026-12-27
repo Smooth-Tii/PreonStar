@@ -12,14 +12,14 @@
 > PreonStar is a fork of [**q36 (QuarkStar)**](https://github.com/Ninnix/q36) by
 > Ninnix. See [Lineage and acknowledgments](#lineage-and-acknowledgments).
 
-PreonStar is a plain C99 inference engine for 35B-parameter MoE and looped models on Linux across Vulkan GPUs, NVIDIA CUDA GPUs, and the AMD BC-250.
+PreonStar is a plain C99 inference engine for 35B-parameter MoE and looped models on Linux. Its main target is the AMD BC-250 through Vulkan. It also runs on other Vulkan GPUs, and an NVIDIA GPU can join a distributed setup through CUDA.
 
 ## Why PreonStar
 
 Large 35B-parameter MoE models usually need a datacenter card or a 24 GB GPU. PreonStar fits them into 10 to 16 GB of memory. It streams experts from SSD when weights exceed memory, or splits layers across two machines.
 
 - **10 to 16 GB memory fit**: Runs 35B MoE models (~3B active parameters per token) with native **BCQ** and asymmetric GGUF quants.
-- **Multi-backend GPU execution**: Uses Generic Vulkan with `VK_KHR_cooperative_matrix`, tuned AMD BC-250 Vulkan kernels, or Standalone Native CUDA (`--cuda`).
+- **BC-250 first**: Tuned AMD BC-250 Vulkan kernels are the main runtime. Generic Vulkan uses `VK_KHR_cooperative_matrix` where available. A secondary CUDA backend (`--cuda`) exists only for distributed inference.
 - **Long-context KV compression and paging**: Supports [SealKV](docs/sealkv.md) 2–4 bit KV compression and [MFlashKV](docs/mflashkv.md) NVMe KV paging up to 1M tokens.
 - **No framework in the hot path**: Plain C99 and GNU `make` build the CLI, HTTP server, agent, benchmark tool, evaluator, and stage worker.
 
@@ -55,7 +55,7 @@ Sage and Axion use the Qwen3.6-35B-A3B code path.
 |---|---|---|
 | **Vulkan (Generic)** | Linux, Vulkan 1.1+ | Production path. Auto-enables `VK_KHR_cooperative_matrix` on NVIDIA, RDNA3+, and Intel Arc; auto-selects BC-250 kernels. |
 | **Vulkan (BC-250)** | Linux, Mesa/RADV | Tuned reference path. `make vulkan-bc250` checks the AMD BC-250 device ID at startup. |
-| **CUDA (Standalone)** | Linux, NVIDIA SM 7.5+ | Production BCQ path (`make WITH_CUDA=1`, `--cuda`). Uses Ampere+ Tensor Cores (`SM 8.0+`) and a Turing fallback. |
+| **CUDA (Standalone)** | Linux, NVIDIA SM 7.5+ | **Secondary, for distributed inference only** (`make WITH_CUDA=1`, `--cuda`). Lets an NVIDIA GPU run part of a Qwen4 BCQ model next to a BC-250. It gets less attention than the BC-250 runtime. |
 | **CPU** | Any C99 platform | Reference and debug backend only (`make cpu`, `--cpu`). |
 
 The build system does not support Windows or macOS.
@@ -98,14 +98,14 @@ Use these commands to run a prompt, plan memory, start the server, or start the 
 ./p36-agent
 ```
 
-### Build and run on Standalone Native CUDA (`--cuda`)
+### Build the CUDA backend for distributed inference (`--cuda`)
 
-Build with `WITH_CUDA=1` using the CUDA toolkit and `nvcc`. Pass `--cuda` to run BCQ models:
+The CUDA backend exists only for [distributed inference](docs/distributed-inference.md). It is a secondary backend and gets less attention than the BC-250 Vulkan runtime. Use `--vulkan` for all single-GPU work.
+
+Build with `WITH_CUDA=1` using the CUDA toolkit and `nvcc`. Then pass `--cuda` to the coordinator or the worker, as the next section shows:
 
 ```sh
 make -j"$(nproc)" WITH_CUDA=1
-./p36-server --cuda -m gguf/Qwen4-35B-A3B-BCQ --ctx 65536 --mtp-draft 5 --mtp-margin 1.0
-./p36-bench --cuda -m gguf/Qwen4-35B-A3B-BCQ
 ```
 
 ### Run distributed inference across two machines (`--qpool`)
@@ -295,7 +295,7 @@ The C fragments compile as one translation unit per binary to preserve hot-path 
 
 ## Caveats
 
-- `--cuda` runs BCQ models (`Qwen4-35B-A3B` BCQ, single-GPU or distributed). GGUF models use `--vulkan`.
+- `--cuda` is a secondary backend for distributed `Qwen4-35B-A3B` BCQ inference only. New features and fixes go to the BC-250 Vulkan runtime first. GGUF models and single-GPU runs use `--vulkan`.
 - PreonStar is not a general GGUF loader. Models must match a supported layout in [docs/COMPAT.md](docs/COMPAT.md).
 - Distributed inference (`--qpool`, `--pool-connect`) is experimental and outside release QA gates ([docs/QA_BEFORE_RELEASES.md](docs/QA_BEFORE_RELEASES.md)). It does not support `--kv-disk-dir`, `--models-dir`, or vision replay.
 - Generic Vulkan runs on Vulkan 1.1+ GPUs with `float64` and `int64`. GPUs outside the BC-250 and RTX 3080 setups require local parity and throughput checks ([docs/backends.md](docs/backends.md)).

@@ -1,6 +1,6 @@
 # Backends
 
-PreonStar targets the AMD BC-250 through Vulkan (production) and supports generic Vulkan and standalone CUDA GPUs. A CPU runtime exists for reference and debug use. Each build produces the same executables: `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval`, `p36_test`, and `p36-stage`.
+PreonStar targets the AMD BC-250 through Vulkan (production) and supports generic Vulkan GPUs. A secondary CUDA backend exists only for distributed inference. A CPU runtime exists for reference and debug use. Each build produces the same executables: `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval`, `p36_test`, and `p36-stage`.
 
 | Runtime | Build | Explicit invocation |
 | --- | --- | --- |
@@ -79,6 +79,8 @@ flags on your own board at the context length you actually run. The benefit
 depends on CU count, thermal headroom, and context.
 
 ## Standalone native CUDA backend
+
+> **Status: secondary, for distributed inference only.** This backend lets an NVIDIA GPU run part of a Qwen4 BCQ model next to a BC-250. See [distributed-inference.md](distributed-inference.md). The BC-250 Vulkan runtime is the main backend. It gets new features, tuning, and fixes first, and CUDA will not get the same attention. Use `--vulkan` for single-GPU work.
 
 PreonStar includes a standalone native CUDA backend in [p36_cuda.cu](../src/p36_cuda.cu) and [p36_cuda.h](../src/p36_cuda.h). When active, it skips Vulkan startup completely and avoids Vulkan-to-CUDA semaphore switches. It owns a dedicated CUDA stream, a `cuBLAS` handle, double-buffered host-to-device staging, and native CUDA kernels.
 

@@ -45,11 +45,11 @@ Read the [main README](../README.md) first. It explains the engine and shows how
 
 ## Hardware support
 
-PreonStar runs on generic Vulkan GPUs, NVIDIA CUDA GPUs, and the AMD BC-250 reference board.
+PreonStar targets the AMD BC-250 first. It also runs on generic Vulkan GPUs. NVIDIA GPUs can use a secondary CUDA backend for distributed inference.
 
 - **Generic Vulkan (`make` or `make vulkan-generic`)**: Detects device capabilities at runtime. The engine enables `VK_KHR_cooperative_matrix` (`16x16x16` F16-to-F32) on NVIDIA, AMD RDNA3+, and Intel Arc GPUs. It selects the tuned fast path automatically on the AMD BC-250.
 - **AMD BC-250 (`make vulkan-bc250`)**: Builds the same Vulkan backend and checks the BC-250 device ID at startup.
-- **Standalone Native CUDA (`make WITH_CUDA=1`, `--cuda`)**: Runs BCQ models (Qwen4-35B-A3B BCQ) on NVIDIA GPUs (`SM 7.5+`) without Vulkan initialization. The backend uses `mma.sync` and `ldmatrix` Tensor Cores on Ampere (`SM 8.0+`) and newer GPUs. It uses a portable CUDA fallback on Turing (`SM 7.5`).
+- **Standalone Native CUDA (`make WITH_CUDA=1`, `--cuda`)**: Secondary backend for distributed inference only. It gets less attention than the BC-250 runtime. It runs a part of Qwen4-35B-A3B BCQ on NVIDIA GPUs (`SM 7.5+`) without Vulkan initialization. The backend uses `mma.sync` and `ldmatrix` Tensor Cores on Ampere (`SM 8.0+`) and newer GPUs. It uses a portable CUDA fallback on Turing (`SM 7.5`).
 - **CPU reference (`make cpu`, `--cpu`)**: Runs on any C99 host for reference and debug work.
 
 Read [backends.md](backends.md) for capability requirements and [hardware/bc250.md](hardware/bc250.md) for BC-250 host setup.

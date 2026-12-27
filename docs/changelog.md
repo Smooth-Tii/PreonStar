@@ -8,6 +8,7 @@
 
 #### Standalone native CUDA backend
 
+- This backend is for distributed inference only. It is secondary to the BC-250 Vulkan runtime and will not get the same attention.
 - Build the standalone CUDA backend with `make WITH_CUDA=1` (off by default). Select it at runtime with `--cuda` or `P36_CUDA_BACKEND=1` in [p36_cli.c](../src/p36_cli.c), [p36_bench.c](../src/p36_bench.c), [server_18_parse_options.inc](../src/server/server_18_parse_options.inc), and [p36_stage_qwen4.inc](../src/p36_stage_qwen4.inc).
 - The backend does not initialize Vulkan and runs only CUDA code in [p36_cuda.cu](../src/p36_cuda.cu), [p36_cuda.h](../src/p36_cuda.h), and [vk_01b_cuda.inc](../src/vulkan/vk_01b_cuda.inc). It owns one CUDA stream, one cuBLAS handle, and its own VRAM or mapped-pinned buffers.
 - Set `P36_CUDA_DEVICE` to choose a GPU index on multi-GPU hosts. Set `P36_CUDA_PROF=1` to print per-op GPU timings at exit.

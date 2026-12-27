@@ -20,7 +20,7 @@ You can split one Qwen4-35B-A3B BCQ-M model (`40` layers) across one coordinator
 
 Cut placement depends on the free VRAM and session count on each GPU. On `[0, 24)` with `-ctk q8_0 -ctv q4_0`, each `8192`-token session uses about `210 MiB` of KV cache.
 
-- **Standalone CUDA (`--cuda`)**: Requires a `WITH_CUDA=1` build and skips Vulkan init completely. Set `P36_CUDA_DEVICE` to select a GPU on multi-GPU hosts.
+- **Standalone CUDA (`--cuda`)**: Secondary backend that exists only for this distributed mode. It gets less attention than the BC-250 Vulkan runtime. Requires a `WITH_CUDA=1` build and skips Vulkan init completely. Set `P36_CUDA_DEVICE` to select a GPU on multi-GPU hosts.
 - **Generic Vulkan (`--vulkan`)**: Works on NVIDIA, AMD, and Intel GPUs. It enables `VK_KHR_cooperative_matrix` (`16x16x16` F16 to F32) automatically when supported (`P36_VK_COOPMAT=0` disables it).
 
 Zero Vulkan init in `--cuda` mode frees VRAM on 10 GiB GPUs. On an RTX 3080 (`~9.15 GiB` free), `--cuda` fits `A26 s1` (`423 MiB` free) and `A24 s4` (`313 MiB` free). Generic Vulkan fits `A24 s1` (`1,161 MiB` free) and `A22 s4` (`8,683 MiB` used).

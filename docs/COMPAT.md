@@ -65,7 +65,7 @@ Known gaps:
 | --- | --- | --- | --- | --- |
 | BC-250 Vulkan (`--vulkan`) | `make vulkan-bc250` or `make` | AMD BC-250 (`gfx1013`, 16 GB UMA) | GGUF and BCQ | Primary, *tested* |
 | Generic Vulkan (`--vulkan`) | `make` or `make vulkan-generic` | Discrete NVIDIA, AMD, Intel GPUs (Vulkan 1.1+, `shaderFloat64`, `shaderInt64`) | GGUF and BCQ | *Tested* on RTX 3080 (`Qwen4-35B-A3B` BCQ with `VK_KHR_cooperative_matrix`) |
-| Standalone CUDA (`--cuda`) | `make WITH_CUDA=1` | NVIDIA GPUs (Ampere+ `SM >= 8.0` Tensor Core MoE; `SM < 8.0` portable fallback; `cuBLAS` dense prefill) | `Qwen4-35B-A3B` BCQ only | *Tested* on RTX 3080 |
+| Standalone CUDA (`--cuda`) | `make WITH_CUDA=1` | NVIDIA GPUs (Ampere+ `SM >= 8.0` Tensor Core MoE; `SM < 8.0` portable fallback; `cuBLAS` dense prefill) | `Qwen4-35B-A3B` BCQ only | Secondary, for distributed inference only. *Tested* on RTX 3080 |
 | CPU (`--cpu`) | `make cpu` or `--cpu` | Host x86_64 CPU | GGUF and BCQ | Reference and debug only |
 | Metal/macOS, Windows | None | Apple / Windows hosts | None | Not supported |
 
