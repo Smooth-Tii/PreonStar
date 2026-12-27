@@ -46,6 +46,9 @@
   extra 256 MiB block that stayed almost empty.
 - `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it
   can go into the small VRAM carve-out of an APU. Off by default.
+- Local Qwen4 sessions release oversized KV allocations after a reset for a short new prompt.
+  With Q8/Q4 KV and MTP, switching from 114,688 rows to the initial 32,768 returns 715 MiB.
+  A live prefix, paged KV and distributed stages keep their allocations.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
