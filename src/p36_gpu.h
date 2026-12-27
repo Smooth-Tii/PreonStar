@@ -30,6 +30,8 @@ void p36_gpu_parallel_for_rows(uint64_t n_rows,
 p36_gpu_tensor *p36_gpu_tensor_alloc(uint64_t bytes);
 /* Persistent storage whose rows are written before use. */
 p36_gpu_tensor *p36_gpu_tensor_alloc_uninitialized(uint64_t bytes);
+/* Zeroed storage that the host reads back (logits, top-k ids, wire staging). Host-cached memory on every GPU. */
+p36_gpu_tensor *p36_gpu_tensor_alloc_readback(uint64_t bytes);
 /* Output-only scratch. Contents are undefined until a GPU command writes it. */
 p36_gpu_tensor *p36_gpu_tensor_alloc_scratch(uint64_t bytes);
 p36_gpu_tensor *p36_gpu_tensor_view(const p36_gpu_tensor *base, uint64_t offset, uint64_t bytes);

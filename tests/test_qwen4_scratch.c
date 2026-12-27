@@ -6,6 +6,7 @@
 #define p36_gpu_tensor_alloc scratch_alloc
 #define p36_gpu_tensor_alloc_scratch scratch_private
 #define p36_gpu_tensor_alloc_uninitialized scratch_alloc
+#define p36_gpu_tensor_alloc_readback scratch_alloc
 #define p36_gpu_tensor_free scratch_free
 #define p36_gpu_tensor_write scratch_write
 #define p36_gpu_tensor_fill_zero scratch_zero

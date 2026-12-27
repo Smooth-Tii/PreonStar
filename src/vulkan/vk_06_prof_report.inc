@@ -519,8 +519,22 @@ void p36_gpu_cleanup(void) {
     p36_vk_host_threads_shutdown();
 }
 
-static p36_gpu_tensor *p36_gpu_tensor_alloc_persistent(uint64_t bytes, bool clear) {
+/* On a discrete GPU, host-cached memory is system RAM behind PCIe: shaders that read it are many times slower. Only
+ * tensors that the host reads back (host_read) stay there. An integrated GPU has one memory, so nothing changes. */
+static p36_gpu_tensor *p36_gpu_tensor_alloc_persistent(uint64_t bytes, bool clear, bool host_read) {
     if (!p36_gpu_init()) return NULL;
+    if (!host_read && p36_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *vram = p36_vk_tensor_alloc_kind_unlocked(bytes, true, clear);
+        static bool noted = false;
+        if (!vram && !noted) {
+            noted = true;
+            fprintf(stderr, "p36: host-visible VRAM is full (%llu MiB live): further tensors go to system RAM (slow)\n",
+                    (unsigned long long)(p36_gpu_live_bytes >> 20));
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        if (vram) return vram;
+    }
     pthread_mutex_lock(&p36_vk_mu);
     p36_gpu_tensor *tensor = NULL;
     const uint64_t alloc_bytes = bytes ? p36_round_up_u64(bytes, 4) : 4;
@@ -542,11 +556,15 @@ static p36_gpu_tensor *p36_gpu_tensor_alloc_persistent(uint64_t bytes, bool clea
 }
 
 p36_gpu_tensor *p36_gpu_tensor_alloc(uint64_t bytes) {
-    return p36_gpu_tensor_alloc_persistent(bytes, true);
+    return p36_gpu_tensor_alloc_persistent(bytes, true, false);
 }
 
 p36_gpu_tensor *p36_gpu_tensor_alloc_uninitialized(uint64_t bytes) {
-    return p36_gpu_tensor_alloc_persistent(bytes, false);
+    return p36_gpu_tensor_alloc_persistent(bytes, false, false);
+}
+
+p36_gpu_tensor *p36_gpu_tensor_alloc_readback(uint64_t bytes) {
+    return p36_gpu_tensor_alloc_persistent(bytes, true, true);
 }
 
 p36_gpu_tensor *p36_gpu_tensor_alloc_scratch(uint64_t bytes) {

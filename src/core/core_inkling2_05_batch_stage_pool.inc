@@ -240,7 +240,7 @@ static p36_gpu_tensor *p36_ink_stage_io_get(uint64_t bytes) {
     static uint64_t io_bytes;
     if (io && io_bytes >= bytes) return io;
     if (io) { p36_gpu_synchronize(); p36_gpu_tensor_free(io); io = NULL; io_bytes = 0; }
-    io = p36_gpu_tensor_alloc(bytes);
+    io = p36_gpu_tensor_alloc_readback(bytes);
     if (io) io_bytes = bytes;
     return io;
 }

@@ -848,7 +848,7 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
             if (!rt->q4_ple_state || !p36_gpu_tensor_zero(rt->q4_ple_state)) goto fail;
         }
-        rt->q4_last_h = p36_gpu_tensor_alloc((uint64_t)hc_dim * sizeof(float));
+        rt->q4_last_h = p36_gpu_tensor_alloc_readback((uint64_t)hc_dim * sizeof(float));
         if (!rt->q4_last_h || !p36_gpu_tensor_zero(rt->q4_last_h)) goto fail;
         if (spec_scratch && owns_ple) {
             rt->q4_ple_spec_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
@@ -904,12 +904,12 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
      * saves ctx_size * n_head * prefill_cap floats (128 MiB at ctx 32k). */
     if (!p36_gpu_attn_fused_enabled())
         P36_GPU_ALLOC_SCRATCH_F32(scores, (uint64_t)ctx_size * P36_N_HEAD);
-    rt->logits = p36_gpu_tensor_alloc((uint64_t)P36_N_VOCAB * sizeof(float));
-    rt->top2[0] = p36_gpu_tensor_alloc(2u * sizeof(int32_t));
-    rt->top2[1] = p36_gpu_tensor_alloc(2u * sizeof(int32_t));
-    rt->topk8 = p36_gpu_tensor_alloc(8u * (sizeof(int32_t) + sizeof(float)));
-    rt->topk64 = p36_gpu_tensor_alloc(64u * (sizeof(int32_t) + sizeof(float)));
-    rt->minp_pack = p36_gpu_tensor_alloc(P36_GPU_MINP_BYTES(P36_N_VOCAB));
+    rt->logits = p36_gpu_tensor_alloc_readback((uint64_t)P36_N_VOCAB * sizeof(float));
+    rt->top2[0] = p36_gpu_tensor_alloc_readback(2u * sizeof(int32_t));
+    rt->top2[1] = p36_gpu_tensor_alloc_readback(2u * sizeof(int32_t));
+    rt->topk8 = p36_gpu_tensor_alloc_readback(8u * (sizeof(int32_t) + sizeof(float)));
+    rt->topk64 = p36_gpu_tensor_alloc_readback(64u * (sizeof(int32_t) + sizeof(float)));
+    rt->minp_pack = p36_gpu_tensor_alloc_readback(P36_GPU_MINP_BYTES(P36_N_VOCAB));
     if (!rt->logits || !rt->top2[0] || !rt->top2[1] || !rt->topk8 || !rt->minp_pack) goto fail;
     uint32_t n_mflash_layers = 0u;
     const bool mtp_paged = nvme_kv_active && enable_mtp &&
@@ -943,11 +943,11 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             goto fail;
         }
         rt->mflashkv_n_layers = n_mflash_layers;
-        rt->mflashkv_k_pool = p36_gpu_tensor_alloc_uninitialized((uint64_t)mflash_pool_slots * 4u * k_row_bytes);
-        rt->mflashkv_v_pool = p36_gpu_tensor_alloc_uninitialized((uint64_t)mflash_pool_slots * 4u * v_row_bytes);
-        rt->mflashkv_k_stage = p36_gpu_tensor_alloc_uninitialized((uint64_t)prefill_cap * k_row_bytes);
-        rt->mflashkv_v_stage = p36_gpu_tensor_alloc_uninitialized((uint64_t)prefill_cap * v_row_bytes);
-        rt->mflashkv_slot_blk = p36_gpu_tensor_alloc((uint64_t)prefill_cap * P36_MFKV_SLOT_STRIDE * sizeof(uint32_t));
+        rt->mflashkv_k_pool = p36_gpu_tensor_alloc_readback((uint64_t)mflash_pool_slots * 4u * k_row_bytes);
+        rt->mflashkv_v_pool = p36_gpu_tensor_alloc_readback((uint64_t)mflash_pool_slots * 4u * v_row_bytes);
+        rt->mflashkv_k_stage = p36_gpu_tensor_alloc_readback((uint64_t)prefill_cap * k_row_bytes);
+        rt->mflashkv_v_stage = p36_gpu_tensor_alloc_readback((uint64_t)prefill_cap * v_row_bytes);
+        rt->mflashkv_slot_blk = p36_gpu_tensor_alloc_readback((uint64_t)prefill_cap * P36_MFKV_SLOT_STRIDE * sizeof(uint32_t));
         if (!rt->mflashkv_k_pool || !rt->mflashkv_v_pool ||
             !rt->mflashkv_k_stage || !rt->mflashkv_v_stage ||
             !rt->mflashkv_slot_blk) {
@@ -977,12 +977,13 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_MTP_F32(mtp_cur, P36_N_EMBD);
         P36_GPU_ALLOC_MTP_F32(mtp_next, P36_N_EMBD);
         P36_GPU_ALLOC_MTP_F32(mtp_head, P36_N_EMBD);
-        P36_GPU_ALLOC_MTP_F32(mtp_logits, P36_N_VOCAB);
+        rt->mtp_logits = p36_gpu_tensor_alloc_readback((uint64_t)P36_N_VOCAB * sizeof(float));
+        if (!rt->mtp_logits) goto fail;
     }
     if (spec_scratch && last_stage) {
-        rt->spec_logits = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * P36_N_VOCAB * sizeof(float));
-        rt->spec_tops = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * 2u * sizeof(int32_t));
-        rt->spec_pack = p36_gpu_tensor_alloc(P36_GPU_SPEC_PACK_BYTES(P36_MTP_MAX_DRAFT));
+        rt->spec_logits = p36_gpu_tensor_alloc_readback((uint64_t)P36_MTP_MAX_DRAFT * P36_N_VOCAB * sizeof(float));
+        rt->spec_tops = p36_gpu_tensor_alloc_readback((uint64_t)P36_MTP_MAX_DRAFT * 2u * sizeof(int32_t));
+        rt->spec_pack = p36_gpu_tensor_alloc_readback(P36_GPU_SPEC_PACK_BYTES(P36_MTP_MAX_DRAFT));
         if (!rt->spec_logits || !rt->spec_tops || !rt->spec_pack) goto fail;
     }
     uint32_t compact_idx = 0u;

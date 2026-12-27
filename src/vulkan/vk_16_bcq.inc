@@ -149,6 +149,7 @@ static struct {
 
     p36_vk_bcq_moe_entry moe[P36_VK_BCQ_MAX_LAYERS];
 
+    p36_gpu_tensor *stage_buf;   /* host staging for uploads into unmapped VRAM */
     p36_gpu_tensor *x16_buf;
     uint64_t x16_bytes;
     p36_gpu_tensor *mid_buf;
@@ -258,6 +259,8 @@ static void p36_vk_bcq_init_kernels_unlocked(void) {
 }
 
 static void p36_vk_bcq_trim_scratch_unlocked(void) {
+    p36_vk_tensor_free_unlocked(p36_vk_bcq.stage_buf);
+    p36_vk_bcq.stage_buf = NULL;
     p36_vk_tensor_free_unlocked(p36_vk_bcq.x16_buf);
     p36_vk_tensor_free_unlocked(p36_vk_bcq.mid_buf);
     p36_vk_tensor_free_unlocked(p36_vk_bcq.mid16_buf);
@@ -488,6 +491,14 @@ void p36_gpu_bcq_upload_prof_dump(const char *phase) {
     memset(&p36_vk_bcq_uprof, 0, sizeof(p36_vk_bcq_uprof));
 }
 
+/* Weights and GPU-only scratch. On a discrete GPU the driver can cap the DEVICE_LOCAL|HOST_VISIBLE type far below the
+ * heap (RTX 3080, 10 GiB: about 4.2 GB), so take unmapped VRAM there; uploads then go through stage_buf. */
+static p36_gpu_tensor *p36_vk_bcq_vram_alloc_unlocked(uint64_t bytes) {
+    p36_gpu_tensor *t = p36_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+        ? p36_vk_tensor_alloc_dl_unlocked(bytes) : NULL;
+    return t ? t : p36_vk_tensor_alloc_kind_unlocked(bytes, true, false);
+}
+
 static p36_gpu_tensor *p36_vk_bcq_arena_alloc_unlocked(uint64_t bytes) {
     const uint64_t need = p36_round_up_u64(bytes ? bytes : 4u, 256u);
     p36_vk_bcq_arena_block *blk = NULL;
@@ -500,7 +511,7 @@ static p36_gpu_tensor *p36_vk_bcq_arena_alloc_unlocked(uint64_t bytes) {
     if (!p36_vk_bcq.arena_cur && p36_vk_bcq.plan_next < p36_vk_bcq.plan_count) {
         uint64_t bsz = p36_vk_bcq.plan_sizes[p36_vk_bcq.plan_next++];
         if (lp) t_alloc = p36_load_prof_now_ns();
-        p36_gpu_tensor *base = p36_vk_tensor_alloc_kind_unlocked(bsz, true, false);
+        p36_gpu_tensor *base = p36_vk_bcq_vram_alloc_unlocked(bsz);
         if (lp && base) {
             p36_vk_bcq_uprof.alloc_bind_ns += p36_load_prof_now_ns() - t_alloc;
             p36_vk_bcq_uprof.alloc_blocks++;
@@ -537,8 +548,8 @@ static p36_gpu_tensor *p36_vk_bcq_arena_alloc_unlocked(uint64_t bytes) {
     if (!blk) {
         uint64_t bsz = need > (256ull << 20) ? need : (256ull << 20);
         if (lp) t_alloc = p36_load_prof_now_ns();
-        p36_gpu_tensor *base = p36_vk_tensor_alloc_kind_unlocked(bsz, true, false);
-        if (!base && bsz > need) base = p36_vk_tensor_alloc_kind_unlocked(need, true, false);
+        p36_gpu_tensor *base = p36_vk_bcq_vram_alloc_unlocked(bsz);
+        if (!base && bsz > need) base = p36_vk_bcq_vram_alloc_unlocked(need);
         if (!base) base = p36_vk_tensor_alloc_kind_unlocked(need, false, false);
         if (!base) return NULL;
         if (lp) {
@@ -566,6 +577,28 @@ static void p36_vk_bcq_copy_into_tensor_unlocked(p36_gpu_tensor *t, uint64_t dst
                                                  const void *src, uint64_t bytes) {
     uint64_t root_off = 0;
     p36_gpu_tensor *root = p36_gpu_tensor_root(t, &root_off);
+    if (!root->data) {   /* unmapped VRAM (discrete GPU) */
+        const uint64_t cap = 64ull << 20;
+        if (!p36_vk_bcq.stage_buf) p36_vk_bcq.stage_buf = p36_vk_tensor_alloc_kind_unlocked(cap, false, false);
+        /* the first flush orders the copy after any dispatch that still reads the old bytes */
+        bool ok = p36_vk_bcq.stage_buf && p36_vk_flush_reason_unlocked("bcq_vram_upload");
+        for (uint64_t off = 0; ok && off < bytes; off += cap) {
+            VkCommandBuffer cmd;
+            VkBufferCopy copy = { .dstOffset = root_off + dst_off + off, .size = bytes - off < cap ? bytes - off : cap };
+            memcpy(p36_vk_bcq.stage_buf->data, (const unsigned char *)src + off, (size_t)copy.size);
+            ok = p36_vk_begin_batch_unlocked(&cmd);
+            if (!ok) break;
+            vkCmdCopyBuffer(cmd, p36_vk_bcq.stage_buf->buffer, root->buffer, 1, &copy);
+            p36_vk_hazard_transfer = true;
+            p36_vk_batch_count++;
+            ok = p36_vk_flush_reason_unlocked("bcq_vram_upload");
+        }
+        if (!ok) {   /* no caller can continue with weights that did not arrive */
+            fprintf(stderr, "p36: BCQ weight upload to VRAM failed\n");
+            exit(1);
+        }
+        return;
+    }
     unsigned char *dst = root->data + root_off + dst_off;
     const bool lp = p36_load_prof_enabled();
     uint64_t t0 = lp ? p36_load_prof_now_ns() : 0;
@@ -831,7 +864,7 @@ static int p36_vk_bcq_ensure_scratch_unlocked(uint64_t need_x16, uint64_t need_m
     if (need_x16 > p36_vk_bcq.x16_bytes) {
         if (p36_vk_bcq.x16_buf && !p36_vk_flush_reason_unlocked("bcq_grow_x16")) return 0;
         p36_vk_tensor_free_unlocked(p36_vk_bcq.x16_buf);
-        p36_vk_bcq.x16_buf = p36_vk_tensor_alloc_kind_unlocked(need_x16, true, false);
+        p36_vk_bcq.x16_buf = p36_vk_bcq_vram_alloc_unlocked(need_x16);
         p36_vk_bcq.x16_bytes = p36_vk_bcq.x16_buf ? need_x16 : 0;
         p36_vk_bcq.x16_src_root = NULL; /* invalidate cached WHT/F16 input on realloc (PS-04) */
         if (!p36_vk_bcq.x16_buf) return 0;
@@ -839,14 +872,14 @@ static int p36_vk_bcq_ensure_scratch_unlocked(uint64_t need_x16, uint64_t need_m
     if (need_mid > p36_vk_bcq.mid_bytes) {
         if (p36_vk_bcq.mid_buf && !p36_vk_flush_reason_unlocked("bcq_grow_mid")) return 0;
         p36_vk_tensor_free_unlocked(p36_vk_bcq.mid_buf);
-        p36_vk_bcq.mid_buf = p36_vk_tensor_alloc_kind_unlocked(need_mid, true, false);
+        p36_vk_bcq.mid_buf = p36_vk_bcq_vram_alloc_unlocked(need_mid);
         p36_vk_bcq.mid_bytes = p36_vk_bcq.mid_buf ? need_mid : 0;
         if (!p36_vk_bcq.mid_buf) return 0;
     }
     if (need_mid16 > p36_vk_bcq.mid16_bytes) {
         if (p36_vk_bcq.mid16_buf && !p36_vk_flush_reason_unlocked("bcq_grow_mid16")) return 0;
         p36_vk_tensor_free_unlocked(p36_vk_bcq.mid16_buf);
-        p36_vk_bcq.mid16_buf = p36_vk_tensor_alloc_kind_unlocked(need_mid16, true, false);
+        p36_vk_bcq.mid16_buf = p36_vk_bcq_vram_alloc_unlocked(need_mid16);
         p36_vk_bcq.mid16_bytes = p36_vk_bcq.mid16_buf ? need_mid16 : 0;
         if (!p36_vk_bcq.mid16_buf) return 0;
     }
@@ -1251,25 +1284,25 @@ static int p36_vk_bcq_ensure_grp_scratch_unlocked(uint64_t need_sp, uint64_t nee
     if (need_sp > p36_vk_bcq.sp_bytes) {
         if (p36_vk_bcq.sp_buf && !p36_vk_flush_reason_unlocked("bcq_grow_sp")) return 0;
         p36_vk_tensor_free_unlocked(p36_vk_bcq.sp_buf);
-        p36_vk_bcq.sp_buf = p36_vk_tensor_alloc_kind_unlocked(need_sp, true, false);
+        p36_vk_bcq.sp_buf = p36_vk_bcq_vram_alloc_unlocked(need_sp);
         p36_vk_bcq.sp_bytes = p36_vk_bcq.sp_buf ? need_sp : 0;
         if (!p36_vk_bcq.sp_buf) return 0;
     }
     if (need_tm > p36_vk_bcq.tm_bytes) {
         if (p36_vk_bcq.tm_buf && !p36_vk_flush_reason_unlocked("bcq_grow_tm")) return 0;
         p36_vk_tensor_free_unlocked(p36_vk_bcq.tm_buf);
-        p36_vk_bcq.tm_buf = p36_vk_tensor_alloc_kind_unlocked(need_tm, true, false);
+        p36_vk_bcq.tm_buf = p36_vk_bcq_vram_alloc_unlocked(need_tm);
         p36_vk_bcq.tm_bytes = p36_vk_bcq.tm_buf ? need_tm : 0;
         if (!p36_vk_bcq.tm_buf) return 0;
     }
     if (!p36_vk_bcq.thdr_buf) {
-        p36_vk_bcq.thdr_buf = p36_vk_tensor_alloc_kind_unlocked(16u, true, false);
+        p36_vk_bcq.thdr_buf = p36_vk_bcq_vram_alloc_unlocked(16u);
         if (!p36_vk_bcq.thdr_buf) return 0;
     }
     if (need_dtmp > p36_vk_bcq.dtmp_bytes) {
         if (p36_vk_bcq.dtmp_buf && !p36_vk_flush_reason_unlocked("bcq_grow_dtmp")) return 0;
         p36_vk_tensor_free_unlocked(p36_vk_bcq.dtmp_buf);
-        p36_vk_bcq.dtmp_buf = p36_vk_tensor_alloc_kind_unlocked(need_dtmp, true, false);
+        p36_vk_bcq.dtmp_buf = p36_vk_bcq_vram_alloc_unlocked(need_dtmp);
         p36_vk_bcq.dtmp_bytes = p36_vk_bcq.dtmp_buf ? need_dtmp : 0;
         if (!p36_vk_bcq.dtmp_buf) return 0;
     }

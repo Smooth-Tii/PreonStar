@@ -197,7 +197,7 @@ static int q4w_snapshot(p36_engine *e, p36_session *s, uint32_t il_start, uint32
     sl->mark_seq = 0;   /* p36_session_mark stamps its own slots after this returns */
     if (!sl->buf || sl->bytes < total) {
         p36_gpu_tensor_free(sl->buf);
-        sl->buf = p36_gpu_tensor_alloc(total ? total : 256u);
+        sl->buf = p36_gpu_tensor_alloc_readback(total ? total : 256u);
         sl->bytes = sl->buf ? total : 0;
         if (!sl->buf) Q4W_FAIL(-ENOMEM, "qwen4 stage_snapshot: no GPU memory for %llu bytes", (unsigned long long)total);
     }
