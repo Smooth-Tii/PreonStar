@@ -73,6 +73,16 @@ static void test_request_thinking_budget_names(void) {
             "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":9},\"thinking_budget\":5}", 64, 4096, &r, err, sizeof(err)));
         TEST_ASSERT(r.thinking_budget == 5);
         request_free(&r);
+        /* One without a budget is not a writer: the rank of the names before it stays. */
+        static const char *const plain[] = {"true", "null", "{\"type\":\"enabled\"}"};
+        for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+            char body[256];
+            snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_budget\":7,"
+                     "\"thinking\":%s,\"reasoning_budget_tokens\":70}", plain[i]);
+            TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+            TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
+            request_free(&r);
+        }
     }
 }
 

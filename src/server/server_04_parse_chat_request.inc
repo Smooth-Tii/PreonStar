@@ -570,12 +570,15 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 goto bad;
             }
         } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking,
-                                              &r->thinking_budget)) {
+            int object_budget = -1;   /* parsed values are never negative */
+            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking, &object_budget)) {
                 free(key);
                 goto bad;
             }
-            budget_rank = 0;   /* the object is the latest writer: a later budget key still wins, as before */
+            if (object_budget >= 0) {   /* the object is the latest writer: a later budget key still wins, as before */
+                r->thinking_budget = object_budget;
+                budget_rank = 0;
+            }
         } else if (!strcmp(key, "reasoning_effort")) {
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
