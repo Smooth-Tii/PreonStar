@@ -76,6 +76,10 @@
   drops an incomplete character at the end of the text. Any other malformed
   byte sequence is written as `U+FFFD`, also in `/tokenize` pieces and
   `/detokenize`. Valid text is unchanged.
+### Server: a hard thinking budget holds with speculative decoding
+
+- A verified draft could run past `thinking_budget`, because the forced close is only chosen at the start of the next
+  cycle. The draft length is now limited to the rest of the budget (local head).
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
