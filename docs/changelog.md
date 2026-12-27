@@ -2,6 +2,160 @@
 
 ## Unreleased
 
+## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
+
+### 2026-12-27 — Standalone CUDA, Cooperative Matrix Vulkan, and Distributed Qwen4 (`feat/qwen4-dist-discrete`)
+
+#### Standalone native CUDA backend
+
+- This backend is for distributed inference only. It is secondary to the BC-250 Vulkan runtime and will not get the same attention.
+- Build the standalone CUDA backend with `make WITH_CUDA=1` (off by default). Select it at runtime with `--cuda` or `P36_CUDA_BACKEND=1` in [p36_cli.c](../src/p36_cli.c), [p36_bench.c](../src/p36_bench.c), [server_18_parse_options.inc](../src/server/server_18_parse_options.inc), and [p36_stage_qwen4.inc](../src/p36_stage_qwen4.inc).
+- The backend does not initialize Vulkan and runs only CUDA code in [p36_cuda.cu](../src/p36_cuda.cu), [p36_cuda.h](../src/p36_cuda.h), and [vk_01b_cuda.inc](../src/vulkan/vk_01b_cuda.inc). It owns one CUDA stream, one cuBLAS handle, and its own VRAM or mapped-pinned buffers.
+- Set `P36_CUDA_DEVICE` to choose a GPU index on multi-GPU hosts. Set `P36_CUDA_PROF=1` to print per-op GPU timings at exit.
+- MoE prefill runs Ampere `mma.sync` Tensor Core kernels (`k_moe_tc`, SM 8.0+) and runs a portable fallback kernel below SM 8.0.
+- Dense prefill uses cuBLAS (`cublasGemmEx` and `cublasSgemm`). Decode GEMVs use 4-row-per-CTA, 2x-unrolled `__ldg` kernels (`k_dense_q8r_gemv`, `k_dense_q6r_gemv`, `k_dense_nf4b_gemv`).
+- GDN prefill uses chunked shared-memory kernels (`k_delta_net_prefill_smem`). Attention uses `half2` tiles (`k_attn_gqa8`) for dense and QSA sparse paths.
+- `--cuda` currently runs only BCQ models. Unsupported Vulkan-only or GGUF ops print an error to `stderr` and exit.
+- Parity test [test_cuda.cu](../tests/test_cuda.cu) passed across MoE (`M=1, 4, 40`) and dense (`q8r`, `q6r`, `M=1, 4, 33`) codecs. Builds with `WITH_CUDA=0`, `CUDA_ARCH=sm_75`, and `make cpu` compiled with zero warnings.
+
+#### Generic Vulkan and discrete GPU VRAM
+
+- Generic Vulkan adds `VK_KHR_cooperative_matrix` (`16x16x16` FP16-to-FP32) BCQ prefill shaders: [bcq_dense_q6r_mm_cm.comp](../vulkan/bcq_dense_q6r_mm_cm.comp), [bcq_dense_q8r_mm_cm.comp](../vulkan/bcq_dense_q8r_mm_cm.comp), [bcq_moe_gate_up_grp_cm.comp](../vulkan/bcq_moe_gate_up_grp_cm.comp), and [bcq_moe_down_grp_cm.comp](../vulkan/bcq_moe_down_grp_cm.comp).
+- Vulkan enables these shaders automatically on supported GPUs. Set `P36_VK_COOPMAT=0` in [env-vars.md](env-vars.md) to disable them.
+- [delta_net_cols.comp](../vulkan/delta_net_cols.comp) now uses 8 columns and `BT=8` shared-memory tiles for GDN prefill. Vulkan also enables `delta_net_decode_reg_f16` by default on `subgroup_clustered` GPUs.
+- Discrete GPUs keep BCQ weights and scratch in unmapped VRAM through staged uploads, and keep session tensors in host-visible VRAM. Integrated GPUs such as the BC-250 keep their prior layout.
+- PreonStar removed the hybrid Vulkan-to-CUDA timeline semaphore bridge so Generic Vulkan runs without export flags or interop overhead.
+
+#### Distributed Qwen4-35B-A3B BCQ-M pipeline
+
+- [core_qwen4_pool.inc](../src/core/core_qwen4_pool.inc) adds the async ping-pong prefill sender thread (`q4p_tx_main`). This thread overlaps host-to-network 16 MiB TCP transfers with stage compute.
+- [core_qwen4_stage.inc](../src/core/core_qwen4_stage.inc) adds `P36_STAGE_TIMING=1` to print per-stage GPU wall time in milliseconds.
+- We verified distributed Qwen4-35B-A3B BCQ-M across an RTX 3080 (10 GiB) and AMD BC-250 (16 GiB) over 1 GbE (`chunk=512`, `-ctk q8_0 -ctv q4_0`):
+  - Order A (`A26 s1`, standalone `--cuda`): `2,609 t/s` plain prefill (`pp4096`), `150 ms` short TTFT, `100.0 t/s` plain decode, `134.5-162.0 t/s` MTP decode, `9,451 MiB` PC VRAM.
+  - Order A (`A24 s4`, standalone `--cuda`): `2,390 t/s` `pp4096`, `171.4 t/s` (`c2`) and `195.2 t/s` (`c4`) decode, `9,561 MiB` PC VRAM, `4/4` `c4` soak pass.
+  - Order A (`A24 s1`, Generic Vulkan + Cooperative Matrix): `2,417 t/s` `pp4096`, `107.8 t/s` plain decode, `127.9-152.4 t/s` MTP decode, `8,713 MiB` PC VRAM.
+  - Order B (`B20`, BC-250 `[0,20)` + `--cuda` `[20,40)` with bucketed `lm_head` and MTP): `147-150 t/s` MTP decode, bit-identical greedy `128` output (`sha12: 8990026cc564`), and `3/3` needle checks at 50% and 95%.
+
+#### Vision layer streaming
+
+- [p36_vision_stream.h](../src/p36_vision_stream.h) and [core_08_model_open.inc](../src/core/core_08_model_open.inc) add 30-stage async double-buffered vision layer streaming for staged Qwen3-VL and Qwen4-VL GPU vision (`P36_VISION_LAYER_STREAM=1` default, `=0` legacy single-slot).
+- [vk_06_prof_report.inc](../src/vulkan/vk_06_prof_report.inc) adds `p36_gpu_tensor_wait()` so the prior slot refills while the current layer runs on the GPU.
+- [vk_16_bcq.inc](../src/vulkan/vk_16_bcq.inc) adds `p36_gpu_bcq_trim_x16()` to reclaim `x16_buf` immediately after vision encoding (`-26 MiB` at 775 tokens, up to `-136 MiB` at 4,096 tokens).
+- On the BC-250 (`unbound20-bcq-m`, `P36_VISION_RESIDENT=0`, exact 9/9 greedy OCR parity), staged Q6R vision sped up by `1.75x–2.21x` (`text_500`: `1,710 → 773 ms`, `text_775`: `1,430 → 753 ms`, `spatial_500`: `1,337 → 764 ms`) and staged GGUF Q8_0 by `1.17x–1.33x`.
+- [test_vision_stream.c](../tests/test_vision_stream.c) adds 28 unit and concurrency checks wired into `make check`, `check-asan`, and `check-tsan`.
+
+This section contains pull requests #49 to #72. **Thank you to
+[@renovys](https://github.com/renovys)**, who found, fixed, tested and documented all of this work.
+
+### Server: private requests and prompt cache
+
+- `"cache_prompt": false` now also bypasses the disk KV cache (#49). With `--kv-disk-dir`, such a
+  request still restored a matching checkpoint, so `cached_tokens` was not 0. It also wrote
+  checkpoints. It now reads and writes none.
+- New request field `"disk_cache": false` (#55). It keeps a conversation out of `--kv-disk-dir` and
+  still reuses its prefix in memory. A checkpoint file holds the prompt text, so a client can keep
+  private chats off the disk. A slot that changes between the two kinds of request starts empty.
+- Local Qwen4 text chats can roll back to the end of a user message or tool result when the next
+  turn drops a system reminder (#64). This saves a full prefill.
+- Every Qwen4 text chat now marks its prompt end (#65). A chat with thinking, whose client does not
+  send the reasoning back, no longer prefills the whole conversation on each turn. The reminder can
+  have any length.
+
+### Server: valid output
+
+- Responses are always valid UTF-8 (#50). `max_tokens` can end an answer inside a multi-byte
+  character (Hangul, emoji). The server now drops an incomplete character at the end of the text,
+  also directly before a stop string in a stream. Any other malformed byte sequence is written as
+  `U+FFFD`, also in `/tokenize` pieces and `/detokenize`. Valid text is unchanged.
+- Strict JSON Schema decoding (#53):
+  - keeps UTF-8 names and values, and accepts whitespace after commas in type arrays and annotation
+    objects;
+  - rejects repeated declared keys, and a comma after a closed object has used all its properties;
+  - no longer lets a key of a closed object or an enum string start a JSON escape. Neither could
+    ever be completed. In an open object an escape can no longer hide a declared name.
+- Strict JSON no longer stops on a drafted EOS before the outer object closes (#68). With prompt
+  lookup alone, discarding the first draft now restores the logits for the next schema pick.
+- JSON output limits whitespace outside strings (#70). A model that was not told to write JSON
+  could repeat newlines until `max_tokens`, and the reply was empty.
+- `/metrics` values have 15 significant digits (#51). With six digits, a counter above one million
+  tokens moved in steps of 10, and short requests did not show.
+
+### Server: thinking budget
+
+- `thinking_budget_tokens` and `reasoning_budget_tokens`, the llama-server names, now set
+  `thinking_budget` (#52). The server ignored them without an error. When a request has several of
+  them, `thinking_budget` wins, then `reasoning_budget_tokens`, in any key order.
+- A hard thinking budget holds with speculative decoding (#63). A verified draft could run past it.
+  The draft length is now limited to the rest of the budget (local head).
+- A `thinking` field without `budget_tokens` (such as `"thinking": true`, `null`, or
+  `{"type":"enabled"}`) no longer resets the priority rank of earlier budget keys (#66).
+
+### Server: `response_language`
+
+- The retries stay active with local speculative decoding (#58). Verified drafts are checked before
+  streaming, and an EOS during thinking is handled like a locally sampled EOS.
+- It also covers the strings of JSON output, `json_object` and `json_schema` (#61). The prompt of
+  such a request does not change. JSON validity has priority over the language. English words pass
+  until the prompt or the answer has text in the selected script.
+- The English word check allows words of the prompt once the answer has begun in the selected
+  language, sees words glued to punctuation ("-rich"), and tries harder on lowercase words (#61).
+- JSON `response_language` checks now track the JSON parser state (#69). Quotes in reasoning no
+  longer turn JSON literals such as `true` into words to retry, strict mode skips closed-object
+  keys and string enums, and a JSON escape such as `\n` no longer hides a word from the prompt.
+
+### Qwen4 and BCQ: correctness
+
+- MTP verify state (#54): each shared expert slot of the verify router now has a single writer. One
+  subgroup could clear a slot after another had published its result. A rewind that discards every
+  verified row now also restores the hidden row that the next draft starts from.
+- Session checkpoints zero unused SealKV slots and incomplete QSA index entries (#57). This keeps
+  data of an earlier request out of those bytes. The payload format does not change.
+
+### Qwen4 and BCQ: memory
+
+- Attention and recurrent scratch is reused after HC and PLE finish (#56). This saves 72 MiB at a
+  prefill capacity of 1,024 rows, or 36 MiB at 512, on a full model. GPU recurrence also borrows the
+  HC normalization buffer for Q and K, which saves another 32 MiB or 16 MiB. Quality mode and host
+  recurrence keep mapped Q and K. Grouped BCQ MoE can reuse its down-projection destination for the
+  float gate output, which avoids up to 16 MiB at 1,024 rows.
+- Local sessions release oversized KV allocations after a reset for a short new prompt (#59). With
+  Q8/Q4 KV and MTP, the change from 114,688 rows to the initial 32,768 returns 715 MiB. A live
+  prefix, paged KV and distributed stages keep their allocations.
+- The BCQ arena plan covers the two permutation views of the bucketed output head and the row list
+  of the MTP draft head (#60). Without them the arena opened an extra 256 MiB block that stayed
+  almost empty.
+- `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it can go into the
+  small VRAM carve-out of an APU (#60). It is off by default.
+- Vulkan pooled buffers are counted once in `p36_gpu_live_bytes` (#67). Draining or evicting the
+  reuse pool no longer subtracts a pooled buffer's size a second time.
+
+### Sampled MTP
+
+- With top-k 1 to 64 and top-p up to 0.95, sampled MTP uses a narrower cutoff so more rows fit
+  within the GPU's 512 candidate slots (#71). If rounding or omitted candidates could change the
+  result, MTP reads the full row without retrying. For these top-p settings, penalties and logit
+  biases keep the previous cutoff.
+- When a pack contains fewer than top-k candidates, the top-p and min-p checks now account for
+  rounding when the full row accumulates the remaining probabilities one at a time (#71). This also
+  applies with top-p disabled: a weight just below min-p can survive normalization.
+- With a nonzero frequency penalty, sampled verification reads the raw target row from the first
+  repeated token onward (#71). This avoids a ranking change from rounding a count times a penalty
+  instead of subtracting once per occurrence. Such requests can cost more reads.
+
+### Tests
+
+- `test_autoplan` no longer fails when `MemAvailable` moves between two reads (#62).
+- `make check` now also runs the verify snapshot, router writer, KV padding, state machine, and
+  sampled MTP pack (`test_spec_pack`) tests (#71).
+
+### Build
+
+- Fix GCC 15 and 16 diagnostics in the CPU and Vulkan release builds (#72). Mark optional helpers,
+  keep GPU locals with their uses, make the language defaults explicit, and preserve the existing
+  error message size limits.
+- Initialize the speculative language test's JSON state even if parsing fails, and keep the
+  truncated schema fixture unterminated on newer GCC (#72).
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)

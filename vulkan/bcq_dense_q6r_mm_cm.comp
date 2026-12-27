@@ -1,0 +1,200 @@
+#version 460
+/* BCQ prefill q6r GEMM (VK_KHR_cooperative_matrix 16x16x16 FP16->FP32): 128x64x32.
+ * 256 threads (8 wave32s, 16 rows/warp), same bindings/grid as bcq_dense_q6r_mm.comp. */
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X2 { uvec2 x2[]; };
+layout(std430, binding = 2) restrict buffer Y { float y[]; };
+layout(std430, binding = 3) readonly restrict buffer CB { uint cb[]; };
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint N, K, M;
+    uint hi_off_w;
+    uint sc_off_w;
+    uint lpr;
+    uint flags;
+} pc;
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint KK = BK / 4u;
+const uint STR = 40u;
+
+shared float16_t buf_a[BM * STR];
+shared float16_t buf_b[BN * STR];
+shared float ep[BM * 16u];
+
+void decode_q6_8(uint dst, uint wq, uint h, f16vec2 d16) {
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    const f16vec2 v0 = (unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v1 = (unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v2 = (unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v3 = (unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    buf_a[dst + 0u] = v0.x; buf_a[dst + 1u] = v0.y;
+    buf_a[dst + 2u] = v1.x; buf_a[dst + 3u] = v1.y;
+    buf_a[dst + 4u] = v2.x; buf_a[dst + 5u] = v2.y;
+    buf_a[dst + 6u] = v3.x; buf_a[dst + 7u] = v3.y;
+}
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint sg  = gl_SubgroupID;
+    const uint row0 = gl_WorkGroupID.x * BM;
+    const uint col0 = gl_WorkGroupID.y * BN;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+    [[unroll]] for (uint t = 0u; t < 4u; t++)
+        acc[t] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    const uint r_lo = lid >> 2u;
+    const uint lane_li = lid & 3u;
+    const uint row_a = row0 + r_lo;
+    const uint row_b = row_a + 64u;
+    const bool ok_ra = row_a < pc.N;
+    const bool ok_rb = row_b < pc.N;
+    const uint row_a_s = ok_ra ? row_a : 0u;
+    const uint row_b_s = ok_rb ? row_b : 0u;
+    const uint a_dst_a = r_lo * STR + lane_li * 8u;
+    const uint a_dst_b = (r_lo + 64u) * STR + lane_li * 8u;
+
+    const uint LPR = pc.lpr;
+    const uint nl = pc.K >> 5u;
+    const uint ng = pc.K >> 7u;
+    const uint w4_base = pc.base_w >> 2u;
+    const uint hi2_base = (pc.base_w + pc.hi_off_w) >> 1u;
+    const uint sc_base = pc.base_w + pc.sc_off_w;
+
+    uint w4_a  = w4_base  + row_a_s * nl + lane_li;
+    uint w4_b  = w4_base  + row_b_s * nl + lane_li;
+    uint hi2_a = hi2_base + row_a_s * nl + lane_li;
+    uint hi2_b = hi2_base + row_b_s * nl + lane_li;
+    const uint si_a0 = row_a_s * ng;
+    const uint si_b0 = row_b_s * ng;
+
+    const uint st_tp = lid >> 3u;
+    const uint st_kk = lid & 7u;
+    const uint tok_a = col0 + 2u * st_tp;
+    const uint tok_b = tok_a + 1u;
+    const bool ok_a = tok_a < pc.M;
+    const bool ok_b = tok_b < pc.M;
+    const uint xstride = pc.K >> 2u;
+    const uint xrow_a = (ok_a ? tok_a : 0u) * xstride + st_kk;
+    const uint xrow_b = (ok_b ? tok_b : 0u) * xstride + st_kk;
+    const uint ba_dst = (2u * st_tp) * STR + st_kk * 4u;
+    const uint bb_dst = (2u * st_tp + 1u) * STR + st_kk * 4u;
+
+    const bool live1 = col0 + 16u < pc.M;
+    const bool live2 = col0 + 32u < pc.M;
+    const bool live3 = col0 + 48u < pc.M;
+
+    const uint lpr_shift = findLSB(LPR);
+    const uint q_shift   = lpr_shift - 2u;
+    const uint j_mask    = (LPR >> 2u) - 1u;
+    const uint q_xstep   = (1u << q_shift) * KK;
+
+    for (uint tg = 0u; tg < ng; tg++) {
+        const uvec4 wqa = w4[w4_a];
+        const uvec2 hwa = w2[hi2_a];
+        const uvec4 wqb = w4[w4_b];
+        const uvec2 hwb = w2[hi2_b];
+        const uint sia = si_a0 + tg;
+        const uint sib = si_b0 + tg;
+        const f16vec2 spa = unpackFloat2x16(w1[sc_base + (sia >> 1u)]);
+        const f16vec2 spb = unpackFloat2x16(w1[sc_base + (sib >> 1u)]);
+        const f16vec2 d16a = ok_ra ? f16vec2((sia & 1u) == 0u ? spa.x : spa.y) : f16vec2(0.0hf);
+        const f16vec2 d16b = ok_rb ? f16vec2((sib & 1u) == 0u ? spb.x : spb.y) : f16vec2(0.0hf);
+        w4_a += 4u; w4_b += 4u; hi2_a += 4u; hi2_b += 4u;
+
+        const uint t  = tg >> q_shift;
+        const uint jg = tg & j_mask;
+        const uint kb0 = (t << lpr_shift) | jg;
+        uint xb_a = xrow_a + kb0 * KK;
+        uint xb_b = xrow_b + kb0 * KK;
+        uvec2 ra = x2[xb_a];
+        uvec2 rb = x2[xb_b];
+
+        [[dont_unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uint w0  = (q < 2u) ? ((q == 0u) ? wqa.x : wqa.y) : ((q == 2u) ? wqa.z : wqa.w);
+            const uint w1v = (q < 2u) ? ((q == 0u) ? wqb.x : wqb.y) : ((q == 2u) ? wqb.z : wqb.w);
+            const uint hw0 = ((q & 2u) == 0u) ? hwa.x : hwa.y;
+            const uint hw1 = ((q & 2u) == 0u) ? hwb.x : hwb.y;
+            const uint h0  = ((q & 1u) != 0u) ? (hw0 >> 8u) : hw0;
+            const uint h1  = ((q & 1u) != 0u) ? (hw1 >> 8u) : hw1;
+
+            decode_q6_8(a_dst_a, w0, h0, d16a);
+            decode_q6_8(a_dst_b, w1v, h1, d16b);
+
+            const uvec2 ma = ok_a ? ra : uvec2(0u);
+            const uvec2 mb = ok_b ? rb : uvec2(0u);
+            const f16vec2 a0 = unpackFloat2x16(ma.x), a1 = unpackFloat2x16(ma.y);
+            const f16vec2 b0 = unpackFloat2x16(mb.x), b1 = unpackFloat2x16(mb.y);
+            buf_b[ba_dst + 0u] = a0.x; buf_b[ba_dst + 1u] = a0.y;
+            buf_b[ba_dst + 2u] = a1.x; buf_b[ba_dst + 3u] = a1.y;
+            buf_b[bb_dst + 0u] = b0.x; buf_b[bb_dst + 1u] = b0.y;
+            buf_b[bb_dst + 2u] = b1.x; buf_b[bb_dst + 3u] = b1.y;
+            barrier();
+
+            if (q < 3u) {
+                xb_a += q_xstep;
+                xb_b += q_xstep;
+                ra = x2[xb_a];
+                rb = x2[xb_b];
+            }
+
+            [[unroll]] for (uint ks = 0u; ks < 2u; ks++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                coopMatLoad(matA, buf_a, sg * 16u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutRowMajor);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, buf_b, 0u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[0] = coopMatMulAdd(matA, matB, acc[0]);
+                if (live1) {
+                    coopMatLoad(matB, buf_b, 16u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[1] = coopMatMulAdd(matA, matB, acc[1]);
+                }
+                if (live2) {
+                    coopMatLoad(matB, buf_b, 32u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[2] = coopMatMulAdd(matA, matB, acc[2]);
+                }
+                if (live3) {
+                    coopMatLoad(matB, buf_b, 48u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[3] = coopMatMulAdd(matA, matB, acc[3]);
+                }
+            }
+            barrier();
+        }
+    }
+
+    const uint r_loc = lid & 127u;
+    const uint out_row = row0 + r_loc;
+    const uint t_half = lid >> 7u;
+    [[unroll]] for (uint tier = 0u; tier < 4u; tier++) {
+        if (col0 + tier * 16u >= pc.M) break;
+        coopMatStore(acc[tier], ep, sg * 16u * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        if (out_row < pc.N) {
+            [[unroll]] for (uint tt = 0u; tt < 8u; tt++) {
+                const uint tl = t_half * 8u + tt;
+                const uint tok = col0 + tier * 16u + tl;
+                if (tok < pc.M) {
+                    const float v = ep[r_loc * 16u + tl];
+                    const uint idx = tok * pc.N + out_row;
+                    if ((pc.flags & 1u) != 0u) y[idx] += v;
+                    else y[idx] = v;
+                }
+            }
+        }
+        barrier();
+    }
+}

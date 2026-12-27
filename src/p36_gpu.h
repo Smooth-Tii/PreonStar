@@ -18,6 +18,8 @@ typedef struct p36_gpu_tensor p36_gpu_tensor;
 
 int p36_gpu_init(void);
 void p36_gpu_cleanup(void);
+void p36_gpu_select_cuda(bool on);
+bool p36_gpu_cuda_selected(void);
 
 /* Host-side row splitter for Vulkan parity ops. Each callback must preserve
  * the serial arithmetic order inside every row/token it handles. */
@@ -30,6 +32,8 @@ void p36_gpu_parallel_for_rows(uint64_t n_rows,
 p36_gpu_tensor *p36_gpu_tensor_alloc(uint64_t bytes);
 /* Persistent storage whose rows are written before use. */
 p36_gpu_tensor *p36_gpu_tensor_alloc_uninitialized(uint64_t bytes);
+/* Zeroed storage that the host reads back (logits, top-k ids, wire staging). Host-cached memory on every GPU. */
+p36_gpu_tensor *p36_gpu_tensor_alloc_readback(uint64_t bytes);
 /* Output-only scratch. Contents are undefined until a GPU command writes it. */
 p36_gpu_tensor *p36_gpu_tensor_alloc_scratch(uint64_t bytes);
 p36_gpu_tensor *p36_gpu_tensor_view(const p36_gpu_tensor *base, uint64_t offset, uint64_t bytes);

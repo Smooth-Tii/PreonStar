@@ -152,6 +152,60 @@ Older Qwen3.6-35B-A3B Q2 imatrix sweep (`docs/research/speed-bench/bc250.csv`,
 `--gen-tokens 128`, prefill / decode t/s): 2048 640 / 82, 8192 502 / 75, 32768
 244 / 51.
 
+### Qwen4-35B-A3B BCQ-M distributed and CUDA vs Vulkan (2026-12-27)
+
+These measurements test Qwen4-35B-A3B BCQ-M (`packed_qwen4_35b_bcq_m`, `12.435 GiB` GPU weights + `20.27 GiB` PLE n-gram table + `0.27 GiB` MTP head) across two nodes.
+
+- **PC host**: AMD Ryzen 7 5700X, 32 GB DDR4, NVIDIA RTX 3080 10 GiB (`~9.15 GiB` free VRAM), `1 GbE` LAN (`0.185 ms` RTT).
+- **Board host**: AMD BC-250 16 GiB GDDR6 UMA (`~14.0 GiB` free, 40 CUs, RADV), `1 GbE` LAN.
+- **Common settings**: `-c 8192`, `--prefill-chunk 512`, `-ctk q8_0 -ctv q4_0`, MTP `--mtp-draft 5 --mtp-margin 1.0`, greedy decoding (`temperature=0.0`).
+
+#### Benchmark commands
+
+1. Build the binaries with CUDA support on the PC host.
+
+```sh
+make -j"$(nproc)" WITH_CUDA=1 p36-server p36-stage p36-bench p36
+```
+
+2. Start the AMD BC-250 worker for Standalone CUDA `A26 s1` (`--range 26 40`).
+
+```sh
+./p36-stage --qwen4 --role worker --listen 192.0.2.50 9921 \
+  -m ~/bcq-models/qwen4-35b-bcq-m --range 26 40 \
+  --ctx 8192 --prefill-chunk 512 --sessions 1 \
+  -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
+```
+
+3. Start `p36-server` on the PC host for Standalone CUDA `A26 s1`.
+
+```sh
+./p36-server --cuda --host 0.0.0.0 --port 8010 \
+  -c 8192 --prefill-chunk 512 -ctk q8_0 -ctv q4_0 --qpool-mtp on \
+  -m ~/bcq/packed_qwen4_35b_bcq_m \
+  --qpool 192.0.2.50:9921 --qpool-cuts 26
+```
+
+4. For Generic Vulkan `A24 s1`, replace `--cuda` with `--vulkan` and set cut `24` (`--range 24 40` and `--qpool-cuts 24`).
+5. For Standalone CUDA `A24 s4`, pass `--batched-session 4` on the server and `--sessions 4` on the worker with cut `24`.
+
+#### Throughput measurements (2026-12-27)
+
+| Setup | 4K prefill (`pp4096`) | 5K needle prefill | Short TTFT | `c1` plain | `c1` MTP | `c2` / `c4` agg | PC VRAM used (free) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Single AMD BC-250 `s1` / `s4` (ref) | 1,238 t/s (1,115 MTP) | — | — | 103.7 t/s (109.1 `s4`) | 135.4 t/s | 123.0 / 168.5 t/s | — |
+| Generic Vulkan + CoopMat `A24 s1` | 2,417 t/s | 2,447 t/s (`2.03 s`) | 191 ms | **107.8 t/s** | 127.9–152.4 t/s | — | 8,713 MiB (1,161 MiB) |
+| Generic Vulkan + CoopMat `A22 s4` | 2,217 t/s | — | — | 103.0 t/s | 132.8 t/s | 165.8 / **198.9 t/s** | 8,683 MiB |
+| Standalone CUDA `A26 s1` | **2,609 t/s** (2,474 MTP) | **2,752 t/s** (`1.81 s`) | **150 ms** | 100.0 t/s | **134.5–162.0 t/s** | — | 9,451 MiB (423 MiB) |
+| Standalone CUDA `A24 s4` | 2,390 t/s | 2,421 t/s (`2.05 s`) | 166 ms | 99.7 t/s | — | **171.4** / 195.2 t/s | 9,561 MiB (313 MiB) |
+| Order B `B20 s1` (BC-250 `[0,20)` + PC `--cuda [20,40)`) | — | — | — | — | 147–150 t/s | — | — |
+
+- **Chunk timing (`[0,24)`, 512 tokens)**: Standalone CUDA runs `87.4–100.7 ms/chunk` versus `97.7–112.3 ms/chunk` on Generic Vulkan with `VK_KHR_cooperative_matrix`.
+- **Q8R decode GEMV (`--cuda`)**: The 4-row/CTA 2x-unrolled `__ldg` kernel reaches `638.7 GB/s` on RTX 3080 (`98.7%` of raw D2D bandwidth).
+- **Parity**: Standalone CUDA (`A26 s1`, `A24 s4`), Generic Vulkan (`A24 s1`), and Order B (`B20 s1`) produce bit-exact `greedy_128` output (`sha12: 8990026cc564`) and pass 50%/95% needle retrieval (`3/3`).
+
+See [distributed-inference.md](distributed-inference.md) for architecture details and full option tables.
+
 ### Rebuild before you measure
 
 `make` links six binaries from shared objects, so a route change compiled into

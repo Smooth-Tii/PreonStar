@@ -180,7 +180,7 @@ TOCTOU DNS rebinding is not completely eliminated without a local proxy.
 ### Remote agent
 
 ```sh
-p36-agent --server http://192.168.3.50:8000 --server-model MODEL \
+p36-agent --server http://192.0.2.50:8000 --server-model MODEL \
   --think --thinking-budget 768 --action-budget 384 --chdir repo
 ```
 

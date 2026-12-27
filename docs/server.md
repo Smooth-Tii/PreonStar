@@ -43,6 +43,16 @@ uses the original single graph worker. Stateless clients that resend a longer
 version of the same prompt can reuse that prefix instead of pre-filling from
 token zero.
 
+Local Qwen4 text chats mark the recurrent state at the end of each prompt. The
+next turn can leave the live tokens after that point: most clients do not send
+the reasoning back, and a reply can be tokenized with another split. The slot
+then goes back to the longest matching mark and prefills only the rest. If
+system reminders follow the last user message or tool result (e.g. from
+`response_language`), the mark is before them, because the next turn may not have
+them. The marks come before disk KV and also work without it. They use about
+34 MiB each, two per slot, allocated on first use. `cached_tokens` includes the
+restored prefix. `"cache_prompt": false` turns this off.
+
 `--batched-session N` opts into `N` independent resident sessions:
 
 ```sh
@@ -133,6 +143,7 @@ Supported endpoints:
 - `GET /expert-profile` (requires `--expert-profile FILE` or `P36_EXPERT_PROFILE`; see [expert-profiling.md](expert-profiling.md))
 - `GET /slots` (enabled by default)
 - `POST /tokenize` (`{"content": "...", "add_special": false, "parse_special": false, "with_pieces": false}` -> `{"tokens": [...]}`; caps: 8 MiB body, 1 MiB `content`)
+  With `with_pieces`, a token that holds only part of a UTF-8 character shows `U+FFFD` as its piece.
 - `POST /detokenize` (`{"tokens": [...]}` -> `{"content": "..."}`; caps: 4 MiB body, 131072 tokens, vocabulary-checked)
 - `POST /apply-template` (accepts a chat-completions JSON body, max 8 MiB, and returns the rendered `{"prompt": "..."}`)
 - `POST /v1/chat/completions`
@@ -572,7 +583,11 @@ reuse the saved prefix. They do not process the whole prompt again.
   against the constraint on the host; the sampler's token is kept when it
   extends the JSON prefix, otherwise the best valid token is taken (top 64 by
   logit, then the whole vocabulary, else the answer ends). This mode disables
-  MTP speculative decoding for the request.
+  MTP speculative decoding for the request. Whitespace outside strings has a
+  limit per run (4 bytes and 8 more per open container), in strict mode too
+  (not with a `--qpool` remote head, which does not see the run).
+  Without it, a model that was not told to write JSON can repeat newlines until
+  `max_tokens` and return an empty answer.
 - `{"type":"json_schema", ...}` without `"strict": true` behaves like
   `json_object`: the schema is **not** enforced.
 - `{"type":"json_schema","json_schema":{"strict":true,"schema":{...}}}`
@@ -600,7 +615,12 @@ ignored or downgraded:
 - Limits: schema nesting ≤ 16, ≤ 64 properties or enum values per node,
   property names and enum strings ≤ 63 bytes and free of characters that need
   JSON escaping in the output (`"`, `\`, control bytes). Output nesting deeper
-  than 16 open containers is rejected. Duplicate object keys are allowed.
+  than 16 open containers is rejected.
+- A declared property can appear at most once per object, in any order.
+  With `additionalProperties: false`, only whitespace and the closing brace
+  can follow the last available property value. With `true` or the default,
+  unlisted keys are still allowed and may repeat. Their names are unbounded
+  and are not stored in the fixed-size rollback snapshots.
 
 Refused (HTTP 400 with the reason): `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`/
 `not`, `if`/`then`/`else`, `pattern`, `format`, numeric bounds
@@ -627,6 +647,8 @@ costs one rewind + re-pick; greedy decoding without penalties is exact, while
 sampled decoding after a cut can deviate slightly from an uninterrupted decode
 (the restored logits row may carry the cycle's penalty finalization).
 
+A drafted EOS before the outer object closes goes back to the constrained pick without another draw.
+
 Deferred (not in this slice): pooled `--qpool` heads refuse strict schemas
 (the remote worker only serves the generic JSON pick); generic
 `json_object`/non-strict `json_schema` keep MTP off; tool-call argument
@@ -642,9 +664,11 @@ All fields are optional and ignored unless sent:
   Supported codes are `ar`, `de`, `el`, `en`, `es`, `fr`, `hi`, `it`, `ja`,
   `ko`, `pt`, `ru`, `uk`, `vi`, and `zh` (case-insensitive). Omit the field, or
   send `"auto"` or `null`, to keep the original prompt and sampler. Other
-  values return HTTP 400. JSON mode skips language steering. The server adds a
-  fixed system instruction. Except for Korean, it also adds a short system
-  reminder. After a user message, it asks the model to skip conflicting
+  values return HTTP 400. JSON output gets no system instruction and no
+  reminder, but its strings are checked too. Strict mode skips keys of objects with
+  `"additionalProperties": false` and string values set by `enum` or `const`.
+  For prose, the server adds a fixed system instruction. Except for Korean, it
+  also adds a short system reminder. After a user message, it asks the model to skip conflicting
   requests to insert foreign words. If the final user message contains one
   code span, a reminder in the selected language limits the language
   instruction to prose. It asks for verbatim code on code-only requests.
@@ -658,10 +682,20 @@ All fields are optional and ignored unless sent:
   not guarantee exact copies. An unclosed span can stop steering for the rest
   of the answer. After a tool result, it asks the model to translate foreign
   words in the output. This can change prompt cache reuse, tool choice, and
-  wording. During local, non-speculative decoding without logit bias, the
-  sampler can retry a script mismatch up to eight times. The weaker ASCII word
-  heuristic stops after three retries. A repeated candidate ends retries. If
-  no alternative passes, the original token wins. The check skips thinking,
+  wording. With a local sampling head and no logit bias, the sampler can
+  retry a script mismatch up to eight times, including during MTP and prompt
+  lookup. The server checks verified drafts before streaming them. On a
+  mismatch it keeps the preceding tokens, rewinds the session and uses the
+  mismatching token as the first candidate for the same retry loop. This can
+  cost a replay and change the random draws for a given seed. A remote
+  `--qpool` head gets only the prompt instructions. The weaker ASCII word
+  heuristic stops after six retries for a lowercase word and after three for a
+  capitalized one. Once the answer has begun in the selected language, words
+  that occur in the prompt are allowed. In JSON it only looks at strings,
+  allows words of the prompt from the start, and is as firm as the script check. If neither the
+  prompt nor the JSON has text in the selected script yet, English words pass. A repeated candidate ends
+  retries. If no alternative passes, the original token wins. In JSON output, a retried
+  candidate must also keep the JSON state valid: JSON validity has priority over the language. The check skips thinking,
   tool calls, and code spans. In a token that opens or closes a span, it checks
   only the prose outside the span. Delimiters can be split across tokens. It
   checks common Arabic, Cyrillic, Devanagari, Greek, Han, Hangul, and kana
@@ -675,7 +709,8 @@ All fields are optional and ignored unless sent:
   field for exact transcription, multilingual text, or code that must be
   copied verbatim.
 - `thinking_budget` (int): hard cap. `</think>` is forced at N reasoning
-  tokens.
+  tokens. The llama-server names `thinking_budget_tokens` and
+  `reasoning_budget_tokens` are accepted too; when several are sent, `thinking_budget` wins over `reasoning_budget_tokens`, which wins over `thinking_budget_tokens`, whatever the key order.
 - `action_budget` (int): leak abort as above. The reply ends with
   `finish_reason: "action_budget"`.
 - `repetition_guard` (boolean, default `false`, Chat Completions only):
@@ -704,6 +739,16 @@ All fields are optional and ignored unless sent:
   the answer. The guard can miss paraphrases and can stop intentional
   repetition. Leave it off for verbatim copying, encoded data and tasks
   that require repeated text.
+- `cache_prompt` (bool, default `true`, the llama-server field name): `false`
+  clears the slot and prefills the whole prompt, so the answer does not depend
+  on earlier requests. The request restores nothing from memory, the RAM pool
+  or the disk KV cache, and stores no disk checkpoint. `/v1/responses` also
+  accepts it.
+- `disk_cache` (bool, default `true`, Chat Completions only): `false` reads and
+  writes no `--kv-disk-dir` checkpoint for this request. The prefix is still
+  reused in memory. Send it on every turn that must stay out: a later request
+  without it may store the history it carries. Existing checkpoints stay. A slot
+  that switches between the two kinds of request starts empty.
 - `stop_after_tool_call` (bool): decoding ends at the first complete tool call.
 - `return_progress` (bool, default `false`): on streaming OpenAI endpoints
   (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), emits periodic
@@ -726,6 +771,10 @@ the assembled call. Prose after a complete call is dropped. The remote agent
 treats a flagged call, or output cut off before any content, as a failed
 generation. It does not add it to the transcript and sends it through
 `--max-recoveries`, ending `BLOCKED:` rather than retrying forever.
+
+Responses are valid UTF-8. An incomplete character at the end of the text (the
+last token held only a part of it) is dropped. Any other malformed byte sequence
+is replaced with `U+FFFD`.
 
 Thinking self-loop guard (`p36_loopguard.h`): during thinking generation, the
 server watches the accumulated thinking window for short-period repetition

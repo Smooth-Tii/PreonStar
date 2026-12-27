@@ -6,54 +6,14 @@ GLSLC ?= ./scripts/glslc
 
 NATIVE_CPU_FLAG ?= -march=native
 
-CFLAGS ?= -O3 -ffast-math $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c99
-LLAMA_CPP_DIR ?= llama.cpp
-LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
-REFERENCE_MODEL ?= gguf/Qwen3.6-35B-A3B-Q8_0.gguf
-QWEN27B_MODEL ?= gguf/Qwen3.8-27B-UD-IQ3_S.gguf
-QWEN27B_PROMPT ?= tests/long_context_story_prompt.txt
-QWEN27B_GEN ?= 128
-QWEN27B_GATE_GEN ?= 32
-QWEN27B_LLAMA_PROMPT ?= 64
-QWEN27B_LLAMA_BENCH ?= $(LLAMA_CPP_DIR)/build-vulkan/bin/llama-bench
-SAMPLING_TEST := tests/test_sampling
-WEB_STATE_TEST := tests/test_web_state
-OPENROUTER_MODEL ?= qwen/qwen3.6-35b-a3b
-OPENROUTER_OUT ?= tools/gguf-tools/quality-testing/local/openrouter
-OPENROUTER_COUNT ?= 100
-LLAMA_INCLUDE := -I"$(LLAMA_CPP_DIR)/include" -I"$(LLAMA_CPP_DIR)/ggml/include"
-LLAMA_LIBS := \
-	"$(LLAMA_BUILD_DIR)/src/libllama.a" \
-	"$(LLAMA_BUILD_DIR)/ggml/src/libggml.a" \
-	"$(LLAMA_BUILD_DIR)/ggml/src/libggml-cpu.a" \
-	"$(LLAMA_BUILD_DIR)/ggml/src/libggml-base.a"
-LLAMA_LDLIBS := -lstdc++ -fopenmp
-# Split translation units keep their fragments under src/<module>/. The fragments
-# include project headers by bare name, so the tree root and each module directory
-# must be on the quoted-include search path for every compile.
-SRC_INCS := -I. -Isrc -Isrc/core -Isrc/server -Isrc/agent -Isrc/vulkan -Ithird_party
-CPU_CFLAGS := $(filter-out -ffast-math,$(CFLAGS)) -D_GNU_SOURCE -fno-finite-math-only -DP36_NO_GPU $(SRC_INCS)
-GPU_CFLAGS := $(CFLAGS) -D_GNU_SOURCE -fno-finite-math-only $(SRC_INCS)
-# `PROG --version` prints this. ponytail: objects are not rebuilt when only the version changes; release builds
-# start clean, so only a local incremental build can show an older string.
-P36_VERSION ?= $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo unknown)
-CPU_CFLAGS += -DP36_VERSION='"$(P36_VERSION)"'
-GPU_CFLAGS += -DP36_VERSION='"$(P36_VERSION)"'
-VULKAN_CFLAGS ?=
-LDLIBS ?= -lm -pthread
-GPU_LDLIBS := $(LDLIBS) -ldl -lvulkan
+# make WITH_CUDA=1: builds the standalone native CUDA backend (src/p36_cuda.cu, select with --cuda or P36_CUDA_BACKEND=1). Off by default.
 WITH_CUDA ?= 0
-NVCC ?= /opt/cuda/bin/nvcc
 CUDA_DIR ?= /opt/cuda
+NVCC ?= $(CUDA_DIR)/bin/nvcc
 CUDA_ARCH ?= native
 ifeq ($(WITH_CUDA),1)
 GPU_CFLAGS += -DP36_HAVE_CUDA=1
 GPU_LDLIBS += -L$(CUDA_DIR)/lib64 -Wl,-rpath,$(CUDA_DIR)/lib64 -lcudart -lcublas -lstdc++
-endif
-HAVE_LIBURING := $(shell printf '#include <liburing.h>\nint main(void){return 0;}\n' | $(CC) -x c - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
-ifeq ($(HAVE_LIBURING),1)
-GPU_CFLAGS += -DP36_HAVE_LIBURING=1
-GPU_LDLIBS += -luring
 endif
 VULKAN_SHADERS := \
 	vulkan/gdn_front.spv \
@@ -483,6 +443,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_mg_post_add_pre_norm.spv \
 	vulkan/bcq_mg_logit_post.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
+	vulkan/bcq_dense_q6r_mm_cm.spv \
 	vulkan/bcq_dense_q6r_f32.spv \
 	vulkan/bcq_dense_q6r_f32_w64.spv \
 	vulkan/bcq_dense_q8r.spv \
@@ -495,6 +456,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q8r_f32_m8.spv \
 	vulkan/bcq_dense_q8r_f32_m16.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
+	vulkan/bcq_dense_q8r_mm_cm.spv \
 	vulkan/bcq_dense_q8r_perm_m1.spv \
 	vulkan/bcq_dense_q8r_perm_act_m1.spv \
 	vulkan/bcq_dense_q8r_perm_m2.spv \
@@ -535,7 +497,9 @@ VULKAN_SHADERS := \
 	vulkan/bcq_ink_moe_reduce_conv.spv \
 	vulkan/bcq_moe_tiles.spv \
 	vulkan/bcq_moe_gate_up_grp.spv \
+	vulkan/bcq_moe_gate_up_grp_cm.spv \
 	vulkan/bcq_moe_down_grp.spv \
+	vulkan/bcq_moe_down_grp_cm.spv \
 	vulkan/bcq_moe_reduce.spv \
 	vulkan/bcq_moe_reduce_tail.spv \
 	vulkan/delta_qk_hf.spv \
@@ -558,7 +522,9 @@ vulkan/bcq_moe_down_dedup_u8.spv: vulkan/bcq_moe_down_dedup.comp
 SPV_VK13 := \
 	vulkan/bcq_wht32.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
+	vulkan/bcq_dense_q6r_mm_cm.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
+	vulkan/bcq_dense_q8r_mm_cm.spv \
 	vulkan/bcq_fh_topp.spv \
 	vulkan/bcq_fh_lmhead.spv \
 	vulkan/bcq_fh_top2.spv \
@@ -577,7 +543,9 @@ SPV_VK13 := \
 	vulkan/bcq_ink_moe_reduce_conv.spv \
 	vulkan/bcq_moe_tiles.spv \
 	vulkan/bcq_moe_gate_up_grp.spv \
+	vulkan/bcq_moe_gate_up_grp_cm.spv \
 	vulkan/bcq_moe_down_grp.spv \
+	vulkan/bcq_moe_down_grp_cm.spv \
 	vulkan/bcq_moe_reduce.spv \
 	vulkan/qwen4_hc_norm.spv \
 	vulkan/qwen4_hc_lo.spv \
@@ -1416,11 +1384,14 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
 CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_expertprof.o p36_mflashkv.o
 ifeq ($(WITH_CUDA),1)
-CORE_OBJS += p36_mg_cuda.o
-endif
-
+CORE_OBJS += p36_cuda.o p36_mg_cuda.o
+p36_cuda.o: src/p36_cuda.cu src/p36_cuda.h
+	$(NVCC) -O3 --use_fast_math -arch=$(CUDA_ARCH) -Isrc -c -o $@ $<
 p36_mg_cuda.o: src/p36_mg_cuda.cu src/p36_mg_cuda.h
 	$(NVCC) -O3 --use_fast_math -arch=$(CUDA_ARCH) -Isrc -c -o $@ $<
+tests/test_cuda: tests/test_cuda.cu src/p36_cuda.cu src/p36_cuda.h
+	$(NVCC) -O3 --use_fast_math -arch=$(CUDA_ARCH) -Isrc $< -o $@ -lcublas
+endif
 CPU_CORE_OBJS := p36_cpu.o p36_image.o p36_power_hint.o p36_expertprof.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
@@ -1531,6 +1502,19 @@ tests/qwen4_parity: tests/qwen4_parity.c p36_ssd.o p36_prompt_prefix.o $(CORE_OB
 
 tests/test_payload_roundtrip: tests/test_payload_roundtrip.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_payload_roundtrip.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+
+# The test includes the core with host-backed tensor I/O. No GPU or model is required at run time.
+PAYLOAD_PADDING_OBJS := p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o,$(CORE_OBJS))
+tests/test_kv_payload_padding: tests/test_kv_payload_padding.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) $(PAYLOAD_PADDING_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $< $(PAYLOAD_PADDING_OBJS) $(GPU_LDLIBS)
+
+check: tests/test_kv_payload_padding
+
+# Speculative snapshot test (#54). No model or device: the test supplies its own tensor ops; gc-sections drops the rest.
+tests/test_qwen4_verify_snapshot: tests/test_qwen4_verify_snapshot.c src/p36.c src/p36.h $(CORE_INCS)
+	$(CC) $(GPU_CFLAGS) -O1 -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections $(GPU_LDLIBS)
+
+check: tests/test_qwen4_verify_snapshot
 
 # Pipeline-stage worker and test coordinator (docs/distributed-inference.md).
 p36_stage.o: src/p36_stage.c src/p36_cli_args.h src/p36_stage_qwen4.inc src/p36_stage_mg.inc src/core/p36_q4snap_fmt.h src/p36_qstage_proto.h src/p36_qstage_sample.h src/p36_qstage_pick.h src/p36.h src/p36_rpc.h src/p36_ckpt.h src/p36_ckpt_rep.h src/core/p36_rpc_boundary.h
@@ -1693,8 +1677,8 @@ $(IQ1M_MMQ_TEST): tests/test_dense_iq1m_mmq.o p36_ssd.o p36_prompt_prefix.o $(CO
 STATE_MACHINE_TEST := tests/test_state_machine
 VK_STATE_TEST := tests/test_vk_state
 
-$(STATE_MACHINE_TEST): tests/test_state_machine.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) p36_ssd.o p36_prompt_prefix.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_mflashkv.o src/p36_expertprof.c
-	$(CC) $(GPU_CFLAGS) -o $@ tests/test_state_machine.c p36_ssd.o p36_prompt_prefix.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_mflashkv.o src/p36_expertprof.c $(GPU_LDLIBS)
+$(STATE_MACHINE_TEST): tests/test_state_machine.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o p36_expertprof.o,$(CORE_OBJS)) src/p36_expertprof.c
+	$(CC) $(GPU_CFLAGS) -o $@ tests/test_state_machine.c p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o p36_expertprof.o,$(CORE_OBJS)) src/p36_expertprof.c $(GPU_LDLIBS)
 
 # Opens a Vulkan device for one 16-byte dispatch; skips itself when none exists.
 $(VK_STATE_TEST): tests/test_vk_state.c src/p36_vulkan.c src/p36_gpu.h $(VK_INCS) p36_ssd.o p36_gpu_core.o p36_image.o p36_expertprof.o p36_mflashkv.o
@@ -1703,6 +1687,9 @@ $(VK_STATE_TEST): tests/test_vk_state.c src/p36_vulkan.c src/p36_gpu.h $(VK_INCS
 test-state-machine: $(STATE_MACHINE_TEST) $(VK_STATE_TEST)
 	./$(STATE_MACHINE_TEST)
 	./$(VK_STATE_TEST)
+
+# Model-free part only. VK_STATE_TEST opens a Vulkan device, so it stays manual.
+check: $(STATE_MACHINE_TEST)
 
 
 p36-quality-score: tools/gguf-tools/quality-testing/score_openrouter
@@ -1755,6 +1742,13 @@ p36_web.o: src/p36_web.c src/p36_web.h
 
 p36_remote.o: src/p36_remote.c src/p36_remote.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ src/p36_remote.c
+
+tests/test_qwen4_scratch: tests/test_qwen4_scratch.c tests/test_qwen4_scratch_vk.c \
+        src/p36.c src/p36_vulkan.c src/p36.h src/p36_gpu.h $(CORE_INCS) $(VK_INCS) \
+        p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o p36_vulkan.o,$(CORE_OBJS))
+	$(CC) $(GPU_CFLAGS) -O0 -o $@ $(filter tests/%.c %.o,$^) $(GPU_LDLIBS)
+
+check: tests/test_qwen4_scratch
 
 tests/test_q8k_stage: tests/test_q8k_stage.c src/vulkan/p36_q8k_stage.h
 	$(CC) $(CPU_CFLAGS) -o $@ tests/test_q8k_stage.c $(LDLIBS)
@@ -2056,6 +2050,14 @@ tests/test_ple_hint: tests/test_ple_hint.c src/core/p36_ple_hint.h
 tests/test_vk_pipeline_cache: tests/test_vk_pipeline_cache.c src/vulkan/p36_vk_pipeline_cache.h
 	$(CC) $(CPU_CFLAGS) -o $@ tests/test_vk_pipeline_cache.c
 
+# Like test_state_machine, include the core to reach the session internals.
+tests/test_qwen4_kv_reclaim: tests/test_qwen4_kv_reclaim.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o,$(CORE_OBJS))
+	$(CC) $(GPU_CFLAGS) -O0 -o $@ $< $(filter %.o,$^) $(GPU_LDLIBS)
+
+# The sampler test supplies the pack and tensor read. Discard unused GPU entry points.
+tests/test_spec_pack: tests/test_spec_pack.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS)
+	$(CC) $(GPU_CFLAGS) -O0 -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections $(LDLIBS)
+
 tests/test_memguard: tests/test_memguard.c src/p36_memguard.h
 	$(CC) $(CPU_CFLAGS) -o $@ tests/test_memguard.c
 
@@ -2079,10 +2081,12 @@ tests/test_kvstore_vision: tests/test_kvstore_vision.c p36_kvstore.o p36_image.o
 tests/test_payload_vision: tests/test_payload_vision.c src/p36_payload_vision.h
 	$(CC) $(CPU_CFLAGS) -I. -o $@ tests/test_payload_vision.c
 
+check: tests/test_qwen4_kv_reclaim tests/test_spec_pack
 check: all $(WEB_STATE_TEST) tests/test_bcq_ple_check tests/test_ple_hint tests/test_json_mode tests/test_json_schema tests/test_expertprof $(POWER_HINT_TEST) tests/test_vis_attn_tiled tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_vk_pipeline_cache tests/test_memguard tests/test_autoplan tests/test_ramkv tests/test_config_toml tests/test_kvstore_vision tests/test_payload_vision
 	./tests/test_vis_attn_tiled
 	./tests/test_q8k_stage
 	./tests/test_vk_acc vulkan
+	./tests/test_qwen4_scratch
 	./tests/test_image_cap
 	./tests/test_vision_resident
 	./tests/test_vision_stream
@@ -2090,12 +2094,20 @@ check: all $(WEB_STATE_TEST) tests/test_bcq_ple_check tests/test_ple_hint tests/
 	./tests/test_ple_hint
 	./tests/test_vk_pipeline_cache
 	./tests/test_memguard
+	./tests/test_qwen4_kv_reclaim
+	./tests/test_spec_pack
 	./tests/test_expertprof
 	./tests/test_autoplan
 	./tests/test_ramkv
 	./tests/test_config_toml
 	./tests/test_kvstore_vision
 	./tests/test_payload_vision
+	./tests/test_qwen4_verify_snapshot
+	./tests/test_kv_payload_padding
+	./$(STATE_MACHINE_TEST)
+	@if command -v python3 >/dev/null 2>&1; then \
+		python3 -m unittest discover -v -s tests -p test_router_topk_dedup.py; \
+	else echo "check: SKIPPED tests/test_router_topk_dedup.py (python3 not found)"; fi
 	./$(WEB_STATE_TEST)
 	./tests/test_json_mode
 	./tests/test_json_schema
@@ -2376,7 +2388,9 @@ dist: $(INSTALL_BINS) $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 	cd dist && sha256sum $(DIST_NAME).tar.gz > $(DIST_NAME).tar.gz.sha256
 
 clean:
-	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_bcq_ple_check tests/test_ple_hint tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o tools/gguf-tools/quality-testing/score_openrouter tools/gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS) tests/test_qs_json tests/test_mtp_load tests/test_vk_pipeline_cache tests/test_config_toml tests/test_memguard tests/test_expertprof tests/test_autoplan tests/test_ramkv tests/test_mflashkv tests/test_kvstore_vision tests/test_payload_vision tests/test_json_schema
+	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_bcq_ple_check tests/test_ple_hint tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o tools/gguf-tools/quality-testing/score_openrouter tools/gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS) tests/test_qs_json tests/test_mtp_load tests/test_vk_pipeline_cache tests/test_config_toml tests/test_memguard tests/test_expertprof tests/test_autoplan tests/test_ramkv tests/test_mflashkv tests/test_kvstore_vision tests/test_payload_vision tests/test_kv_payload_padding tests/test_json_schema tests/test_qwen4_verify_snapshot $(STATE_MACHINE_TEST)
+	rm -f tests/test_qwen4_scratch
+	rm -f tests/test_qwen4_kv_reclaim tests/test_spec_pack tests/test_cuda
 	rm -rf $(ASAN_DIR) $(TSAN_DIR) $(FUZZ_SMOKE_DIR)
 
 p36_prompt_prefix.o: src/p36_prompt_prefix.c src/p36_prompt_prefix.h src/p36.h

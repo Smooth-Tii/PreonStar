@@ -1,25 +1,3 @@
-static void json_escape(buf *b, const char *s) {
-    buf_putc(b, '"');
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            buf_putc(b, '\\');
-            buf_putc(b, (char)c);
-        } else if (c == '\n') {
-            buf_puts(b, "\\n");
-        } else if (c == '\r') {
-            buf_puts(b, "\\r");
-        } else if (c == '\t') {
-            buf_puts(b, "\\t");
-        } else if (c < 0x20) {
-            buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
-            buf_putc(b, (char)c);
-        }
-    }
-    buf_putc(b, '"');
-}
-
 static void json_escape_fragment_n(buf *b, const char *s, size_t n);
 
 static void json_escape_n(buf *b, const char *s, size_t n) {
@@ -28,6 +6,35 @@ static void json_escape_n(buf *b, const char *s, size_t n) {
     buf_putc(b, '"');
 }
 
+static void json_escape(buf *b, const char *s) {
+    json_escape_n(b, s, strlen(s));
+}
+
+/* Bytes of the UTF-8 sequence at s, n > 0.  *valid is false when it is
+ * malformed or cut; the result is then the part to replace (at least 1). */
+static size_t utf8_sequence_len(const char *s, size_t n, bool *valid) {
+    const unsigned char *u = (const unsigned char *)s;
+    const size_t need = (size_t)utf8_expected_len(u[0]);
+    size_t i = 1;
+    for (; i < need && i < n; i++) {
+        unsigned char lo = 0x80, hi = 0xbf;
+        if (i == 1) {
+            /* No overlong forms, no surrogates, nothing above U+10FFFF. */
+            if (u[0] == 0xe0) lo = 0xa0;
+            else if (u[0] == 0xed) hi = 0x9f;
+            else if (u[0] == 0xf0) lo = 0x90;
+            else if (u[0] == 0xf4) hi = 0x8f;
+        }
+        if (u[i] < lo || u[i] > hi) break;
+    }
+    *valid = i == need && (need > 1 || u[0] < 0x80);
+    return i;
+}
+
+/* JSON must be valid UTF-8, but model text need not be: one token can hold
+ * part of a character.  Replace what is not UTF-8 with U+FFFD, or strict
+ * clients reject the whole response.  Stream callers pass whole characters
+ * (utf8_stream_safe_len), so a character split over tokens is not replaced. */
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -42,8 +49,14 @@ static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
             buf_puts(b, "\\t");
         } else if (c < 0x20) {
             buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
+        } else if (c < 0x80) {
             buf_putc(b, (char)c);
+        } else {
+            bool valid;
+            const size_t len = utf8_sequence_len(s + i, n - i, &valid);
+            if (valid) buf_append(b, s + i, len);
+            else buf_puts(b, "\xef\xbf\xbd");
+            i += len - 1;
         }
     }
 }

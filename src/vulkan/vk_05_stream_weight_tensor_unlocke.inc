@@ -59,6 +59,16 @@ static int p36_vk_run_unlocked(
         uint32_t                    groups_y,
         uint32_t                    groups_z) {
     if (p36_vk_device_lost) { p36_vk_prof_next_bytes = 0; return 0; }
+    if (p36_cu_on()) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "p36: --cuda currently supports BCQ models; op '%s' is Vulkan-only (use --vulkan)\n",
+                    op ? op : "?");
+        }
+        p36_vk_prof_next_bytes = 0;
+        return 0;
+    }
     uint64_t prof_bytes = p36_vk_prof_next_bytes;
     p36_vk_prof_next_bytes = 0;
     const char *prof_op = p36_vk_prof_op_name(op);
@@ -341,6 +351,26 @@ int p36_gpu_init(void) {
     uint64_t lp_vk_t0 = p36_load_prof_enabled() ? p36_load_prof_now_ns() : 0;
 
     memset(&p36_vk, 0, sizeof(p36_vk));
+#ifdef P36_HAVE_CUDA
+    if (p36_gpu_cuda_selected()) {
+        if (!p36_cu_init()) {
+            pthread_mutex_unlock(&p36_vk_mu);
+            return 0;
+        }
+        p36_cu_state.active = true;
+        p36_vk.ready = true;
+        p36_vk.subgroup_size = 32u;
+        p36_vk.subgroup_arithmetic = true;
+        p36_vk.subgroup_clustered = true;
+        p36_vk.have_storage16 = true;
+        p36_vk.have_storage8 = true;
+        p36_vk.have_f16 = true;
+        p36_vk.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        if (lp_vk_t0) p36_load_prof_log("cuda_init", p36_load_prof_elapsed_ms(lp_vk_t0), 0);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return 1;
+    }
+#endif
     if (!getcwd(p36_vk.shader_root, sizeof(p36_vk.shader_root)))
         p36_vk.shader_root[0] = '\0';
     p36_vk.prof_ops = getenv("P36_VK_PROF_OP") || getenv("P36_VK_PROF") || getenv("P36_VK_PROF_KERNEL");
@@ -947,6 +977,94 @@ int p36_gpu_init(void) {
     } else if (p36_vk.subgroup_size_control) {
         dci.pNext = &subgroup_size_enable;
     }
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+    static VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopmat_enable;
+    static VkPhysicalDeviceVulkanMemoryModelFeatures vmm_enable;
+    static const char *cm_ext = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    {
+        const char *cm_env = getenv("P36_VK_COOPMAT");
+        const bool cm_want = !(cm_env && cm_env[0] == '0') && p36_vk.have_f16 &&
+                             p36_vk.api_version >= VK_API_VERSION_1_2 &&
+                             p36_vk.props.apiVersion >= VK_API_VERSION_1_2 &&
+                             (p36_vk.subgroup_size == 32u || p36_vk.subgroup_size_control);
+        if (cm_want) {
+            uint32_t ne = 0;
+            bool has_ext = false;
+            vkEnumerateDeviceExtensionProperties(p36_vk.physical, NULL, &ne, NULL);
+            VkExtensionProperties *ep = ne ? calloc(ne, sizeof(*ep)) : NULL;
+            if (ep) {
+                vkEnumerateDeviceExtensionProperties(p36_vk.physical, NULL, &ne, ep);
+                for (uint32_t i = 0; i < ne; i++) {
+                    if (strcmp(ep[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) {
+                        has_ext = true;
+                        break;
+                    }
+                }
+                free(ep);
+            }
+            if (has_ext) {
+                VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_q = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+                };
+                VkPhysicalDeviceVulkanMemoryModelFeatures vmm_q = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
+                    .pNext = &cm_q,
+                };
+                VkPhysicalDeviceFeatures2 f2 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    .pNext = &vmm_q,
+                };
+                vkGetPhysicalDeviceFeatures2(p36_vk.physical, &f2);
+                PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR get_cm =
+                    (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+                        vkGetInstanceProcAddr(p36_vk.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+                bool has_16x16x16 = false;
+                if (get_cm && cm_q.cooperativeMatrix && vmm_q.vulkanMemoryModel) {
+                    uint32_t nc = 0;
+                    if (get_cm(p36_vk.physical, &nc, NULL) == VK_SUCCESS && nc > 0u) {
+                        VkCooperativeMatrixPropertiesKHR *cp = calloc(nc, sizeof(*cp));
+                        if (cp) {
+                            for (uint32_t i = 0; i < nc; i++)
+                                cp[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                            if (get_cm(p36_vk.physical, &nc, cp) == VK_SUCCESS) {
+                                for (uint32_t i = 0; i < nc; i++) {
+                                    if (cp[i].MSize == 16u && cp[i].NSize == 16u && cp[i].KSize == 16u &&
+                                        cp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        cp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        cp[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        cp[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        cp[i].scope == VK_SCOPE_SUBGROUP_KHR) {
+                                        has_16x16x16 = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            free(cp);
+                        }
+                    }
+                }
+                if (has_16x16x16) {
+                    vmm_enable = (VkPhysicalDeviceVulkanMemoryModelFeatures){
+                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
+                        .pNext = (void *)dci.pNext,
+                        .vulkanMemoryModel = VK_TRUE,
+                        .vulkanMemoryModelDeviceScope = vmm_q.vulkanMemoryModelDeviceScope,
+                    };
+                    coopmat_enable = (VkPhysicalDeviceCooperativeMatrixFeaturesKHR){
+                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+                        .pNext = &vmm_enable,
+                        .cooperativeMatrix = VK_TRUE,
+                    };
+                    dci.pNext = &coopmat_enable;
+                    dci.enabledExtensionCount = 1u;
+                    dci.ppEnabledExtensionNames = &cm_ext;
+                    p36_vk.have_coopmat = true;
+                    fprintf(stderr, "p36: Vulkan VK_KHR_cooperative_matrix (16x16x16 f16->f32): on\n");
+                }
+            }
+        }
+    }
+#endif
     if (vkCreateDevice(p36_vk.physical, &dci, NULL, &p36_vk.device) != VK_SUCCESS) goto fail;
     vkGetDeviceQueue(p36_vk.device, p36_vk.queue_family, 0, &p36_vk.queue);
     p36_vk_pc_load_unlocked();  /* before any pipeline is created; never fails the init */
@@ -1010,6 +1128,26 @@ fail:
     if (p36_vk.device) vkDestroyDevice(p36_vk.device, NULL);
     if (p36_vk.instance) vkDestroyInstance(p36_vk.instance, NULL);
     memset(&p36_vk, 0, sizeof(p36_vk));
+#ifdef P36_HAVE_CUDA
+    if (p36_gpu_cuda_selected()) {
+        if (!p36_cu_init()) {
+            pthread_mutex_unlock(&p36_vk_mu);
+            return 0;
+        }
+        p36_cu_state.active = true;
+        p36_vk.ready = true;
+        p36_vk.subgroup_size = 32u;
+        p36_vk.subgroup_arithmetic = true;
+        p36_vk.subgroup_clustered = true;
+        p36_vk.have_storage16 = true;
+        p36_vk.have_storage8 = true;
+        p36_vk.have_f16 = true;
+        p36_vk.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        if (lp_vk_t0) p36_load_prof_log("cuda_init", p36_load_prof_elapsed_ms(lp_vk_t0), 0);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return 1;
+    }
+#endif
     pthread_mutex_unlock(&p36_vk_mu);
     return 0;
 }

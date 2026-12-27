@@ -1,5 +1,6 @@
 void p36_gpu_set_dense_model(bool dense) {
     p36_gpu_dense_model = dense;
+    if (p36_cu_on()) return;
     /* Prewarm regardless of model class: MoE trunk tensors reach the same
      * K-quant decode/mmq kernels (see p36_gpu_matmul_k_quant_q8_scaled_tensor)
      * and some MoE files carry non-expert IQ3_S tensors too, so skipping this
@@ -71,11 +72,26 @@ void p36_gpu_set_streaming_expert_cache_layout(
 
 uint64_t p36_gpu_recommended_working_set_size(void) {
     if (!p36_vk.ready) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        uint64_t free_b = 0, total_b = 0;
+        return p36_cu_memory_info(&free_b, &total_b) ? total_b : 0;
+    }
+#endif
     return p36_vk_memory_total();
 }
 
 int p36_gpu_memory_headroom(uint64_t *free_bytes, int *is_uma) {
     if (!free_bytes || !p36_vk.ready) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        uint64_t free_b = 0, total_b = 0;
+        if (!p36_cu_memory_info(&free_b, &total_b)) return 0;
+        *free_bytes = free_b;
+        if (is_uma) *is_uma = 0;
+        return 1;
+    }
+#endif
     pthread_mutex_lock(&p36_vk_mu);
     uint64_t total = p36_vk_memory_total();
     uint64_t live = p36_gpu_live_bytes;
@@ -364,6 +380,20 @@ int p36_gpu_matmul_f16_tensor(p36_gpu_tensor *out,
                               uint64_t n_tok) {
     uint64_t elems = 0;
     if (!p36_u64_mul_ok(in_dim, out_dim, &elems)) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        const void *w = p36_gpu_weight_bytes(model_map, model_size, weight_offset, elems * sizeof(uint16_t));
+        if (!w || !out || !x || !n_tok) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(w, elems * sizeof(uint16_t));
+        int ok = wt != NULL &&
+                 p36_cu_matmul_f16((float *)p36_cu_ptr(out), p36_cu_ptr(wt), (const float *)p36_cu_ptr(x),
+                                   (uint32_t)n_tok, (uint32_t)out_dim, (uint32_t)in_dim, 1.0f);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     return p36_vk_matmul_dense(&p36_vk.matmul_f16, out, model_map, model_size, weight_offset,
                                elems * sizeof(uint16_t), in_dim, out_dim, x, n_tok, 1.0f);
 }
@@ -379,6 +409,20 @@ int p36_gpu_matmul_bf16_scaled_tensor(p36_gpu_tensor *out,
                                       float scale) {
     uint64_t elems = 0;
     if (!p36_u64_mul_ok(in_dim, out_dim, &elems)) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        const void *w = p36_gpu_weight_bytes(model_map, model_size, weight_offset, elems * sizeof(uint16_t));
+        if (!w || !out || !x || !n_tok) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(w, elems * sizeof(uint16_t));
+        int ok = wt != NULL &&
+                 p36_cu_matmul_bf16((float *)p36_cu_ptr(out), p36_cu_ptr(wt), (const float *)p36_cu_ptr(x),
+                                    (uint32_t)n_tok, (uint32_t)out_dim, (uint32_t)in_dim, scale);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     return p36_vk_matmul_dense(&p36_vk.matmul_bf16, out, model_map, model_size, weight_offset,
                                elems * sizeof(uint16_t), in_dim, out_dim, x, n_tok, scale);
 }
@@ -762,6 +806,21 @@ int p36_gpu_matmul_f32_scaled_tensor(p36_gpu_tensor *out,
     if (!p36_u64_mul_ok(n_tok, out_dim, &out_bytes) || !p36_u64_mul_ok(out_bytes, sizeof(float), &out_bytes)) return 0;
     if (!p36_u64_mul_ok(n_tok, in_dim, &in_bytes) || !p36_u64_mul_ok(in_bytes, sizeof(float), &in_bytes)) return 0;
     if (!p36_gpu_tensor_range_ok(out, 0, out_bytes) || !p36_gpu_tensor_range_ok(x, 0, in_bytes)) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        const void *w = p36_gpu_weight_bytes(model_map, model_size, weight_offset, elems * sizeof(float));
+        if (!w || !n_tok) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(w, elems * sizeof(float));
+        int ok = wt != NULL &&
+                 p36_cu_matmul_f32((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(wt),
+                                   (const float *)p36_cu_ptr(x),
+                                   (uint32_t)n_tok, (uint32_t)out_dim, (uint32_t)in_dim, scale);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     /* Fast mode keeps these small control matvecs on GPU: a host fallback
      * here would force a flush now that nothing else reads activations back

@@ -666,9 +666,9 @@ static void p36_vision_attention_worker(void *opaque, uint64_t row0, uint64_t ro
 static bool p36_vision_attention_ex(p36_engine *e, const float *qkv,
                                     float *out, uint32_t rows,
                                     uint32_t n_heads, uint32_t head_dim) {
-    const uint32_t embd = n_heads * head_dim;
 #if !defined(P36_NO_GPU)
     if (e->backend == P36_BACKEND_VULKAN) {
+        const uint32_t embd = n_heads * head_dim;
         uint64_t qkv_bytes = (uint64_t)rows * (embd * 3u) * sizeof(float);
         uint64_t out_bytes = (uint64_t)rows * embd * sizeof(float);
         p36_gpu_tensor *gqkv = p36_gpu_tensor_alloc_uninitialized(qkv_bytes);
@@ -1213,7 +1213,10 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
      * body field "image_max_tokens" (see p36_image_cap_*). */
     uint32_t vmin_tok = 0, vmax_tok = 0;
     p36_image_cap_effective(&vmin_tok, &vmax_tok);
-    struct timespec vt_start = {0}, vt_pre = {0}, vt_g1d = {0}, vt_end = {0}, vt_rd = {0};
+    struct timespec vt_start = {0}, vt_pre = {0};
+#ifndef P36_NO_GPU
+    struct timespec vt_g1d = {0}, vt_end = {0}, vt_rd = {0};
+#endif
     const bool vtimed_gpu = getenv("P36_VISION_TIME") != NULL;
     if (vtimed_gpu) clock_gettime(CLOCK_MONOTONIC, &vt_start);
     if (!e->vision_ready || !p36_image_preprocess_qwen3vl_ex(

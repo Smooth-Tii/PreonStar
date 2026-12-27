@@ -292,9 +292,14 @@ static void test_probe_stub(void) {
     /* Host memory is always probed from /proc/meminfo on Linux. */
     p36_mem_info mi;
     if (p36_mem_read_proc(&mi) && mi.has_mem_available) {
-        p36_auto_probe(&hw, false);
-        CHECK(hw.has_mem_available && hw.mem_available_bytes == mi.mem_available_bytes,
-              "probe fills MemAvailable");
+        /* Other processes move MemAvailable between the two reads, so look for one equal pair. */
+        bool same = false;
+        for (int i = 0; i < 100 && !same; i++) {
+            p36_auto_probe(&hw, false);
+            same = hw.has_mem_available && hw.mem_available_bytes == mi.mem_available_bytes;
+            if (!same) p36_mem_read_proc(&mi);
+        }
+        CHECK(same, "probe fills MemAvailable");
     }
 }
 

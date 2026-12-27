@@ -590,6 +590,18 @@ static void test_telemetry_metrics_golden(void) {
     telemetry_append_metrics(&b, &snap);
     TEST_ASSERT(!strcmp(b.ptr ? b.ptr : "", expected));
     buf_free(&b);
+
+    /* Counters of a long-running server keep every token and millisecond. */
+    snap.prompt_tokens_total = 123456789;
+    snap.tokens_predicted_total = 9007199254;
+    snap.prompt_seconds_total = 1234567.891;
+    snap.predicted_tokens_seconds = 0.1;
+    telemetry_append_metrics(&b, &snap);
+    TEST_ASSERT(strstr(b.ptr, "\nllamacpp:prompt_tokens_total 123456789\n") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\nllamacpp:tokens_predicted_total 9007199254\n") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\nllamacpp:prompt_seconds_total 1234567.891\n") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\nllamacpp:predicted_tokens_seconds 0.1\n") != NULL);
+    buf_free(&b);
 }
 
 static void test_telemetry_slots_json(void) {

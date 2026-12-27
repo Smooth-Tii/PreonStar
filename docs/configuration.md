@@ -38,6 +38,25 @@ governor, compiled `.spv` shaders, and local models in `./gguf/`), run:
 ./p36 --doctor
 ```
 
+## Backend Selection
+
+Select a backend with CLI flags or environment variables. See [backends.md](backends.md) for build requirements and device details.
+
+| Flag | Backend | Supported binaries | Scope |
+| --- | --- | --- | --- |
+| `--vulkan` / `--backend vulkan` | Vulkan (default) | `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval` (`p36-stage` uses Vulkan by default) | BC-250 and generic Vulkan 1.1+ GPUs (`GGUF` and `BCQ`) |
+| `--cuda` | Standalone CUDA | `p36`, `p36-server`, `p36-bench`, `p36-stage --qwen4` | Secondary backend for distributed `Qwen4-35B-A3B` BCQ inference (`WITH_CUDA=1` build only) |
+| `--cpu` / `--backend cpu` | CPU reference | `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval` | Reference and debug use |
+
+Run `./p36 --cuda`, `./p36-server --cuda`, `./p36-bench --cuda`, or `./p36-stage --qwen4 --cuda` to use standalone CUDA. `p36-agent` and `p36-eval` reject `--cuda`.
+
+Use these environment variables in [env-vars.md](env-vars.md#2-performance--kernel-tuning) to control which backend runs and how kernels execute:
+
+- `P36_CUDA_BACKEND`: enables standalone CUDA when set to `1` (equivalent to `--cuda`).
+- `P36_CUDA_DEVICE`: selects the NVIDIA GPU index on multi-GPU hosts.
+- `P36_CUDA_PROF`: prints per-op-family CUDA GPU timings on exit when set to `1`.
+- `P36_VK_COOPMAT`: disables Vulkan `VK_KHR_cooperative_matrix` BCQ prefill shaders when set to `0`.
+
 ## Thinking Modes
 
 Qwen3.6-35B-A3B and Qwen3.8-27B have distinct non-thinking and thinking modes.
@@ -354,6 +373,7 @@ list of all `getenv()` variables in `src/`, see [env-vars.md](env-vars.md).
 | `P36_POWER_HINT` | `auto` | BC-250 CPU power hint: `auto`, `off`, `listener`, or `sysfs` (`P36_POWER_HINT_PORT` default `47800`, `P36_POWER_HINT_IDLE_S` default `60`, `P36_POWER_HINT_NAME`). |
 | `P36_VK_PIPELINE_CACHE` | off | `=1` enables loading/saving the persistent Vulkan `VkPipelineCache` under `$XDG_CACHE_HOME/p36/pipeline_cache.bin` (or `~/.cache/p36/`). |
 | `P36_MTP_HOT_HEAD` | on | `=0` disables hot-row-only drafting on bucketed BCQ `lm_head` (falls back to full `lm_head` for MTP draft). |
+| `P36_BCQ_VRAM_BLOCK_MIB` | off | Size of a weight block for the VRAM carve-out of an APU. The driver uses that memory only for buffers that fit as a whole, and the normal blocks of up to 2 GiB do not. The first weight between 75% and 100% of this size gets a block of its own. It applies to every BCQ model that uses the BCQ arena, not only Qwen4. `320` suits a 384 MiB carve-out with Qwen4-35B-A3B. |
 | `P36_MTP_SCRIPT_HEAD` | on | `=0` disables per-session script filtering on bucketed BCQ `lm_head` (keeps all hot rows active). |
 | `P36_FH_DISABLE` | off | `=1` disables the BCQ-native FlashHead MTP draft path (`bcq_fh_*`) and falls back to bucketed/full `lm_head`. |
 | `P36_FH_TOPP` | `32` | FlashHead candidate shortlist width (`1..64`) when FlashHead is active. |

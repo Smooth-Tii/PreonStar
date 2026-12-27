@@ -9,20 +9,33 @@ old paths need rewriting.
 
 | Path | What it is |
 |---|---|
-| `src/` | Engine entry points, protocol and helper headers (`p36.c`, `p36.h`, `p36_*.c/.h/.inc`), unity build. |
+| `src/` | Engine entry points, protocol and helper headers (`p36.c`, `p36.h`, `p36_*.c/.h/.inc`), standalone CUDA backend (`p36_cuda.cu`, `p36_cuda.h`), unity build. |
 | `src/core/` | Engine core slices (`core_*.inc`): loaders (GGUF, BCQ), CPU/GPU forward, Qwen4 pool and stages. |
-| `src/vulkan/` | Vulkan backend slices (`vk_*.inc`). |
+| `src/vulkan/` | Vulkan backend slices (`vk_*.inc`) and standalone CUDA dispatch glue (`vk_01b_cuda.inc`). |
 | `src/server/` | `p36-server` slices (`server_*.inc`): HTTP, chat API, option parsing (`server_18`), `main()` (`server_19_main.inc`), and the server unit tests (`server_20`..`server_24`, built by `p36_test --server`). |
 | `src/agent/` | `p36-agent` slices. |
 | `src/eval/` | `p36-eval` slices (`eval_01..07_*.inc`): options, TUI, prompt building, answer extraction, regrading, self-tests/run loop, case reports. `src/p36_eval.c` keeps the includes, types, globals and `main()`. |
 | `third_party/` | Vendored libraries: `iris/` image decoders, `linenoise.{c,h}`, `rax.{c,h,malloc.h}`. |
-| `vulkan/` | GLSL compute shaders (`*.comp`). The Makefile builds the `.spv` outputs, and git does not track them. |
+| `vulkan/` | GLSL compute shaders (`*.comp`) and `VK_KHR_cooperative_matrix` shaders (`*_cm.comp`). The Makefile builds the `.spv` outputs, and git does not track them. |
 | `tools/` | `gguf-tools/` (quantize, imatrix, quality-testing) and `packaging/` (AUR PKGBUILD). |
-| `tests/` | Unit and parity tests (`make check`, `make test-distributed`). |
+| `tests/` | Unit, parity, and CUDA tests (`make check`, `make test-distributed`, `tests/test_cuda.cu`). |
 | `scripts/` | Helper scripts (`download_model.sh`, `bcq_gguf_pointer.py`, `p36_prof.py`) and the `glslc` wrapper. |
 | `docs/` | Guides, `changelog.md`, `AGENT.md`, `CLAUDE.md`, `MAP.md`, `COMPAT.md`, `MODEL_CARD.md`, `EVAL_DATA.md`, `QA_BEFORE_RELEASES.md`, `BUG_TRACKER.md`, `SPEEDUP.md`, `ROADMAP.md`, `roadmap/`, `assets/logo.svg`, historical `changelog.txt`, and `research/`. |
 | `docs/research/` | Optimization-campaign records, `evidence/`, `karpathy/`, `dir-steering/`, tracked `logs/`, historical `reports/`, and `speed-bench/`. Not part of the build. |
 | `.github/` | CI/release workflows, issue/PR templates, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, and `SECURITY.md`. |
+
+### Standalone CUDA and Cooperative Matrix files
+
+| Path | Purpose |
+|---|---|
+| [`src/p36_cuda.cu`](../src/p36_cuda.cu) | Standalone native CUDA kernels, cuBLAS dense prefill, and CUDA memory manager (`WITH_CUDA=1`). |
+| [`src/p36_cuda.h`](../src/p36_cuda.h) | C interface header for standalone CUDA backend calls (`p36_cu_*`). |
+| [`src/vulkan/vk_01b_cuda.inc`](../src/vulkan/vk_01b_cuda.inc) | GPU dispatch glue that routes BCQ ops to standalone CUDA when `--cuda` or `P36_CUDA_BACKEND=1` is active. |
+| [`tests/test_cuda.cu`](../tests/test_cuda.cu) | Standalone CUDA parity and MoE benchmark test (`make WITH_CUDA=1 tests/test_cuda`). |
+| [`vulkan/bcq_dense_q6r_mm_cm.comp`](../vulkan/bcq_dense_q6r_mm_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for BCQ `q6r` dense weights. |
+| [`vulkan/bcq_dense_q8r_mm_cm.comp`](../vulkan/bcq_dense_q8r_mm_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for BCQ `q8r` dense weights. |
+| [`vulkan/bcq_moe_gate_up_grp_cm.comp`](../vulkan/bcq_moe_gate_up_grp_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for grouped BCQ MoE gate-up weights. |
+| [`vulkan/bcq_moe_down_grp_cm.comp`](../vulkan/bcq_moe_down_grp_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for grouped BCQ MoE down weights. |
 
 ## Moved (2026-12-21 repo root redesign)
 
@@ -96,6 +109,8 @@ sed -i -e 's#\bkarpathy/#research/karpathy/#g' -e 's#\bdir-steering/#research/di
   own rule.
 - Equivalence of the pattern rules was checked by comparing the sorted
   `make -n -B all` output before and after (identical, 615 lines).
+- `Makefile` supports `WITH_CUDA=1` (default `0`) with `CUDA_DIR` and `CUDA_ARCH` (default `native`). This option compiles `p36_cuda.o` and `tests/test_cuda`.
+- The four `vulkan/*_cm.comp` shaders belong to `SPV_VK13` and compile with `--target-env=vulkan1.3 -O`.
 
 ## Local-only leftovers
 

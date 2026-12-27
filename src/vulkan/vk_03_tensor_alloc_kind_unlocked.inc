@@ -69,6 +69,7 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool de
         free(tensor);
         return NULL;
     }
+    tensor->memory_bytes = req.size;
     if (clear) memset(tensor->data, 0, (size_t)tensor->alloc_bytes);
     p36_vk_last_alloc_mem_flags = p36_vk.mem_props.memoryTypes[mt].propertyFlags;
 
@@ -174,6 +175,13 @@ static void p36_vk_tensor_free_unlocked(p36_gpu_tensor *tensor) {
     if (!tensor->owner) {
         p36_gpu_live_bytes -= tensor->bytes;
         if (tensor->private_scratch) p36_vk_private_bytes -= tensor->private_charge;
+#ifdef P36_HAVE_CUDA
+        if (p36_cu_on()) {
+            p36_cu_tensor_free_unlocked(tensor);
+            free(tensor);
+            return;
+        }
+#endif
         if (tensor->data) vkUnmapMemory(p36_vk.device, tensor->memory);
         if (tensor->memory) vkFreeMemory(p36_vk.device, tensor->memory, NULL);
         if (tensor->buffer) vkDestroyBuffer(p36_vk.device, tensor->buffer, NULL);
@@ -194,7 +202,6 @@ static void p36_vk_tensor_retire_unlocked(p36_gpu_tensor *tensor) {
         if (p36_vk_private_pool_n < P36_VK_PRIVATE_POOL_CAP) {
             p36_vk_private_pool[p36_vk_private_pool_n++] = tensor;
         } else {
-            p36_vk_private_pool[p36_vk_private_pool_rr]->bytes = 0;
             p36_vk_tensor_free_unlocked(p36_vk_private_pool[p36_vk_private_pool_rr]);
             p36_vk_private_pool[p36_vk_private_pool_rr] = tensor;
             p36_vk_private_pool_rr =
@@ -202,12 +209,12 @@ static void p36_vk_tensor_retire_unlocked(p36_gpu_tensor *tensor) {
         }
     } else if (!tensor->owner && !tensor->device_local && tensor->data &&
         tensor->alloc_bytes <= P36_VK_POOL_MAX_BYTES) {
+        /* A pooled tensor leaves the live-byte count here, not again when the pool is evicted or drained. */
         p36_gpu_live_bytes -= tensor->bytes;
+        tensor->bytes = 0;
         if (p36_vk_pool_n < P36_VK_POOL_CAP) {
             p36_vk_pool[p36_vk_pool_n++] = tensor;
         } else {
-            /* Pooled entries already left the live-byte count at retire. */
-            p36_vk_pool[p36_vk_pool_rr]->bytes = 0;
             p36_vk_tensor_free_unlocked(p36_vk_pool[p36_vk_pool_rr]);
             p36_vk_pool[p36_vk_pool_rr] = tensor;
             p36_vk_pool_rr = (p36_vk_pool_rr + 1u) % P36_VK_POOL_CAP;

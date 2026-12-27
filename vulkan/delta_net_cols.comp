@@ -6,11 +6,13 @@
 #endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
-/* Prefill-only delta-net: four wave32s own four state columns and share the
- * q/k vector which is otherwise reread once per column. */
+/* Prefill-only delta-net: eight wave32s own eight state columns and stage BT=8
+ * tokens of q/k/v/gb in shared memory per barrier (16x fewer barriers and 2x
+ * fewer global q/k reads than 4-col 1-token staging; bit-exact per-column order). */
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef P36_STATE_F16
 layout(set = 0, binding = 0) buffer State {
@@ -42,10 +44,6 @@ layout(set = 0, binding = 5) writeonly buffer Output {
     float y[];
 };
 
-/* [tok0, tok_end) window: the host slices big prefill chunks into short
- * runs so each run's q/k/v stream stays L2-resident; the state row carries
- * across runs through global memory, so the per-column chain order (and
- * the numerics) is identical to one full-length run. */
 layout(push_constant) uniform Push {
     uint n_heads;
     uint state_dim;
@@ -56,59 +54,84 @@ layout(push_constant) uniform Push {
 const uint N = 128u;
 const uint LANES = 32u;
 const uint ROWS_PER_LANE = N / LANES;
-const uint COLS = 4u;
+const uint COLS = 8u;
+const uint BT = 8u;
 
-shared float qtile[N];
-shared float ktile[N];
+shared float qtile[BT * N];
+shared float ktile[BT * N];
+shared float vtile[BT * COLS];
+shared float gtile[BT];
+shared float btile[BT];
 
 void main(void) {
-    uint h = gl_WorkGroupID.x;
-    uint j = gl_WorkGroupID.y * COLS + gl_SubgroupID;
-    uint lid = gl_LocalInvocationID.x;
-    uint lane = gl_SubgroupInvocationID;
+    const uint h = gl_WorkGroupID.x;
+    const uint col0 = gl_WorkGroupID.y * COLS;
+    const uint sg = gl_SubgroupID;
+    const uint j = col0 + sg;
+    const uint lane = gl_SubgroupInvocationID;
     if (h >= pc.n_heads || j >= N || pc.state_dim != N) return;
 
-    uint mat = h * N * N;
-    float norm = inversesqrt(float(N));
+    const uint mat = h * N * N;
+    const float norm = inversesqrt(float(N));
     float shard[4];
 
-    for (uint r = 0u; r < ROWS_PER_LANE; r++) {
-        uint i = r * LANES + lane;
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; r++) {
+        const uint i = r * LANES + lane;
         shard[r] = float(s[mat + i * N + j]);
     }
 
-    for (uint tok = pc.tok0; tok < pc.tok_end; tok++) {
-        uint vec = tok * pc.n_heads * N + h * N;
-        if (lid < N) {
-            qtile[lid] = q[vec + lid];
-            ktile[lid] = k[vec + lid];
+    for (uint t0 = pc.tok0; t0 < pc.tok_end; t0 += BT) {
+        const uint n_batch = min(BT, pc.tok_end - t0);
+        if (sg < n_batch) {
+            const uint tok = t0 + sg;
+            const uint vec = tok * pc.n_heads * N + h * N;
+            const uint base = sg * N;
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; r++) {
+                const uint idx = r * LANES + lane;
+                qtile[base + idx] = q[vec + idx];
+                ktile[base + idx] = k[vec + idx];
+            }
+            if (lane < COLS) {
+                vtile[sg * COLS + lane] = v[vec + col0 + lane];
+            }
+            if (lane == 0u) {
+                gtile[sg] = gb[tok * 2u * pc.n_heads + h];
+                btile[sg] = gb[tok * 2u * pc.n_heads + pc.n_heads + h];
+            }
         }
         barrier();
-        float decay = gb[tok * 2u * pc.n_heads + h];
-        float beta = gb[tok * 2u * pc.n_heads + pc.n_heads + h];
 
-        float sk_part = 0.0;
-        for (uint r = 0u; r < ROWS_PER_LANE; r++) {
-            uint i = r * LANES + lane;
-            shard[r] *= decay;
-            sk_part = fma(shard[r], ktile[i], sk_part);
-        }
-        float sk = subgroupAdd(sk_part);
-        float d = (v[vec + j] - sk) * beta;
+        for (uint b = 0u; b < n_batch; b++) {
+            const uint base = b * N;
+            const float decay = gtile[b];
+            const float beta = btile[b];
 
-        float out_part = 0.0;
-        for (uint r = 0u; r < ROWS_PER_LANE; r++) {
-            uint i = r * LANES + lane;
-            shard[r] = fma(ktile[i], d, shard[r]);
-            out_part = fma(shard[r], qtile[i], out_part);
+            float sk_part = 0.0;
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; r++) {
+                const uint i = r * LANES + lane;
+                shard[r] *= decay;
+                sk_part = fma(shard[r], ktile[base + i], sk_part);
+            }
+            const float sk = subgroupAdd(sk_part);
+            const float d = (vtile[b * COLS + sg] - sk) * beta;
+
+            float out_part = 0.0;
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; r++) {
+                const uint i = r * LANES + lane;
+                shard[r] = fma(ktile[base + i], d, shard[r]);
+                out_part = fma(shard[r], qtile[base + i], out_part);
+            }
+            const float outj = subgroupAdd(out_part);
+            if (lane == 0u) {
+                const uint yvec = (t0 + b) * pc.n_heads * N + h * N;
+                y[yvec + j] = outj * norm;
+            }
         }
-        float outj = subgroupAdd(out_part);
-        if (lane == 0u) y[vec + j] = outj * norm;
         barrier();
     }
 
-    for (uint r = 0u; r < ROWS_PER_LANE; r++) {
-        uint i = r * LANES + lane;
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; r++) {
+        const uint i = r * LANES + lane;
 #ifdef P36_STATE_F16
         s[mat + i * N + j] = float16_t(shard[r]);
 #else

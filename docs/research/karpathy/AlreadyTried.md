@@ -5359,3 +5359,11 @@ Headline progression (`bench_suite.py`, clean tree, no temp env vars):
 * **L3 `bcq_dense_q6r_m2` `f16vec2`:** regressed `658.56 -> 673.37 ms` (+14.8 ms, DRAM-bound at `M=2`). Reverted.
 * **L4 static truncation of ID-sorted `lm_head_perm[:72700]`:** `47627` (`id < 151936`) lifted EN/code (`197.4` greedy / `154.8` chat med), but regressed PT `134.9 -> 116.1 / 109.9` (-13.9% / -18.5%) and ZH `129.0 -> 125.7 / 106.7` (-2.6% / -17.3%) because multilingual words live at high IDs (`clara` 181994, `memória` 195514, `exemplos` 219491, `modernos` 221206). Superseded by R3 dynamic script-masked draft head.
 * **R4 `bcq_dense_q6r_m4` `RN=2/4` single-buffered `f16vec2`:** regressed `99.71 -> 120.71 / 131.76 ms` (XCOAL reg pressure). Reverted.
+
+## 2026-12-27 Sampled MTP readback on BC-250
+
+A narrower pack for k=1..64 and p<=0.95 without penalties or biases reduced
+full reads from 0.894 to 0.415 per cycle on a warm Qwen4 BCQ run. Median
+paired T=1 decode gain +2.92% (32 pairs). Retain the FP32 bounds and the
+frequency-penalty fallback even where they cost reads. See the
+[conditions and numerical checks](evidence/raw/sampled-mtp-pack-VERDICT.md).

@@ -32,6 +32,7 @@ To-dos at a glance. Details, measurements, and acceptance criteria live in
 
 ## Decode kernels
 
+- [x] [Sampled MTP pack](research/karpathy/evidence/raw/sampled-mtp-pack-VERDICT.md) for small top-k: fewer full readbacks, with FP32 boundary and frequency-penalty checks.
 - [x] Q4_K decode at 1 row per workgroup (+1.37% MoE decode, bit-identical, dense neutral)
 - [x] IQ3_XXS MoE down sum-decode on the gate/up lane map (+4.70% MoE decode, reordered sums, NLL-checked)
 - [x] Q3_K down: bytes preloaded + 4 rows per workgroup instead of the lane map (-60% kernel, +0.72% MoE decode, bit-identical)

@@ -11,6 +11,7 @@
  */
 #include "vk_00_now_ns.inc"
 #include "vk_01_prof_reset.inc"
+#include "vk_01b_cuda.inc"
 #include "vk_02_use_attn_qtile2.inc"
 #include "vk_03_tensor_alloc_kind_unlocked.inc"
 #include "vk_04_arena_plan_unlocked.inc"

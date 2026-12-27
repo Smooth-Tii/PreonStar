@@ -59,13 +59,24 @@ Known gaps:
   It does not use the optional 20-tensor embedded NextN block as a proxy for the
   quant recipe.
 
+## Backends and hardware
+
+| Backend | Build | Hardware | Supported models | Status |
+| --- | --- | --- | --- | --- |
+| BC-250 Vulkan (`--vulkan`) | `make vulkan-bc250` or `make` | AMD BC-250 (`gfx1013`, 16 GB UMA) | GGUF and BCQ | Primary, *tested* |
+| Generic Vulkan (`--vulkan`) | `make` or `make vulkan-generic` | Discrete NVIDIA, AMD, Intel GPUs (Vulkan 1.1+, `shaderFloat64`, `shaderInt64`) | GGUF and BCQ | *Tested* on RTX 3080 (`Qwen4-35B-A3B` BCQ with `VK_KHR_cooperative_matrix`) |
+| Standalone CUDA (`--cuda`) | `make WITH_CUDA=1` | NVIDIA GPUs (Ampere+ `SM >= 8.0` Tensor Core MoE; `SM < 8.0` portable fallback; `cuBLAS` dense prefill) | `Qwen4-35B-A3B` BCQ only | Secondary, for distributed inference only. *Tested* on RTX 3080 |
+| CPU (`--cpu`) | `make cpu` or `--cpu` | Host x86_64 CPU | GGUF and BCQ | Reference and debug only |
+| Metal/macOS, Windows | None | Apple / Windows hosts | None | Not supported |
+
+Generic Vulkan loads `vulkan_w32/` shaders on 32-lane subgroup GPUs. It auto-enables `VK_KHR_cooperative_matrix` (`16x16x16` F16 to F32) when Vulkan 1.2+, F16, and 32-lane subgroups exist. Discrete GPUs store BCQ weights and scratch in unmapped device-local VRAM.
+
+Standalone CUDA skips Vulkan startup completely. Use `--vulkan` for GGUF models and `Inkling-2-Mini`. See [backends.md](backends.md) and [configuration.md](configuration.md) for build flags and runtime options.
+
 ## Runtime features
 
 | Feature | Status |
 | --- | --- |
-| Vulkan (AMD BC-250, RADV) | Primary, *tested*. A generic Vulkan 1.1+ build exists (untuned and unvalidated on other GPUs); 32-lane subgroup GPUs load `vulkan_w32/` shaders |
-| CUDA, Metal/macOS, Windows | No |
-| CPU backend | Reference/debug only, not a production path |
 | Expert streaming from SSD | Yes (`--ssd-streaming`) for GGUF MoE models larger than RAM |
 | MTP (in-file / companion draft head) | **Qwen4-35B-A3B (BCQ & GGUF)**: *tested* major speedup (`--mtp-draft 5 --mtp-margin 1.0`, FlashHead / script-masked hot `lm_head`; 143.6 t/s on BCQ v3.0, 149–197 t/s on BCQ-M). **Qwen3.6 / Qwen3.8**: optional (`--mtp-draft 1` default), experimental slight speedup or net loss on BC-250 |
 | External draft-model speculative decoding (DFlash, EAGLE, ...) | No |

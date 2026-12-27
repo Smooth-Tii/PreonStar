@@ -613,6 +613,7 @@ struct server_slot {
     api_style pending_api;
     char *pending_tools;
     int continued_last_store_tokens;
+    bool kv_bypass;   /* the live state is from a "cache_prompt": false request: no disk KV load or store */
     job *assigned;
     const p36_tokens *active_prompt;   /* prompt of the running job, under srv->mu */
     bool busy;

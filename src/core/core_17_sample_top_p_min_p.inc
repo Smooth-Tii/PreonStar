@@ -500,10 +500,11 @@ static bool p36_spec_dist_from_full_logits(p36_spec_dist *out,
 }
 
 #ifndef P36_NO_GPU
+static const float p36_spec_wide_cut = -11.5129f; /* log(1e-5) */
+
 /* Decode one row of vulkan/spec_logits_pack.comp into an exact p36_spec_dist.
  * Returns false whenever the packed candidate list cannot prove exactness
- * (overflow, incomplete nucleus/top-k), telling the caller to fall back to
- * full-row host readback for that row. */
+ * (overflow, incomplete nucleus/top-k). Read the full row in that case. */
 static bool p36_spec_dist_from_packed(p36_spec_dist *out,
                                       const uint32_t *pack_u,
                                       uint32_t row, uint32_t rows, uint32_t cap,
@@ -586,11 +587,9 @@ static bool p36_spec_dist_from_packed(p36_spec_dist *out,
         }
         /* Fewer than top_k candidates passed cut_scaled (peaked row). */
         const float cut_prob = expf(cut_scaled);
-        if (top_p >= 1.0f && min_p > 0.0f && cut_prob < min_p) {
-            return p36_spec_dist_from_sorted_cands(out, ids, vals, (int)n,
-                                                   temperature, (int)n, top_p, min_p);
-        }
-        if (top_p < 1.0f) {
+        /* Even at top_p == 1 a raw weight just below min_p can survive
+         * the normalized FP32 comparison. Use the same proof for both. */
+        if (top_p < 1.0f || min_p > 0.0f) {
             float probs[P36_GPU_SPEC_PACK_CAP];
             float s_cand = 0.0f;
             for (uint32_t i = 0; i < n; i++) {
@@ -598,25 +597,31 @@ static bool p36_spec_dist_from_packed(p36_spec_dist *out,
                 s_cand += probs[i];
             }
             if (!(s_cand > 0.0f) || !isfinite(s_cand)) return false;
-            const float s_hi = s_cand + (float)(top_k - (int)n) * cut_prob;
-            const float min_prob_lo = (probs[0] / s_cand) * min_p;
+            /* The full row sums up to 1024 positive floats sequentially.
+             * Bound its rounding error as well as the omitted mass. Compare
+             * opposite endpoints for min-p: both sides round independently. */
+            const float missing = (float)(top_k - (int)n);
+            const float margin = (top_k + 2) * FLT_EPSILON;
+            const float s_lo = s_cand * (1.0f - margin);
+            const float s_hi = (s_cand + missing * cut_prob) * (1.0f + margin);
+            const float min_prob_lo = (probs[0] / s_lo) * min_p;
             const float min_prob_hi = (probs[0] / s_hi) * min_p;
             uint32_t f_lo = 0, f_hi = 0;
             float fs_lo = 0.0f, fs_hi = 0.0f;
             bool stopped_hi = false;
             for (uint32_t i = 0; i < n; i++) {
-                if (i > 0 && probs[i] / s_cand < min_prob_lo) break;
+                if (i > 0 && probs[i] / s_hi < min_prob_lo) break;
                 fs_lo += probs[i];
                 f_lo++;
-                if (fs_lo / s_cand >= top_p) break;
+                if (fs_lo / s_lo >= top_p) break;
             }
             for (uint32_t i = 0; i < n; i++) {
-                if (i > 0 && probs[i] / s_hi < min_prob_hi) { stopped_hi = true; break; }
+                if (i > 0 && probs[i] / s_lo < min_prob_hi) { stopped_hi = true; break; }
                 fs_hi += probs[i];
                 f_hi++;
                 if (fs_hi / s_hi >= top_p) { stopped_hi = true; break; }
             }
-            if (!stopped_hi && min_p > 0.0f && cut_prob < min_p) stopped_hi = true;
+            if (!stopped_hi && cut_prob / s_lo < min_prob_hi) stopped_hi = true;
             if (f_lo > 0u && f_lo == f_hi && stopped_hi) {
                 if (!p36_spec_dist_ensure(out, (int)f_lo)) return false;
                 for (uint32_t i = 0; i < f_lo; i++) {

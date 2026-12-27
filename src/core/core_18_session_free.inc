@@ -275,6 +275,33 @@ static int p36_session_refuse_image_pads(p36_session *s, const p36_tokens *promp
     return 1;
 }
 
+/* Only after a reset for a new, validated prompt. No live prefix, stage
+ * snapshot or speculative tail may depend on the old KV. Leave the next
+ * long prompt alone and avoid churn near the initial allocation size. */
+static void p36_session_trim_reset_kv(p36_session *s, int prompt_len) {
+#ifndef P36_NO_GPU
+    if (!s->engine || s->engine->variant != P36_VARIANT_QWEN4EXP ||
+        !p36_engine_uses_vulkan_runtime(s->engine) || s->engine->qpool ||
+        s->checkpoint_valid || s->checkpoint.len || s->vision_state ||
+        s->spec_tail_valid || s->mtp_draft_valid) return;
+    p36_vulkan_runtime *rt = s->runtime;
+    const uint32_t cap = p36_kv_initial_cap(s->ctx_size);
+    if (!rt || rt->layer_lo || rt->layer_hi != P36_N_LAYER || rt->mflashkv ||
+        prompt_len <= 0 || (uint32_t)prompt_len > cap / 2u) return;
+    for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
+        p36_vulkan_full_attn_cache *c = il == P36_N_LAYER ? &rt->mtp_full : &rt->full[il];
+        if (!c->k || !c->v || c->paged || c->cap < 2u * cap) continue;
+        /* The resize keeps the old pair on failure. Capacities may differ
+         * between layers, just as after a failed growth. SealKV keeps its
+         * header and ring even with zero committed rows. */
+        if (!p36_vulkan_cache_resize(c, cap, 0)) break;
+    }
+#else
+    (void)s;
+    (void)prompt_len;
+#endif
+}
+
 static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {
         if (err && errlen) snprintf(err, errlen, "invalid sync arguments");
@@ -323,6 +350,7 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     s->mtp_draft_token = -1;
     s->checkpoint.len = 0;
     s->checkpoint_valid = false;
+    p36_session_trim_reset_kv(s, prompt->len);
     return p36_session_prefill_range(s, prompt, 0, err, errlen);
 }
 
@@ -386,6 +414,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
         first_image = s->vision_count;
     } else {
         p36_session_invalidate(s);
+        p36_session_trim_reset_kv(s, prompt->len);
     }
     p36_vision_span *identities = realloc(s->vision_spans, image_count * sizeof(*identities));
     if (!identities) {

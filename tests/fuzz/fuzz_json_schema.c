@@ -29,11 +29,7 @@ static void check_output(const p36_js_schema *sch, const uint8_t *data, size_t s
         if (!step) {
             ok = false;
             assert(st.bad);
-            /* note: p36_js_complete may still read true here - the generic
-             * skeleton can accept the root's closing '}' (reaching DONE)
-             * while the schema cursor rejects it (e.g. missing required).
-             * That state is always discarded: callers restore the last
-             * snapshot, and p36_js_try only publishes successful states. */
+            assert(!p36_js_complete(&st));
             p36_js_state restored;
             assert(p36_js_snapshot_restore(&restored, &snap));
             assert(memcmp(&restored, &snap_state, sizeof(restored)) == 0);

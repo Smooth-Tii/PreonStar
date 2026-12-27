@@ -1,4 +1,178 @@
-# Distributed inference (optional, Inkling-2-Mini only)
+# Distributed inference
+
+PreonStar supports two distributed inference modes outside the single-node release gates in `docs/QA_BEFORE_RELEASES.md`. Use `--qpool` to run Qwen4-35B-A3B BCQ-M across two or three machines. Use `--pool-connect` to run Inkling-2-Mini across two machines.
+
+## Qwen4-35B-A3B BCQ-M (--qpool)
+
+You can split one Qwen4-35B-A3B BCQ-M model (`40` layers) across one coordinator and one or two workers. Only the FP32 residual boundary (`8192` floats, `32 KiB/token`) and token IDs cross the network.
+
+### Architecture
+
+- **Coordinator (`p36-server --qpool`)**: Runs embeddings, the `20.27 GiB` host-mmap PLE n-gram table, and layers `[0, C1)`.
+- **One worker (`--qpool-cuts C1`)**: Runs layers `[C1, 40)`, the bucketed `lm_head`, the sampler, and the MTP head.
+- **Two workers (`--qpool-cuts C1,C2`)**: Worker A runs `[C1, C2)` and returns hidden states to the coordinator, which forwards them to worker B `[C2, 40)`.
+- **Order A**: A discrete-GPU host runs `p36-server --qpool` (`[0, C1)`), and an AMD BC-250 runs the worker (`[C1, 40)` + head + MTP).
+- **Order B**: An AMD BC-250 runs `p36-server --qpool` (`[0, C1)`), and a discrete-GPU host runs the worker (`[C1, 40)` + head + MTP).
+- **Async sender (`q4p_tx_main`)**: Two alternating buffers in `core_qwen4_pool.inc` send the `16.0 MiB` 512-token prefill boundary while the coordinator computes the next chunk.
+- **Wire protocol v5**: `src/p36_qstage_proto.h` defines `QS_PROTO_VERSION 5` over KL RPC with priority decode (`QS_F_PRIO`), batched decode (`QS_STEP_BATCH`), and snapshots (`QS_SNAPSHOT`/`QS_ROLLBACK`).
+
+### Cut and backend choice
+
+Cut placement depends on the free VRAM and session count on each GPU. On `[0, 24)` with `-ctk q8_0 -ctv q4_0`, each `8192`-token session uses about `210 MiB` of KV cache.
+
+- **Standalone CUDA (`--cuda`)**: Secondary backend that exists only for this distributed mode. It gets less attention than the BC-250 Vulkan runtime. Requires a `WITH_CUDA=1` build and skips Vulkan init completely. Set `P36_CUDA_DEVICE` to select a GPU on multi-GPU hosts.
+- **Generic Vulkan (`--vulkan`)**: Works on NVIDIA, AMD, and Intel GPUs. It enables `VK_KHR_cooperative_matrix` (`16x16x16` F16 to F32) automatically when supported (`P36_VK_COOPMAT=0` disables it).
+
+Zero Vulkan init in `--cuda` mode frees VRAM on 10 GiB GPUs. On an RTX 3080 (`~9.15 GiB` free), `--cuda` fits `A26 s1` (`423 MiB` free) and `A24 s4` (`313 MiB` free). Generic Vulkan fits `A24 s1` (`1,161 MiB` free) and `A22 s4` (`8,683 MiB` used).
+
+Both nodes must match model fingerprint (`bcq.json`), context length (`-c`/`--ctx`), `--prefill-chunk`, and KV types (`-ctk`/`-ctv`).
+
+#### Launch: Standalone CUDA (Order A)
+
+Use these commands for a discrete NVIDIA GPU coordinator (`--cuda`) and an AMD BC-250 worker (`WORKER_IP`).
+
+1. Start the worker on the AMD BC-250 for `A26 s1` (`--range 26 40`).
+
+```sh
+./p36-stage --qwen4 --role worker --listen WORKER_IP 9921 \
+  -m ~/bcq-models/qwen4-35b-bcq-m --range 26 40 \
+  --ctx 8192 --prefill-chunk 512 --sessions 1 \
+  -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
+```
+
+2. Start the coordinator on the NVIDIA GPU host for `A26 s1`.
+
+```sh
+./p36-server --cuda --host 0.0.0.0 --port 8010 \
+  -c 8192 --prefill-chunk 512 -ctk q8_0 -ctv q4_0 --qpool-mtp on \
+  -m ~/bcq/packed_qwen4_35b_bcq_m \
+  --qpool WORKER_IP:9921 --qpool-cuts 26
+```
+
+3. Change the cut to `24` and set four sessions on both nodes for `A24 s4`.
+
+```sh
+# worker node (BC-250)
+./p36-stage --qwen4 --role worker --listen WORKER_IP 9921 \
+  -m ~/bcq-models/qwen4-35b-bcq-m --range 24 40 \
+  --ctx 8192 --prefill-chunk 512 --sessions 4 \
+  -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
+
+# coordinator node (NVIDIA GPU)
+./p36-server --cuda --host 0.0.0.0 --port 8010 \
+  -c 8192 --prefill-chunk 512 --batched-session 4 \
+  -ctk q8_0 -ctv q4_0 --qpool-mtp on \
+  -m ~/bcq/packed_qwen4_35b_bcq_m \
+  --qpool WORKER_IP:9921 --qpool-cuts 24
+```
+
+#### Launch: Generic Vulkan (Order A)
+
+Use `--vulkan` when you run without CUDA or when you want portable Vulkan runs across GPUs.
+
+1. Start the worker on the AMD BC-250 for `A24 s1` (`--range 24 40`).
+
+```sh
+./p36-stage --qwen4 --role worker --listen WORKER_IP 9921 \
+  -m ~/bcq-models/qwen4-35b-bcq-m --range 24 40 \
+  --ctx 8192 --prefill-chunk 512 --sessions 1 \
+  -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
+```
+
+2. Start the coordinator on the GPU host for `A24 s1`.
+
+```sh
+./p36-server --vulkan --host 0.0.0.0 --port 8010 \
+  -c 8192 --prefill-chunk 512 -ctk q8_0 -ctv q4_0 --qpool-mtp on \
+  -m ~/bcq/packed_qwen4_35b_bcq_m \
+  --qpool WORKER_IP:9921 --qpool-cuts 24
+```
+
+3. For four concurrent sessions (`A22 s4`), set `--range 22 40`, `--qpool-cuts 22`, and four sessions on both nodes.
+
+```sh
+# worker node (BC-250)
+./p36-stage --qwen4 --role worker --listen WORKER_IP 9921 \
+  -m ~/bcq-models/qwen4-35b-bcq-m --range 22 40 \
+  --ctx 8192 --prefill-chunk 512 --sessions 4 \
+  -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
+
+# coordinator node (Vulkan GPU)
+./p36-server --vulkan --host 0.0.0.0 --port 8010 \
+  -c 8192 --prefill-chunk 512 --batched-session 4 \
+  -ctk q8_0 -ctv q4_0 --qpool-mtp on \
+  -m ~/bcq/packed_qwen4_35b_bcq_m \
+  --qpool WORKER_IP:9921 --qpool-cuts 22
+```
+
+#### Launch: Order B (worker with --cuda)
+
+Use Order B to run `lm_head` and MTP on the NVIDIA GPU (`PC_IP`) instead of the BC-250.
+
+1. Start the worker on the NVIDIA GPU host with `--cuda` and `--range 20 40`.
+
+```sh
+./p36-stage --qwen4 --cuda --role worker --listen PC_IP 9921 \
+  -m ~/bcq/packed_qwen4_35b_bcq_m --range 20 40 \
+  --ctx 8192 --prefill-chunk 512 --sessions 1 \
+  -ctk q8_0 -ctv q4_0 --mtp-draft 5 --mtp-margin 1.0
+```
+
+2. Start the coordinator on the AMD BC-250 with `--vulkan` and `--qpool-cuts 20`.
+
+```sh
+./p36-server --vulkan --host 0.0.0.0 --port 8010 \
+  -c 8192 --prefill-chunk 512 -ctk q8_0 -ctv q4_0 --qpool-mtp on \
+  -m ~/bcq-models/qwen4-35b-bcq-m \
+  --qpool PC_IP:9921 --qpool-cuts 20
+```
+
+### Options reference
+
+| Server option | Meaning |
+|---|---|
+| `--qpool HOST:PORT[,HOST:PORT]` | Enable Qwen4 pool coordinator with one or two workers |
+| `--qpool-cuts C1[,C2]` | Layer cut per worker (default `20` or `13,27`) |
+| `--qpool-mtp on\|off` | Enable or disable pooled MTP per server default |
+| `--qpool-mtp-fill request\|always` | Fill worker MTP KV per request or on every step |
+| `--qpool-mtp-load N:V[,N:V...]` | Set MTP threshold table by active stream count |
+| `--batched-session N` | Enable up to `8` concurrent pool sessions |
+| `--cuda` / `--vulkan` | Select standalone CUDA (`WITH_CUDA=1`) or Generic Vulkan |
+| `--prefill-chunk N` | Set prefill chunk width (use `512` for Qwen4 `--qpool`) |
+| `-ctk TYPE` / `-ctv TYPE` | Set KV cache type (`f16`, `q8_0`, `q4_0`) |
+| `--parity` | Return last-stage logits rows for parity checks |
+
+| Worker option (`p36-stage --qwen4 --role worker`) | Meaning |
+|---|---|
+| `--listen IP PORT` | Listen address and port (`9921` default) |
+| `-m BCQ_DIR` | Path to the BCQ model directory |
+| `--range LO HI` | Layer range (`HI` is `40` on the last stage) |
+| `--ctx N` | Context size per session (must match server `-c`) |
+| `--prefill-chunk N` | Prefill chunk width (must match server `--prefill-chunk`) |
+| `--sessions N` | Session slots on the worker (default `2`, max `8`) |
+| `-ctk TYPE` / `-ctv TYPE` | KV cache types (must match the coordinator) |
+| `--cuda` | Use standalone CUDA backend on the worker (`WITH_CUDA=1`) |
+| `--mtp-draft N` / `--mtp-margin M` | MTP draft count (default `4`) and margin (default `3.0`) |
+| `--no-mtp` | Disable MTP on the worker |
+| `--auth-secret-file FILE` | Enable mutual HMAC-SHA256 auth |
+| `--ckpt-dir DIR` / `--ckpt-max-gb G` | Store stage checkpoint records and set disk cap |
+
+See [env-vars.md](env-vars.md) for `P36_CUDA_BACKEND`, `P36_CUDA_DEVICE`, `P36_VK_COOPMAT`, `P36_CUDA_PROF`, and `P36_STAGE_TIMING`.
+
+### Parity and acceptance gates
+
+All Qwen4-35B-A3B BCQ-M gates ran on RTX 3080 10 GiB + AMD BC-250 (`ctx=8192`, `chunk=512`, `-ctk q8_0 -ctv q4_0`, 2026-12-27).
+
+| Gate | Scope | Result |
+|---|---|---|
+| `greedy_128` (`temperature=0.0`) | Standalone CUDA (`A26`, `A24`), Generic Vulkan (`A24`), Order B (`B20`) | Bit-exact identical (`sha12: 8990026cc564`, `0` loops) |
+| Needle retrieval (50% and 95% of `8192`) | Standalone CUDA (`A26`, `A24`), Generic Vulkan (`A24`), Order B (`B20`) | `3/3` verbatim codes retrieved (plain and MTP) |
+| Concurrent soak (`soak_c4`) | Standalone CUDA `A24 s4` and Generic Vulkan `A22 s4` | `4/4` streams pass (`8/8` needles, `3.33 s` CUDA / `3.59 s` Vulkan) |
+| Unit and build checks | `./tests/test_cuda`, `make WITH_CUDA=1 check`, `WITH_CUDA=0`, `sm_75`, `make cpu` | All pass with zero errors |
+
+See [benchmarks.md](benchmarks.md) for full throughput measurements.
+
+## Inkling-2-Mini (--pool-connect)
 
 You can run one Inkling-2-Mini model over two machines. The server node keeps
 the first layers, the LM head, and the sampler. A worker node runs the rest of
@@ -12,7 +186,7 @@ when the engine has no pool. `make check` runs the CPU tests of the transport
 and the checkpoint store (`make test-distributed`). You must run the
 model-backed gates below by hand, because they need two machines.
 
-## Topology
+### Topology
 
 Inkling-2-Mini has 48 logical layers: prelude 0..5, the loop core 6..41 (12
 physical layers run three times), and postlude 42..47. The state that crosses a
@@ -37,7 +211,7 @@ The pool refuses these options at startup: `--mtp`, `--mtp-draft`, `--lookup-k`,
 that also lives on the worker. The pool does not replay vision sessions after a
 recovery, and it drops them.
 
-## Launch
+### Launch
 
 Both nodes need the same GGUF file. The handshake compares a file fingerprint,
 the dimensions, and the layer ranges, and it refuses a mismatch. The
@@ -69,7 +243,7 @@ supervisor loop or a systemd unit with `Restart=always` (the measurements below
 did). A connection that fails the handshake is dropped, and the worker keeps
 listening.
 
-### Server options
+#### Server options
 
 | option | meaning |
 |---|---|
@@ -87,7 +261,7 @@ Environment: `P36_POOL_ALERT_CMD` runs on DEGRADED, RECOVERED, and exit events.
 `P36_POOL_SPARE_START_CMD` runs once when the pool first tries the spare (an
 on-demand spare). `P36_POOL_PROF=1` and `P36_STAGE_PROF=1` print phase timers.
 
-### Worker options (`p36-stage --role worker`)
+#### Worker options (`p36-stage --role worker`)
 
 `--listen IP PORT`, `-m MODEL`, `--cut 6|42`, `--cut-end 42`, `--head-local`,
 `--stage-weights`, `--auth-secret-file F`, `--ckpt-dir DIR`, `--ckpt-max-gb G`,
@@ -96,7 +270,7 @@ on-demand spare). `P36_POOL_PROF=1` and `P36_STAGE_PROF=1` print phase timers.
 `p36-stage --role coordinator` is a test driver. It runs a split without the server and can
 compare every step with the unsplit forward (`--logits`).
 
-## Network
+### Network
 
 - One TCP connection per server. Each decode step sends one boundary message
   per direction and per cut. Prefill sends one message per chunk of up to 1024
@@ -112,7 +286,7 @@ compare every step with the unsplit forward (`--logits`).
   matters more than bandwidth. Slower links were not measured.
 - No encryption. Put the worker on a private network or a VPN.
 
-## Failure and recovery
+### Failure and recovery
 
 When a call to the worker fails (process killed, connection lost, step
 deadline passed, worker error), the server logs `DEGRADED`. It reconnects (the
@@ -132,7 +306,7 @@ are replayed. A failed disk write is reported, and no new checkpoint is queued
 while the disk refuses writes. When no usable checkpoint exists, recovery
 falls back to the full re-prefill.
 
-## Security
+### Security
 
 `--auth-secret-file` on both sides enables a mutual HMAC-SHA256
 challenge-response after the handshake. The file must be mode 600, non-empty,
@@ -140,7 +314,7 @@ and at most 256 bytes on its first line. A side with a secret never talks to a
 side without one (no downgrade). A worker that listens on 0.0.0.0 without a
 secret prints a warning.
 
-## Measured
+### Measured
 
 Two AMD BC-250 nodes on the link above, Inkling-2-Mini-APEX-I-NanoPlus-V2.1
 (sha256 `2090ecd1b45a44d4deb98f40fd566a20bdbddb3160606335cbe64255291823e4`),
@@ -166,7 +340,7 @@ run without a fault, in either arm (with or without checkpoints). Runs without
 a fault, with and without checkpoints, were identical to each other. This is an
 open item, see Known limits.
 
-## Known limits
+### Known limits
 
 - Inkling-2-Mini only. The pool client refuses other models.
 - Two nodes. The code has a ring layout but no chain of more than two machines.
@@ -180,7 +354,7 @@ open item, see Known limits.
   pool, context above 32768, a real power loss, and two failures in a row were
   not measured.
 
-## Tests
+### Tests
 
 - `make test-distributed` (part of `make check`, no model, no GPU). It covers
   boundary codec round trips and every validation failure, loopback TCP

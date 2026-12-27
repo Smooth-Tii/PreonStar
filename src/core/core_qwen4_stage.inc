@@ -63,7 +63,7 @@ static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t 
 
 /* One stage forward of n_tok rows of one session at pos0.  in_x (il_start > 0) and out_x
  * (il_end < P36_N_LAYER) are host rows of the boundary.  logits_dev: last stage only. */
-static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
+static bool q4s_forward_run(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
                         uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
                         int mode, p36_gpu_tensor *logits_dev) {
     const uint64_t bytes = (uint64_t)n_tok * P36_QWEN4_BOUNDARY_DIM * sizeof(float);
@@ -101,6 +101,20 @@ static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *token
     /* last stage, plain forward: same last_h update as p36_forward_tokens_vulkan */
     if (mode == Q4S_MODE_NORMAL && !p36_vulkan_update_last_h(rt, n_tok - 1u)) return false;
     return true;
+}
+
+/* P36_STAGE_TIMING=1 (diagnostic) prints the time of each stage forward. It waits for the GPU after every one. */
+static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
+                        uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
+                        int mode, p36_gpu_tensor *logits_dev) {
+    static int timing = -1;
+    if (timing < 0) { const char *v = getenv("P36_STAGE_TIMING"); timing = v && v[0] && v[0] != '0'; }
+    if (!timing) return q4s_forward_run(s, rt, tokens, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
+    const double t0 = p36_stage_now_ms();
+    const bool ok = q4s_forward_run(s, rt, tokens, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
+    p36_gpu_synchronize();
+    fprintf(stderr, "p36 stage timing: [%u,%u) rows %u pos %u %.2f ms\n", lo, hi, n_tok, pos0, p36_stage_now_ms() - t0);
+    return ok;
 }
 
 /* Pool batch: one decode token for each of n sessions over layers [lo, hi) in ONE

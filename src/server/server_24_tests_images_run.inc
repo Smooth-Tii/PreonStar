@@ -658,6 +658,181 @@ static void test_server_audit_regressions(void) {
     chat_msgs_free(&amsgs);
 }
 
+static void test_draft_eos(void) {
+    request r = {.json_mode = P36_JSON_MODE_STRICT_SCHEMA};
+    p36_js_schema sch;
+    p36_js_state st;
+    TEST_ASSERT(p36_js_compile("{}", 2, &sch));
+    p36_js_init(&st, &sch);
+    TEST_ASSERT(p36_js_try(&st, "{\"a\":{}", 7, &st));
+    TEST_ASSERT(server_retry_draft_eos(&r, false, &st));
+    TEST_ASSERT(p36_js_feed(&st, '}'));
+    TEST_ASSERT(!server_retry_draft_eos(&r, false, &st));
+    p36_js_schema_free(&sch);
+    r.json_mode = 0;
+    TEST_ASSERT(!server_retry_draft_eos(&r, false, NULL));
+    TEST_ASSERT(server_retry_draft_eos(&r, true, NULL));
+    r.ignore_eos = true;
+    TEST_ASSERT(server_retry_draft_eos(&r, false, NULL));
+}
+
+/* Draft depth under a hard thinking budget (server_spec_limit): only a hard budget, while thinking, with the
+ * think close known, and with budget left, cuts the draft below the rest of max_tokens. */
+static void test_spec_limit_hard_budget(void) {
+    TEST_ASSERT(server_spec_limit(100, true, true, false, 10, 50) == 100);   /* budget not hard */
+    TEST_ASSERT(server_spec_limit(100, false, true, true, 10, 50) == 100);   /* not thinking */
+    TEST_ASSERT(server_spec_limit(100, true, false, true, 10, 50) == 100);   /* no think close token */
+    TEST_ASSERT(server_spec_limit(1, true, true, true, 10, 50) == 1);        /* one row left */
+    TEST_ASSERT(server_spec_limit(100, true, true, true, 10, 50) == 40);     /* cut to the budget left */
+    TEST_ASSERT(server_spec_limit(40, true, true, true, 10, 50) == 40);      /* budget left equals the rest */
+    TEST_ASSERT(server_spec_limit(100, true, true, true, 50, 50) == 100);    /* budget reached: close comes next cycle */
+    TEST_ASSERT(server_spec_limit(100, true, true, true, 60, 50) == 100);
+}
+
+static void test_reply_json_prefix(struct reply_language *lang, p36_json_state *st, const char *prefix) {
+    p36_json_init(st);
+    TEST_ASSERT(p36_json_try(st, prefix, strlen(prefix), st));
+    reply_note_output(lang, prefix, strlen(prefix));
+}
+
+static void test_response_language_speculative(void) {
+    request r = {0};
+    const char *p = "\"ko\"";
+    TEST_ASSERT(parse_response_language(&p, &r) && r.response_language);
+    struct reply_language own;
+    struct reply_language *lang = reply_sampling_language(&r, false, NULL, &own);
+    TEST_ASSERT(lang == &own && !lang->json);
+    TEST_ASSERT(!reply_sampling_language(&r, true, NULL, &own));
+    r.repeat_penalty = 1.0f;
+    TEST_ASSERT(!reply_sampler_changed(&r, true, false, 1.0f));
+    r.temperature = 0.35f;
+    TEST_ASSERT(reply_sampler_changed(&r, true, false, 1.0f));
+    TEST_ASSERT(!reply_sampler_changed(&r, false, false, 1.0f));
+    TEST_ASSERT(reply_sampler_changed(&r, false, true, 1.0f));
+    TEST_ASSERT(!reply_sampler_changed(&r, false, true, SERVER_THINK_LOOP_REPEAT_PENALTY));
+    r.n_bias = 1;
+    TEST_ASSERT(!reply_sampling_language(&r, false, NULL, &own));
+    r.n_bias = 0;
+    /* JSON: a word counts only inside a string and when the prompt does not have it. */
+    struct reply_code none = {0};
+    r.json_mode = P36_JSON_MODE_STRICT_SCHEMA;
+    r.prompt_text = "요약: Service nginx restarted. unknown {\"severity\": \"\\talpha \\\\nbeta\"}";
+    struct reply_language json;
+    p36_json_state syntax = {0};
+    struct reply_language *strings = reply_sampling_language(&r, false, &syntax, &json);
+    TEST_ASSERT(strings == &json && strings->json);
+    reply_note_output(strings, NULL, 0);
+    TEST_ASSERT(!strings->in_string && !strings->word[0]);
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"b\\\"ngi");
+    TEST_ASSERT(strings->in_string && !strcmp(strings->word, "ngi"));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nxx", 2));      /* the rest of nginx */
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "nger", 4));      /* not a word of the prompt */
+    test_reply_json_prefix(strings, &syntax, "{\"a\":");
+    TEST_ASSERT(!strings->in_string);
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "漢字", 6));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "한글", 6));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "true", 4));
+    /* A quote in the reasoning cannot turn a literal into a word, even in a draft. */
+    buf answer = {0};
+    buf_puts(&answer, "27\"</think>\n{\"a\":");
+    TEST_ASSERT(reply_keep_piece(strings, &none, false, QWEN_TOOL_DECODE_OUTSIDE, 1, &answer, " true", 5));
+    buf_free(&answer);
+    /* The escape is not part of the next prompt word. A literal backslash is different. */
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\n");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nginx", 5));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\tng");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "inx", 3));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nnginx", 6));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"\\\\n");
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "nginx", 5));
+    test_reply_json_prefix(strings, &syntax, "{\"a\":\"");
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "alpha", 5));
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "beta", 4));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "severity", 8)); /* a schema key */
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " occurs", 7));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " nginx", 6));   /* in the prompt */
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " ngin", 5));    /* its first piece */
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " known", 6));    /* only inside a word */
+    /* A prompt without the selected script: English words pass until the answer itself uses the script. */
+    {
+        request en = r;
+        en.prompt_text = "Describe tea.";
+        struct reply_language held;
+        struct reply_language *h = reply_sampling_language(&en, false, &syntax, &held);
+        p36_json_init(&syntax);
+        const char *hidden = "한\"</think>";
+        reply_note_output(h, hidden, strlen(hidden));
+        TEST_ASSERT(h->hold_words && h->from == strlen(hidden));
+        TEST_ASSERT(p36_json_try(&syntax, "{\"a\":\"", 6, &syntax));
+        reply_note_output(h, "한\"</think>{\"a\":\"", strlen(hidden) + 6);
+        TEST_ASSERT(h->hold_words && h->in_string);
+        TEST_ASSERT(!reply_piece_mismatch(h, none, "", 0, " occurs", 7));
+        TEST_ASSERT(reply_piece_mismatch(h, none, "", 0, "漢字", 6));       /* scripts are always checked */
+        reply_note_output(h, "한\"</think>{\"a\":\"한", strlen(hidden) + 9);
+        TEST_ASSERT(!h->hold_words);
+        TEST_ASSERT(reply_piece_mismatch(h, none, "", 0, " occurs", 7));
+    }
+    /* A token that opens a string is checked like string text (in_string is only known at token start). */
+    test_reply_json_prefix(strings, &syntax, "{\"a\":");
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "\"blue", 5));
+    /* JSON validity has priority: a retried candidate must also keep the JSON state valid. */
+    p36_json_state jst, next;
+    p36_json_init(&jst);
+    p36_json_init(&next); /* TEST_ASSERT records a failed parse and continues. */
+    TEST_ASSERT(p36_json_try(&jst, "{\"a\":", 5, &next));
+    jst = next;
+    TEST_ASSERT(reply_retry_json_ok(true, &jst, false, NULL, "\"한글", 4));    /* a string opens: valid */
+    TEST_ASSERT(!reply_retry_json_ok(true, &jst, false, NULL, "한글", 6));     /* a value cannot start so */
+    TEST_ASSERT(reply_retry_json_ok(false, &jst, false, NULL, "한글", 6));     /* JSON off: nothing to keep */
+    TEST_ASSERT(!reply_retry_json_ok(true, &jst, false, NULL, NULL, 0));       /* no end before the object */
+    TEST_ASSERT(p36_json_try(&jst, "1}", 2, &next));
+    TEST_ASSERT(reply_retry_json_ok(true, &next, false, NULL, NULL, 0));       /* complete: the end is valid */
+    r.prompt_text = NULL;
+    /* Prose: a prompt word passes once the answer has begun in the selected language. */
+    r.json_mode = 0;
+    r.prompt_text = "Say that the keyword is nginx. \\talpha";
+    lang = reply_sampling_language(&r, false, NULL, &own);
+    reply_note_output(lang, "", 0);
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "keyword", 7));
+    reply_note_output(lang, "이름은 ", 10);
+    TEST_ASSERT(lang->begun && !reply_piece_mismatch(lang, none, "", 0, "nginx", 5));
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "alpha", 5));
+    r.prompt_text = NULL;
+    /* Words glued to the text before them count in prose. */
+    lang = reply_sampling_language(&r, false, NULL, &own);
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "-rich", 5));
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, ".action", 7));
+    TEST_ASSERT(!reply_piece_mismatch(lang, none, "", 0, ".com", 4));
+    TEST_ASSERT(!reply_piece_mismatch(lang, none, "", 0, "-12", 3));
+
+    struct reply_code code = {0};
+    buf text = {0};
+    const qwen_tool_decode_state prose = QWEN_TOOL_DECODE_OUTSIDE;
+    /* Markers in hidden reasoning and tool arguments cannot open a code span. */
+    TEST_ASSERT(reply_keep_piece(lang, &code, true, prose, 1, &text, "`漢", 4));
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, QWEN_TOOL_DECODE_PAYLOAD, 2, &text, "`漢", 4));
+    TEST_ASSERT(!code.run && !code.open);
+    TEST_ASSERT(!reply_keep_piece(lang, &code, false, prose, 3, &text, " blue", 5));
+
+    /* A cut must not leak bytes or advance the delimiter state. Even if the
+     * same draft comes back as the retry fallback, depth zero always wins. */
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 0, &text, "`", 1));
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 1, &text, "漢", 3));
+    TEST_ASSERT(!reply_keep_piece(lang, &code, false, prose, 2, &text, "`漢", 4));
+    TEST_ASSERT(code.open && !code.run);
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 0, &text, "`漢", 4));
+    TEST_ASSERT(!code.open && !code.run);
+
+    /* A split character is checked against the kept prefix, including
+     * when that prefix came from an earlier draft in this block. */
+    TEST_ASSERT(reply_keep_piece(lang, &code, false, prose, 1, &text, "漢", 2));
+    buf_append(&text, "漢", 2);
+    TEST_ASSERT(!reply_keep_piece(lang, &code, false, prose, 2, &text, "漢" + 2, 1));
+    TEST_ASSERT(reply_keep_piece(NULL, &code, false, prose, 2, &text, "漢" + 2, 1));
+    buf_free(&text);
+}
+
 /* Qwen4 renders the official encoder's prompt (encoding_qwen4.py). */
 static void test_qwen4_official_prompt(void) {
     chat_msgs msgs = {0};
@@ -864,7 +1039,19 @@ static void test_response_language(void) {
     TEST_ASSERT(!parse_response_language(&p, &r));
 }
 
+static void test_request_disk_cache(void) {
+    char err[160];
+    request r;
+    TEST_ASSERT(parse_chat_request(NULL, NULL,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"disk_cache\":false}", 64, 4096, &r, err, sizeof(err)));
+    TEST_ASSERT(r.disk_cache_off && !r.cache_prompt_off);
+    request_free(&r);
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"disk_cache\":\"no\"}", 64, 4096, &r, err, sizeof(err)));
+}
+
 static void p36_server_unit_tests_run(void) {
+    test_request_disk_cache();
     test_response_language();
     test_response_format_parse();
     test_qwen4_official_prompt();
@@ -895,7 +1082,11 @@ static void p36_server_unit_tests_run(void) {
     test_http_query_parsing();
     test_kv_cache_open_sweeps_dead_writer_tmp_files();
     test_request_defaults_match_qwen_api();
+    test_request_thinking_budget_names();
     test_explicit_sampling_wins_in_thinking_mode();
+    test_response_language_speculative();
+    test_spec_limit_hard_budget();
+    test_draft_eos();
     test_request_peek_model();
     test_reasoning_effort_mapping();
     test_qwen38_effort_prompt();
@@ -948,7 +1139,11 @@ static void p36_server_unit_tests_run(void) {
     test_openai_tool_stream_preserves_ampersands();
     test_openai_tool_stream_holds_partial_utf8_arguments();
     test_openai_tool_stream_handles_multiple_calls();
+    test_kv_bypass_skips_disk_lookup();
+    test_kv_bypass_transition_clears_slot();
     test_streaming_holds_partial_utf8();
+    test_stop_hit_holds_partial_utf8();
+    test_json_escape_keeps_utf8_valid();
     test_prompt_progress_parse_and_sse();
     test_parse_short_qwen_tool_and_canonical_suffix();
     test_qwen_tool_parser_preserves_multiline_parameters();
@@ -1004,6 +1199,7 @@ static void p36_server_unit_tests_run(void) {
     test_kv_key_includes_identity();
     test_kv_model_fingerprint_detects_changes();
     test_system_boundary_tokens();
+    test_text_marks();
     test_tool_id_set_handles_large_history();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_matches_stripped_reasoning();

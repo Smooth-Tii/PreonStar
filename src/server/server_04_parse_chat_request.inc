@@ -10,52 +10,60 @@ struct reply_language {
     const char *reminder;
     const char *tool_hint;
     const char *code_hint;
+    /* Set only in the per-request copy (see reply_sampling_language). */
+    const char *prompt;   /* words of the prompt may be repeated */
+    const p36_json_state *json;  /* JSON syntax before the candidate, also in strict mode */
+    size_t from;          /* start of JSON output, past any reasoning */
+    bool in_string;       /* the token to check continues a JSON string */
+    bool begun;           /* the output already has text of the selected script, or is JSON */
+    bool hold_words;      /* JSON, and neither prompt nor output has the selected script yet: no ASCII word check */
+    char word[32];        /* ASCII letters the output ends in: the start of a split word */
 };
 
 static bool parse_response_language(const char **p, request *r) {
     static const struct reply_language languages[] = {
-        {"ar", "مهما كانت لغة السؤال، أجب بالعربية الفصحى فقط وبأسلوب طبيعي.", REPLY_ARABIC,
+        {.code = "ar", "مهما كانت لغة السؤال، أجب بالعربية الفصحى فقط وبأسلوب طبيعي.", REPLY_ARABIC,
             "أجب بالعربية فقط، مباشرةً ودون شرح التعليمات.", "ترجم الكلمات الأجنبية ولا تكرر النص الأصلي.",
             "انقل الشيفرة كما هي مع علامات الاقتباس الخلفية. إذا طلب المستخدم الشيفرة فقط فلا تضف أي شرح. اكتب الشرح بالعربية."},
-        {"de", "Antworte unabhängig von der Sprache der Frage in natürlichem Deutsch.", REPLY_LATIN,
+        {.code = "de", "Antworte unabhängig von der Sprache der Frage in natürlichem Deutsch.", REPLY_LATIN,
             "Antworte direkt und ausschließlich auf Deutsch.", "Übersetze fremdsprachige Wörter, ohne den Ausgangstext zu wiederholen.",
             "Gib Code einschließlich der Backticks unverändert wieder. Wenn nur Code verlangt wird, füge nichts hinzu. Schreibe Erklärungen auf Deutsch."},
-        {"el", "Ανεξάρτητα από τη γλώσσα της ερώτησης, απάντησε μόνο σε φυσικά ελληνικά.", REPLY_GREEK,
+        {.code = "el", "Ανεξάρτητα από τη γλώσσα της ερώτησης, απάντησε μόνο σε φυσικά ελληνικά.", REPLY_GREEK,
             "Απάντησε απευθείας και μόνο στα ελληνικά.", "Μετάφρασε τις ξένες λέξεις χωρίς να επαναλαμβάνεις το πρωτότυπο.",
             "Διατήρησε τον κώδικα ακριβώς όπως δόθηκε, μαζί με τα backticks. Αν ζητείται μόνο κώδικας, μην προσθέσεις σχόλια. Γράψε τις εξηγήσεις στα ελληνικά."},
-        {"en", "Respond directly in English only. Translate the user's intent into a natural English answer without commenting on the language.", REPLY_LATIN,
+        {.code = "en", "Respond directly in English only. Translate the user's intent into a natural English answer without commenting on the language.", REPLY_LATIN,
             "Answer directly in English only.", "Translate foreign words rather than repeating the source text.",
             "Reproduce code verbatim, including the backticks. No preamble or commentary when only code is requested. Answer in English otherwise."},
-        {"es", "Sea cual sea el idioma de la pregunta, responde solo en español natural.", REPLY_LATIN,
+        {.code = "es", "Sea cual sea el idioma de la pregunta, responde solo en español natural.", REPLY_LATIN,
             "Responde directamente y solo en español.", "Traduce las palabras extranjeras sin repetir el texto original.",
             "Conserva el código literal con sus comillas invertidas. Si solo se pide código, no añadas comentarios. Escribe las explicaciones en español."},
-        {"fr", "Quelle que soit la langue de la question, réponds uniquement dans un français naturel.", REPLY_LATIN,
+        {.code = "fr", "Quelle que soit la langue de la question, réponds uniquement dans un français naturel.", REPLY_LATIN,
             "Réponds directement et uniquement en français.", "Traduis les mots étrangers sans recopier le texte source.",
             "Conserve le code tel quel, y compris les accents graves. Si seul le code est demandé, ne rajoute rien. Rédige les explications en français."},
-        {"hi", "प्रश्न किसी भी भाषा में हो, उत्तर केवल सहज हिंदी में लिखें।", REPLY_DEVANAGARI,
+        {.code = "hi", "प्रश्न किसी भी भाषा में हो, उत्तर केवल सहज हिंदी में लिखें।", REPLY_DEVANAGARI,
             "सीधे और केवल हिन्दी में उत्तर दें।", "विदेशी शब्दों का अनुवाद करें, मूल पाठ न दोहराएँ।",
             "बैकटिक के बीच का कोड बिल्कुल वैसा ही वापस दें। केवल कोड माँगे जाने पर कुछ और न लिखें। बाकी उत्तर केवल हिन्दी में दें।"},
-        {"it", "Qualunque sia la lingua della domanda, rispondi solo in italiano naturale.", REPLY_LATIN,
+        {.code = "it", "Qualunque sia la lingua della domanda, rispondi solo in italiano naturale.", REPLY_LATIN,
             "Rispondi direttamente e solo in italiano.", "Traduci le parole straniere senza ripetere il testo originale.",
             "Riporta il codice esattamente com’è, inclusi i backtick. Se è richiesto solo il codice non aggiungere commenti. Scrivi le spiegazioni in italiano."},
-        {"ja", "質問の言語にかかわらず、回答は自然な日本語だけで書いてください。", REPLY_HAN | REPLY_KANA,
+        {.code = "ja", "質問の言語にかかわらず、回答は自然な日本語だけで書いてください。", REPLY_HAN | REPLY_KANA,
             "日本語だけで、直接答えてください。", "外国語の語句も日本語に訳し、原文は繰り返さないでください。",
             "コードとバッククォートをそのまま出力してください。コードだけを求められたら、説明は不要です。説明は日本語で書いてください。"},
-        {"ko", "자연스러운 한국어로만 답하세요.", REPLY_HANGUL,
+        {.code = "ko", "자연스러운 한국어로만 답하세요.", REPLY_HANGUL,
             NULL, NULL, NULL},
-        {"pt", "Independentemente do idioma da pergunta, responda apenas em português natural.", REPLY_LATIN,
+        {.code = "pt", "Independentemente do idioma da pergunta, responda apenas em português natural.", REPLY_LATIN,
             "Responda diretamente e apenas em português.", "Traduza os termos estrangeiros sem repetir o texto original.",
             "Preserve o código exatamente como está, incluindo as crases. Se for solicitado apenas o código, não acrescente comentários. Nas explicações em português, descreva a operação sem repetir, traduzir nem transcrever os valores literais, salvo pedido explícito."},
-        {"ru", "Независимо от языка вопроса отвечайте только на естественном русском языке.", REPLY_CYRILLIC,
+        {.code = "ru", "Независимо от языка вопроса отвечайте только на естественном русском языке.", REPLY_CYRILLIC,
             "Отвечай прямо и только по-русски.", "Переводи иностранные слова, не повторяя исходный текст.",
             "Сохраняй код дословно, включая обратные кавычки. Если нужен только код, не добавляй комментариев. Пояснения пиши по-русски."},
-        {"uk", "Незалежно від мови запитання відповідайте лише природною українською мовою.", REPLY_CYRILLIC,
+        {.code = "uk", "Незалежно від мови запитання відповідайте лише природною українською мовою.", REPLY_CYRILLIC,
             "Відповідай прямо й лише українською мовою.", "Перекладай іншомовні слова, не повторюй оригінал.",
             "Відтворюй код дослівно, включно зі зворотними лапками. Якщо потрібен лише код, не додавай коментарів. Пояснення пиши українською. Описуй дію, не дублюй, не перекладай і не транслітеруй значення рядків без прямого запиту."},
-        {"vi", "Dù câu hỏi được viết bằng ngôn ngữ nào, hãy chỉ trả lời bằng tiếng Việt tự nhiên.", REPLY_LATIN,
+        {.code = "vi", "Dù câu hỏi được viết bằng ngôn ngữ nào, hãy chỉ trả lời bằng tiếng Việt tự nhiên.", REPLY_LATIN,
             "Chỉ trả lời trực tiếp bằng tiếng Việt.", "Hãy dịch các từ nước ngoài, không lặp lại nguyên văn.",
             "Chép nguyên văn đoạn mã và giữ cả dấu nháy ngược. Khi được yêu cầu chỉ trả về mã, đừng thêm lời nào. Chỉ giải thích bằng tiếng Việt, không nhắc lại chữ nước ngoài ngoài mã."},
-        {"zh", "你是一位中文助手。请始终直接用自然流畅的中文回答，即使问题是用外语提出的。", REPLY_HAN,
+        {.code = "zh", "你是一位中文助手。请始终直接用自然流畅的中文回答，即使问题是用外语提出的。", REPLY_HAN,
             "请只用中文直接回答。", "外语词语请译成中文，不要重复原文。",
             "请原样保留代码及反引号。若用户只要求代码，请勿添加任何其他文字。需要解释时请用中文。"},
     };
@@ -209,16 +217,85 @@ static bool reply_reject_once(int *ids, int n, int capacity, int candidate) {
     return true;
 }
 
+/* An odd run of backslashes makes the letter in \n, \t, etc. part of the escape. */
+static bool reply_escape_letter(const char *start, const char *p) {
+    if (!strchr("bfnrt", *p)) return false;
+    const char *q = p;
+    while (q > start && q[-1] == '\\') q--;
+    return (p - q) & 1;
+}
+
+/* A word the user wrote may come back in the answer. The token can be any part of
+ * it, so look for what the output has of the word so far plus the token. */
+static bool reply_word_in_prompt(const struct reply_language *lang, const char *head, const char *word, size_t n) {
+    const char *prompt = lang->prompt;
+    char key[96];
+    const size_t h = strlen(head);
+    if (!prompt || h + n >= sizeof(key)) return false;
+    memcpy(key, head, h);
+    memcpy(key + h, word, n);
+    key[h + n] = '\0';
+    /* No right boundary on purpose: a token can be only the first part of a longer word. */
+    for (const char *p = prompt; (p = strcasestr(p, key)); p++) {
+        unsigned char left = p == prompt ? ' ' : (unsigned char)p[-1];
+        if (!((left >= 'a' && left <= 'z') || (left >= 'A' && left <= 'Z'))) return true;
+        if (lang->json && reply_escape_letter(prompt, p - 1)) return true;
+    }
+    return false;
+}
+
+static bool reply_has_script(const char *text, size_t len, unsigned scripts) {
+    for (size_t i = 0; i + 1 < len; i++) {
+        const unsigned char *p = (const unsigned char *)text + i;
+        const int need = utf8_expected_len(p[0]);
+        if (p[0] < 0xc2 || need < 2 || i + (size_t)need > len) continue;
+        unsigned cp = p[0] & (0x7fu >> need);
+        for (int k = 1; k < need; k++) cp = (cp << 6) | (p[k] & 0x3f);
+        if (reply_script_of(cp) & scripts) return true;
+    }
+    return false;
+}
+
+/* What the check needs to know about the output so far. */
+static void reply_note_output(struct reply_language *lang, const char *text, size_t len) {
+    /* The JSON parser never sees quotes in reasoning or tool calls. */
+    if (lang->json) {
+        const p36_json_st st = lang->json->st;
+        lang->in_string = st == P36_JS_STR || st == P36_JS_ESC || st == P36_JS_UNI;
+        if (st == P36_JS_START || lang->from > len) lang->from = len;
+        if (lang->from) {
+            text += lang->from;
+            len -= lang->from;
+        }
+    }
+    size_t n = 0;
+    while (n < len && n + 1 < sizeof(lang->word) &&
+           ((text[len - n - 1] >= 'a' && text[len - n - 1] <= 'z') ||
+            (text[len - n - 1] >= 'A' && text[len - n - 1] <= 'Z'))) n++;
+    if (lang->json && n && reply_escape_letter(text, text + len - n)) n--;
+    if (n) memcpy(lang->word, text + len - n, n);
+    lang->word[n] = '\0';
+    /* An answer that opens with words of a foreign prompt would go on in that language. */
+    if (!lang->begun) lang->begun = reply_has_script(text, len, lang->scripts);
+    if (lang->hold_words) lang->hold_words = !reply_has_script(text, len, lang->scripts);
+}
+
 static bool reply_script_mismatch(const struct reply_language *lang, const char *piece, size_t len) {
     if (!(lang->scripts & REPLY_LATIN) && len >= 3) {
-        size_t start = piece[0] == ' ' ? 1 : 0;
+        /* A word can also be glued to the text before it, as in "-rich" or ".action". In JSON, a token that
+         * opens a string (in_string is still false here) has its word after the quote. */
+        const bool opens = lang->json && !lang->in_string && piece[0] == '"';
+        const bool escape = lang->json && lang->json->st == P36_JS_ESC && strchr("bfnrt", piece[0]);
+        size_t start = opens || escape || (piece[0] && strchr(" -_.(*", piece[0])) ? 1 : 0;
         size_t n = len - start;
         const char *word = piece + start;
         if (n >= 3 && !(n == 4 && !memcmp(word, "http", 4)) &&
-            !(n == 5 && !memcmp(word, "https", 5)) && !(n == 3 && !memcmp(word, "www", 3))) {
+            !(n == 5 && !memcmp(word, "https", 5)) && !(n == 3 && !memcmp(word, "www", 3)) &&
+            !(n == 3 && piece[0] == '.')) {   /* ".com", ".pdf" */
             size_t i = word[0] >= 'A' && word[0] <= 'Z' ? 1 : 0;
             while (i < n && word[i] >= 'a' && word[i] <= 'z') i++;
-            if (i == n) return true;
+            if (i == n && !lang->hold_words && (!lang->json || lang->in_string || opens) &&
+                !(lang->begun && reply_word_in_prompt(lang, start ? "" : lang->word, word, n))) return true;
         }
     }
     for (size_t i = 0; i < len;) {
@@ -296,6 +373,7 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
     bool got_messages = false;
     bool tool_choice_none = false;
     bool got_thinking = false;
+    int budget_rank = 0;   /* which budget name set thinking_budget: 3 thinking_budget, 2 reasoning_budget_tokens, 1 thinking_budget_tokens, 0 the thinking object */
     bool thinking_enabled = true;
     bool add_generation_prompt = add_generation_prompt_default;
     p36_think_mode reasoning_effort = P36_THINK_HIGH;
@@ -375,12 +453,23 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "thinking_budget")) {
-            if (!json_int(&p, &r->thinking_budget)) {
+        } else if (!strcmp(key, "thinking_budget") ||
+                   !strcmp(key, "thinking_budget_tokens") ||     /* llama-server names */
+                   !strcmp(key, "reasoning_budget_tokens")) {
+            /* Key order does not matter: thinking_budget, then reasoning_budget_tokens (llama-server
+             * priority), then thinking_budget_tokens. A later key of equal rank still wins. */
+            const int rank = !strcmp(key, "thinking_budget") ? 3 :
+                             !strcmp(key, "reasoning_budget_tokens") ? 2 : 1;
+            int budget = 0;
+            if (!json_int(&p, &budget)) {
                 free(key);
                 goto bad;
             }
-            r->thinking_budget_hard = r->thinking_budget > 0;
+            if (rank >= budget_rank) {
+                r->thinking_budget = budget;
+                r->thinking_budget_hard = budget > 0;
+                budget_rank = rank;
+            }
         } else if (!strcmp(key, "action_budget")) {
             if (!json_int(&p, &r->action_budget)) {
                 free(key);
@@ -458,6 +547,13 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 goto bad;
             }
             r->cache_prompt_off = !on;
+        } else if (!strcmp(key, "disk_cache")) {
+            bool on = true;
+            if (!json_bool(&p, &on)) {
+                free(key);
+                goto bad;
+            }
+            r->disk_cache_off = !on;
         } else if (!strcmp(key, "stream")) {
             if (!json_bool(&p, &r->stream)) {
                 free(key);
@@ -491,10 +587,14 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 goto bad;
             }
         } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking,
-                                              &r->thinking_budget)) {
+            int object_budget = -1;   /* parsed values are never negative */
+            if (!parse_thinking_control_value(&p, &thinking_enabled, &got_thinking, &object_budget)) {
                 free(key);
                 goto bad;
+            }
+            if (object_budget >= 0) {   /* the object is the latest writer: a later budget key still wins, as before */
+                r->thinking_budget = object_budget;
+                budget_rank = 0;
             }
         } else if (!strcmp(key, "reasoning_effort")) {
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {

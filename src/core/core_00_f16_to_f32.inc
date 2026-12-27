@@ -469,7 +469,7 @@ typedef struct {
     bool in_head_map;        /* host-mmap'd tensor in model->bcq_head_map (embed_tokens) */
 } p36_tensor;
 
-static bool p36_tensor_is_bcq(const p36_tensor *t) {
+static P36_MAYBE_UNUSED bool p36_tensor_is_bcq(const p36_tensor *t) {
     return t && (t->type == P36_TENSOR_BCQ_PV3  ||
                  t->type == P36_TENSOR_BCQ_NF4B ||
                  t->type == P36_TENSOR_BCQ_Q6R  ||

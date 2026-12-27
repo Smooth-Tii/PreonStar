@@ -207,6 +207,7 @@ typedef struct {
     float repeat_penalty;
     float presence_penalty;
     float frequency_penalty;
+    int first_repeat_row;
 } p36_spec_pen_table;
 
 static bool p36_spec_pen_reserve(p36_spec_pen_table *pt, uint32_t need) {
@@ -241,6 +242,7 @@ static bool p36_spec_pen_init(p36_session *s, const p36_spec_params *sp,
     pt->repeat_penalty = sp->repeat_penalty > 0.0f ? sp->repeat_penalty : 1.0f;
     pt->presence_penalty = sp->presence_penalty;
     pt->frequency_penalty = sp->frequency_penalty;
+    pt->first_repeat_row = P36_MTP_MAX_DRAFT;
     pt->pen_active = (pt->presence_penalty != 0.0f ||
                       pt->frequency_penalty != 0.0f ||
                       pt->repeat_penalty != 1.0f);
@@ -263,7 +265,7 @@ static bool p36_spec_pen_init(p36_session *s, const p36_spec_params *sp,
             if (tok < 0 || (uint32_t)tok >= P36_N_VOCAB) continue;
             int32_t idx = p36_spec_pen_get_or_add(s, pt, (uint32_t)tok);
             if (idx < 0) return false;
-            pt->entries[idx].base_count++;
+            if (++pt->entries[idx].base_count > 1u) pt->first_repeat_row = 0;
         }
     }
     for (int i = 0; i < n_bias; i++) {
@@ -284,7 +286,11 @@ static bool p36_spec_pen_finalize_verify(p36_session *s, p36_spec_pen_table *pt,
         if (tok < 0 || (uint32_t)tok >= P36_N_VOCAB) continue;
         int32_t idx = p36_spec_pen_get_or_add(s, pt, (uint32_t)tok);
         if (idx < 0) return false;
-        pt->entries[idx].verify_mask |= (1u << (uint32_t)j);
+        const uint32_t bit = 1u << (uint32_t)j;
+        if (j < pt->first_repeat_row &&
+            (pt->entries[idx].base_count || (pt->entries[idx].verify_mask & (bit - 1u))))
+            pt->first_repeat_row = j;
+        pt->entries[idx].verify_mask |= bit;
     }
     return true;
 }
@@ -299,12 +305,11 @@ static void p36_spec_pen_cleanup(p36_session *s, p36_spec_pen_table *pt) {
     memset(pt, 0, sizeof(*pt));
 }
 
-static void p36_spec_pack_choose_params(float temperature, int top_k,
+static void p36_spec_pack_choose_params(const p36_spec_pen_table *pt, int top_k,
                                         float top_p, float min_p,
                                         bool *out_use_pack,
                                         float *out_cut_scaled,
                                         bool *out_need_full_sum) {
-    (void)temperature;
     if (top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
     if (min_p < 0.0f) min_p = 0.0f;
     float reject_minp = P36_NEG_INF;
@@ -342,9 +347,17 @@ static void p36_spec_pack_choose_params(float temperature, int top_k,
     *out_use_pack = true;
     *out_need_full_sum = false;
     if (top_p >= 1.0f && have_minp) {
-        *out_cut_scaled = reject_minp;
+        /* Leave room for the missing mass in the normalized min-p test.
+         * c = min_p / (1 + k * min_p) gives c * (1 + k * c) < min_p.
+         * The decoder still checks the actual rounded interval. */
+        const int k = top_k < 1024 ? top_k : 1024;
+        *out_cut_scaled = reject_minp - log1pf((float)k * min_p);
+    } else if (!(pt && pt->active) && top_k <= 64 && top_p <= 0.95f) {
+        /* Leave penalties and biases on the wider cut. A single cut
+         * bounds the omitted weight by ~0.0064 at k=64. */
+        *out_cut_scaled = -9.21034f; /* log(1e-4) */
     } else {
-        *out_cut_scaled = -11.5129f; /* log(1e-5) */
+        *out_cut_scaled = p36_spec_wide_cut;
     }
 }
 
@@ -525,7 +538,7 @@ static int p36_mtp_pick_spec(p36_session *s,
     /* Stochastic full-vocab MTP draft: GPU pack -> exact draft distribution. */
     bool use_pack = false, need_full_sum = false;
     float cut_scaled = P36_NEG_INF;
-    p36_spec_pack_choose_params(sp->temperature, sp->top_k, sp->top_p, sp->min_p,
+    p36_spec_pack_choose_params(pt, sp->top_k, sp->top_p, sp->min_p,
                                 &use_pack, &cut_scaled, &need_full_sum);
     bool got_dist = false;
     if (use_pack && rt->spec_pack && (gpu_pen_applied || !(pt && pt->active))) {
@@ -676,7 +689,13 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
         verify_n > P36_MTP_MAX_DRAFT) return false;
 
     bool pen_applied = false;
-    if (pt && pt->active && pt->n > 0u && pen_uploaded) {
+    /* The CPU subtracts frequency once per occurrence. The GPU multiplies
+     * by the count, which can turn a near tie into a tie. From the first
+     * repeat on, build the sampled target from the raw row. The draft still
+     * uses its actual proposal distribution for rejection sampling. */
+    const int pack_until = stochastic && pt && pt->frequency_penalty != 0.0f
+                         ? pt->first_repeat_row : verify_n;
+    if (pack_until > 0 && pt && pt->active && pt->n > 0u && pen_uploaded) {
         pen_applied = p36_gpu_logits_penalize_rows_apply(
             rt->spec_logits, (uint32_t)verify_n, P36_N_VOCAB, pt->n,
             pt->repeat_penalty, pt->presence_penalty, pt->frequency_penalty,
@@ -757,7 +776,7 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
     /* Stochastic verification: GPU multi-row candidate pack -> exact rejection + residual. */
     bool use_pack = false, need_full_sum = false;
     float cut_scaled = P36_NEG_INF;
-    p36_spec_pack_choose_params(sp->temperature, sp->top_k, sp->top_p, sp->min_p,
+    p36_spec_pack_choose_params(pt, sp->top_k, sp->top_p, sp->min_p,
                                 &use_pack, &cut_scaled, &need_full_sum);
     bool pack_dispatched = false;
     if (use_pack && rt->spec_pack && (pen_applied || !(pt && pt->active))) {
@@ -792,7 +811,7 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
     for (int i = 0; i + 1 < verify_n; i++) {
         if (verify[i] == eos_token) break;
         bool got_p = false;
-        if (pack_u) {
+        if (pack_u && i < pack_until) {
             got_p = p36_spec_dist_from_packed(
                 &p_row, pack_u, (uint32_t)i, (uint32_t)verify_n,
                 P36_GPU_SPEC_PACK_CAP, P36_N_VOCAB,
@@ -821,7 +840,7 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
 
     if (!rejected && commit_n == verify_n && verify[verify_n - 1] != eos_token) {
         bool got_p = false;
-        if (pack_u) {
+        if (pack_u && verify_n - 1 < pack_until) {
             got_p = p36_spec_dist_from_packed(
                 &p_row, pack_u, (uint32_t)(verify_n - 1), (uint32_t)verify_n,
                 P36_GPU_SPEC_PACK_CAP, P36_N_VOCAB,
@@ -1141,7 +1160,9 @@ static int p36_spec_draft_rows(p36_session *s, int first_token,
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     int lookup[P36_MTP_MAX_DRAFT];
     int mtp_cap = e->mtp_draft_tokens - 1;
-    int draft_cap = mtp_cap;
+    /* A retry can leave just one token of budget. Combine both sources
+     * before clamping so lookup cannot grow the block past that boundary. */
+    int draft_cap = e->lookup_k > mtp_cap ? e->lookup_k : mtp_cap;
     int lookup_n = 0;
     int prev_token;
 
@@ -1165,10 +1186,6 @@ static int p36_spec_draft_rows(p36_session *s, int first_token,
     if (draft_cap > max_tokens) draft_cap = max_tokens;
     if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
     if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
-    if (mtp_cap > draft_cap) mtp_cap = draft_cap;
-    /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
-     * for free, so the row budget is whichever source asks for more. */
-    if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
     if (mtp_cap > draft_cap) mtp_cap = draft_cap;
     if (first_token == eos_token || draft_cap <= 1) return P36_DR_PLAIN;
     c->start_pos = (uint32_t)s->checkpoint.len;
@@ -1701,8 +1718,11 @@ static int p36_payload_read_u32(FILE *fp, uint32_t *v, uint64_t *remaining,
 }
 
 #ifndef P36_NO_GPU
-static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
-                                    uint64_t bytes, char *err, size_t errlen) {
+/* Keep the checkpoint layout, but never persist unused slots from another
+ * request. Read only the live prefix of each span and zero its padding. */
+static int p36_payload_write_span(FILE *fp, const p36_gpu_tensor *tensor,
+                                  uint64_t start, uint64_t live, uint64_t bytes,
+                                  char *err, size_t errlen) {
     unsigned char *buf = malloc(P36_KV_IO_CHUNK);
     uint64_t off = 0;
     static int prof = -1;
@@ -1717,7 +1737,10 @@ static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
         uint64_t n = bytes - off;
         if (n > P36_KV_IO_CHUNK) n = P36_KV_IO_CHUNK;
         if (prof) clock_gettime(CLOCK_MONOTONIC, &ta);
-        const bool rd = p36_gpu_tensor_read(tensor, off, buf, n);
+        uint64_t take = off < live ? live - off : 0;
+        if (take > n) take = n;
+        const bool rd = !take || p36_gpu_tensor_read(tensor, start + off, buf, take);
+        if (take < n) memset(buf + take, 0, (size_t)(n - take));
         if (prof) clock_gettime(CLOCK_MONOTONIC, &tb);
         if (!rd || fwrite(buf, 1, (size_t)n, fp) != n)
         {
@@ -1736,6 +1759,23 @@ static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
     if (prof && bytes >= (1u << 20))
         fprintf(stderr, "payload prof tensor %.2f MiB read %.1f ms write %.1f ms\n", (double)bytes / 1048576.0, t_read, t_write);
     return 0;
+}
+
+static int p36_payload_write_tensor(FILE *fp, const p36_gpu_tensor *tensor,
+                                    uint64_t bytes, char *err, size_t errlen) {
+    return p36_payload_write_span(fp, tensor, 0, bytes, bytes, err, errlen);
+}
+
+static int p36_payload_write_sealkv(FILE *fp, const p36_gpu_tensor *t, p36_kv_cache_type type,
+                                    uint32_t ring, uint32_t rows, char *err, size_t errlen) {
+    /* The first pass fills sink and ring in order. After wrap, every slot
+     * belongs to this prompt. Blocks are only initialized through bound. */
+    const uint64_t blocks = 4ull * p36_sealkv_blk_off(ring);
+    const uint64_t filled = 4ull * (P36_SEALKV_HDR_WORDS + (uint64_t)rows * 256u);
+    const uint64_t bound = p36_sealkv_bytes(type, ring, p36_sealkv_bound(rows));
+    const uint64_t size = p36_sealkv_bytes(type, ring, rows);
+    return p36_payload_write_span(fp, t, 0, filled < blocks ? filled : blocks, blocks, err, errlen) ||
+           p36_payload_write_span(fp, t, blocks, bound - blocks, size - blocks, err, errlen);
 }
 
 static int p36_payload_read_tensor(p36_gpu_tensor *tensor, FILE *fp,
@@ -1878,7 +1918,10 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
 
     const uint32_t nblk_all = (rows + 3u) / 4u;
     const uint32_t nblk = nblk_all < rt->qsa_max_blocks ? nblk_all : rt->qsa_max_blocks;
-    struct { p36_gpu_tensor *t; uint64_t n; } part[8 + 3 * (P36_MAX_LAYER + 1)];
+    /* QSA only writes complete groups of four. Its partial group lives in
+     * kraw_tail, not in the last on-disk index slot. */
+    const uint32_t pad = nblk > rows / 4u;
+    struct { p36_gpu_tensor *t; uint64_t n; uint32_t pad; } part[8 + 3 * (P36_MAX_LAYER + 1)] = {0};
     int np = 0;
     part[np].t = rt->q4_ple_state; part[np++].n = p36_gpu_tensor_bytes(rt->q4_ple_state);
     part[np].t = rt->q4_last_h;    part[np++].n = p36_gpu_tensor_bytes(rt->q4_last_h);
@@ -1886,7 +1929,9 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
     if (rt->last_h_raw) { part[np].t = rt->last_h_raw; part[np++].n = (uint64_t)P36_N_EMBD * sizeof(float); }
     for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
         if (!rt->qsa_kpool_q8[il]) continue;
+        part[np].pad = pad * 128u;
         part[np].t = rt->qsa_kpool_q8[il];  part[np++].n = (uint64_t)nblk * 128u;
+        part[np].pad = pad * sizeof(float);
         part[np].t = rt->qsa_kpool_sc[il];  part[np++].n = (uint64_t)nblk * sizeof(float);
         part[np].t = rt->qsa_kraw_tail[il]; part[np++].n = 4u * 128u * sizeof(float);
     }
@@ -1909,7 +1954,8 @@ static int p36_q4_payload_walk(p36_session *s, uint32_t rows, int mode, FILE *fp
         }
         if (mode == P36_Q4W_SIZE) *bytes += part[i].n;
         else if (mode == P36_Q4W_WRITE) {
-            if (p36_payload_write_tensor(fp, part[i].t, part[i].n, err, errlen) != 0) return 1;
+            if (p36_payload_write_span(fp, part[i].t, 0, part[i].n - part[i].pad,
+                                       part[i].n, err, errlen) != 0) return 1;
         } else if (p36_payload_read_tensor(part[i].t, fp, part[i].n, remaining, err, errlen) != 0) {
             return 1;
         }
@@ -2233,14 +2279,10 @@ static int p36_session_save_payload_body(p36_session *s, FILE *fp, char *err, si
                 return 1;
             }
             if (sealkv) {
-                /* The tensor prefix as it is: header, sink rows, the whole ring (the unsealed window
-                 * [bound(rows), rows) is in it), and the sealed blocks with their mean records.  Blocks
-                 * past bound(rows) and ring slots outside the window are dead bytes the attention never
-                 * reads; copying them keeps the restored tensor byte-identical. */
                 if (p36_payload_write_u32(fp, rows, err, errlen) != 0 ||
                     p36_payload_write_u32(fp, c->ring, err, errlen) != 0 ||
-                    p36_payload_write_tensor(fp, c->k, p36_sealkv_bytes(c->type_k, c->ring, rows), err, errlen) != 0 ||
-                    p36_payload_write_tensor(fp, c->v, p36_sealkv_bytes(c->type_v, c->ring, rows), err, errlen) != 0)
+                    p36_payload_write_sealkv(fp, c->k, c->type_k, c->ring, rows, err, errlen) != 0 ||
+                    p36_payload_write_sealkv(fp, c->v, c->type_v, c->ring, rows, err, errlen) != 0)
                     return 1;
                 continue;
             }

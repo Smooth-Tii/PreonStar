@@ -130,6 +130,21 @@ static void test_compile_reject(void) {
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":[]}}}",             /* empty type array */
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"properties\":{\"b\":{}}}", /* dup keyword */
         "{\"type\":\"object\",\"properties\":{\"a\":{},\"a\":{}}}",               /* dup property */
+        "{\"type\":\"object\\u0000extra\"}",
+        "{\"type\\u0000extra\":\"object\"}",
+        "{\"properties\":{\"한\":{},\"\\ud55c\":{}}}",                          /* same decoded name */
+        "{\"title\":\"\\ud800\"}",
+        "{\"title\":\"\\udc00\"}",
+        "{\"title\":\"\xc0\x80\"}",                                             /* overlong UTF-8 */
+        "{\"title\":\"\xed\xa0\x80\"}",                                         /* encoded surrogate */
+        "{\"title\":\"\xf4\x90\x80\x80\"}",                                     /* above U+10FFFF */
+        "{\"title\":\"\xe2\x82\"}",                                             /* truncated UTF-8 */
+        "{\"type\":\"object\", }",
+        "{\"properties\":{\"x\":{}, }}",
+        "{\"properties\":{\"x\":{}},\"required\":[\"x\", ]}",
+        "{\"properties\":{\"x\":{\"enum\":[\"x\", ]}}}",
+        "{\"default\": [true, ]}",
+        "{\"examples\": [1e+, 2]}",
         "{\"type\":\"object\",\"properties\":{\"a\\nb\":{}}}",                    /* name needing escape */
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"x\\ny\"]}}}", /* enum string needing escape */
         "{\"type\":\"object\",\"properties\":{\"a\":{}},\"items\":{}}",          /* items on object type */
@@ -140,6 +155,17 @@ static void test_compile_reject(void) {
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         CHECK(!compiles(bad[i]), "unsupported schema rejected");
+    /* The caller supplies a byte span, with no sentinel after the last digit. */
+    const char partial[] = "{\"title\":\"\\ud800\\udc0";
+    char truncated[sizeof(partial) - 1];
+    memcpy(truncated, partial, sizeof(truncated));
+    p36_js_schema sch;
+    CHECK(!p36_js_compile(truncated, sizeof(truncated), &sch), "truncated low surrogate");
+    p36_js_schema_free(&sch);
+    const char *missing = "{\"required\":[\"x\"],\"properties\":{\"other\":{}}}";
+    CHECK(!p36_js_compile(missing, strlen(missing), &sch) && strstr(sch.err, "\"x\""),
+          "missing property diagnostic stops at the end of the name");
+    p36_js_schema_free(&sch);
     /* cap: 65 properties */
     {
         char big[4096];
@@ -176,6 +202,26 @@ static void test_compile_reject(void) {
     }
 }
 
+static void test_schema_strings(void) {
+    const char *S = "{\"required\":[\"\\uc774\\ub984\"],\"properties\":{"
+        "\"이름\":{\"enum\":[\"한\", \"한국\", \"\\ud83c\\udf19\"]}},\"additionalProperties\":false}";
+    CHECK(run_done(S, "{\"이름\":\"한\"}"), "raw UTF-8 matches escaped required name and short enum");
+    CHECK(run_done(S, "{\"이름\":\"한국\"}"), "longer UTF-8 enum with the same prefix");
+    CHECK(run_done(S, "{\"이름\":\"🌙\"}"), "schema surrogate pair matches raw UTF-8");
+    CHECK(!run(S, "{\"이름\":\"한국어\"}", NULL), "UTF-8 enum suffix rejected");
+    CHECK(run_done("{\"properties\":{\"🌙\":{\"const\":\"값\"}},\"required\":[\"🌙\"]}",
+                   "{\"🌙\":\"값\"}"), "four-byte name and raw UTF-8 const");
+    CHECK(run_done("{\"properties\":{\"k\":{\"type\":[\"string\", \"null\"]}}}",
+                   "{\"k\":null}"), "space after comma in type");
+    CHECK(compiles("{\"examples\":[{\"x\":true, \n \"y\":[1, -2.5e+1, null]}]}"),
+          "space after comma in an annotation object");
+    CHECK(run_done(" \n { \"type\" : [ \"object\" ,\t\r\n \"null\" ], "
+                   "\"properties\" : { \"a\" : { \"enum\" : [ \"x\" , \"y\" ] }, "
+                   "\"b\" : { \"items\" : { \"type\" : [ \"null\", \"string\" ] } } }, "
+                   "\"required\" : [ \"b\" , \"a\" ], \"additionalProperties\" : false } \t",
+                   "{\"b\":[null,\"\"],\"a\":\"y\"}"), "whitespace across schema delimiters");
+}
+
 static void test_fsm_valid(void) {
     const char *S = "{\"type\":\"object\",\"properties\":{"
         "\"a\":{\"type\":\"integer\"},"
@@ -191,7 +237,9 @@ static void test_fsm_valid(void) {
     CHECK(run_done(S, "{\"a\":-3,\"b\":\"y\"}"), "negative integer, enum y");
     CHECK(run_done(S, "{\"a\":0,\"c\":[]}"), "empty array");
     CHECK(run_done(S, "{\"a\":1,\"f\":\"txt\"}"), "multi-type string branch");
-    CHECK(run(S, "{\"a\":1,\"a\":2}", &done) && done, "duplicate key allowed");
+    CHECK(!run(S, "{\"a\":1,\"a\":2}", &done) && !done, "duplicate declared key rejected");
+    CHECK(!run(S, "{\"a\":1,\"\\", NULL), "a key of a closed object cannot start an escape");
+    CHECK(!run(S, "{\"a\":1,\"b\":\"\\", NULL), "an enum string cannot start an escape");
     CHECK(run(S, "  {\"a\":1}  \n", &done) && done, "leading/trailing ws");
     CHECK(run(S, "{\"a\":1,\"g\":\"x\\n\\u00e9\\\\\\\"\"}", NULL), "escapes in unconstrained string");
     CHECK(run(S, "{\"a\":1,\"g\":\"\xe2\x82\xac\"}", &done) && done, "raw utf-8 in string");
@@ -253,6 +301,80 @@ static void test_fsm_invalid(void) {
     CHECK(!run(U, "{\"a\":\"s\"}", NULL), "listed key still constrained");
 }
 
+static void test_object_keys(void) {
+    const char *S = "{\"properties\":{\"name\":{},\"name2\":{},\"age\":{}},"
+                    "\"required\":[\"age\",\"name\"],\"additionalProperties\":false}";
+    CHECK(!run(S, "{\"age\":37,\"a", NULL), "remove a used name at its first unique byte");
+    CHECK(!run(S, "{\"name\":1,\"name\"", NULL), "cannot close a repeated prefix");
+    CHECK(!run(S, "{\"name2\":1,\"name2", NULL), "remove a used longer name");
+    CHECK(run_done(S, "{\"name\":1,\"name2\":2,\"age\":37}"), "longer key still available");
+    CHECK(run_done(S, "{\"name2\":2,\"name\":1,\"age\":37}"), "shorter key still available");
+    CHECK(!run(S, "{\"name\":1,\"name2\":2,\"age\":37 ,", NULL), "no comma after last key");
+    CHECK(!run("{\"additionalProperties\":false}", "{\"", NULL), "no first key in a closed empty object");
+    CHECK(run_done("{\"additionalProperties\":false}", "{ }"), "empty closed object");
+    CHECK(!run("{\"properties\":{\"\":{}}}", "{\"\":1,\"\"", NULL), "duplicate empty key");
+
+    const char *open = "{\"properties\":{\"age\":{\"type\":\"integer\"}},\"additionalProperties\":true}";
+    CHECK(!run(open, "{\"age\":37,\"age\"", NULL), "open object still rejects listed duplicates");
+    CHECK(!run(open, "{\"age\":37,\"\\u0061ge\"", NULL), "an escape cannot hide a listed name");
+    CHECK(run(open, "{\"age\":37,\"zip\\u0061\":1", NULL), "an unlisted key can still use escapes");
+    CHECK(run_done(open, "{\"age\":37,\"ages\":true,\"extra\":1,\"extra\":2}"),
+          "unlisted keys may extend a listed name and repeat");
+    CHECK(!run("{\"properties\":{\"x\":{}}}", "{\"x\":1,\"x\"", NULL), "default-open duplicate");
+    const char *nested = "{\"properties\":{\"x\":{\"items\":{\"properties\":{\"x\":{}},"
+                         "\"required\":[\"x\"],\"additionalProperties\":false}}}}";
+    CHECK(run_done(nested, "{\"x\":[{\"x\":1},{\"x\":2}]}"), "independent keys in sibling objects");
+    CHECK(!run(nested, "{\"x\":[{\"x\":1},{}]}", NULL), "required bits reset between siblings");
+
+    p36_js_schema sch;
+    CHECK(p36_js_compile(S, strlen(S), &sch), "required schema compiles");
+    p36_js_state st;
+    p36_js_init(&st, &sch);
+    CHECK(!feed_str(&st, "{\"age\":37}") && st.bad && !p36_js_complete(&st),
+          "a rejected root close cannot signal completion");
+    p36_js_schema_free(&sch);
+
+    char schema[2048] = "{\"additionalProperties\":false,\"required\":[\"k63\"],\"properties\":{";
+    char output[2048] = "{";
+    for (int i = 0; i < 64; ++i) {
+        char part[32];
+        snprintf(part, sizeof(part), "%s\"k%d\":{}", i ? "," : "", i);
+        strcat(schema, part);
+        strcat(output, part);
+    }
+    strcat(schema, "}}");
+    CHECK(!run(schema, "{\"k63\":1,\"k63\"", NULL), "duplicate at bit 63");
+    CHECK(!run_done(schema, "{\"k0\":1}"), "required bit 63");
+    strcat(output, ",");
+    CHECK(!run(schema, output, NULL), "all 64 bits used");
+    output[strlen(output) - 1] = '}';
+    CHECK(run_done(schema, output), "all 64 keys accepted once");
+}
+
+static void test_fixed_text(void) {
+    const char *s = "{\"properties\":{\"a\":{\"items\":{\"enum\":[\"yes\",\"no\"]}},"
+        "\"b\":{\"const\":\"ok\"},\"c\":{\"type\":\"integer\"},\"d\":{\"const\":true},"
+        "\"e\":{\"type\":\"object\"}},\"additionalProperties\":false}";
+    p36_js_schema sch;
+    CHECK(p36_js_compile(s, strlen(s), &sch), "fixed text schema");
+    p36_js_state st;
+    p36_js_init(&st, &sch);
+    CHECK(feed_str(&st, "{") && p36_js_text_fixed(&st), "closed key can open");
+    CHECK(feed_str(&st, "\"a") && p36_js_text_fixed(&st), "closed key can continue");
+    CHECK(feed_str(&st, "\":") && !p36_js_text_fixed(&st), "array value");
+    CHECK(feed_str(&st, "[") && p36_js_text_fixed(&st), "first enum item");
+    CHECK(feed_str(&st, "\"yes\",") && p36_js_text_fixed(&st), "next enum item");
+    CHECK(feed_str(&st, "\"n") && p36_js_text_fixed(&st), "inside enum");
+    CHECK(feed_str(&st, "o\"],") && p36_js_text_fixed(&st), "next closed key");
+    CHECK(feed_str(&st, "\"b\":\"") && p36_js_text_fixed(&st), "string const");
+    CHECK(feed_str(&st, "ok\",\"c\":") && !p36_js_text_fixed(&st), "integer");
+    CHECK(feed_str(&st, "1,\"d\":") && !p36_js_text_fixed(&st), "boolean const");
+    CHECK(feed_str(&st, "true,\"e\":{\"") && !p36_js_text_fixed(&st), "open key");
+    CHECK(feed_str(&st, "x\":\"") && !p36_js_text_fixed(&st), "free string");
+    CHECK(feed_str(&st, "\"}}") && !p36_js_text_fixed(&st), "complete object");
+    p36_js_schema_free(&sch);
+}
+
 static void test_pick(void) {
     const char *S = "{\"type\":\"object\",\"properties\":{"
         "\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\",\"enum\":[\"x\",\"y\"]}"
@@ -283,8 +405,9 @@ static void test_pick(void) {
     t = p36_js_pick(logits, NV, idx(","), &st, fake_text, NULL, -1, &next, &how);
     CHECK(t == idx(",") && how == 0, "comma kept");
     st = next;
-    t = p36_js_pick(logits, NV, idx("\"b\""), &st, fake_text, NULL, -1, &next, &how);
-    CHECK(t == idx("\"b\"") && how == 0, "second key kept");
+    logits[idx("\"b\"")] = logits[idx("\"a\"")] - 0.5f;  /* ahead of whitespace */
+    t = p36_js_pick(logits, NV, idx("\"a\""), &st, fake_text, NULL, -1, &next, &how);
+    CHECK(t == idx("\"b\"") && how == 1, "repeated preferred key replaced by remaining key");
     st = next;
     t = p36_js_pick(logits, NV, idx(":"), &st, fake_text, NULL, -1, &next, &how);
     CHECK(t == idx(":"), "colon 2 kept");
@@ -293,8 +416,8 @@ static void test_pick(void) {
     t = p36_js_pick(logits, NV, idx("\"z\""), &st, fake_text, NULL, -1, &next, &how);
     CHECK((t == idx("\"x\"") || t == idx("\"y\"")) && how != 0, "enum constraint on pick");
     st = next;
-    t = p36_js_pick(logits, NV, idx("}"), &st, fake_text, NULL, -1, &next, &how);
-    CHECK(t == idx("}") && how == 0, "closer kept");
+    t = p36_js_pick(logits, NV, idx(","), &st, fake_text, NULL, -1, &next, &how);
+    CHECK(t == idx("}") && how == 1, "comma replaced by closer when keys are exhausted");
     st = next;
     CHECK(p36_js_complete(&st), "pick sequence completes the object");
     p36_js_schema_free(&sch);
@@ -403,6 +526,8 @@ static void test_snapshot_rewind_pairing(void) {
         p36_js_state next2;
         CHECK(!p36_js_try(&fsm, ",\"c\":\"no\"}", strlen(",\"c\":\"no\"}"), &next2),
               "invalid continuation still rejected after rollback");
+        CHECK(!p36_js_try(&fsm, ",\"a\":1", strlen(",\"a\":1"), &next2),
+              "rollback preserves the set of used keys");
         /* a bogus snapshot is refused */
         p36_js_snapshot bogus;
         memset(&bogus, 0, sizeof(bogus));
@@ -460,8 +585,11 @@ static void test_try_consistency(void) {
 int main(void) {
     test_compile_accept();
     test_compile_reject();
+    test_schema_strings();
     test_fsm_valid();
     test_fsm_invalid();
+    test_object_keys();
+    test_fixed_text();
     test_pick();
     test_snapshot_rewind_pairing();
     test_try_consistency();

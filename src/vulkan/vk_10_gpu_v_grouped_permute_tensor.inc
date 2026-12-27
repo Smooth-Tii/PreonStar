@@ -91,6 +91,16 @@ int p36_gpu_add_tensor(p36_gpu_tensor *out,
         !p36_gpu_tensor_range_ok(b, 0, bytes)) {
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_add((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(a),
+                            (const float *)p36_cu_ptr(b), n);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     struct {
         uint32_t n;
@@ -459,6 +469,18 @@ int p36_gpu_recurrent_conv_silu_tensor(p36_gpu_tensor *cache_conv,
     pthread_mutex_lock(&p36_vk_mu);
     p36_gpu_tensor *kt = p36_vk_weight_get_unlocked(kernel, kernel_bytes);
     int ok = kt != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_recur_conv_silu((float *)p36_cu_ptr(cache_conv), (const float *)p36_cu_ptr(cur),
+                                        (const float *)p36_cu_ptr(kt), (float *)p36_cu_ptr(out),
+                                        conv_dim, n_taps, n_tok);
+            if (ok) { p36_cu_mark_written(cache_conv); p36_cu_mark_written(out); }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         struct {
             uint32_t conv_dim;
@@ -531,6 +553,11 @@ int p36_gpu_copy_f32_tensor(p36_gpu_tensor *dst,
                             const p36_gpu_tensor *src,
                             uint32_t n_floats) {
     if (n_floats == 0) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        return p36_gpu_tensor_copy(dst, 0, src, 0, (uint64_t)n_floats * sizeof(float));
+    }
+#endif
     struct {
         uint32_t src_stride;
         uint32_t dst_stride;
@@ -818,6 +845,17 @@ int p36_gpu_rms_norm_rope_qwen_rows_tensor(p36_gpu_tensor *dst,
     pthread_mutex_lock(&p36_vk_mu);
     p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(weight, head_dim * sizeof(float));
     int ok = wt != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_rms_norm_rope_qwen((float *)p36_cu_ptr(dst), (const float *)p36_cu_ptr(src),
+                                           (const float *)p36_cu_ptr(wt), src_stride, n_head, pos0, n_tok, eps);
+            if (ok) p36_cu_mark_written(dst);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *bindings[3] = { src, wt, dst };
         ok = p36_vk_run_unlocked("norm_rope", &p36_vk.rms_norm_rope,
@@ -873,6 +911,19 @@ int p36_gpu_rms_norm_rope_qwen_kv_store_tensor_at(p36_gpu_tensor *k_cache,
     pthread_mutex_lock(&p36_vk_mu);
     p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(weight, head_dim * sizeof(float));
     int ok = wt != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_rms_norm_rope_kv_f16(p36_cu_ptr(k_cache), p36_cu_ptr(v_cache),
+                                             (const float *)p36_cu_ptr(k), (const float *)p36_cu_ptr(v),
+                                             (const float *)p36_cu_ptr(wt), src_stride, n_head,
+                                             pos0, rope_pos0, n_tok, eps);
+            if (ok) { p36_cu_mark_written(k_cache); p36_cu_mark_written(v_cache); }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *bindings[5] = { k, wt, k_cache, v, v_cache };
         ok = p36_vk_run_unlocked("norm_rope_kv", &p36_vk.rms_norm_rope_kv,
@@ -957,6 +1008,19 @@ int p36_gpu_rms_norm_rope_qwen_kv_store_quant_tensor_at(p36_gpu_tensor *k_cache,
     pthread_mutex_lock(&p36_vk_mu);
     p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(weight, head_dim * sizeof(float));
     int ok = wt != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_rms_norm_rope_kv_quant(p36_cu_ptr(k_cache), p36_cu_ptr(v_cache),
+                                               (const float *)p36_cu_ptr(k), (const float *)p36_cu_ptr(v),
+                                               (const float *)p36_cu_ptr(wt), src_stride, n_head,
+                                               pos0, rope_pos0, n_tok, eps, k_row_bytes, v_row_bytes);
+            if (ok) { p36_cu_mark_written(k_cache); p36_cu_mark_written(v_cache); }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *bindings[5] = { k, wt, k_cache, v, v_cache };
         ok = p36_vk_run_unlocked("norm_rope_kv_quant", &p36_vk.rms_norm_rope_kv_quant,

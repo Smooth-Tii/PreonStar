@@ -1,5 +1,77 @@
 /* unit tests: GGUF count checks, KV quantization, KV cache lookup/eviction.
  * Split out of server_18_parse_options.inc (textual include, order matters: see MAP.md). */
+/* "cache_prompt": false: the slot must not reach the disk KV cache.  Without a
+ * model every lookup is a miss, so the miss counter shows whether one ran. */
+static void test_kv_bypass_skips_disk_lookup(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    s.kv.enabled = true;
+    server_slot slot;
+    memset(&slot, 0, sizeof(slot));
+    p36_tokens effective = {0};
+    char *path = NULL;
+    uint64_t before = 0, after = 0;
+
+    kv_disk_stats_get(NULL, &before, NULL, NULL);
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slot, "prompt", true, &effective, &path) == 0);
+    kv_disk_stats_get(NULL, &after, NULL, NULL);
+    TEST_ASSERT(after == before + 1);
+
+    slot.kv_bypass = true;
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slot, "prompt", true, &effective, &path) == 0);
+    kv_disk_stats_get(NULL, &before, NULL, NULL);
+    TEST_ASSERT(before == after);
+    TEST_ASSERT(path == NULL && effective.len == 0);
+}
+
+/* Give the slot one pending tool id, so a test can see whether the side change cleared it. */
+static void test_slot_add_pending(server_slot *slot) {
+    slot->pending_ids = calloc(1, sizeof(char *));
+    TEST_ASSERT(slot->pending_ids != NULL);
+    slot->pending_ids[0] = strdup("call_1");
+    slot->pending_count = 1;
+    slot->continued_last_store_tokens = 7;
+}
+
+/* Normal -> bypass and bypass -> normal clear the slot; no change keeps it.
+ * No session exists without a model, so the invalidate call is a no-op here. */
+static void test_kv_bypass_transition_clears_slot(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    s.kv.enabled = true;
+    pthread_mutex_init(&s.kv_mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    server_slot slot;
+    memset(&slot, 0, sizeof(slot));
+
+    test_slot_add_pending(&slot);
+    slot_set_kv_bypass(&s, &slot, true);
+    TEST_ASSERT(slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 0 && slot.pending_ids == NULL);
+    TEST_ASSERT(slot.continued_last_store_tokens == 0);
+
+    test_slot_add_pending(&slot);
+    slot_set_kv_bypass(&s, &slot, true);
+    TEST_ASSERT(slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 1);
+    TEST_ASSERT(slot.continued_last_store_tokens == 7);
+
+    slot_set_kv_bypass(&s, &slot, false);
+    TEST_ASSERT(!slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 0 && slot.pending_ids == NULL);
+    TEST_ASSERT(slot.continued_last_store_tokens == 0);
+
+    test_slot_add_pending(&slot);
+    slot_set_kv_bypass(&s, &slot, false);
+    TEST_ASSERT(!slot.kv_bypass);
+    TEST_ASSERT(slot.pending_count == 1);
+    TEST_ASSERT(slot.continued_last_store_tokens == 7);
+
+    slot_pending_clear(&slot);
+    pthread_mutex_destroy(&s.kv_mu);
+    pthread_mutex_destroy(&s.inference_mu);
+}
+
 static void test_gguf_counts_are_rejected_before_allocation(void) {
     char path[] = "/tmp/p36-bad-counts.XXXXXX";
     int fd = mkstemp(path);
@@ -284,6 +356,49 @@ static void test_system_boundary_tokens(void) {
     int two_sys[] = {START, SYS, NL, X, END, NL, START, SYS, NL, X, X, END, NL, START, USER, NL, X};
     t.v = two_sys; t.len = 17;
     TEST_ASSERT(system_boundary_tokens(&t, START, SYS, END, NL) == 13);  /* Qwen4: its own turn, then the request's */
+}
+
+static void test_text_marks(void) {
+    enum { START = 1, USER, NL, END, TOOL, SYS, ASST, X, LONG = 300 };
+#define MARK(ids, n) text_mark_boundary(&(p36_tokens){.v = (ids), .len = (n)}, START, USER, NL, END, TOOL, SYS, ASST)
+    int chat[] = {START, USER, NL, X, END, NL, START, ASST, NL, X, END, NL, START, USER, NL, X, END, NL, START, ASST, NL, X};
+    TEST_ASSERT(MARK(chat, 22) == 22);   /* no reminder: the prompt end, header and think tag included */
+    TEST_ASSERT(MARK(chat, 18) == 0);    /* no open answer */
+    TEST_ASSERT(MARK(chat + 6, 6) == 0);
+    TEST_ASSERT(MARK(chat + 18, 4) == 0);  /* no user turn to come back to */
+    chat[13] = TOOL;   /* Qwen4 renders a tool result as a turn of its own */
+    TEST_ASSERT(MARK(chat, 22) == 22);
+    chat[15] = START;  /* a nested special token is ambiguous */
+    TEST_ASSERT(MARK(chat, 22) == 0);
+
+    /* A reminder of any length: the mark is after the END of the turn before it, except in a short prompt. */
+    static const int cases[][2] = {{1, 1}, {1, LONG}, {TEXT_MARK_MIN_SPLIT - 5, LONG}, {TEXT_MARK_MIN_SPLIT - 4, 1}, {LONG, LONG}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        int note[2 * LONG + 24], n = 0;
+        note[n++] = START; note[n++] = c & 1 ? TOOL : USER; note[n++] = NL;
+        for (int i = 0; i < cases[c][0]; i++) note[n++] = X;
+        note[n++] = END;
+        const int want = n >= TEXT_MARK_MIN_SPLIT ? n : 0;
+        note[n++] = NL;
+        for (int twice = 0; twice < 2; twice++) {
+            note[n++] = START; note[n++] = SYS; note[n++] = NL;
+            for (int i = 0; i < cases[c][1] / 2 + 1; i++) note[n++] = X;
+            note[n++] = END; note[n++] = NL;
+        }
+        note[n++] = START; note[n++] = ASST; note[n++] = NL;
+        TEST_ASSERT(MARK(note, n) == (want ? want : n));
+    }
+#undef MARK
+
+    request r = {.qwen4 = true};
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 17);
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 55) == 0);  /* extend live tokens */
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 0) == 0);
+    TEST_ASSERT(text_mark_limit(&r, true, 55, 17) == 0);   /* pool owns its snapshots */
+    r.cache_prompt_off = true;
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 0);
+    r.cache_prompt_off = false; r.image_count = 1;
+    TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 0);
 }
 
 static void test_kv_cache_store_len_uses_configured_boundary(void) {

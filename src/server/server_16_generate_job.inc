@@ -11,6 +11,20 @@ static int server_default_thinking_budget(int max_tokens) {
     return budget > 0 ? budget : 0;
 }
 
+/* The speculative draft may not run past a hard thinking cap while the think close is still ahead.
+ * rest = max_tokens - completion, used = thinking_tokens. Returns the draft depth limit. */
+static int server_spec_limit(int rest, bool in_think, bool close_known, bool hard, int used, int budget) {
+    if (in_think && close_known && hard && used < budget && budget - used < rest) return budget - used;
+    return rest;
+}
+
+/* Carry an early EOS to the leading-token path without another draw.
+ * The schema pick replaces it with a valid continuation or reports an error. */
+static bool server_retry_draft_eos(const request *r, bool thinking, const p36_js_state *schema) {
+    if (schema) return !p36_js_complete(schema);
+    return !r->json_mode && (r->ignore_eos || thinking);
+}
+
 /* Repeat penalty applied once a thinking loop is detected. 1.1 is the value
  * measured on the Inkling-2 family to leave a degenerate "#? " cycle while
  * keeping the rest of the reasoning intact. */
@@ -109,6 +123,65 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
     return loaded;
 }
 
+/* Only the local head has the logits needed to retry a candidate. `own` is the
+ * request's copy of the language, with the prompt and the output format filled in. */
+static struct reply_language *reply_sampling_language(const request *r, bool head_remote,
+                                                      const p36_json_state *json,
+                                                      struct reply_language *own) {
+    if (head_remote || r->n_bias || !r->response_language) return NULL;
+    *own = *r->response_language;
+    own->prompt = r->prompt_text;
+    own->json = r->json_mode ? json : NULL;
+    own->begun = own->json != NULL;
+    /* JSON gets no language instruction. When the prompt has no text in the selected language, the model
+     * may write English, and rejecting it word by word only garbles it. */
+    own->hold_words = own->json && !(own->prompt && reply_has_script(own->prompt, strlen(own->prompt), own->scripts));
+    return own;
+}
+
+/* Decide before the schema consumes the token, for both the pick and the drafts. */
+static struct reply_language *reply_token_language(struct reply_language *lang, const p36_js_state *schema) {
+    return lang && p36_js_text_fixed(schema) ? NULL : lang;
+}
+
+/* JSON validity has priority over the language: a retried candidate must also keep the active JSON state
+ * valid. A NULL piece asks about the end of the answer, which needs a complete object. */
+static bool reply_retry_json_ok(bool json_active, const p36_json_state *jst, bool js_active,
+                                const p36_js_state *sst, const char *piece, size_t len) {
+    if (!piece) return (!json_active || p36_json_complete(jst)) && (!js_active || p36_js_complete(sst));
+    if (json_active) return p36_json_try(jst, piece, len, NULL);
+    if (js_active) return p36_js_try(sst, piece, len, NULL);
+    return true;
+}
+
+/* A block can leave greedy tool syntax or acquire a repeat penalty before
+ * reaching prose. In either case the next row used a different sampler. */
+static bool reply_sampler_changed(const request *r, bool greedy_tool_syntax,
+                                  bool nudged, float repeat_penalty) {
+    return (greedy_tool_syntax && (r->temperature > 0.0f || r->presence_penalty != 0.0f ||
+                                   r->frequency_penalty != 0.0f || r->repeat_penalty != 1.0f)) ||
+           (nudged && repeat_penalty < SERVER_THINK_LOOP_REPEAT_PENALTY);
+}
+
+/* The leading token already went through the bounded retry loop. It must
+ * advance even if the loop fell back to the original, mismatching token.
+ * A later row may be the first prose after a think or tool boundary. */
+static bool reply_keep_piece(struct reply_language *lang, struct reply_code *code,
+                             bool in_think, qwen_tool_decode_state tool, int depth,
+                             const buf *text, const char *piece, size_t len) {
+    if (!lang || in_think || qwen_tool_decode_state_is_tool(tool)) return true;
+    if (depth > 0) {
+        size_t safe = utf8_stream_safe_len(text->ptr, 0, text->len, false);
+        reply_note_output(lang, text->ptr, safe);
+        if (!piece || reply_piece_mismatch(lang, *code, text->ptr ? text->ptr + safe : "",
+                                           text->len - safe, piece, len)) return false;
+    }
+    if (piece) {
+        for (size_t i = 0; i < len; i++) reply_code_byte(code, piece[i]);
+    }
+    return true;
+}
+
 /* Pin the live checkpoint as a pool snapshot.  The slot must sit exactly on
  * the first `n` tokens of `prompt` (callers prefill to the boundary first,
  * the same forward-only pattern as the disk cache store).  Snapshots are
@@ -166,7 +239,20 @@ static void server_ramkv_capture(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->inference_mu);
 }
 
-static void generate_job(server *s, server_slot *slot, job *j) {
+/* Bytes of the reply that may be streamed now.  Text before a stop string is
+ * final, but a character cut right before the stop string is still partial:
+ * hold it, as the non-stream reply does (trim near the end of generate_job_inner). */
+static size_t stream_send_len(const stop_list *stops, const char *text, size_t text_len,
+                              size_t plain_pos, size_t scan_from,
+                              bool *hit_stop, size_t *stop_pos) {
+    size_t stop_len = 0;
+    *hit_stop = stop_list_find_from(stops, text, scan_from, stop_pos, &stop_len);
+    size_t n = *hit_stop ? *stop_pos : stop_list_stream_safe_len(stops, text_len);
+    if (n > text_len) n = text_len;
+    return utf8_stream_safe_len(text, plain_pos, n, false);
+}
+
+static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
     bool continued_vision = request_continue_vision(s, slot, &j->req);
@@ -190,7 +276,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         p36_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
     }
-    const bool kv_on = s->kv.enabled && !j->req.cache_prompt_off;
+    const bool kv_on = s->kv.enabled && !j->req.cache_prompt_off && !j->req.disk_cache_off;
     const int old_pos = p36_session_pos(slot->session);
     const int common = p36_session_common_prefix(slot->session, &j->req.prompt);
     trace_cache_diag cache_diag = {0};
@@ -224,6 +310,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             }
             prompt_for_sync = &effective_prompt;
         }
+    }
+    /* Prefer a resident mark even over a potentially longer disk hit: no eviction or payload I/O. */
+    if (cached == 0) {
+        cached = server_text_rollback(s, slot, &j->req, old_pos, common);
+        if (cached > 0) cache_source = "memory-mark";
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
     if (!multimodal && kv_on && cached == 0 && old_pos >= s->kv.opt.min_tokens) {
@@ -413,13 +504,16 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (built_boundary && cold_store_len <= built_boundary) cold_store_len = 0;
     }
 
+    int mark = j->req.kind == REQ_CHAT && text_marks_enabled(&j->req, s->qpool) &&
+               prompt_tokens < p36_session_ctx(slot->session) ? request_text_mark(s, prompt_for_sync) : 0;
+    if (mark <= cached) mark = 0;   /* never back up just to take a mark */
     if (kv_on &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
         p36_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+        if (server_session_sync_marked(s, slot, &prefix, mark, err, sizeof(err)) != 0) {
             p36_tokens_free(&prefix);
             p36_tokens_free(&effective_prompt);
             p36_session_set_progress(slot->session, NULL, NULL);
@@ -440,14 +534,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
             return;
         }
+        if (mark <= cold_store_len) mark = 0;
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(slot, cold_store_len);
         }
         p36_tokens_free(&prefix);
     }
 
-    if (server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count, err, sizeof(err)) != 0) {
+    int sync_rc = multimodal ? server_session_sync_multimodal(s, slot, prompt_for_sync,
+                                   j->req.images, j->req.image_count, err, sizeof(err)) :
+                               server_session_sync_marked(s, slot, prompt_for_sync, mark, err, sizeof(err));
+    if (sync_rc != 0) {
         p36_tokens_free(&effective_prompt);
         p36_session_set_progress(slot->session, NULL, NULL);
     p36_session_set_cancel(slot->session, NULL, NULL);
@@ -619,6 +716,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
      * order; the pending token after the loop is evaluated at the end, so the session ends where it would have.
      * head_remote is false on every path without --qpool: pend stays -1 and every line below reads as before. */
     const bool head_remote = s->qpool && p36_pool_head_remote(s->engine);
+    int retry_token = -1;   /* first discarded local draft, already sampled */
     int pend = -1;
     bool session_dropped = false;
     /* Pooled MTP: a cycle verifies [t0, d1..dk] in one pool step and returns the committed tokens, the
@@ -661,6 +759,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_js_snapshot js_snaps[P36_POOL_SPEC_MAX_VERIFY];   /* per draft depth, sized like toks[] */
     if (j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema)
         p36_js_init(&js_st, j->req.json_schema);
+    struct reply_language own_lang;
+    struct reply_language *reply_lang = reply_sampling_language(&j->req, head_remote,
+                                                                js_st.sch ? &js_st.g : &json_st, &own_lang);
     if (j->req.json_mode)
         server_log(P36_LOG_GENERATION, "p36-server: response_format %s%s",
                    j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA ? "json_schema strict" :
@@ -817,6 +918,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                                  !in_tool_call && !greedy_tool_syntax;
         p36_remote_sample_result jres;
         memset(&jres, 0, sizeof(jres));
+        bool json_active = false, js_active = false;   /* set in the local branch: the head has no logits otherwise */
+        struct reply_language *token_lang = reply_lang;
         if (head_remote) {
             p36_remote_sample rq = {
                 temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
@@ -898,6 +1001,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 if (jres.json_how != 3) {
                     p36_json_state mine;
                     size_t tn = 0;
+                    json_st.ws = 0;   /* not on the wire: the worker cannot know the length of the whitespace run */
                     char *tt = p36_token_text(s->engine, token, &tn);
                     const bool ok = tt && p36_json_try(&json_st, tt, tn, &mine) && p36_json_state_eq(&mine, &jres.json_st);
                     free(tt);
@@ -915,40 +1019,56 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 if (p36_json_complete(&json_st)) json_done = true;
             }
         } else {
+            json_active = !head_remote && j->req.json_mode && j->req.json_mode != P36_JSON_MODE_STRICT_SCHEMA &&
+                          !p36_session_in_think(slot->session) && !hard_think_close &&
+                          close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
+            js_active = !head_remote && j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema &&
+                        !p36_session_in_think(slot->session) && !hard_think_close &&
+                        close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
             token = close_rank > 0 || hard_think_close ? think_close_id :
+                retry_token >= 0 ? retry_token :
                 p36_session_sample_penalized(
                     slot->session, temperature, top_k, top_p, min_p,
                     generated_tokens.v, generated_tokens.len,
                     presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
-            if (j->req.response_language && token >= 0 && !in_think_now && !in_tool_call &&
-                !j->req.json_mode && !bias.n && !p36_engine_spec_enabled(s->engine)) {
+            retry_token = -1;
+            if (js_active) token_lang = reply_token_language(reply_lang, &js_st);
+            if (token_lang && token >= 0 && !in_think_now && !in_tool_call) {
                 size_t safe = utf8_stream_safe_len(text.ptr, 0, text.len, false);
                 const char *tail = text.ptr ? text.ptr + safe : "";
                 size_t pending = text.len - safe;
+                reply_note_output(token_lang, text.ptr, safe);
                 int candidate = token;
                 enum { MAX_RETRIES = 8 };
                 int rejected[MAX_RETRIES];
                 float penalties[MAX_RETRIES];
                 for (int i = 0; candidate >= 0; i++) {
                     if (candidate == p36_token_eos(s->engine)) {
-                        if (!pending) token = candidate;
+                        if (!pending && (i == 0 || reply_retry_json_ok(json_active, &json_st, js_active, &js_st, NULL, 0)))
+                            token = candidate;
                         break;
                     }
                     size_t len = 0;
                     char *piece = p36_token_text(s->engine, candidate, &len);
-                    bool retry = !piece || reply_piece_mismatch(j->req.response_language, reply_code,
-                                                              tail, pending, piece, len);
-                    bool strong = pending || !piece;
-                    for (size_t k = 0; retry && !strong && k < len; k++)
+                    /* A retried candidate must also keep the JSON state valid, or the JSON pick below replaces it unchecked. */
+                    bool retry = !piece || reply_piece_mismatch(token_lang, reply_code,
+                                                              tail, pending, piece, len) ||
+                                 (i > 0 && !reply_retry_json_ok(json_active, &json_st, js_active, &js_st, piece, len));
+                    /* A JSON string has no room for a gloss, so words are as firm as scripts. */
+                    bool strong = pending || !piece || token_lang->json;
+                    bool lower = true;   /* a capital can be the start of a name: try less hard */
+                    for (size_t k = 0; retry && !strong && k < len; k++) {
                         strong = (unsigned char)piece[k] >= 0x80;
+                        if (piece[k] >= 'A' && piece[k] <= 'Z') lower = false;
+                    }
                     free(piece);
                     if (!retry) {
                         token = candidate;
                         break;
                     }
                     if (!reply_reject_once(rejected, i, MAX_RETRIES, candidate)) break;
-                    if (!strong && i >= 3) break;
-                    penalties[i] = strong ? -24.0f : -6.0f;
+                    if (!strong && i >= (lower ? 6 : 3)) break;
+                    penalties[i] = strong ? -24.0f : lower ? -12.0f : -6.0f;
                     const p36_logit_bias correction = {rejected, penalties, i + 1};
                     candidate = p36_session_sample_penalized(
                         slot->session, temperature, top_k, top_p, min_p,
@@ -957,9 +1077,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 }
             }
         }
-        const bool json_active = !head_remote && j->req.json_mode && j->req.json_mode != P36_JSON_MODE_STRICT_SCHEMA &&
-                                 !p36_session_in_think(slot->session) && !hard_think_close &&
-                                 close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
         if (json_active) {
             int how = 0;
             const int jt = p36_session_json_pick(slot->session, token, &json_st, &how);
@@ -984,9 +1101,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         /* Strict schema constraint, same activation rule as json_active. The pick advances js_st
          * over the kept token; js_t0_fed records that toks[0] of a following spec cycle is
          * already fed (cleared if the token is replaced below). */
-        const bool js_active = !head_remote && j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema &&
-                               !p36_session_in_think(slot->session) && !hard_think_close &&
-                               close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
         bool js_t0_fed = false;
         if (js_active) {
             int how = 0;
@@ -1154,10 +1268,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 generated_tokens.v, (int)generated_tokens.len,
                 presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng,
             };
+            /* The hard close is chosen at the start of the next cycle. */
+            const int spec_limit = server_spec_limit(max_tokens - completion, in_think_now, think_close_id >= 0,
+                                                     effective_thinking_budget_hard, thinking_tokens,
+                                                     effective_thinking_budget);
             pthread_mutex_lock(&s->inference_mu);
             ntok = p36_session_eval_speculative(slot->session,
                                                 token,
-                                                max_tokens - completion,
+                                                spec_limit,
                                                 p36_token_eos(s->engine),
                                                 &sp,
                                                 toks,
@@ -1188,8 +1306,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         bool stop_decode = false, text_stop = false;
         int kept = 0;
         for (int ti = 0; ti < ntok && completion < max_tokens; ti++) {
+            /* Restart before looking at the candidate if the distribution
+             * changed. Only a sample from the same distribution can carry. */
+            if (ti > 0 && reply_lang && !thinking.inside &&
+                !qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode) &&
+                reply_sampler_changed(&j->req, greedy_tool_syntax, think_loop_nudged, repeat_penalty))
+                break;
             token = toks[ti];
             if (token == p36_token_eos(s->engine)) {
+                if (ti > 0 && !head_remote &&
+                    server_retry_draft_eos(&j->req, thinking.inside, js_spec_ran ? &js_st : NULL)) {
+                    retry_token = token;
+                    break;
+                }
                 if (j->req.ignore_eos) break;
                 finish = "stop";
                 stop_decode = true;
@@ -1198,6 +1327,16 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             size_t piece_len = 0;
             char *piece = p36_token_text(s->engine, token, &piece_len);
+            const struct reply_code code_before = reply_code;
+            if (ti > 0 && js_spec_ran) token_lang = reply_token_language(reply_lang, &js_st);
+            if (!reply_keep_piece(token_lang, &reply_code, ti > 0 ? thinking.inside : in_think_now,
+                                  qwen_tool_tracker.decode, ti, &text, piece, piece_len)) {
+                /* Rewind to this row's prefix before retrying. A fresh unbiased
+                 * draw here would lose the penalty on the verified candidate. */
+                retry_token = token;
+                free(piece);
+                break;
+            }
             if (js_spec_ran && (ti > 0 || !js_t0_fed || toks[0] != cycle_t0)) {
                 /* A committed token of the verify batch that the constrained pick did not
                  * already feed (draft depths >= 1, or a replaced t0). Feed it through the
@@ -1220,6 +1359,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                         break;
                     }
                     p36_js_snapshot_restore(&js_st, &js_snaps[ti]);
+                    reply_code = code_before;   /* the cut token is not part of the answer */
                     js_cut = true;
                     js_cut_pos = js_snaps[ti].pos;
                     js_blocked_at = block_start + ti;
@@ -1229,9 +1369,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 }
                 js_st = js_next;
                 if (p36_js_complete(&js_st)) js_done = true;
-            }
-            if (j->req.response_language && !in_think_now && !in_tool_call && piece) {
-                for (size_t k = 0; k < piece_len; k++) reply_code_byte(&reply_code, piece[k]);
             }
             completion++;
             if (completion == 1) {
@@ -1355,15 +1492,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                                              thinking.inside, was_thinking);
             }
 
-            size_t stop_pos = 0, stop_len = 0;
-            bool hit_stop = stop_list_find_from(&j->req.stops, text.ptr,
-                                                stop_scan_from,
-                                                &stop_pos, &stop_len);
-            size_t stream_len = hit_stop ?
-                stop_pos : stop_list_stream_safe_len(&j->req.stops, text.len);
-            if (stream_len > text.len) stream_len = text.len;
-            stream_len = utf8_stream_safe_len(text.ptr, plain_stream_pos,
-                                              stream_len, hit_stop);
+            size_t stop_pos = 0;
+            bool hit_stop = false;
+            const size_t stream_len = stream_send_len(&j->req.stops, text.ptr, text.len,
+                                                      plain_stream_pos, stop_scan_from,
+                                                      &hit_stop, &stop_pos);
             if (!hit_stop && j->req.stops.max_len > 1) {
                 const size_t hold = j->req.stops.max_len - 1;
                 stop_scan_from = text.len > hold ? text.len - hold : 0;
@@ -1406,7 +1539,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             if (stop_decode) break;
             if (hit_stop) {
-                (void)stop_len;
                 finish = "stop";
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
@@ -1529,8 +1661,18 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             }
             const double rewind_t0 = now_sec();
             pthread_mutex_lock(&s->inference_mu);
-            p36_session_rewind(slot->session, block_start + kept);
-            bool ok = p36_session_pos(slot->session) == block_start + kept;
+            /* Lookup alone verifies AFTER t0. Keeping zero verified rows
+             * restores state but leaves stale logits. Replay t0 in that case
+             * so a retry samples from the prefix it actually follows. */
+            const bool replay_t0 = !stop_decode && (js_cut || reply_lang || retry_token >= 0) &&
+                kept == 1 && completion < max_tokens &&
+                p36_engine_lookup_k(s->engine) > 1 && p36_engine_mtp_draft_tokens(s->engine) <= 1;
+            const int pos = block_start + kept - (replay_t0 ? 1 : 0);
+            p36_session_rewind(slot->session, pos);
+            bool ok = p36_session_pos(slot->session) == pos;
+            if (ok && replay_t0)
+                ok = p36_session_eval(slot->session, cycle_t0, err, sizeof(err)) == 0 &&
+                     p36_session_pos(slot->session) == block_start + kept;
             pthread_mutex_unlock(&s->inference_mu);
             const double rewind_dt = now_sec() - rewind_t0;
             rewind_s += rewind_dt;
@@ -1588,6 +1730,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         log_decode_progress(ctx_span, completion, thinking.inside, saw_tool_start,
                             decode_t0, rewind_s,
                             &last_decode_log_t, &last_decode_log_completion);
+    }
+
+    /* max_tokens can end the answer inside a character.  The streams still hold
+     * that tail; drop it so no reply ends in part of a character. */
+    if (text.len) {
+        text.len = utf8_stream_safe_len(text.ptr, 0, text.len, false);
+        text.ptr[text.len] = '\0';
     }
 
     if (j->req.stream && !structured_stream && text.len > plain_stream_pos) {
@@ -1747,6 +1896,25 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     buf_free(&text);
     p36_tokens_free(&generated_tokens);
     p36_tokens_free(&effective_prompt);
+}
+
+/* A slot that changes sides starts empty, so a conversation kept out of the disk
+ * cache never continues one that may be stored, or the other way round. */
+static void slot_set_kv_bypass(server *s, server_slot *slot, bool bypass) {
+    if (slot->kv_bypass != bypass && s->kv.enabled) {
+        server_kv_store_current(s, slot, "evict"); /* refused inside when the slot was kept out */
+        pthread_mutex_lock(&s->inference_mu);
+        p36_session_invalidate(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+        slot_pending_clear(slot);
+        slot->continued_last_store_tokens = 0;
+    }
+    slot->kv_bypass = bypass;
+}
+
+static void generate_job(server *s, server_slot *slot, job *j) {
+    slot_set_kv_bypass(s, slot, j->req.cache_prompt_off || j->req.disk_cache_off);
+    generate_job_inner(s, slot, j);
 }
 
 /* A shared prefix shorter than this is a chat-template header, not shared

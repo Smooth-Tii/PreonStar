@@ -130,7 +130,7 @@ static uint64_t p36_sealkv_bytes(p36_kv_cache_type t, uint32_t ring, uint32_t ro
  * WINDOW most recent positions, in whole blocks past the sink.  A function of pos alone, so a
  * speculative rewind needs no state: the ring still holds the rows, and resealing a block
  * rewrites the same bytes. */
-static uint32_t p36_sealkv_bound(uint32_t pos) {
+static P36_MAYBE_UNUSED uint32_t p36_sealkv_bound(uint32_t pos) {
     if (pos < P36_SEALKV_SINK + P36_SEALKV_WINDOW) return P36_SEALKV_SINK;
     return P36_SEALKV_SINK +
            ((pos - P36_SEALKV_WINDOW - P36_SEALKV_SINK) / P36_SEALKV_BLOCK) * P36_SEALKV_BLOCK;
@@ -459,7 +459,11 @@ void p36_log(FILE *fp, p36_log_type type, const char *fmt, ...) {
 
 const char *p36_backend_name(p36_backend backend) {
     switch (backend) {
-    case P36_BACKEND_VULKAN: return "vulkan";
+    case P36_BACKEND_VULKAN:
+#ifndef P36_NO_GPU
+        if (p36_gpu_cuda_selected()) return "cuda";
+#endif
+        return "vulkan";
     case P36_BACKEND_CPU: return "cpu";
     default: return "unknown";
     }

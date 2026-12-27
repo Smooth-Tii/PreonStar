@@ -43,6 +43,7 @@ TODO.md
 /tests/test_quality_api
 /tests/test_json_mode
 /tests/test_vk_acc
+/tests/test_qwen4_scratch
 /tests/test_topk8
 /tests/test_ppl_kld
 /tests/test_attn_decode
@@ -147,9 +148,13 @@ __pycache__/
 /compat/llama-server
 /tests/test_llama_compat
 /tests/test_memguard
+/tests/test_qwen4_kv_reclaim
+/tests/test_spec_pack
 /tests/test_autoplan
 /tests/test_ramkv
 /tests/test_config_toml
 /dist/
 /tests/test_kvstore_vision
 /tests/test_payload_vision
+/tests/test_kv_payload_padding
+/tests/test_qwen4_verify_snapshot

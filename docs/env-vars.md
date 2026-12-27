@@ -100,6 +100,7 @@ variables in launchers).
 | `P36_FH_DISABLE` | off | `=1` disables BCQ FlashHead MTP draft kernel (`bcq_fh_*`) and falls back to bucketed/full `lm_head` | `core_15_03_*:189` |
 | `P36_FH_TOPP` | `32` | FlashHead shortlist width (`1..64`) | `core_15_03_*:192` |
 | `P36_MTP_HOT_HEAD` | on | `=0` disables hot-row-only drafting on bucketed BCQ `lm_head` | `core_15_03_*:222` |
+| `P36_BCQ_VRAM_BLOCK_MIB` | off | Gives the first BCQ weight of 75-100% of this size a block of its own, so that it fits into the VRAM carve-out of an APU. Applies to every BCQ model that uses the BCQ arena, not only Qwen4 | `vk_16_bcq` |
 | `P36_MTP_SCRIPT_HEAD` | on | `=0` disables per-session script filtering on bucketed BCQ `lm_head` | `core_15_03_*:317` |
 | `P36_MTP_REFRESH` | on | `=0` skips MTP KV catch-up replay of accepted suffix tokens after partial accept/rewind | `core_15_05_*:382`, `core_19_*:137`, `core_qwen4_stage:477` |
 | `P36_MTP_SPEC_DISABLE` | off | Any non-NULL value disables speculative/MTP decoding in CLI, bench, and server | `p36_cli.c:638,1267`, `p36_bench.c:631`, `server_16_*:821` |
@@ -161,7 +162,11 @@ variables in launchers).
 | `P36_VK_RECURRENT_NORM_GATE_Q8` | on | `=0` disables fused `recur_norm_gate_q8_k` | `vk_12_*:1137` |
 | `P36_VK_GDN_FRONT` | on | `=0` disables fused `gdn_front` (conv + alpha/beta + gates) | `vk_10_*:399` |
 | `P36_VK_DELTA_FAST_PREFILL` | on | `=0` disables `delta_net_fast` prefill kernel | `vk_02_*:34` |
-| `P36_VK_DELTA_COL_PREFILL` | off on BC-250 | `=1`/`=0` overrides `delta_net_cols` column-tiled prefill (`!bc250` default) | `vk_02_*:38` |
+| `P36_VK_DELTA_COL_PREFILL` | off on BC-250 / `subgroup_clustered` GPUs | `=1`/`=0` overrides `delta_net_cols` column-tiled prefill (`delta_net_decode_reg_f16` default when `subgroup_clustered`) | `vk_02_*:42` |
+| `P36_VK_COOPMAT` | on (when supported) | `=0` disables `VK_KHR_cooperative_matrix` (`16x16x16` F16→F32) BCQ prefill GEMM/MoE shaders | `vk_05_*:955` |
+| `P36_CUDA_BACKEND` | off | `=1` selects the standalone native CUDA backend (same as `--cuda`, requires `WITH_CUDA=1`; skips Vulkan init completely) | `vk_01b_cuda.inc:25` |
+| `P36_CUDA_DEVICE` | `0` | CUDA device index for the standalone `--cuda` backend on multi-GPU systems | `p36_cuda.cu:2421` |
+| `P36_CUDA_PROF` | off | `=1` synchronizes and prints per-op-family standalone CUDA GPU timings at shutdown | `p36_cuda.cu:62` |
 | `P36_VK_DELTA_DECODE` | on | `=0` disables `delta_net_decode*` | `vk_02_*:45` |
 | `P36_VK_DELTA_REG` | on | `=0` disables register-tiled `delta_net_decode_reg` | `vk_02_*:50` |
 | `P36_VK_DELTA_COLS` | `32` | Column count (`8`, `16`, `32`) matching compiled `delta_net_decode_reg*.spv` | `vk_11_*:377` |
@@ -421,6 +426,7 @@ variables in launchers).
 | `P36_QSTAGE_DUMP_DIR` | unset | Directory for Qwen4 stage worker boundary/state dumps | `p36_stage_qwen4.inc:116` |
 | `P36_QSTAGE_NO_JSON` | off | `=1` omits `QS_CAP_JSON` capability (simulates older worker in gate tests) | `p36_stage_qwen4.inc:874` |
 | `P36_SNAP_PROF` | off | `=1`/`=2` prints snapshot/rollback quiesce and latency breakdown | `core_qwen4_pool:447,1233,1426,1481`, `core_qwen4_stage_snap:202,229` |
+| `P36_STAGE_TIMING` | off | `=1` synchronizes and prints per-stage forward wall time (`ms`) on each `q4s_forward` call | `core_qwen4_stage.inc:111` |
 | `P36_TEST_FAIL_PARTIAL` | off | `=1` forces partial-accept replay path on every pooled MTP verify | `core_qwen4_stage:437` |
 | `P36_SERVER_CONTINUOUS` | on (for `--qpool`) | Validated by `server_qpool_check` (`=0` refused under `--qpool`) | `server_18_*:582` |
 | `P36_SERVER_CONT_FINAL` | `64` | Final prefill slice length in tokens before logits drain under `--qpool` (`0` = no split) | `server_15_*:273`, `server_23_*:977` |
