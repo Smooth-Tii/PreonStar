@@ -6,6 +6,47 @@ GLSLC ?= ./scripts/glslc
 
 NATIVE_CPU_FLAG ?= -march=native
 
+CFLAGS ?= -O3 -ffast-math $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c99
+LLAMA_CPP_DIR ?= llama.cpp
+LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
+REFERENCE_MODEL ?= gguf/Qwen3.6-35B-A3B-Q8_0.gguf
+QWEN27B_MODEL ?= gguf/Qwen3.8-27B-UD-IQ3_S.gguf
+QWEN27B_PROMPT ?= tests/long_context_story_prompt.txt
+QWEN27B_GEN ?= 128
+QWEN27B_GATE_GEN ?= 32
+QWEN27B_LLAMA_PROMPT ?= 64
+QWEN27B_LLAMA_BENCH ?= $(LLAMA_CPP_DIR)/build-vulkan/bin/llama-bench
+SAMPLING_TEST := tests/test_sampling
+WEB_STATE_TEST := tests/test_web_state
+OPENROUTER_MODEL ?= qwen/qwen3.6-35b-a3b
+OPENROUTER_OUT ?= tools/gguf-tools/quality-testing/local/openrouter
+OPENROUTER_COUNT ?= 100
+LLAMA_INCLUDE := -I"$(LLAMA_CPP_DIR)/include" -I"$(LLAMA_CPP_DIR)/ggml/include"
+LLAMA_LIBS := \
+	"$(LLAMA_BUILD_DIR)/src/libllama.a" \
+	"$(LLAMA_BUILD_DIR)/ggml/src/libggml.a" \
+	"$(LLAMA_BUILD_DIR)/ggml/src/libggml-cpu.a" \
+	"$(LLAMA_BUILD_DIR)/ggml/src/libggml-base.a"
+LLAMA_LDLIBS := -lstdc++ -fopenmp
+# Split translation units keep their fragments under src/<module>/. The fragments
+# include project headers by bare name, so the tree root and each module directory
+# must be on the quoted-include search path for every compile.
+SRC_INCS := -I. -Isrc -Isrc/core -Isrc/server -Isrc/agent -Isrc/vulkan -Ithird_party
+CPU_CFLAGS := $(filter-out -ffast-math,$(CFLAGS)) -D_GNU_SOURCE -fno-finite-math-only -DP36_NO_GPU $(SRC_INCS)
+GPU_CFLAGS := $(CFLAGS) -D_GNU_SOURCE -fno-finite-math-only $(SRC_INCS)
+# `PROG --version` prints this. ponytail: objects are not rebuilt when only the version changes; release builds
+# start clean, so only a local incremental build can show an older string.
+P36_VERSION ?= $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo unknown)
+CPU_CFLAGS += -DP36_VERSION='"$(P36_VERSION)"'
+GPU_CFLAGS += -DP36_VERSION='"$(P36_VERSION)"'
+VULKAN_CFLAGS ?=
+LDLIBS ?= -lm -pthread
+GPU_LDLIBS := $(LDLIBS) -ldl -lvulkan
+HAVE_LIBURING := $(shell printf '#include <liburing.h>\nint main(void){return 0;}\n' | $(CC) -x c - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAVE_LIBURING),1)
+GPU_CFLAGS += -DP36_HAVE_LIBURING=1
+GPU_LDLIBS += -luring
+endif
 # make WITH_CUDA=1: builds the standalone native CUDA backend (src/p36_cuda.cu, select with --cuda or P36_CUDA_BACKEND=1). Off by default.
 WITH_CUDA ?= 0
 CUDA_DIR ?= /opt/cuda
