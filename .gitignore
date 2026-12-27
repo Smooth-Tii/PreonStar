@@ -149,6 +149,7 @@ __pycache__/
 /tests/test_llama_compat
 /tests/test_memguard
 /tests/test_qwen4_kv_reclaim
+/tests/test_spec_pack
 /tests/test_autoplan
 /tests/test_ramkv
 /tests/test_config_toml
