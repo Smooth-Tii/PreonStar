@@ -312,10 +312,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
     }
     /* Muse-Glimmer keeps KV rows only, so a changed tail is dropped in place. A short match is probably another
-     * conversation: leave that one to the disk cache. */
+     * conversation: leave that one to the disk cache, unless it is too short to be stored. */
     if (cached == 0 && !multimodal && !j->req.cache_prompt_off) {
         const int keep = common < j->req.prompt.len ? common : j->req.prompt.len - 1;
-        if (keep >= old_pos / 2 && p36_session_truncate(slot->session, keep)) {
+        if ((keep >= old_pos / 2 || old_pos < s->kv.opt.min_tokens) && p36_session_truncate(slot->session, keep)) {
             cached = keep;
             cache_source = "memory-token";
             if (slot->continued_last_store_tokens > keep) slot->continued_last_store_tokens = keep;
