@@ -470,6 +470,48 @@ static int server_session_sync(server *s, server_slot *slot,
     return g_stop_requested ? P36_SESSION_SYNC_INTERRUPTED : 0;
 }
 
+static bool text_marks_enabled(const request *r, bool qpool) {
+    return r->qwen4 && !qpool && !r->image_count && !r->cache_prompt_off;
+}
+
+static int text_mark_limit(const request *r, bool qpool, int live, int common) {
+    return common > 0 && common < live && text_marks_enabled(r, qpool) ? common : 0;
+}
+
+static int server_text_rollback(server *s, server_slot *slot, const request *r, int live, int common) {
+    int limit = text_mark_limit(r, s->qpool, live, common);
+    if (!limit) return 0;
+    pthread_mutex_lock(&s->inference_mu);
+    char rerr[160] = {0};
+    int pos = p36_session_rollback_to_mark(slot->session, limit, rerr, sizeof(rerr));
+    pthread_mutex_unlock(&s->inference_mu);
+    if (pos <= 0) {
+        if (g_log_level >= 2) server_log(P36_LOG_KVCACHE, "text: no usable mark (%s)", rerr);
+        return 0;
+    }
+    if (slot->continued_last_store_tokens > pos) slot->continued_last_store_tokens = pos;
+    server_log(P36_LOG_KVCACHE, "text: rolled back to the mark at %d (live=%d common=%d)", pos, live, common);
+    return pos;
+}
+
+/* Keep the normal scheduler and cancellation checks on both sides of the mark. */
+static int server_session_sync_marked(server *s, server_slot *slot, const p36_tokens *prompt,
+                                      int mark, char *err, size_t errlen) {
+    if (mark > 0 && mark <= prompt->len) {
+        p36_tokens prefix = *prompt;
+        prefix.len = mark;
+        int rc = server_session_sync(s, slot, &prefix, err, errlen);
+        if (rc) return rc;
+        char merr[160] = {0};
+        pthread_mutex_lock(&s->inference_mu);
+        const int mrc = p36_session_mark(slot->session, merr, sizeof(merr));
+        pthread_mutex_unlock(&s->inference_mu);
+        if (mrc && g_log_level >= 2) server_log(P36_LOG_KVCACHE, "text: mark skipped (%s)", merr);
+        if (mark == prompt->len) return 0;
+    }
+    return server_session_sync(s, slot, prompt, err, errlen);
+}
+
 /* Yield between text chunks, but never cut a visual token block in half. */
 static int server_session_sync_multimodal(server *s, server_slot *slot,
                                           const p36_tokens *prompt,
@@ -1548,10 +1590,11 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
 
     char err[160] = {0};
-    if (j->req.image_count) {
+    /* A re-tokenized tool call would otherwise force a rebuild and lose the pre-reminder mark. */
+    if (j->req.image_count || server_text_rollback(s, slot, &j->req, live_len, common)) {
         if (server_session_sync_multimodal(s, slot, &canonical, j->req.images,
                                             j->req.image_count, err, sizeof(err)) != 0)
-            trace_event(s, trace_id, "vision checkpoint rebuild failed: %s", err);
+            trace_event(s, trace_id, "tool checkpoint rebuild failed: %s", err);
         goto done;
     }
     pthread_mutex_lock(&s->inference_mu);
@@ -1718,6 +1761,42 @@ static int system_boundary_tokens(const p36_tokens *t, int im_start, int system_
     return i < t->len ? i : 0;
 }
 
+/* A short run of system reminders after the last user or tool result disappears
+ * from the next turn. Include that turn's im_end. Ordinary chats need no split. */
+static int text_mark_boundary(const p36_tokens *t, int start, int user, int nl, int end,
+                              int tool, int system, int assistant) {
+    int boundary = 0;
+    bool reminder = false;
+    for (int i = 0; i + 2 < t->len; ) {
+        if (t->v[i] != start || t->v[i + 2] != nl) return 0;
+        int role = t->v[i + 1];
+        for (i += 3; i < t->len && t->v[i] != end; i++)
+            if (t->v[i] == start) return 0;   /* ambiguous delimiter in content */
+        if (i == t->len)
+            return role == assistant && reminder && t->len - boundary <= 256 ? boundary : 0;
+        if (i + 1 >= t->len || t->v[i + 1] != nl) return 0;
+        if (role == system) reminder = boundary > 0;
+        else {
+            boundary = role == user || role == tool ? i + 1 : 0;
+            reminder = false;
+        }
+        i += 2;
+    }
+    return 0;
+}
+
+static int request_text_mark(server *s, const p36_tokens *t) {
+    p36_tokens ids = {0};
+    p36_tokenize_rendered_chat(s->engine, "<|im_start|>user\n<|im_end|>", &ids);
+    p36_tokenize_text(s->engine, "tool", &ids);
+    p36_tokenize_text(s->engine, "system", &ids);
+    p36_tokenize_text(s->engine, "assistant", &ids);
+    const int *v = ids.v;
+    int mark = ids.len == 7 ? text_mark_boundary(t, v[0], v[1], v[2], v[3], v[4], v[5], v[6]) : 0;
+    p36_tokens_free(&ids);
+    return mark;
+}
+
 static int inkling2_system_boundary_tokens(const p36_tokens *t, int sys_start, int msg_end) {
     if (!t || t->len < 4 || t->v[0] != sys_start) return 0;
     int last_end = 0;
@@ -1762,12 +1841,11 @@ static int request_system_boundary(server *s, const request *r) {
 
 /* Execute one request on the worker-owned session.
  *
- * Clients resend full prompts as text.  The worker first tries the old exact
- * token-prefix hit, then a rendered-text prefix hit for the live checkpoint,
- * then the disk text-prefix index, then a cold prefill.  On text-prefix hits we
+ * Clients resend full prompts as text.  Try the live tokens first, then a
+ * rendered-text prefix or Qwen4 mark, then RAM and disk. On text-prefix hits we
  * build a fresh effective prompt from the checkpoint's exact token history plus
  * a newly tokenized string suffix; the canonical full-prompt tokens are not
  * sliced because BPE may merge across the byte boundary.  Cold prompt caching is
  * handled before generation: if the stable checkpoint is shorter than the full
  * prompt, we prefill to that boundary, store it, and immediately continue to the
- * real prompt.  The live graph therefore always moves forward. */
+ * real prompt. */

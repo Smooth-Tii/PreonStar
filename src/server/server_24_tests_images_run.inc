@@ -1106,6 +1106,7 @@ static void p36_server_unit_tests_run(void) {
     test_kv_key_includes_identity();
     test_kv_model_fingerprint_detects_changes();
     test_system_boundary_tokens();
+    test_text_marks();
     test_tool_id_set_handles_large_history();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_matches_stripped_reasoning();

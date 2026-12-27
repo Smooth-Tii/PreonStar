@@ -302,16 +302,12 @@ int p36_qwen4_stage_rollback(p36_engine *e, p36_session *s, uint32_t il_start, u
     return q4w_rollback(e, s, il_start, il_end, snap_id, pos, err, errlen, false);
 }
 
-/* ---- Session mark: the server's cheap rewind for Qwen4 vision sessions ----
- * A vision session cannot rewind (the recurrent state only moves forward), so when the next prompt diverges from
- * the live tokens (a sampled tool reply re-tokenized with another split) the server used to replay the whole
- * conversation from token 0.  MARK snapshots the whole-model state at the session position into slot 0; ROLLBACK
- * returns to it.  Vision is safe here, unlike in the stage forward: image rows live in KV below the mark, which
- * a rollback never touches, and rope_delta only changes at an image, so the mark is refused while an image
- * reaches past it.  A session reset (every image-set change goes through one) bumps q4_snap_gen and voids it. */
+/* ---- Session mark: the server's cheap rewind for whole local Qwen4 sessions ----
+ * Image rows live in KV below the mark. Neither the image spans nor rope_delta are part of the snapshot,
+ * so a mark must cover every image, including any appended without a session reset. */
 static bool q4w_whole_range(p36_session *s, uint32_t *lo, uint32_t *hi) {
     p36_qwen4_engine_range(s->engine, lo, hi);
-    return *lo == 0u && *hi == P36_N_LAYER && !s->engine->qpool;
+    return *lo == 0u && *hi == P36_N_LAYER && !s->engine->qpool && p36_engine_uses_vulkan_runtime(s->engine);
 }
 
 int p36_session_mark(p36_session *s, char *err, size_t errlen) {
@@ -361,7 +357,7 @@ int p36_session_rollback_to_mark(p36_session *s, int max_pos, char *err, size_t 
         return -ENOTSUP;
     }
     /* The furthest usable mark first: q4w_rollback refuses one whose tokens the session no longer holds. */
-    const p36_vulkan_runtime *rt = s->runtime;
+    p36_vulkan_runtime *rt = s->runtime;
     int rc = -ESTALE;
     if (err && errlen) snprintf(err, errlen, "session mark: no mark at or before %d", max_pos);
     for (int tries = 0; tries < (int)P36_Q4_SNAP_SLOTS; tries++) {
@@ -374,8 +370,17 @@ int p36_session_rollback_to_mark(p36_session *s, int max_pos, char *err, size_t 
         }
         if (best < 0) break;
         const uint32_t pos = rt->q4_snap[best].pos;
+        if (s->vision_count) {
+            const p36_vision_span *last = &s->vision_spans[s->vision_count - 1];
+            if ((uint64_t)last->token_start + last->embedding.token_count >= pos) break;
+        }
         rc = q4w_rollback(s->engine, s, lo, hi, (uint32_t)best, pos, err, errlen, true);
-        if (rc == 0) return (int)pos;
+        if (rc == 0) {
+            /* Replaying even the same tokens in different chunks can overwrite KV below a later mark. */
+            for (uint32_t i = 0; i < P36_Q4_SNAP_SLOTS; i++)
+                if (rt->q4_snap[i].mark_seq && rt->q4_snap[i].pos > pos) rt->q4_snap[i].valid = false;
+            return (int)pos;
+        }
         if (rc != -ESTALE) return rc;
         max_pos = (int)pos - 1;   /* that mark's tokens are gone; try an earlier one */
     }
