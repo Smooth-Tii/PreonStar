@@ -65,7 +65,8 @@ static void agent_set_error(agent_worker *w, const char *msg) {
     w->status.state = AGENT_WORKER_ERROR;
     w->status.prefill_tps = 0.0;
     w->status.greedy_sampling = false;
-    snprintf(w->status.error, sizeof(w->status.error), "%s", msg ? msg : "unknown error");
+    snprintf(w->status.error, sizeof(w->status.error), "%.*s",
+             (int)sizeof(w->status.error) - 1, msg ? msg : "unknown error");
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
 }

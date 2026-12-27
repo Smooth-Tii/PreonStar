@@ -1048,7 +1048,8 @@ static bool p36_pool_recover(p36_ink_pool *P, const p36_ink_fwd *inflight) {
     }
     {
         char why[200];
-        snprintf(why, sizeof(why), "%s", P->last_err[0] ? P->last_err : "worker lost");
+        snprintf(why, sizeof(why), "%.*s",
+                 (int)sizeof(why) - 1, P->last_err[0] ? P->last_err : "worker lost");
         snprintf(P->last_err, sizeof(P->last_err), "%s, recovering within %d s", why, P->budget_s);
     }
     fprintf(stderr, "p36 pool: DEGRADED: %s\n", P->last_err);

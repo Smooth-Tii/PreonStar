@@ -779,6 +779,7 @@ static void test_response_language_speculative(void) {
     /* JSON validity has priority: a retried candidate must also keep the JSON state valid. */
     p36_json_state jst, next;
     p36_json_init(&jst);
+    p36_json_init(&next); /* TEST_ASSERT records a failed parse and continues. */
     TEST_ASSERT(p36_json_try(&jst, "{\"a\":", 5, &next));
     jst = next;
     TEST_ASSERT(reply_retry_json_ok(true, &jst, false, NULL, "\"한글", 4));    /* a string opens: valid */

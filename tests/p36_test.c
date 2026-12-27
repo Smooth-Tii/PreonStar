@@ -3411,7 +3411,8 @@ static void test_ptq1_0_layout_oracle(void) {
     /* DECODE path (n_tok=1) */
     for(p=0;p<n_probe;p++){
         uint32_t k=probes[p]; uint32_t blk_i=k/PTQ1_K; uint32_t lane=k%PTQ1_K;
-        for(j=0;j<(uint32_t)in_dim;j++) x_host[j]=0.0f; x_host[k]=-1.0f;
+        for (j = 0; j < (uint32_t)in_dim; j++) x_host[j] = 0.0f;
+        x_host[k] = -1.0f;
         TEST_ASSERT(p36_gpu_tensor_write(x,0,x_host,(uint64_t)in_dim*sizeof(float))!=0);
         TEST_ASSERT(p36_gpu_matmul_iq_quant_scaled_tensor(out,weights,weight_alloc,0,143u,in_dim,out_dim,x,1u,1.0f)!=0);
         TEST_ASSERT(p36_gpu_tensor_read(out,0,got,(uint64_t)out_dim*sizeof(float))!=0);
