@@ -1,6 +1,8 @@
 /* Vulkan half of test_qwen4_scratch. Only the roots are fake. The device
  * handles are unique sentinels, never passed to a Vulkan function. */
 #define vkCreateBuffer scratch_create_buffer
+#define vkDestroyBuffer scratch_destroy_buffer
+#define vkUnmapMemory scratch_unmap
 #include "../src/p36_vulkan.c"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
@@ -95,7 +97,35 @@ static void check_moe(uint32_t rows, uint32_t slots, uint32_t width, bool reuse)
     p36_vk_bcq.moe[0] = (p36_vk_bcq_moe_entry){0};
 }
 
+VKAPI_ATTR void VKAPI_CALL scratch_destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator) {
+    (void)device; (void)buffer; (void)allocator;
+}
+
+VKAPI_ATTR void VKAPI_CALL scratch_unmap(VkDevice device, VkDeviceMemory memory) {
+    (void)device; (void)memory;
+}
+
+/* The live byte count drops once per pooled tensor: when it enters the pool, not when it is evicted or drained. */
+static void check_pool_bytes(void) {
+    static unsigned char mapped;
+    for (int private_scratch = 0; private_scratch <= 1; private_scratch++) {
+        const uint32_t n = 3 + (private_scratch ? P36_VK_PRIVATE_POOL_CAP : P36_VK_POOL_CAP);
+        p36_gpu_live_bytes = 1000;
+        for (uint32_t i = 0; i < n; i++) {
+            p36_gpu_tensor *t = scratch_alloc(64);
+            t->private_scratch = private_scratch;
+            t->data = &mapped;
+            p36_gpu_live_bytes += t->bytes;
+            p36_vk_tensor_retire_unlocked(t);
+            CHECK(p36_gpu_live_bytes == 1000);
+        }
+        CHECK(p36_vk_pools_drain_unlocked() && p36_gpu_live_bytes == 1000);
+    }
+    p36_gpu_live_bytes = live = 0;
+}
+
 void check_masks(void) {
+    check_pool_bytes();
     p36_vk_bcq_init_kernels_unlocked();
     CHECK(p36_vk_bcq.moe_gu_grp.write_mask == (1u << 6));
     CHECK(p36_vk_bcq.wht32.write_mask == (1u << 2));

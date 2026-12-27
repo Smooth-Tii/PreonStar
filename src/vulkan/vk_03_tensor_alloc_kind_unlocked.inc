@@ -194,7 +194,6 @@ static void p36_vk_tensor_retire_unlocked(p36_gpu_tensor *tensor) {
         if (p36_vk_private_pool_n < P36_VK_PRIVATE_POOL_CAP) {
             p36_vk_private_pool[p36_vk_private_pool_n++] = tensor;
         } else {
-            p36_vk_private_pool[p36_vk_private_pool_rr]->bytes = 0;
             p36_vk_tensor_free_unlocked(p36_vk_private_pool[p36_vk_private_pool_rr]);
             p36_vk_private_pool[p36_vk_private_pool_rr] = tensor;
             p36_vk_private_pool_rr =
@@ -202,12 +201,12 @@ static void p36_vk_tensor_retire_unlocked(p36_gpu_tensor *tensor) {
         }
     } else if (!tensor->owner && !tensor->device_local && tensor->data &&
         tensor->alloc_bytes <= P36_VK_POOL_MAX_BYTES) {
+        /* A pooled tensor leaves the live-byte count here, not again when the pool is evicted or drained. */
         p36_gpu_live_bytes -= tensor->bytes;
+        tensor->bytes = 0;
         if (p36_vk_pool_n < P36_VK_POOL_CAP) {
             p36_vk_pool[p36_vk_pool_n++] = tensor;
         } else {
-            /* Pooled entries already left the live-byte count at retire. */
-            p36_vk_pool[p36_vk_pool_rr]->bytes = 0;
             p36_vk_tensor_free_unlocked(p36_vk_pool[p36_vk_pool_rr]);
             p36_vk_pool[p36_vk_pool_rr] = tensor;
             p36_vk_pool_rr = (p36_vk_pool_rr + 1u) % P36_VK_POOL_CAP;
