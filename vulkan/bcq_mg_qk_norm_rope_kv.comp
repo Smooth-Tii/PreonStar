@@ -19,7 +19,7 @@ layout(push_constant) uniform PC {
     uint n_tok;
     uint n_q;
     uint n_kv;
-    uint win;            /* sliding window size (2048) or 0 for global */
+    uint win;            /* sliding window size (2048, stored in a ring of 2 * win rows) or 0 for global */
     float eps;
     float qk_scale;      /* 3.87 */
     float rope_theta;    /* 500000.0 for SWA, 0.0 for global NoPE */
@@ -67,7 +67,7 @@ void main() {
         q[idx] = out_val;
     } else {
         const uint pos = pc.pos0 + t;
-        const uint slot = (pc.win > 0u) ? (pos % pc.win) : pos;
+        const uint slot = (pc.win > 0u) ? (pos % (pc.win * 2u)) : pos;
         const uint cidx = (slot * pc.n_kv + kvh) * 128u + hd;
         k_cache[cidx] = float16_t(out_val);
         v_cache[cidx] = float16_t(v_in[idx]);

@@ -207,7 +207,7 @@ static void thinking_state_feed(thinking_state *st, const char *p, size_t len) {
 
 static thinking_state thinking_state_from_prompt(const request *r) {
     thinking_state st = {0};
-    if (r && r->inkling2 && r->kind == REQ_CHAT) {
+    if (r && (r->inkling2 || r->muse) && r->kind == REQ_CHAT) {
         st.inside = p36_think_mode_enabled(r->think_mode);
         return st;
     }
@@ -239,7 +239,7 @@ static int server_eval_token(server *s, server_slot *slot, int token,
 static bool should_canonicalize_thinking_checkpoint(const request *r,
                                                     const thinking_state *thinking,
                                                     const char *finish) {
-    if (!r || r->kind != REQ_CHAT || r->inkling2) return false;
+    if (!r || r->kind != REQ_CHAT || r->inkling2 || r->muse) return false;
     if (!r->kat_coder && !p36_think_mode_enabled(r->think_mode)) {
         /* When history keeps the empty think block, the live graph already
          * matches what the next turn will render.  Canonicalizing would strip
@@ -1489,6 +1489,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         if (!j->req.images[i].embedding.data) return;
 
     if (!calls || calls->len == 0 || !j->req.prompt_text) return;
+    if (j->req.muse) return;   /* the next request drops the changed tail (p36_session_truncate) */
 
     /* A --chat-template owns the tool-call syntax (JSON, XML <function=...>,
      * anything), so the template itself renders the finished turn; the fixed
@@ -1715,7 +1716,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     /* The close below is Qwen's <|im_end|>.  Inkling-2 and --chat-template end a
      * turn with other bytes: a foreign marker breaks the canonical byte prefix
      * and canonicalize_tool_checkpoint then re-prefills the whole vision context. */
-    if (r->inkling2 || r->chat_template) return;
+    if (r->inkling2 || r->muse || r->chat_template) return;
     p36_tokens closed = {0};
     const p36_tokens *live = p36_session_tokens(slot->session);
     if (!live || !p36_session_vision_prefix_matches(slot->session, r->images, r->image_count)) return;
@@ -1827,6 +1828,10 @@ static int request_system_boundary(server *s, const request *r) {
             n = inkling2_system_boundary_tokens(&r->prompt, head.v[0], tail.v[0]);
         p36_tokens_free(&head);
         p36_tokens_free(&tail);
+    } else if (r && r->muse) {
+        const int eot = p36_token_eos(s->engine);
+        while (n < r->prompt.len && r->prompt.v[n] != eot) n++;
+        n = n < r->prompt.len ? n + 1 : 0;   /* the first message is always the system message */
     } else {
         p36_tokens head = {0}, tail = {0};
         p36_tokenize_rendered_chat(s->engine, "<|im_start|>system\n", &head);

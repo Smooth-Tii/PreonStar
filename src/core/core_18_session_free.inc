@@ -551,6 +551,22 @@ p36_session_rewrite_result p36_session_rewrite_from_common(p36_session *s, const
     return P36_SESSION_REWRITE_OK;
 }
 
+/* Muse-Glimmer: drop the tokens from pos on without a new prefill. The state is KV rows only, so this is exact while the
+ * sliding-window ring still holds the window before pos. The logits are stale until the next token is evaluated.
+ * Returns false, with the session unchanged, for every other model or when the rows are gone. */
+bool p36_session_truncate(p36_session *s, int pos) {
+    if (!s || !s->engine || s->engine->variant != P36_VARIANT_MUSE_GLIMMER ||
+        !p36_engine_uses_vulkan_runtime(s->engine) || !s->checkpoint_valid ||
+        pos <= 0 || pos >= s->checkpoint.len) return false;
+    const int win = 2048, ring = (int)P36_MG_SWA_RING(2048u);
+    if (s->checkpoint.len > ring && s->checkpoint.len - pos > ring - win) return false;
+    s->checkpoint.len = pos;
+    s->logits_stale = true;
+    s->logits_host_valid = false;
+    s->gpu_top2_valid = false;
+    return true;
+}
+
 int p36_session_common_prefix(p36_session *s, const p36_tokens *prompt) {
     int n;
     int i;
@@ -885,6 +901,15 @@ int p36_session_argmax_penalized_excluding(p36_session *s, int excluded_id,
 bool p36_session_in_think(p36_session *s) {
     if (!s || !s->checkpoint_valid) return false;
     const p36_vocab *vocab = &s->engine->vocab;
+    if (s->engine->variant == P36_VARIANT_MUSE_GLIMMER) {
+        /* Reasoning is the body of a "<|start|>assistant to=self<|message|>" message. */
+        for (int i = s->checkpoint.len - 1; i > 0; i--) {
+            const int t = s->checkpoint.v[i];
+            if (t == vocab->think_end_id || t == vocab->im_end_id || t == vocab->im_start_id) return false;
+            if (t == vocab->text_start_id) return s->checkpoint.v[i - 1] == vocab_lookup_opt(vocab, "=self");
+        }
+        return false;
+    }
     for (int i = s->checkpoint.len - 1; i >= 0; i--) {
         int t = s->checkpoint.v[i];
         if (t == vocab->think_end_id) return false;
@@ -919,6 +944,13 @@ int p36_session_eos_to_think_close(p36_session *s, int token) {
  * token while the budget is spent: a new thinking message becomes a text message.
  * Models without that marker (text_start_id < 0) are unchanged. */
 int p36_session_think_reopen_to_text(p36_session *s, int token) {
+    if (s && token >= 0 && s->engine->variant == P36_VARIANT_MUSE_GLIMMER) {
+        /* "<|start|>assistant to" + "=self" opens a reasoning message; "=user" opens the answer. */
+        const p36_vocab *v = &s->engine->vocab;
+        const int n = s->checkpoint.len, user = vocab_lookup_opt(v, "=user");
+        return n >= 3 && s->checkpoint.v[n - 3] == v->im_start_id && user >= 0 &&
+               token == vocab_lookup_opt(v, "=self") ? user : token;
+    }
     if (!s || token < 0 || token != s->engine->vocab.think_start_id) return token;
     const int text = s->engine->vocab.text_start_id;
     return text >= 0 ? text : token;

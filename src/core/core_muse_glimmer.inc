@@ -7,6 +7,10 @@
 #endif
 
 #define P36_MG_MAX_LAYERS 64u
+/* Rows of the sliding-window KV ring. A prefill chunk stores all of its rows before the attention reads, so a ring of
+ * exactly `win` rows lets the first rows of a chunk read future tokens once the ring is full. The second window also
+ * keeps the rows that p36_session_truncate needs. */
+#define P36_MG_SWA_RING(win) ((win) * 2u)
 static uint32_t g_p36_mg_stage_lo = 0u;
 static uint32_t g_p36_mg_stage_hi = 0u;
 
@@ -50,6 +54,16 @@ typedef struct {
     void *cuda_ctx;
     p36_mg_layer_weights layer[P36_MG_MAX_LAYERS];
 } p36_mg_weights;
+
+static uint64_t p36_mg_kv_row_bytes(void) {
+    return (uint64_t)P36_N_HEAD_KV * P36_N_HEAD_DIM * sizeof(uint16_t);
+}
+
+/* KV rows of layer il in a session payload of `rows` tokens. */
+static uint32_t p36_mg_payload_rows(uint32_t il, uint32_t rows) {
+    const uint32_t ring = P36_MG_SWA_RING(2048u);
+    return (il % 4u) != 3u && rows > ring ? ring : rows;
+}
 
 #ifndef P36_NO_GPU
 typedef struct {
@@ -273,7 +287,7 @@ static p36_vulkan_runtime *p36_mg_vulkan_runtime_create(int ctx_size, uint32_t p
     const uint64_t row_bytes = (uint64_t)KV * sizeof(uint16_t);
     for (uint32_t il = st_lo; il < st_hi; il++) {
         mg->is_swa[il] = ((il % 4u) != 3u);
-        uint32_t cap = mg->is_swa[il] ? mg->swa_win : mg->full_kv_init_cap;
+        uint32_t cap = mg->is_swa[il] ? P36_MG_SWA_RING(mg->swa_win) : mg->full_kv_init_cap;
         uint64_t kb = (uint64_t)cap * row_bytes;
         mg->kv_k[il] = p36_gpu_tensor_alloc_scratch(kb);
         mg->kv_v[il] = p36_gpu_tensor_alloc_scratch(kb);

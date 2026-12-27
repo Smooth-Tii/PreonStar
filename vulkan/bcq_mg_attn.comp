@@ -1,6 +1,6 @@
 #version 450
 /* Muse-Glimmer GQA-16 FlashAttention with shared-KV staging (head_dim == 128, F16 KV cache,
- * SWA-2048 ring buffer or global causal).
+ * SWA-2048 in a 4096-row ring or global causal).
  *
  * One 256-thread workgroup (8 wave32 subgroups) handles ALL Q heads sharing one KV head
  * (up to GQA=16: each subgroup owns 2 Q heads, each lane owns 4 dims of head_dim=128).
@@ -62,7 +62,7 @@ void main() {
 
     const uint pos = pc.pos0 + tok;
     const bool is_swa = pc.win > 0u;
-    const uint win_mask = pc.win - 1u;
+    const uint win_mask = pc.win * 2u - 1u; /* P36_MG_SWA_RING */
     const uint k_start_all = (is_swa && pos >= pc.win) ? (pos - pc.win + 1u) : 0u;
     const uint k_end_all   = pos;
 

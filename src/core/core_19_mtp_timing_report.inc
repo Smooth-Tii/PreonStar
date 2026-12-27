@@ -1996,6 +1996,11 @@ static uint64_t p36_session_payload_bytes_body(p36_session *s) {
         }
         return bytes;
     }
+    if (s->engine && s->engine->variant == P36_VARIANT_MUSE_GLIMMER) {
+        for (uint32_t il = 0; il < P36_N_LAYER; il++)
+            bytes += sizeof(uint32_t) + 2ull * p36_mg_payload_rows(il, rows) * p36_mg_kv_row_bytes();
+        return bytes;
+    }
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         if (p36_layer_is_full_attention(il)) {
 #ifndef P36_NO_GPU
@@ -2267,6 +2272,23 @@ static int p36_session_save_payload_body(p36_session *s, FILE *fp, char *err, si
                 p36_payload_write_tensor(fp, ink->conv_v[il], conv_kv_bytes, err, errlen) != 0 ||
                 p36_payload_write_tensor(fp, ink->conv_attn_post[il], conv_post_bytes, err, errlen) != 0 ||
                 p36_payload_write_tensor(fp, ink->conv_ffn_post[il], conv_post_bytes, err, errlen) != 0)
+                return 1;
+        }
+        return 0;
+    }
+    if (s->engine && s->engine->variant == P36_VARIANT_MUSE_GLIMMER) {
+        p36_mg_runtime *mg = (p36_mg_runtime *)rt->mg;
+        if (!mg) return p36_unsupported_runtime(err, errlen);
+        for (uint32_t il = 0; il < mg->n_layer; il++) {
+            const uint32_t kv_rows = p36_mg_payload_rows(il, rows);
+            const uint64_t kv_bytes = kv_rows * p36_mg_kv_row_bytes();
+            if (!mg->kv_k[il] || !mg->kv_v[il] || (!mg->is_swa[il] && mg->full_kv_cap < kv_rows)) {
+                p36_payload_set_err(err, errlen, "Vulkan Muse-Glimmer KV cache is shorter than checkpoint");
+                return 1;
+            }
+            if (p36_payload_write_u32(fp, kv_rows, err, errlen) != 0 ||
+                p36_payload_write_tensor(fp, mg->kv_k[il], kv_bytes, err, errlen) != 0 ||
+                p36_payload_write_tensor(fp, mg->kv_v[il], kv_bytes, err, errlen) != 0)
                 return 1;
         }
         return 0;
@@ -2595,6 +2617,22 @@ static int p36_session_load_payload_impl(p36_session *s, FILE *fp, uint64_t payl
                     p36_payload_read_tensor(ink->conv_v[il], fp, conv_kv_bytes, &remaining, err, errlen) != 0 ||
                     p36_payload_read_tensor(ink->conv_attn_post[il], fp, conv_post_bytes, &remaining, err, errlen) != 0 ||
                     p36_payload_read_tensor(ink->conv_ffn_post[il], fp, conv_post_bytes, &remaining, err, errlen) != 0)
+                    return 1;
+            }
+        } else if (s->engine && s->engine->variant == P36_VARIANT_MUSE_GLIMMER) {
+            p36_mg_runtime *mg = (p36_mg_runtime *)rt->mg;
+            if (!mg) return p36_unsupported_runtime(err, errlen);
+            for (uint32_t il = 0; il < mg->n_layer; il++) {
+                const uint64_t kv_bytes = p36_mg_payload_rows(il, n_tokens) * p36_mg_kv_row_bytes();
+                uint32_t kv_rows = 0;
+                if (p36_payload_read_u32(fp, &kv_rows, &remaining, err, errlen) != 0) return 1;
+                if (kv_rows != p36_mg_payload_rows(il, n_tokens) || !mg->kv_k[il] || !mg->kv_v[il] ||
+                    (!mg->is_swa[il] && kv_rows > mg->full_kv_cap)) {
+                    p36_payload_set_err(err, errlen, "KV checkpoint Muse-Glimmer KV length mismatch");
+                    return 1;
+                }
+                if (p36_payload_read_tensor(mg->kv_k[il], fp, kv_bytes, &remaining, err, errlen) != 0 ||
+                    p36_payload_read_tensor(mg->kv_v[il], fp, kv_bytes, &remaining, err, errlen) != 0)
                     return 1;
             }
         } else {

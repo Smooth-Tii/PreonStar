@@ -294,7 +294,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * Inkling-2: the reply would read reasoning the prompt does not have (for example after a tool result).
      * Qwen4: a text-prefix match can keep sampled tokens whose split differs from the prompt's canonical
      * tokenization. Both reuse only the exact token prefix or a snapshot rollback to it. */
-    const bool text_reuse = !p36_engine_is_inkling2(s->engine) && !j->req.qwen4;
+    const bool text_reuse = !p36_engine_is_inkling2(s->engine) && !j->req.qwen4 && !j->req.muse;
     if (cached == 0 && !j->req.cache_prompt_off && text_reuse) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
@@ -309,6 +309,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 }
             }
             prompt_for_sync = &effective_prompt;
+        }
+    }
+    /* Muse-Glimmer keeps KV rows only, so a changed tail is dropped in place. A short match is probably another
+     * conversation: leave that one to the disk cache. */
+    if (cached == 0 && !multimodal && !j->req.cache_prompt_off) {
+        const int keep = common < j->req.prompt.len ? common : j->req.prompt.len - 1;
+        if (keep >= old_pos / 2 && p36_session_truncate(slot->session, keep)) {
+            cached = keep;
+            cache_source = "memory-token";
+            if (slot->continued_last_store_tokens > keep) slot->continued_last_store_tokens = keep;
         }
     }
     /* Prefer a resident mark even over a potentially longer disk hit: no eviction or payload I/O. */
@@ -677,7 +687,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         (j->req.kind == REQ_CHAT && p36_think_mode_enabled(j->req.think_mode))) {
         p36_tokens close = {0};
         p36_tokenize_rendered_chat(s->engine,
-                                   j->req.inkling2 ? "<|end_message|>" : "</think>",
+                                   j->req.inkling2 ? "<|end_message|>" : j->req.muse ? "<|eom|>" : "</think>",
                                    &close);
         if (close.len == 1) think_close_id = close.v[0];
         p36_tokens_free(&close);
@@ -691,6 +701,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     } ink_state = INK_OUT_IDLE;
     bool ink_think_open = j->req.inkling2 && j->req.kind == REQ_CHAT &&
                           p36_think_mode_enabled(j->req.think_mode);
+    mg_output mg;
+    mg_output_init(&mg, &j->req);
     buf ink_raw_tools = {0};
     buf ink_pending_msg = {0};
     const bool thinking_gates_tool_markers = p36_think_mode_enabled(j->req.think_mode);
@@ -1019,10 +1031,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 if (p36_json_complete(&json_st)) json_done = true;
             }
         } else {
-            json_active = !head_remote && j->req.json_mode && j->req.json_mode != P36_JSON_MODE_STRICT_SCHEMA &&
+            const bool mg_no_json = j->req.muse && mg.st != MG_USER;   /* only the answer itself is JSON */
+            json_active = !head_remote && !mg_no_json && j->req.json_mode && j->req.json_mode != P36_JSON_MODE_STRICT_SCHEMA &&
                           !p36_session_in_think(slot->session) && !hard_think_close &&
                           close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
-            js_active = !head_remote && j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema &&
+            js_active = !head_remote && !mg_no_json && j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema &&
                         !p36_session_in_think(slot->session) && !hard_think_close &&
                         close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
             token = close_rank > 0 || hard_think_close ? think_close_id :
@@ -1450,6 +1463,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     piece_len = strlen(emit_str);
                 }
             }
+            if (j->req.muse && j->req.kind == REQ_CHAT) {
+                buf shown = {0};
+                mg_output_feed(&mg, piece, piece_len, &shown);
+                free(piece);
+                piece_len = shown.len;
+                piece = shown.ptr ? buf_take(&shown) : xstrdup("");
+            }
             buf_append(&text, piece, piece_len);
             bool was_thinking = thinking.inside;
             if (!qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode))
@@ -1722,6 +1742,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         snprintf(err, sizeof(err), "shutdown requested");
     }
 
+    if (j->req.muse && j->req.kind == REQ_CHAT) mg_atem_translate(&mg.pend, &text, NULL, 0, true);
     if (saw_tool_start && !saw_tool_end && strcmp(finish, "error"))
         trace_event(s, trace_id, "incomplete tool: finish=%s generated=%d limit=%d context_room=%d",
                     finish, completion, j->req.max_tokens, room);
@@ -1796,7 +1817,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             /* Known tool IDs can replay Qwen's empty thinking prelude exactly,
              * preserving recurrent and vision state without a full rebuild. */
             parsed_calls.replay_empty_think = !s->disable_exact_tool_replay &&
-                !j->req.kat_coder && !j->req.inkling2 && !p36_think_mode_enabled(j->req.think_mode);
+                !j->req.kat_coder && !j->req.inkling2 && !j->req.muse && !p36_think_mode_enabled(j->req.think_mode);
             tool_memory_remember(s, &parsed_calls);
             final_finish = "tool_calls";
         }
@@ -1891,6 +1912,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     free(parsed_reasoning);
     tool_calls_free(&parsed_calls);
     openai_stream_free(&openai_live);
+    mg_output_free(&mg);
     buf_free(&ink_raw_tools);
     buf_free(&ink_pending_msg);
     buf_free(&text);

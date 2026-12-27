@@ -924,6 +924,11 @@ int main(int argc, char **argv) {
         agent_resolve_thinking_config(&cfg, false);
     } else {
     if (p36_engine_open(&engine, &cfg.engine) != 0) return 1;
+    if (p36_engine_is_muse_glimmer(engine)) {
+        fprintf(stderr, "p36-agent: Muse-Glimmer is not supported here; use p36-server with an agent client\n");
+        p36_engine_close(engine);
+        return 1;
+    }
     agent_resolve_thinking_config(&cfg, p36_engine_is_qwen38(engine));
     }
     if (cfg.chdir_path) {

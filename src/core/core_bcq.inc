@@ -2005,6 +2005,13 @@ static bool p36_bcq_engine_load_muse_glimmer(p36_engine *e, const p36_engine_opt
         }
     }
 
+#ifndef P36_NO_GPU
+    if (opt->backend == P36_BACKEND_VULKAN && p36_gpu_cuda_selected()) {
+        fprintf(stderr, "p36: Muse-Glimmer runs on CUDA only as a distributed stage: p36-stage --muse-glimmer --cuda\n");
+        return false;
+    }
+#endif
+
     g_p36_shape = P36_SHAPE_MUSE_GLIMMER;
     e->variant = P36_VARIANT_MUSE_GLIMMER;
     e->model.is_bcq = true;
@@ -2019,7 +2026,8 @@ static bool p36_bcq_engine_load_muse_glimmer(p36_engine *e, const p36_engine_opt
     }
 
     int gen_eos_id = 200008; /* <|eot|> */
-    bcq_load_chat_template(e, opt, mf, dir);
+    /* The model's chat_template.jinja needs macros, which p36_jinja does not have. The built-in renderers write its
+     * format (server_03a_muse_glimmer.inc, p36_chat_append_message); an explicit --chat-template is loaded elsewhere. */
     if (!p36_bcq_vocab_load(&e->vocab, dir, gen_eos_id)) return false;
 
     size_t dlen = strlen(dir);
@@ -2070,9 +2078,11 @@ static bool p36_bcq_engine_load_muse_glimmer(p36_engine *e, const p36_engine_opt
     mw->softcap = 20.0f;
 
     const uint32_t H = mw->n_embd;
+#ifndef P36_NO_GPU
     const uint32_t Q = mw->n_head * mw->n_head_dim;
     const uint32_t KV = mw->n_head_kv * mw->n_head_dim;
     const uint32_t I = mw->n_ff;
+#endif
 
     bcq_raw_builder rb;
     memset(&rb, 0, sizeof(rb));

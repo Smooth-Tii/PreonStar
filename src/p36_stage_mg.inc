@@ -517,6 +517,10 @@ static int mg_stage_main(int argc, char **argv) {
     uint32_t lo = 0u, hi = 52u, cut = 26u;
     bool raw_prompt = false, nothink = false, f16_wire = false, use_cuda = false;
 
+    /* The same switches as the Qwen4 CUDA backend: --cuda or P36_CUDA_BACKEND=1, and P36_CUDA_DEVICE. */
+    const char *cu_dev = getenv("P36_CUDA_DEVICE");
+    use_cuda = p36_gpu_cuda_selected();
+    if (cu_dev && cu_dev[0]) cuda_dev = atoi(cu_dev);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--muse-glimmer")) continue;
         else if (!strcmp(argv[i], "--cuda")) use_cuda = true;

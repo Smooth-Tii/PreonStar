@@ -316,12 +316,10 @@ static const char *inkling2_effort_level_str(p36_think_mode think_mode, bool thi
     }
 }
 
-static void append_inkling2_one_tool_schema(buf *out, const char *line, size_t len) {
+/* name, description and parameters of one function schema line; NULL when absent. The caller frees all three. */
+static void tool_schema_fields(const char *line, size_t len, char **name, char **desc, char **params) {
     char *copy = xstrndup(line, len);
     const char *p = copy;
-    char *name = NULL;
-    char *desc = NULL;
-    char *params = NULL;
     json_ws(&p);
     if (*p == '{') {
         p++;
@@ -333,11 +331,11 @@ static void append_inkling2_one_tool_schema(buf *out, const char *line, size_t l
             if (*p != ':') { free(key); break; }
             p++;
             if (!strcmp(key, "name")) {
-                if (!json_string_replace(&p, &name)) { free(key); break; }
+                if (!json_string_replace(&p, name)) { free(key); break; }
             } else if (!strcmp(key, "description")) {
-                if (!json_string_replace(&p, &desc)) { free(key); break; }
+                if (!json_string_replace(&p, desc)) { free(key); break; }
             } else if (!strcmp(key, "parameters") || !strcmp(key, "input_schema")) {
-                if (!json_raw_value_replace(&p, &params)) { free(key); break; }
+                if (!json_raw_value_replace(&p, params)) { free(key); break; }
             } else if (!json_skip_value(&p)) {
                 free(key);
                 break;
@@ -348,6 +346,14 @@ static void append_inkling2_one_tool_schema(buf *out, const char *line, size_t l
             json_ws(&p);
         }
     }
+    free(copy);
+}
+
+static void append_inkling2_one_tool_schema(buf *out, const char *line, size_t len) {
+    char *name = NULL;
+    char *desc = NULL;
+    char *params = NULL;
+    tool_schema_fields(line, len, &name, &desc, &params);
     if (name) {
         buf_putc(out, '{');
         bool wrote = false;
@@ -372,7 +378,6 @@ static void append_inkling2_one_tool_schema(buf *out, const char *line, size_t l
     free(name);
     free(desc);
     free(params);
-    free(copy);
 }
 
 static void append_inkling2_tools_prompt_text(buf *b, const char *tool_schemas) {
@@ -1153,6 +1158,8 @@ static char *render_chat_prompt_text_model(const chat_msgs *msgs,
 }
 #endif
 
+#include "server_03a_muse_glimmer.inc"
+
 /* NULL (with err set) only when a --chat-template render fails on a request
  * that supplied extra chat_template_kwargs. */
 static char *render_request_chat_prompt_text_ex(request *r,
@@ -1171,6 +1178,10 @@ static char *render_request_chat_prompt_text_ex(request *r,
     if (r->inkling2) {
         return render_inkling2_chat_prompt_text(msgs, tool_schemas,
                                                 r->think_mode, r->preserve_thinking);
+    }
+    if (r->muse) {
+        return render_mg_chat_prompt_text(msgs, tool_schemas, r->think_mode,
+                                          r->preserve_thinking, add_generation_prompt);
     }
     if (r->qwen4) {
         return render_qwen4_chat_prompt_text(msgs, tool_schemas ? r->tools_raw : NULL,

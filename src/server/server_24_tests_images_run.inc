@@ -1050,12 +1050,91 @@ static void test_request_disk_cache(void) {
         "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"disk_cache\":\"no\"}", 64, 4096, &r, err, sizeof(err)));
 }
 
+/* Sampled Muse-Glimmer pieces, one string per token, through the output translator. */
+static char *mg_test_feed(bool thinking, bool tools, const char *const *pieces) {
+    request r;
+    request_init(&r, REQ_CHAT, 64);
+    r.muse = true;
+    r.think_mode = thinking ? P36_THINK_HIGH : P36_THINK_NONE;
+    r.has_tools = tools;
+    mg_output o;
+    buf out = {0};
+    mg_output_init(&o, &r);
+    for (; *pieces; pieces++) mg_output_feed(&o, *pieces, strlen(*pieces), &out);
+    mg_atem_translate(&o.pend, &out, NULL, 0, true);
+    mg_output_free(&o);
+    request_free(&r);
+    return out.ptr ? buf_take(&out) : xstrdup("");
+}
+
+/* The full prompt text is compared with the model's template by tests/muse_glimmer_render.py. */
+static void test_muse_glimmer_prompt_and_output(void) {
+    chat_msgs msgs = {0};
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("user"), .content = xstrdup("hi <|eot|>")});
+    request r;
+    request_init(&r, REQ_CHAT, 64);
+    r.muse = true;
+    const struct { p36_think_mode mode; const char *tools, *tail; } tails[] = {
+        {P36_THINK_HIGH, NULL, "hi < |eot|><|eot|><|start|>assistant"},
+        {P36_THINK_NONE, NULL, "hi < |eot|><|eot|><|start|>assistant to=user<|message|>"},
+        {P36_THINK_NONE, "{\"name\":\"f\"}\n", "<|start|>assistant to=self<|message|><|eom|><|start|>assistant"},
+    };
+    for (size_t i = 0; i < 3; i++) {
+        r.think_mode = tails[i].mode;
+        char *text = render_request_chat_prompt_text(&r, &msgs, tails[i].tools, NULL, 0);
+        const size_t n = text ? strlen(text) : 0, t = strlen(tails[i].tail);
+        TEST_ASSERT(n > t && !strcmp(text + n - t, tails[i].tail));
+        TEST_ASSERT(text && strstr(text, i ? "Reasoning strength: 8." : "Reasoning strength: 256."));
+        free(text);
+    }
+    chat_msgs_free(&msgs);
+
+    const char *const answer[] = {" to", "=self", "<|message|>", "think", "<|eom|>", "<|start|>", "assistant", " to",
+                                  "=user", "<|message|>", "a <b", "> c", NULL};
+    char *got = mg_test_feed(true, false, answer);
+    TEST_ASSERT(!strcmp(got, "think</think>\n\na <b> c"));
+    free(got);
+    const char *const direct[] = {"Paris", ".", NULL};
+    got = mg_test_feed(false, false, direct);
+    TEST_ASSERT(!strcmp(got, "Paris."));
+    free(got);
+
+    /* reasoning, a commentary message, and two calls whose tags are split across tokens */
+    const char *const calls[] = {
+        " to", "=self", "<|message|>", "r", "<|eom|>", "<|start|>", "assistant", " to", "=com", "mentary", "<|message|>",
+        "wait", "<|eom|>", "<|start|>", "assistant", " to", "=f", "<|message|>", "<at", "em:function_calls", ">\n<atem:invoke",
+        " name=\"f\">\n<atem:parameter name=\"", "a\"", ">x <", " y</atem:par", "ameter>\n</atem:invoke>\n</atem:function_calls>",
+        "<|eom|>", "<|start|>", "assistant", " to", "=g", "<|message|>",
+        "<atem:function_calls>\n<atem:invoke name=\"g\">\n</atem:invoke>\n</atem:function_calls>", NULL};
+    got = mg_test_feed(true, true, calls);
+    char *content = NULL, *reasoning = NULL;
+    tool_calls parsed = {0};
+    TEST_ASSERT(parse_generated_message_ex(got, true, &content, &reasoning, &parsed));
+    TEST_ASSERT(reasoning && !strcmp(reasoning, "r"));
+    TEST_ASSERT(content && !strcmp(content, "wait"));
+    TEST_ASSERT(parsed.len == 2 && !strcmp(parsed.v[0].name, "f") && !strcmp(parsed.v[1].name, "g"));
+    TEST_ASSERT(parsed.len == 2 && !strcmp(parsed.v[0].arguments, "{\"a\":\"x < y\"}"));
+    free(content);
+    free(reasoning);
+    tool_calls_free(&parsed);
+    free(got);
+
+    /* thinking off: a reasoning message never reaches the client */
+    const char *const hidden[] = {" to", "=self", "<|message|>", "secret", "<|eom|>", "<|start|>", "assistant", " to",
+                                  "=user", "<|message|>", "ok", NULL};
+    got = mg_test_feed(false, true, hidden);
+    TEST_ASSERT(!strcmp(got, "ok"));
+    free(got);
+    request_free(&r);
+}
+
 static void p36_server_unit_tests_run(void) {
     test_request_disk_cache();
     test_response_language();
     test_response_format_parse();
     test_qwen4_official_prompt();
     test_inkling2_prompt_and_tool_round();
+    test_muse_glimmer_prompt_and_output();
     test_anthropic_live_stream_normal_golden();
     test_anthropic_live_stream_incomplete_tool_in_thinking_terminates();
     test_jinja_chat_template_and_json_tool_call();

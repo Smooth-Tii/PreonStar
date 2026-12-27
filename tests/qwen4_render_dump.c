@@ -1,6 +1,7 @@
 /* desk harness: render one OpenAI chat body the way p36-server does and print the prompt text.
- * Usage: qwen4_render_dump qwen4|qwen BODY.json
+ * Usage: qwen4_render_dump qwen4|qwen|muse BODY.json
  *   qwen4 : request profile of a Qwen4 engine (render_qwen4_chat_prompt_text)
+ *   muse  : Muse-Glimmer (render_mg_chat_prompt_text; tests/muse_glimmer_render.py)
  *   qwen  : profile of any other engine (the built-in Qwen renderer, unchanged)
  * Image markers are replaced by "<|vision_start|><|image_pad|><|vision_end|>" (the server expands each to the
  * image's token span at tokenization).  Parses the fields parse_chat_request() reads for rendering: messages,
@@ -21,8 +22,8 @@ static char *slurp(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3 || (strcmp(argv[1], "qwen4") && strcmp(argv[1], "qwen"))) {
-        fprintf(stderr, "usage: %s qwen4|qwen BODY.json\n", argv[0]);
+    if (argc != 3 || (strcmp(argv[1], "qwen4") && strcmp(argv[1], "qwen") && strcmp(argv[1], "muse"))) {
+        fprintf(stderr, "usage: %s qwen4|qwen|muse BODY.json\n", argv[0]);
         return 2;
     }
     char *body = slurp(argv[2]);
@@ -30,6 +31,7 @@ int main(int argc, char **argv) {
     request r;
     request_init(&r, REQ_CHAT, 64);
     r.qwen4 = !strcmp(argv[1], "qwen4");
+    r.muse = !strcmp(argv[1], "muse");
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
     bool tool_choice_none = false, got_thinking = false, thinking_enabled = true;

@@ -259,6 +259,7 @@ typedef struct {
 bool p36_engine_is_qwen38(p36_engine *e);
 bool p36_engine_is_kat_coder(p36_engine *e);
 bool p36_engine_is_inkling2(p36_engine *e);
+bool p36_engine_is_muse_glimmer(p36_engine *e);
 const char *p36_engine_chat_template(p36_engine *e);
 const char *p36_qwen38_effort_instruction(p36_think_mode mode);
 const char *p36_jinja_effort_name(p36_think_mode mode);
@@ -400,6 +401,7 @@ p36_session_rewrite_result p36_session_rewrite_from_common(
         p36_session *s, const p36_tokens *prompt, int common,
         char *err, size_t errlen);
 int p36_session_common_prefix(p36_session *s, const p36_tokens *prompt);
+bool p36_session_truncate(p36_session *s, int pos);   /* Muse-Glimmer only; see core_18 */
 /* Cheap rewind for a whole local Qwen4 session, vision included (core_qwen4_stage_snap.inc).  MARK snapshots the
  * state at the session position (0 or -errno; refused while an image reaches it).  ROLLBACK returns to the mark when
  * it is at or before max_pos and the session still holds its tokens: the restored position, or -errno (no mark,

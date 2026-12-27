@@ -394,7 +394,7 @@ __global__ void k_qk_norm_rope_kv(float * __restrict__ q,
         q[idx] = out_val;
     } else {
         const uint32_t pos = pos0 + t;
-        const uint32_t slot = (win > 0u) ? (pos % win) : pos;
+        const uint32_t slot = (win > 0u) ? (pos % (win * 2u)) : pos;
         const uint32_t cidx = (slot * n_kv + kvh) * 128u + hd;
         k_cache[cidx] = __float2half_rn(out_val);
         v_cache[cidx] = __float2half_rn(v_in[idx]);
@@ -423,7 +423,7 @@ __global__ void k_mg_attn(const float4 * __restrict__ q4,
 
     const uint32_t pos = pos0 + tok;
     const bool is_swa = (win > 0u);
-    const uint32_t win_mask = win - 1u;
+    const uint32_t win_mask = win * 2u - 1u; /* P36_MG_SWA_RING */
     const uint32_t k_start_all = (is_swa && pos >= win) ? (pos - win + 1u) : 0u;
     const uint32_t k_end_all   = pos;
     const float NEG_BIG = -3.402823466e+38f;
@@ -1376,7 +1376,7 @@ p36_mg_cuda_ctx *p36_mg_cuda_create(int device_id, uint32_t stage_lo, uint32_t s
     }
     for (uint32_t il = stage_lo; il < stage_hi && ok; il++) {
         const bool is_swa = ((il % 4u) != 3u);
-        const uint32_t cap = is_swa ? swa_win : max_ctx;
+        const uint32_t cap = is_swa ? swa_win * 2u : max_ctx; /* P36_MG_SWA_RING */
         const uint64_t kb = (uint64_t)cap * c->KV * sizeof(half);
         ok &= (cudaMalloc(&c->d_kv_k[il], kb) == cudaSuccess);
         ok &= (cudaMalloc(&c->d_kv_v[il], kb) == cudaSuccess);
