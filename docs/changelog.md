@@ -73,6 +73,11 @@ This section contains pull requests #49 to #64. **Thank you to
 - `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it can go into the
   small VRAM carve-out of an APU (#60). It is off by default.
 
+### Tests
+
+- `test_autoplan` no longer fails when `MemAvailable` moves between two reads (#62).
+- `make check` now also runs the verify snapshot, router writer, KV padding and state machine tests.
+
 ### Build
 
 - Fix GCC 15 and 16 diagnostics in the CPU and Vulkan release builds. Mark
@@ -80,11 +85,6 @@ This section contains pull requests #49 to #64. **Thank you to
   defaults explicit and preserve the existing error message size limits.
 - Initialize the speculative language test's JSON state even if parsing
   fails. Keep the truncated schema fixture unterminated on newer GCC.
-
-### Tests
-
-- `test_autoplan` no longer fails when `MemAvailable` moves between two reads (#62).
-- `make check` now also runs the verify snapshot, router writer, KV padding and state machine tests.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
