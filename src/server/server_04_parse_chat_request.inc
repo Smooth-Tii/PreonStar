@@ -224,6 +224,7 @@ static bool reply_word_in_prompt(const char *prompt, const char *head, const cha
     memcpy(key, head, h);
     memcpy(key + h, word, n);
     key[h + n] = '\0';
+    /* No right boundary on purpose: a token can be only the first part of a longer word. */
     for (const char *p = prompt; (p = strcasestr(p, key)); p++) {
         unsigned char left = p == prompt ? ' ' : (unsigned char)p[-1];
         if (!((left >= 'a' && left <= 'z') || (left >= 'A' && left <= 'Z'))) return true;
@@ -258,8 +259,10 @@ static void reply_note_output(struct reply_language *lang, const char *text, siz
 
 static bool reply_script_mismatch(const struct reply_language *lang, const char *piece, size_t len) {
     if (!(lang->scripts & REPLY_LATIN) && len >= 3) {
-        /* A word can also be glued to the text before it, as in "-rich" or ".action". */
-        size_t start = piece[0] && strchr(" -_.(*", piece[0]) ? 1 : 0;
+        /* A word can also be glued to the text before it, as in "-rich" or ".action". In JSON, a token that
+         * opens a string (in_string is still false here) has its word after the quote. */
+        const bool opens = lang->json && !lang->in_string && piece[0] == '"';
+        size_t start = opens || (piece[0] && strchr(" -_.(*", piece[0])) ? 1 : 0;
         size_t n = len - start;
         const char *word = piece + start;
         if (n >= 3 && !(n == 4 && !memcmp(word, "http", 4)) &&
@@ -267,7 +270,7 @@ static bool reply_script_mismatch(const struct reply_language *lang, const char 
             !(n == 3 && piece[0] == '.')) {   /* ".com", ".pdf" */
             size_t i = word[0] >= 'A' && word[0] <= 'Z' ? 1 : 0;
             while (i < n && word[i] >= 'a' && word[i] <= 'z') i++;
-            if (i == n && (!lang->json || lang->in_string) &&
+            if (i == n && (!lang->json || lang->in_string || opens) &&
                 !(lang->begun && reply_word_in_prompt(lang->prompt, start ? "" : lang->word, word, n))) return true;
         }
     }
@@ -346,6 +349,7 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
     bool got_messages = false;
     bool tool_choice_none = false;
     bool got_thinking = false;
+    int budget_rank = 0;   /* which budget name set thinking_budget: 3 thinking_budget, 2 reasoning_budget_tokens, 1 thinking_budget_tokens, 0 the thinking object */
     bool thinking_enabled = true;
     bool add_generation_prompt = add_generation_prompt_default;
     p36_think_mode reasoning_effort = P36_THINK_HIGH;
@@ -428,11 +432,20 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
         } else if (!strcmp(key, "thinking_budget") ||
                    !strcmp(key, "thinking_budget_tokens") ||     /* llama-server names */
                    !strcmp(key, "reasoning_budget_tokens")) {
-            if (!json_int(&p, &r->thinking_budget)) {
+            /* Key order does not matter: thinking_budget, then reasoning_budget_tokens (llama-server
+             * priority), then thinking_budget_tokens. A later key of equal rank still wins. */
+            const int rank = !strcmp(key, "thinking_budget") ? 3 :
+                             !strcmp(key, "reasoning_budget_tokens") ? 2 : 1;
+            int budget = 0;
+            if (!json_int(&p, &budget)) {
                 free(key);
                 goto bad;
             }
-            r->thinking_budget_hard = r->thinking_budget > 0;
+            if (rank >= budget_rank) {
+                r->thinking_budget = budget;
+                r->thinking_budget_hard = budget > 0;
+                budget_rank = rank;
+            }
         } else if (!strcmp(key, "action_budget")) {
             if (!json_int(&p, &r->action_budget)) {
                 free(key);
@@ -555,6 +568,7 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 free(key);
                 goto bad;
             }
+            budget_rank = 0;   /* the object is the latest writer: a later budget key still wins, as before */
         } else if (!strcmp(key, "reasoning_effort")) {
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
