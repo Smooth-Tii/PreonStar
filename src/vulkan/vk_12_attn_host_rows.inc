@@ -100,6 +100,22 @@ int p36_gpu_attn_decode_tensor(p36_gpu_tensor *out,
                                                     (uint64_t)n_head * sizeof(float));
         if (!sinks) return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *st = sinks ? p36_vk_weight_get_unlocked(sinks, (uint64_t)n_head * sizeof(float)) : NULL;
+        ok = (!sinks || st != NULL) &&
+             p36_cu_attn_dense((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(q),
+                               (const float *)p36_cu_ptr(qg), p36_cu_ptr(k_cache), p36_cu_ptr(v_cache),
+                               st ? (const float *)p36_cu_ptr(st) : NULL,
+                               pos0, n_tok, n_head, n_head_kv, head_dim,
+                               k_cache_type, v_cache_type, k_cache_row_bytes, v_cache_row_bytes,
+                               p36_vk_attn_bidir ? 1 : 0);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     /* Fused fast path: scores, online softmax, V sum, and gating in one
      * dispatch, f32 with a per-token order that depends only on n_kv (so
@@ -627,6 +643,16 @@ int p36_gpu_router_topk_tensor(p36_gpu_tensor *selected,
         !p36_gpu_tensor_range_ok(weights, 0, (uint64_t)n_tok * n_used * sizeof(float))) {
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        ok = p36_cu_router_topk((uint32_t *)p36_cu_ptr(selected), (float *)p36_cu_ptr(weights),
+                                (const float *)p36_cu_ptr(logits), n_expert, n_used, n_tok, route_scale);
+        if (ok) { p36_cu_mark_written(selected); p36_cu_mark_written(weights); }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     /* Fast-mode routing runs on GPU for every batch size so the expert
      * selection never crosses the host and a token gets identical routing
      * numerics whether it arrives in a prefill chunk, a chunk tail, or a
@@ -713,6 +739,15 @@ int p36_gpu_top2_tensor(p36_gpu_tensor *out_ids,
              p36_gpu_tensor_range_ok(logits, 0, (uint64_t)count * sizeof(float)) &&
              p36_gpu_tensor_range_ok(out_ids, 0, 2u * sizeof(int32_t));
     if (!ok) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        ok = p36_cu_top2((int32_t *)p36_cu_ptr(out_ids), (const float *)p36_cu_ptr(logits), 1u, count);
+        if (ok) p36_cu_mark_written(out_ids);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     pthread_mutex_lock(&p36_vk_mu);
     if (!p36_vk.top2_part || p36_vk.top2_part_bytes < bytes) {
@@ -756,6 +791,22 @@ int p36_gpu_spec_verify_tops(p36_gpu_tensor *last_logits, p36_gpu_tensor *out_id
      * writes every row's ids in place, so the host reads the 128-byte result
      * once instead of launching (and waiting on) a top2 per row. */
     if (!p36_vk_env_default_on("P36_VK_ARGMAX")) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_top2((int32_t *)p36_cu_ptr(out_ids), (const float *)p36_cu_ptr(spec_logits), rows, count);
+        if (ok) p36_cu_mark_written(out_ids);
+        pthread_mutex_unlock(&p36_vk_mu);
+        if (!ok) return 0;
+        if (last_logits) {
+            p36_gpu_tensor last = *spec_logits;
+            last.offset += (uint64_t)(rows - 1u) * row_bytes;
+            last.bytes -= (uint64_t)(rows - 1u) * row_bytes;
+            if (!p36_gpu_tensor_copy(last_logits, 0, &last, 0, row_bytes)) return 0;
+        }
+        return 1;
+    }
+#endif
     const uint32_t groups = count < 32768u ? (count + 255u) / 256u : 128u;
     const uint64_t part_bytes = (uint64_t)groups * rows * 16u;
     if (groups == 0u || groups > 256u) return 0;
@@ -1118,6 +1169,18 @@ int p36_gpu_recurrent_norm_gate_tensor(
     p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(
         w, (uint64_t)width * sizeof(float));
     int ok = wt != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_recur_norm_gate((float *)p36_cu_ptr(state), (const float *)p36_cu_ptr(gate),
+                                        (const float *)p36_cu_ptr(wt), width, rows, eps,
+                                        p36_vk_gate_sigmoid ? 1 : 0);
+            if (ok) p36_cu_mark_written(state);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *bindings[3] = { state, gate, wt };
         ok = p36_vk_run_unlocked("recurrent_norm_gate",

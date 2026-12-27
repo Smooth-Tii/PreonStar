@@ -108,7 +108,7 @@ static bool p36_sessions_eval_batch_vulkan(p36_decode_item *items, int count) {
     p36_gpu_set_micro_batch(false);
 
     if (e->session_batch_logits_cap < rows) {
-        p36_gpu_tensor *logits = p36_gpu_tensor_alloc(
+        p36_gpu_tensor *logits = p36_gpu_tensor_alloc_readback(
                 (uint64_t)rows * P36_N_VOCAB * sizeof(float));
         if (!logits) return false;
         p36_gpu_tensor_free(e->session_batch_logits);
@@ -502,7 +502,7 @@ static bool p36_qwen4_batch_rows(p36_session **ss, const int *tok_in, int count,
     }
 
     if (e->session_batch_logits_cap < rows) {
-        p36_gpu_tensor *logits = p36_gpu_tensor_alloc((uint64_t)rows * P36_N_VOCAB * sizeof(float));
+        p36_gpu_tensor *logits = p36_gpu_tensor_alloc_readback((uint64_t)rows * P36_N_VOCAB * sizeof(float));
         if (!logits) return false;
         p36_gpu_tensor_free(e->session_batch_logits);
         e->session_batch_logits = logits;

@@ -129,6 +129,7 @@ static p36_gpu_tensor *p36_vk_q4_weight_unlocked(const void *map, uint64_t size,
 
 static int p36_vk_q4_ready_unlocked(void) {
     if (!p36_vk.ready) return 0;
+    if (p36_cu_on()) return 1;
     p36_vk_qwen4_init_kernels_unlocked();
     return 1;
 }
@@ -144,6 +145,17 @@ int p36_gpu_qwen4_hc_norm_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
     p36_gpu_tensor *g = ok ? p36_vk_q4_weight_unlocked(model_map, model_size, gamma_offset,
                                                        P36_QWEN4_HC_DIM * sizeof(float)) : NULL;
     ok = g != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_hc_norm((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(x),
+                                   (const float *)p36_cu_ptr(g), n_tok, eps);
+            if (ok) p36_cu_mark_written(out);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *b[3] = { x, g, out };
         ok = p36_vk_run_unlocked("qwen4_hc_norm", &p36_vk_q4_hc_norm, b, &pc, sizeof(pc),
@@ -163,6 +175,17 @@ int p36_gpu_qwen4_hc_lo_tensor(p36_gpu_tensor *lo, p36_gpu_tensor *inject,
     struct { uint32_t ld, n_tok; } pc = { ld, n_tok };
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_hc_lo((float *)p36_cu_ptr(lo), inject ? (float *)p36_cu_ptr(inject) : NULL,
+                                 (const float *)p36_cu_ptr(li), ld, n_tok);
+            if (ok) { p36_cu_mark_written(lo); if (inject) p36_cu_mark_written(inject); }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         /* with no inject the shader never writes binding 2, so lo stands in */
         const p36_gpu_tensor *b[3] = { li, lo, inject ? inject : lo };
@@ -180,6 +203,17 @@ int p36_gpu_qwen4_hc_mean_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *xn,
     struct { uint32_t n_tok; } pc = { n_tok };
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_hc_mean((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(xn),
+                                   (const float *)p36_cu_ptr(gate), n_tok);
+            if (ok) p36_cu_mark_written(out);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *b[3] = { xn, gate, out };
         ok = p36_vk_run_unlocked("qwen4_hc_mean", &p36_vk_q4_hc_mean, b, &pc, sizeof(pc),
@@ -199,6 +233,17 @@ int p36_gpu_qwen4_hc_combine_tensor(p36_gpu_tensor *x, const p36_gpu_tensor *b,
     struct { uint32_t n_tok, mode; } pc = { n_tok, inject ? 0u : 1u };
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_hc_combine((float *)p36_cu_ptr(x), (const float *)p36_cu_ptr(b),
+                                      inject ? (const float *)p36_cu_ptr(inject) : NULL, n_tok, pc.mode);
+            if (ok) p36_cu_mark_written(x);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *bb[3] = { x, b, inject ? inject : b };
         ok = p36_vk_run_unlocked("qwen4_hc_combine", &p36_vk_q4_hc_combine, bb, &pc, sizeof(pc),
@@ -225,6 +270,18 @@ int p36_gpu_qwen4_hc_combine_norm_tensor(p36_gpu_tensor *out, p36_gpu_tensor *x,
     p36_gpu_tensor *g = ok ? p36_vk_q4_weight_unlocked(model_map, model_size, gamma_offset,
                                                        P36_QWEN4_HC_DIM * sizeof(float)) : NULL;
     ok = g != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_hc_combine_norm((float *)p36_cu_ptr(out), (float *)p36_cu_ptr(x),
+                                           (const float *)p36_cu_ptr(b), (const float *)p36_cu_ptr(inject),
+                                           (const float *)p36_cu_ptr(g), n_tok, eps);
+            if (ok) { p36_cu_mark_written(x); p36_cu_mark_written(out); }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *bb[5] = { x, b, inject, g, out };
         ok = p36_vk_run_unlocked("qwen4_hc_combine_norm", &p36_vk_q4_hc_combine_norm,
@@ -242,6 +299,17 @@ int p36_gpu_qwen4_sigmoid_mul_tensor(p36_gpu_tensor *y, const p36_gpu_tensor *x,
     struct { uint32_t n; } pc = { n };
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_sigmoid_mul((float *)p36_cu_ptr(y), (const float *)p36_cu_ptr(x),
+                                       (const float *)p36_cu_ptr(g), n);
+            if (ok) p36_cu_mark_written(y);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *b[3] = { x, g, y };
         ok = p36_vk_run_unlocked("qwen4_sigmoid_mul", &p36_vk_q4_sigmoid_mul, b, &pc, sizeof(pc),
@@ -289,6 +357,23 @@ int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
         p36_gpu_tensor *cw = nc ? p36_vk_q4_weight_unlocked(model_map, model_size, conv_w_off,
                                                             P36_QWEN4_HC_DIM * 4u * 2u) : NULL;
         ok = cw != NULL;
+#ifdef P36_HAVE_CUDA
+        if (p36_cu_on()) {
+            if (ok) {
+                ok = p36_cu_q4_ple_gate((const float *)p36_cu_ptr(key), (const float *)p36_cu_ptr(value),
+                                        (const float *)p36_cu_ptr(x), (const float *)p36_cu_ptr(nk),
+                                        (const float *)p36_cu_ptr(nq), (const float *)p36_cu_ptr(nc),
+                                        (float *)p36_cu_ptr(gated), (float *)p36_cu_ptr(seq),
+                                        n_tok, P36_QWEN4_PLE_HIST, eps) &&
+                     p36_cu_q4_ple_conv((const float *)p36_cu_ptr(seq), p36_cu_ptr(cw),
+                                        (const float *)p36_cu_ptr(gated), (float *)p36_cu_ptr(x),
+                                        n_tok, P36_QWEN4_PLE_HIST, P36_QWEN4_PLE_DIL);
+                if (ok) { p36_cu_mark_written(gated); p36_cu_mark_written(seq); p36_cu_mark_written(x); }
+            }
+            pthread_mutex_unlock(&p36_vk_mu);
+            goto ple_done;
+        }
+#endif
         if (ok) {
             struct { uint32_t n_tok, hist; float eps; } gpc = { n_tok, P36_QWEN4_PLE_HIST, eps };
             const p36_gpu_tensor *gb[8] = { key, value, x, nk, nq, nc, gated, seq };
@@ -303,6 +388,9 @@ int p36_gpu_qwen4_ple_tensor(p36_gpu_tensor *x,
         }
         pthread_mutex_unlock(&p36_vk_mu);
     }
+#ifdef P36_HAVE_CUDA
+ple_done:
+#endif
     /* the last HIST rows of [history | chunk] become the next chunk's history */
     if (ok) ok = p36_gpu_copy_f32_tensor(state, seq_tail, P36_QWEN4_PLE_HIST * P36_QWEN4_HC_DIM);
     p36_gpu_tensor_free(seq_hist);
@@ -339,6 +427,28 @@ int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
     p36_gpu_tensor *qn = ok ? p36_vk_q4_weight_unlocked(model_map, model_size, q_norm_off, nb) : NULL;
     p36_gpu_tensor *kn = qn ? p36_vk_q4_weight_unlocked(model_map, model_size, k_norm_off, nb) : NULL;
     ok = kn != NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            uint32_t pre0[9] = {0};
+            if (rope) memcpy(pre0, rope->pre, sizeof(pre0));
+            ok = p36_cu_qsa_pool_qrope((float *)p36_cu_ptr(q_out), (float *)p36_cu_ptr(kraw_tail),
+                                       (uint32_t *)p36_cu_ptr(kpool_q8), (float *)p36_cu_ptr(kpool_sc),
+                                       (const float *)p36_cu_ptr(q_in), (const float *)p36_cu_ptr(k_in),
+                                       (const float *)p36_cu_ptr(qn), (const float *)p36_cu_ptr(kn),
+                                       gpos ? (const uint32_t *)p36_cu_ptr(gpos) : NULL,
+                                       pos0, n_tok, q_stride, k_stride, k_off, do_q, eps,
+                                       rope ? (gpos ? 2u : 1u) : 0u, rope ? rope->rope_pos0 : 0u, pre0);
+            if (ok) {
+                p36_cu_mark_written(kraw_tail); p36_cu_mark_written(kpool_q8);
+                p36_cu_mark_written(kpool_sc); p36_cu_mark_written(q_out);
+            }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        p36_gpu_tensor_free(gpos);
+        return ok;
+    }
+#endif
     if (ok) {
         const uint32_t b0 = pos0 >> 2u;
         const uint32_t b_end = (pos0 + n_tok) >> 2u;
@@ -370,6 +480,15 @@ static int p36_vk_qsa_select_blocks_unlocked(p36_gpu_tensor *scores_buf,
                                              const p36_gpu_tensor *kpool_sc,
                                              uint32_t pos0, uint32_t n_tok,
                                              uint32_t max_blocks) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        int ok = p36_cu_qsa_select_blocks((float *)p36_cu_ptr(scores_buf), (uint32_t *)p36_cu_ptr(sel_blk),
+                                          (const float *)p36_cu_ptr(idx_q), (const uint32_t *)p36_cu_ptr(kpool_q8),
+                                          (const float *)p36_cu_ptr(kpool_sc), pos0, n_tok, max_blocks);
+        if (ok) { p36_cu_mark_written(scores_buf); p36_cu_mark_written(sel_blk); }
+        return ok;
+    }
+#endif
     int ok = 1;
     const uint32_t batch_cap = 64u;
     for (uint32_t t0 = 0u; ok && t0 < n_tok; t0 += batch_cap) {
@@ -414,6 +533,17 @@ static int p36_vk_qsa_attn_unlocked(p36_gpu_tensor *attn_out,
                                     uint32_t k_cache_row_bytes, uint32_t v_cache_row_bytes,
                                     uint32_t split_k, const uint32_t *seal, bool paged) {
     if (paged && seal) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (seal) return 0; /* SealKV is Vulkan-only */
+        int ok = p36_cu_qsa_attn((float *)p36_cu_ptr(attn_out), (const float *)p36_cu_ptr(attn_q),
+                                 (const float *)p36_cu_ptr(attn_qg), p36_cu_ptr(k_cache), p36_cu_ptr(v_cache),
+                                 (const uint32_t *)p36_cu_ptr(sel_blk), pos0, n_tok, n_head, n_head_kv, head_dim,
+                                 k_cache_type, v_cache_type, k_cache_row_bytes, v_cache_row_bytes, split_k, paged ? 1 : 0);
+        if (ok) p36_cu_mark_written(attn_out);
+        return ok;
+    }
+#endif
     const bool use_gqa8 = (head_dim == 256u && n_head == n_head_kv * 8u);
     if (paged && !use_gqa8) return 0;
 
@@ -647,6 +777,17 @@ int p36_gpu_qwen4_mtp_add_tensor(p36_gpu_tensor *res_hc, const p36_gpu_tensor *e
     struct { uint32_t n_tok, D; } pc = { n_tok, P36_QWEN4_EMBD };
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_q4_mtp_add((float *)p36_cu_ptr(res_hc), (const float *)p36_cu_ptr(e_proj),
+                                   n_tok, P36_QWEN4_EMBD);
+            if (ok) p36_cu_mark_written(res_hc);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const p36_gpu_tensor *b[2] = { res_hc, e_proj };
         ok = p36_vk_run_unlocked("qwen4_mtp_add", &p36_vk_q4_mtp_add, b, &pc, sizeof(pc),

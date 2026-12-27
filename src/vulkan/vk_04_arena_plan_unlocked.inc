@@ -189,6 +189,29 @@ static p36_gpu_tensor *p36_vk_weight_get_unlocked(const void *source, uint64_t b
             return w->tensor;
         }
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        p36_gpu_tensor *tensor = p36_cu_tensor_alloc_unlocked(bytes, false, false);
+        if (!tensor) return NULL;
+        tensor->weight_only = true;
+        if (bytes && !p36_cu_memcpy_h2d(tensor->cuda_ptr, source, bytes)) {
+            p36_vk_tensor_free_unlocked(tensor);
+            return NULL;
+        }
+        p36_vk_weight *w = calloc(1, sizeof(*w));
+        if (!w) {
+            p36_vk_tensor_free_unlocked(tensor);
+            return NULL;
+        }
+        w->source = source;
+        w->bytes = bytes;
+        w->tensor = tensor;
+        w->pinned = true;
+        w->next = p36_vk.weights;
+        p36_vk.weights = w;
+        return tensor;
+    }
+#endif
 
     const uint64_t limit = p36_vk_dense_weight_cache_limit_unlocked();
     bool pinned = false;

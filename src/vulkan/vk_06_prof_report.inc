@@ -121,6 +121,27 @@ static void p36_vk_pc_save_unlocked(void) {
 
 void p36_gpu_cleanup(void) {
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        (void)p36_cu_sync();
+        p36_vk_weight_cache_free_unlocked();
+        p36_vk_qwen4_cleanup_unlocked();
+        p36_vk_bcq_cleanup_unlocked();
+        p36_cu_close();
+        p36_cu_state.active = false;
+        p36_cu_state.x.root = NULL;
+        memset(&p36_vk, 0, sizeof(p36_vk));
+        p36_gpu_model_map = NULL;
+        p36_gpu_model_size = 0;
+        p36_gpu_model_fd = -1;
+        p36_gpu_quality = false;
+        p36_gpu_commands_open = false;
+        p36_vk_device_lost = false;
+        pthread_mutex_unlock(&p36_vk_mu);
+        p36_vk_host_threads_shutdown();
+        return;
+    }
+#endif
     /* Teardown after device loss must not wait on a queue that will never
      * drain; the objects are still destroyable. */
     if (p36_vk.device && !p36_vk_device_lost) vkDeviceWaitIdle(p36_vk.device);
@@ -519,8 +540,30 @@ void p36_gpu_cleanup(void) {
     p36_vk_host_threads_shutdown();
 }
 
-static p36_gpu_tensor *p36_gpu_tensor_alloc_persistent(uint64_t bytes, bool clear) {
+/* On a discrete GPU, host-cached memory is system RAM behind PCIe: shaders that read it are many times slower. Only
+ * tensors that the host reads back (host_read) stay there. An integrated GPU has one memory, so nothing changes. */
+static p36_gpu_tensor *p36_gpu_tensor_alloc_persistent(uint64_t bytes, bool clear, bool host_read) {
     if (!p36_gpu_init()) return NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *t = p36_cu_tensor_alloc_unlocked(bytes, clear, host_read);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return t;
+    }
+#endif
+    if (!host_read && p36_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *vram = p36_vk_tensor_alloc_kind_unlocked(bytes, true, clear);
+        static bool noted = false;
+        if (!vram && !noted) {
+            noted = true;
+            fprintf(stderr, "p36: host-visible VRAM is full (%llu MiB live): further tensors go to system RAM (slow)\n",
+                    (unsigned long long)(p36_gpu_live_bytes >> 20));
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        if (vram) return vram;
+    }
     pthread_mutex_lock(&p36_vk_mu);
     p36_gpu_tensor *tensor = NULL;
     const uint64_t alloc_bytes = bytes ? p36_round_up_u64(bytes, 4) : 4;
@@ -542,16 +585,27 @@ static p36_gpu_tensor *p36_gpu_tensor_alloc_persistent(uint64_t bytes, bool clea
 }
 
 p36_gpu_tensor *p36_gpu_tensor_alloc(uint64_t bytes) {
-    return p36_gpu_tensor_alloc_persistent(bytes, true);
+    return p36_gpu_tensor_alloc_persistent(bytes, true, false);
 }
 
 p36_gpu_tensor *p36_gpu_tensor_alloc_uninitialized(uint64_t bytes) {
-    return p36_gpu_tensor_alloc_persistent(bytes, false);
+    return p36_gpu_tensor_alloc_persistent(bytes, false, false);
+}
+
+p36_gpu_tensor *p36_gpu_tensor_alloc_readback(uint64_t bytes) {
+    return p36_gpu_tensor_alloc_persistent(bytes, true, true);
 }
 
 p36_gpu_tensor *p36_gpu_tensor_alloc_scratch(uint64_t bytes) {
     if (!p36_gpu_init()) return NULL;
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        p36_gpu_tensor *tensor = p36_cu_tensor_alloc_unlocked(bytes, false, false);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return tensor;
+    }
+#endif
     p36_gpu_tensor *tensor = p36_vk_tensor_alloc_scratch_unlocked(bytes);
     pthread_mutex_unlock(&p36_vk_mu);
     return tensor;
@@ -570,7 +624,7 @@ p36_gpu_tensor *p36_gpu_tensor_view(const p36_gpu_tensor *base, uint64_t offset,
 void p36_gpu_tensor_free(p36_gpu_tensor *tensor) {
     if (!tensor) return;
     pthread_mutex_lock(&p36_vk_mu);
-    if (tensor->owner) {
+    if (tensor->owner || p36_cu_on()) {
         p36_vk_tensor_free_unlocked(tensor);
     } else {
         p36_vk_tensor_release_unlocked(tensor);
@@ -589,6 +643,14 @@ void *p36_gpu_tensor_contents(p36_gpu_tensor *tensor) {
     uint64_t offset = 0;
     p36_gpu_tensor *root = p36_gpu_tensor_root(tensor, &offset);
     if (!root || !root->data || offset > root->bytes) return NULL;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_sync();
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok ? (root->data + offset) : NULL;
+    }
+#endif
     /* After device loss the bytes behind this pointer are whatever the
      * dead batch left there; refuse rather than hand back stale results. */
     if (p36_vk_device_lost) return NULL;
@@ -632,6 +694,26 @@ void *p36_gpu_tensor_contents_named(p36_gpu_tensor *tensor, const char *reason) 
 }
 
 int p36_gpu_tensor_write(p36_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (!data || !p36_gpu_tensor_range_ok(tensor, offset, bytes)) return 0;
+        if (!bytes) return 1;
+        uint64_t ro = 0;
+        p36_gpu_tensor *root = p36_gpu_tensor_root(tensor, &ro);
+        if (!root || !root->cuda_ptr) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = 1;
+        if (root->data) {
+            ok = p36_cu_sync();
+            if (ok) memcpy(root->data + ro + offset, data, (size_t)bytes);
+        } else {
+            ok = p36_cu_memcpy_h2d((unsigned char *)root->cuda_ptr + ro + offset, data, bytes);
+        }
+        if (ok) p36_cu_mark_written(tensor);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     unsigned char *dst = p36_vk_tensor_contents_labeled(tensor, "submit_wait_tensor_write");
     if (!dst || !data || !p36_gpu_tensor_range_ok(tensor, offset, bytes)) return 0;
     memcpy(dst + offset, data, (size_t)bytes);
@@ -648,6 +730,26 @@ int p36_gpu_tensor_write(p36_gpu_tensor *tensor, uint64_t offset, const void *da
 }
 
 int p36_gpu_tensor_read(const p36_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (!data || !p36_gpu_tensor_range_ok(tensor, offset, bytes)) return 0;
+        if (!bytes) return 1;
+        uint64_t ro = 0;
+        p36_gpu_tensor *root = p36_gpu_tensor_root(tensor, &ro);
+        if (!root || !root->cuda_ptr) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = 1;
+        if (root->data) {
+            ok = p36_cu_sync();
+            if (ok) memcpy(data, root->data + ro + offset, (size_t)bytes);
+        } else {
+            ok = p36_cu_memcpy_d2h(data, (const unsigned char *)root->cuda_ptr + ro + offset, bytes);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        if (ok) p36_vk_read_bytes_total += bytes;
+        return ok;
+    }
+#endif
     unsigned char *src = p36_vk_tensor_contents_labeled((p36_gpu_tensor *)tensor, "submit_wait_tensor_read");
     if (!src || !data || !p36_gpu_tensor_range_ok(tensor, offset, bytes)) return 0;
     memcpy(data, src + offset, (size_t)bytes);
@@ -664,6 +766,17 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
     if (!bytes) return 1;
     if (!p36_gpu_tensor_range_ok(dst, dst_offset, bytes) ||
         !p36_gpu_tensor_range_ok(src, src_offset, bytes)) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        void *dp = p36_cu_ptr(dst), *sp = p36_cu_ptr(src);
+        if (!dp || !sp) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_memcpy_d2d((unsigned char *)dp + dst_offset, (const unsigned char *)sp + src_offset, bytes);
+        if (ok) p36_cu_mark_written(dst);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (p36_vk.ready && dst && src) {
         uint64_t root_dst_offset = 0;
         uint64_t root_src_offset = 0;
@@ -734,6 +847,17 @@ int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
 int p36_gpu_tensor_fill_u32(p36_gpu_tensor *dst, uint64_t dst_offset, uint64_t bytes, uint32_t value) {
     if (!bytes) return 1;
     if (!p36_gpu_tensor_range_ok(dst, dst_offset, bytes)) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        void *dp = p36_cu_ptr(dst);
+        if (!dp) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_memset_u32((unsigned char *)dp + dst_offset, bytes, value);
+        if (ok) p36_cu_mark_written(dst);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (p36_vk.ready && dst) {
         uint64_t root_dst_offset = 0;
         p36_gpu_tensor *dst_root = p36_gpu_tensor_root(dst, &root_dst_offset);
@@ -799,6 +923,7 @@ int p36_gpu_begin_commands(void) {
  * does CPU-side work (e.g. the Qwen4 PLE row gather).  No-op when nothing is
  * recorded. */
 int p36_gpu_flush_commands(void) {
+    if (p36_cu_on()) return 1;
     pthread_mutex_lock(&p36_vk_mu);
     const int ok = p36_vk_batch_recording ? p36_vk_submit_eager_unlocked() : 1;
     pthread_mutex_unlock(&p36_vk_mu);
@@ -812,6 +937,7 @@ int p36_gpu_end_commands(void) {
 }
 
 int p36_gpu_submit_async(void) {
+    if (p36_cu_on()) return 1;
     pthread_mutex_lock(&p36_vk_mu);
     if (!p36_vk.ready || p36_vk_device_lost) {
         pthread_mutex_unlock(&p36_vk_mu);
@@ -826,6 +952,14 @@ int p36_gpu_submit_async(void) {
  * double-buffered staging slot can be refilled by the host while newer
  * submissions keep executing on the GPU. */
 int p36_gpu_tensor_wait(const p36_gpu_tensor *tensor) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_sync();
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     uint64_t offset = 0;
     const p36_gpu_tensor *root = p36_gpu_tensor_root(tensor, &offset);
     if (!root) return 1;
@@ -856,6 +990,14 @@ int p36_gpu_tensor_wait(const p36_gpu_tensor *tensor) {
 }
 
 int p36_gpu_flush(void) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_sync();
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     pthread_mutex_lock(&p36_vk_mu);
     if (!p36_vk.ready || p36_vk_device_lost) {
         pthread_mutex_unlock(&p36_vk_mu);
@@ -868,6 +1010,14 @@ int p36_gpu_flush(void) {
 
 int p36_gpu_synchronize(void) {
     if (!p36_vk.ready) return 1;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_sync();
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_flush_reason_unlocked("submit_wait_explicit");
     pthread_mutex_unlock(&p36_vk_mu);

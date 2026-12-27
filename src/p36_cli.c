@@ -5,6 +5,9 @@
 #include "p36_ssd.h"
 #include "p36_cli_args.h"
 #include "p36_doctor.h"
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+#include "p36_gpu.h"
+#endif
 
 /* p36 CLI.
  *
@@ -116,6 +119,10 @@ static void usage(FILE *fp) {
         "      KV cache V type: f16, q8_0, q4_0, sealkv4 or sealkv2 (SealKV: Qwen4 Vulkan, K and V both). Default: Vulkan q4_0, CPU f16\n"
         "  --vulkan\n"
         "      Use Vulkan on Linux/BC-250.\n"
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+        "  --cuda\n"
+        "      Use standalone native CUDA backend (BCQ models, skips Vulkan init).\n"
+#endif
         "  --cpu\n"
         "      Use the CPU reference/debug backend. Not recommended for normal inference.\n"
         "  --backend NAME\n"
@@ -1822,8 +1829,13 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.vulkan_graph_prompt_test = true;
             c.engine.backend = P36_BACKEND_VULKAN;
         } else if (!strcmp(arg, "--cuda")) {
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+            c.engine.backend = P36_BACKEND_VULKAN;
+            p36_gpu_select_cuda(true);
+#else
             fprintf(stderr, "p36: %s is not supported; use --vulkan or --cpu\n", arg);
             exit(2);
+#endif
         } else if (!strcmp(arg, "--doctor") || (i == 1 && !strcmp(arg, "doctor"))) {
             c.doctor = true;
         } else if (!strcmp(arg, "--inspect")) {

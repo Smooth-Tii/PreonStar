@@ -160,7 +160,17 @@ typedef struct {
     uint32_t batch_max, batch_split;    /* P36_QPOOL_BATCH_MAX (QS_MAX_BATCH), P36_QPOOL_BATCH_SPLIT (stages = nw + 1) */
     uint32_t bseq;                      /* last batch sequence number sent */
     uint64_t n_groups[QS_MAX_BATCH + 1u], n_single;   /* groups sent by size; continuous single steps */
-    uint8_t *m1;                        /* main: frame to the first worker */
+    uint8_t *m1;                        /* main: active frame buffer for the first worker */
+    uint8_t *m1_buf[2];                 /* ping-pong send buffers so async prefill send overlaps next chunk */
+    int tx_cur;
+    bool tx_alive, tx_stop, tx_busy;
+    pthread_t tx_thr;
+    pthread_mutex_t tx_mu;
+    pthread_cond_t tx_cv;
+    const uint8_t *tx_ptr;
+    size_t tx_len;
+    int tx_dl;
+    uint32_t tx_slot, tx_pos0;
     uint8_t *m2;                        /* relay: worker A's reply lands at Q4P_RA_OFF, the frame to worker B is built in front */
     uint8_t *rl;                        /* main: last-stage reply */
     uint8_t *ms;                        /* main: sample-only frame */
@@ -182,6 +192,9 @@ static void q4p_set_broken(q4p_pool *Q, const char *why) {
     __atomic_store_n(&Q->broken, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&Q->cv);
     pthread_mutex_unlock(&Q->mu);
+    pthread_mutex_lock(&Q->tx_mu);
+    pthread_cond_broadcast(&Q->tx_cv);
+    pthread_mutex_unlock(&Q->tx_mu);
 }
 
 static int q4p_env_ms(const char *name, int def) {
@@ -209,7 +222,44 @@ static int q4p_recv(q4p_pool *Q, int fd, int deadline_ms, uint32_t *type, void *
     return p36_rpc_recv(fd, type, buf, cap, len, &o);
 }
 
+static const char *q4p_who(const q4p_pool *Q, int k);
+
+static void q4p_tx_flush(q4p_pool *Q) {
+    if (!Q->tx_alive) return;
+    pthread_mutex_lock(&Q->tx_mu);
+    while (Q->tx_busy && !q4p_is_broken(Q)) pthread_cond_wait(&Q->tx_cv, &Q->tx_mu);
+    pthread_mutex_unlock(&Q->tx_mu);
+}
+
+static void *q4p_tx_main(void *arg) {
+    q4p_pool *Q = (q4p_pool *)arg;
+    for (;;) {
+        pthread_mutex_lock(&Q->tx_mu);
+        while (!Q->tx_stop && !Q->tx_busy) pthread_cond_wait(&Q->tx_cv, &Q->tx_mu);
+        if (Q->tx_stop && !Q->tx_busy) { pthread_mutex_unlock(&Q->tx_mu); break; }
+        const uint8_t *ptr = Q->tx_ptr;
+        const size_t len = Q->tx_len;
+        const int dl = Q->tx_dl;
+        const uint32_t slot = Q->tx_slot, pos0 = Q->tx_pos0;
+        pthread_mutex_unlock(&Q->tx_mu);
+        p36_rpc_opts o = { .deadline_ms = dl, .cancel = q4p_cancel_stop_cb, .cancel_ud = Q };
+        int r = p36_rpc_send(Q->fd[0], QS_STEP, ptr, len, &o);
+        if (r != 0 && r != P36_RPC_E_CANCELLED) {
+            char why[200];
+            snprintf(why, sizeof(why), "%s send at slot %u position %u: %s", q4p_who(Q, 0), slot, pos0, p36_rpc_strerror(r));
+            q4p_set_broken(Q, why);
+        }
+        pthread_mutex_lock(&Q->tx_mu);
+        Q->tx_busy = false;
+        pthread_cond_broadcast(&Q->tx_cv);
+        pthread_mutex_unlock(&Q->tx_mu);
+    }
+    return NULL;
+}
+
 static int q4p_send(q4p_pool *Q, int fd, uint32_t type, const void *payload, size_t len, int deadline_ms, bool relay) {
+    if (!relay && fd == Q->fd[0] && Q->tx_alive) q4p_tx_flush(Q);
+    if (q4p_is_broken(Q)) return P36_RPC_E_CANCELLED;
     p36_rpc_opts o = { .deadline_ms = deadline_ms, .cancel = relay ? q4p_cancel_stop_cb : q4p_cancel_cb, .cancel_ud = Q };
     return p36_rpc_send(fd, type, payload, len, &o);
 }
@@ -302,14 +352,36 @@ static void *q4p_relay_main(void *arg) {
 }
 
 static bool q4p_start_relay(q4p_pool *Q) {
-    if (Q->nw < 2) return true;
     __atomic_store_n(&Q->stop, false, __ATOMIC_RELEASE);
-    if (pthread_create(&Q->relay, NULL, q4p_relay_main, Q) != 0) { fprintf(stderr, "p36 qpool: cannot start the relay thread\n"); return false; }
+    Q->tx_stop = false;
+    Q->tx_busy = false;
+    if (pthread_create(&Q->tx_thr, NULL, q4p_tx_main, Q) != 0) {
+        fprintf(stderr, "p36 qpool: cannot start the async sender thread\n");
+        return false;
+    }
+    Q->tx_alive = true;
+    if (Q->nw < 2) return true;
+    if (pthread_create(&Q->relay, NULL, q4p_relay_main, Q) != 0) {
+        fprintf(stderr, "p36 qpool: cannot start the relay thread\n");
+        pthread_mutex_lock(&Q->tx_mu); Q->tx_stop = true; pthread_cond_broadcast(&Q->tx_cv); pthread_mutex_unlock(&Q->tx_mu);
+        pthread_join(Q->tx_thr, NULL);
+        Q->tx_alive = false;
+        return false;
+    }
     Q->relay_alive = true;
     return true;
 }
 
 static void q4p_stop_relay(q4p_pool *Q) {
+    if (Q->tx_alive) {
+        pthread_mutex_lock(&Q->tx_mu);
+        Q->tx_stop = true;
+        pthread_cond_broadcast(&Q->tx_cv);
+        pthread_mutex_unlock(&Q->tx_mu);
+        pthread_join(Q->tx_thr, NULL);
+        Q->tx_alive = false;
+        Q->tx_busy = false;
+    }
     if (!Q->relay_alive) return;
     pthread_mutex_lock(&Q->mu);
     __atomic_store_n(&Q->stop, true, __ATOMIC_RELEASE);
@@ -403,7 +475,8 @@ static bool q4p_connect_all(q4p_pool *Q, bool *env_mismatch) {
 }
 
 static void q4p_free(q4p_pool *Q) {
-    free(Q->m1); free(Q->m2); free(Q->rl); free(Q->ms); free(Q->lg);
+    free(Q->m1_buf[0]); free(Q->m1_buf[1]); free(Q->m2); free(Q->rl); free(Q->ms); free(Q->lg);
+    pthread_mutex_destroy(&Q->tx_mu); pthread_cond_destroy(&Q->tx_cv);
     pthread_mutex_destroy(&Q->op_mu); pthread_mutex_destroy(&Q->wl_mu); pthread_mutex_destroy(&Q->mu);
     pthread_cond_destroy(&Q->cv);
     free(Q);
@@ -461,6 +534,7 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     }
     pthread_mutex_init(&Q->op_mu, NULL); pthread_mutex_init(&Q->wl_mu, NULL); pthread_mutex_init(&Q->mu, NULL);
     pthread_cond_init(&Q->cv, NULL);
+    pthread_mutex_init(&Q->tx_mu, NULL); pthread_cond_init(&Q->tx_cv, NULL);
     if (!Q->fp) { fprintf(stderr, "p36 qpool: cannot fingerprint %s\n", opt->model_path); q4p_free(Q); return false; }
     if (Q->prefill_cap == 0u || Q->prefill_cap > QS_MAX_CHUNK) { fprintf(stderr, "p36 qpool: prefill cap %u is outside 1..%u\n", Q->prefill_cap, QS_MAX_CHUNK); q4p_free(Q); return false; }
     {
@@ -476,12 +550,14 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     Q->m1_cap = sizeof(qs_step) + Q4P_EXTRA_CAP + (size_t)Q->prefill_cap * 4u + bnd;
     Q->m2_cap = Q->nw == 2 ? Q4P_RA_OFF + sizeof(qs_step) + bnd : 0u;
     Q->rl_cap = sizeof(qs_step) + rows + 64u;
-    Q->m1 = (uint8_t *)malloc(Q->m1_cap);
+    Q->m1_buf[0] = (uint8_t *)malloc(Q->m1_cap);
+    Q->m1_buf[1] = (uint8_t *)malloc(Q->m1_cap);
+    Q->m1 = Q->m1_buf[0];
     Q->m2 = Q->nw == 2 ? (uint8_t *)malloc(Q->m2_cap) : NULL;
     Q->rl = (uint8_t *)malloc(Q->rl_cap);
     Q->ms = (uint8_t *)malloc(sizeof(qs_step) + Q4P_EXTRA_CAP);
     Q->lg = (float *)malloc(rows);
-    if (!Q->m1 || (Q->nw == 2 && !Q->m2) || !Q->rl || !Q->ms || !Q->lg) { fprintf(stderr, "p36 qpool: out of memory\n"); q4p_free(Q); return false; }
+    if (!Q->m1_buf[0] || !Q->m1_buf[1] || (Q->nw == 2 && !Q->m2) || !Q->rl || !Q->ms || !Q->lg) { fprintf(stderr, "p36 qpool: out of memory\n"); q4p_free(Q); return false; }
     {
         bool env_bad = false;
         if (!q4p_connect_all(Q, &env_bad)) {
@@ -736,6 +812,7 @@ static uint32_t q4p_cont_inflight(q4p_pool *Q) {
 
 /* Empty ring and idle relay: main owns every fd in both directions (CREATE, FREE). */
 static bool q4p_quiesce(q4p_pool *Q) {
+    q4p_tx_flush(Q);
     if (!q4p_drain_ex(Q, 0, true)) return false;
     pthread_mutex_lock(&Q->mu);
     while ((Q->relay_busy || Q->n_a != 0u) && !Q->broken) pthread_cond_wait(&Q->cv, &Q->mu);
@@ -802,6 +879,22 @@ static bool q4p_push_send(q4p_pool *Q, const q4p_ent *tmpl, const int *tokens, s
     Q->tail++;
     pthread_cond_broadcast(&Q->cv);
     pthread_mutex_unlock(&Q->mu);
+    if (tmpl->n_tok > 1u && frame_len >= 65536u && Q->tx_alive) {
+        q4p_tx_flush(Q);
+        if (q4p_is_broken(Q)) return false;
+        pthread_mutex_lock(&Q->tx_mu);
+        Q->tx_ptr = Q->m1;
+        Q->tx_len = frame_len;
+        Q->tx_dl = q4p_dl_for(Q, tmpl->n_tok);
+        Q->tx_slot = tmpl->slot;
+        Q->tx_pos0 = tmpl->pos0;
+        Q->tx_busy = true;
+        Q->tx_cur ^= 1;
+        Q->m1 = Q->m1_buf[Q->tx_cur];
+        pthread_cond_signal(&Q->tx_cv);
+        pthread_mutex_unlock(&Q->tx_mu);
+        return true;
+    }
     int r = q4p_send(Q, Q->fd[0], QS_STEP, Q->m1, frame_len, q4p_dl_for(Q, tmpl->n_tok), false);
     if (r != 0) {
         char why[200];

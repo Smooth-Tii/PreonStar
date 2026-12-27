@@ -459,7 +459,11 @@ void p36_log(FILE *fp, p36_log_type type, const char *fmt, ...) {
 
 const char *p36_backend_name(p36_backend backend) {
     switch (backend) {
-    case P36_BACKEND_VULKAN: return "vulkan";
+    case P36_BACKEND_VULKAN:
+#ifndef P36_NO_GPU
+        if (p36_gpu_cuda_selected()) return "cuda";
+#endif
+        return "vulkan";
     case P36_BACKEND_CPU: return "cpu";
     default: return "unknown";
     }

@@ -69,6 +69,8 @@ typedef struct p36_gpu_tensor {
                                  * derived caches can tell reuses of the
                                  * same buffer apart */
     struct p36_gpu_tensor *recycled_next; /* bounded dense-weight free list */
+    uint64_t memory_bytes;     /* size of `memory` */
+    void *cuda_ext, *cuda_ptr; /* CUDA mapping of `memory` (vk_01b_cuda.inc), NULL until first used there */
 } p36_gpu_tensor;
 
 typedef struct p36_vk_kernel {
@@ -164,6 +166,7 @@ typedef struct {
     bool have_storage8;
     bool have_storage16;
     bool have_int_dot;
+    bool have_coopmat;
     bool subgroup_size_control;
     bool subgroup_arithmetic;
     bool subgroup_clustered;

@@ -1,0 +1,179 @@
+#version 460
+/* BCQ prefill q8r GEMM (VK_KHR_cooperative_matrix 16x16x16 FP16->FP32): 128x64x32.
+ * 256 threads (8 wave32s, 16 rows/warp), direct F32 X input, same bindings/grid as bcq_dense_q8r_mm.comp.
+ * Standard portable Vulkan tensor cores (NVIDIA, AMD RDNA3/4, Intel Arc). */
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { vec4 xv[]; };
+layout(std430, binding = 2) restrict buffer Y { float y[]; };
+#ifdef OUT_PERM
+layout(std430, binding = 3) readonly restrict buffer Perm { uint perm[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint N, K, M;
+    uint sc_off_w;
+    uint lpr;
+    uint flags;
+#ifdef OUT_PERM
+    uint ldy;
+#endif
+} pc;
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint STR = 40u; /* +8 halfs padding for bank-conflict-free coopMatLoad */
+
+shared float16_t buf_a[BM * STR]; /* [128 rows][32 k] row-major */
+shared float16_t buf_b[BN * STR]; /* [64 toks][32 k] -> B[32 k][64 toks] col-major */
+shared float ep[BM * 16u];        /* [128 rows][16 toks] epilogue staging per tier */
+
+void store4_a(uint off, vec4 v) {
+    buf_a[off + 0u] = float16_t(v.x);
+    buf_a[off + 1u] = float16_t(v.y);
+    buf_a[off + 2u] = float16_t(v.z);
+    buf_a[off + 3u] = float16_t(v.w);
+}
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint sg  = gl_SubgroupID; /* 0..7 -> 16 rows each */
+    const uint row0 = gl_WorkGroupID.x * BM;
+    const uint col0 = gl_WorkGroupID.y * BN;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+    [[unroll]] for (uint t = 0u; t < 4u; t++)
+        acc[t] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    /* Stage A: 128 rows x 2 halves = 256 threads; 1 uvec4 (16 int8) -> 16 halfs */
+    const uint r = lid >> 1u;
+    const uint half_k = lid & 1u;
+    const uint row = row0 + r;
+    const bool row_ok = row < pc.N;
+    const uint row_s = row_ok ? row : 0u;
+    const uint a_dst = r * STR + half_k * 16u;
+
+    const uint blocks = pc.K >> 5u;
+    const uint ng = pc.K >> 7u;
+    const uint nl = pc.K >> 4u;
+    uint w4_idx = (pc.base_w >> 2u) + row_s * nl + half_k;
+    const uint sc_base = pc.base_w + pc.sc_off_w;
+    const uint si_row = row_s * ng;
+
+    /* Stage B: 64 toks x 4 vec4 (16 floats/thread) -> 32 pairs x 8 vec4 = 256 threads */
+    const uint st_tp = lid >> 3u;   /* 0..31 */
+    const uint st_kk = lid & 7u;    /* 0..7 -> 4 floats */
+    const uint tok_a = col0 + 2u * st_tp;
+    const uint tok_b = tok_a + 1u;
+    const bool ok_a = tok_a < pc.M;
+    const bool ok_b = tok_b < pc.M;
+    const uint xstride = pc.K >> 2u;
+    uint xbase_a = (ok_a ? tok_a : 0u) * xstride + st_kk;
+    uint xbase_b = (ok_b ? tok_b : 0u) * xstride + st_kk;
+    const uint xstep_a = ok_a ? 8u : 0u;
+    const uint xstep_b = ok_b ? 8u : 0u;
+    const uint ba_dst = (2u * st_tp) * STR + st_kk * 4u;
+    const uint bb_dst = (2u * st_tp + 1u) * STR + st_kk * 4u;
+
+    const bool live1 = col0 + 16u < pc.M;
+    const bool live2 = col0 + 32u < pc.M;
+    const bool live3 = col0 + 48u < pc.M;
+
+    uvec4 w_cur = w4[w4_idx];
+    const f16vec2 sp0 = unpackFloat2x16(w1[sc_base + (si_row >> 1u)]);
+    float d_cur = row_ok ? float((si_row & 1u) == 0u ? sp0.x : sp0.y) : 0.0;
+    vec4 xa_cur = xv[xbase_a];
+    vec4 xb_cur = xv[xbase_b];
+
+    for (uint kb = 0u; kb < blocks; kb++) {
+        store4_a(a_dst +  0u, vec4(unpack8(int(w_cur.x))) * d_cur);
+        store4_a(a_dst +  4u, vec4(unpack8(int(w_cur.y))) * d_cur);
+        store4_a(a_dst +  8u, vec4(unpack8(int(w_cur.z))) * d_cur);
+        store4_a(a_dst + 12u, vec4(unpack8(int(w_cur.w))) * d_cur);
+
+        const vec4 ma = ok_a ? xa_cur : vec4(0.0);
+        const vec4 mb = ok_b ? xb_cur : vec4(0.0);
+        buf_b[ba_dst + 0u] = float16_t(ma.x); buf_b[ba_dst + 1u] = float16_t(ma.y);
+        buf_b[ba_dst + 2u] = float16_t(ma.z); buf_b[ba_dst + 3u] = float16_t(ma.w);
+        buf_b[bb_dst + 0u] = float16_t(mb.x); buf_b[bb_dst + 1u] = float16_t(mb.y);
+        buf_b[bb_dst + 2u] = float16_t(mb.z); buf_b[bb_dst + 3u] = float16_t(mb.w);
+        barrier();
+
+        const uint kb_next = kb + 1u;
+        if (kb_next < blocks) {
+            w4_idx += 2u;
+            xbase_a += xstep_a;
+            xbase_b += xstep_b;
+            w_cur = w4[w4_idx];
+            xa_cur = xv[xbase_a];
+            xb_cur = xv[xbase_b];
+            if ((kb_next & 3u) == 0u) {
+                const uint si = si_row + (kb_next >> 2u);
+                const f16vec2 sp = unpackFloat2x16(w1[sc_base + (si >> 1u)]);
+                d_cur = row_ok ? float((si & 1u) == 0u ? sp.x : sp.y) : 0.0;
+            }
+        }
+
+        [[unroll]] for (uint ks = 0u; ks < 2u; ks++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopMatLoad(matA, buf_a, sg * 16u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matB, buf_b, 0u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+            acc[0] = coopMatMulAdd(matA, matB, acc[0]);
+            if (live1) {
+                coopMatLoad(matB, buf_b, 16u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[1] = coopMatMulAdd(matA, matB, acc[1]);
+            }
+            if (live2) {
+                coopMatLoad(matB, buf_b, 32u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[2] = coopMatMulAdd(matA, matB, acc[2]);
+            }
+            if (live3) {
+                coopMatLoad(matB, buf_b, 48u * STR + ks * 16u, STR, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[3] = coopMatMulAdd(matA, matB, acc[3]);
+            }
+        }
+        barrier();
+    }
+
+    const uint r_loc = lid & 127u;
+    const uint out_row = row0 + r_loc;
+#ifdef OUT_PERM
+    const uint dst_col = out_row < pc.N ? perm[out_row] : 0u;
+    const uint stride_y = pc.ldy;
+#else
+    const uint dst_col = out_row;
+    const uint stride_y = pc.N;
+#endif
+    const uint t_half = lid >> 7u; /* 0 or 1 -> 8 toks each */
+    [[unroll]] for (uint tier = 0u; tier < 4u; tier++) {
+        if (col0 + tier * 16u >= pc.M) break;
+        coopMatStore(acc[tier], ep, sg * 16u * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        if (out_row < pc.N) {
+            [[unroll]] for (uint tt = 0u; tt < 8u; tt++) {
+                const uint tl = t_half * 8u + tt;
+                const uint tok = col0 + tier * 16u + tl;
+                if (tok < pc.M) {
+                    const float v = ep[r_loc * 16u + tl];
+                    const uint idx = tok * stride_y + dst_col;
+                    if ((pc.flags & 1u) != 0u) y[idx] += v;
+                    else y[idx] = v;
+                }
+            }
+        }
+        barrier();
+    }
+}
