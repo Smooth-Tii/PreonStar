@@ -346,6 +346,7 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
     bool got_messages = false;
     bool tool_choice_none = false;
     bool got_thinking = false;
+    int budget_rank = 0;   /* which budget name set thinking_budget: 3 thinking_budget, 2 reasoning_budget_tokens, 1 thinking_budget_tokens, 0 the thinking object */
     bool thinking_enabled = true;
     bool add_generation_prompt = add_generation_prompt_default;
     p36_think_mode reasoning_effort = P36_THINK_HIGH;
@@ -428,11 +429,20 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
         } else if (!strcmp(key, "thinking_budget") ||
                    !strcmp(key, "thinking_budget_tokens") ||     /* llama-server names */
                    !strcmp(key, "reasoning_budget_tokens")) {
-            if (!json_int(&p, &r->thinking_budget)) {
+            /* Key order does not matter: thinking_budget, then reasoning_budget_tokens (llama-server
+             * priority), then thinking_budget_tokens. A later key of equal rank still wins. */
+            const int rank = !strcmp(key, "thinking_budget") ? 3 :
+                             !strcmp(key, "reasoning_budget_tokens") ? 2 : 1;
+            int budget = 0;
+            if (!json_int(&p, &budget)) {
                 free(key);
                 goto bad;
             }
-            r->thinking_budget_hard = r->thinking_budget > 0;
+            if (rank >= budget_rank) {
+                r->thinking_budget = budget;
+                r->thinking_budget_hard = budget > 0;
+                budget_rank = rank;
+            }
         } else if (!strcmp(key, "action_budget")) {
             if (!json_int(&p, &r->action_budget)) {
                 free(key);
@@ -555,6 +565,7 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
                 free(key);
                 goto bad;
             }
+            budget_rank = 0;   /* the object is the latest writer: a later budget key still wins, as before */
         } else if (!strcmp(key, "reasoning_effort")) {
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);

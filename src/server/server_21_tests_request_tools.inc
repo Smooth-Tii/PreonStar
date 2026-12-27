@@ -31,6 +31,49 @@ static void test_request_thinking_budget_names(void) {
         TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
         request_free(&r);
     }
+    /* Two names in one body: the key order does not matter. Rank: thinking_budget, then
+     * reasoning_budget_tokens, then thinking_budget_tokens. The winner is 7, the loser is 3. */
+    static const struct { const char *a, *b; int want; } pairs[] = {
+        {"\"thinking_budget\":7", "\"thinking_budget_tokens\":3", 7},
+        {"\"thinking_budget_tokens\":3", "\"thinking_budget\":7", 7},
+        {"\"thinking_budget\":7", "\"reasoning_budget_tokens\":3", 7},
+        {"\"reasoning_budget_tokens\":3", "\"thinking_budget\":7", 7},
+        {"\"reasoning_budget_tokens\":7", "\"thinking_budget_tokens\":3", 7},
+        {"\"thinking_budget_tokens\":3", "\"reasoning_budget_tokens\":7", 7},
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        char err[160], body[256];
+        request r;
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s,%s}",
+                 pairs[i].a, pairs[i].b);
+        TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == pairs[i].want && r.thinking_budget_hard);
+        request_free(&r);
+    }
+    /* A string is an invalid budget under any name: the request is refused. */
+    {
+        char err[160];
+        request r;
+        TEST_ASSERT(!parse_chat_request(NULL, NULL,
+            "{\"messages\":[],\"thinking_budget_tokens\":\"7\"}", 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(!parse_chat_request(NULL, NULL,
+            "{\"messages\":[],\"reasoning_budget_tokens\":3,\"thinking_budget\":\"7\"}", 64, 4096, &r, err, sizeof(err)));
+    }
+    /* The thinking object keeps its old rule: the later of the two writes wins. */
+    {
+        char err[160];
+        request r;
+        TEST_ASSERT(parse_chat_request(NULL, NULL,
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_budget\":5,"
+            "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":9}}", 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 9);
+        request_free(&r);
+        TEST_ASSERT(parse_chat_request(NULL, NULL,
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":9},\"thinking_budget\":5}", 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 5);
+        request_free(&r);
+    }
 }
 
 static void test_explicit_sampling_wins_in_thinking_mode(void) {
