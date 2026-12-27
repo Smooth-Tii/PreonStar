@@ -33,7 +33,7 @@
   - Order A (`A24 s1`, Generic Vulkan + Cooperative Matrix): `2,417 t/s` `pp4096`, `107.8 t/s` plain decode, `127.9-152.4 t/s` MTP decode, `8,713 MiB` PC VRAM.
   - Order B (`B20`, BC-250 `[0,20)` + `--cuda` `[20,40)` with bucketed `lm_head` and MTP): `147-150 t/s` MTP decode, bit-identical greedy `128` output (`sha12: 8990026cc564`), and `3/3` needle checks at 50% and 95%.
 
-This section contains pull requests #49 to #64. **Thank you to
+This section contains pull requests #49 to #72. **Thank you to
 [@renovys](https://github.com/renovys)**, who found, fixed, tested and documented all of this work.
 
 ### Server: private requests and prompt cache
@@ -46,13 +46,12 @@ This section contains pull requests #49 to #64. **Thank you to
   private chats off the disk. A slot that changes between the two kinds of request starts empty.
 - Local Qwen4 text chats can roll back to the end of a user message or tool result when the next
   turn drops a system reminder (#64). This saves a full prefill.
-- Every Qwen4 text chat now marks its prompt end. A chat with thinking, whose client does not send the
-  reasoning back, no longer prefills the whole conversation on each turn. The reminder can have any length.
+- Every Qwen4 text chat now marks its prompt end (#65). A chat with thinking, whose client does not
+  send the reasoning back, no longer prefills the whole conversation on each turn. The reminder can
+  have any length.
 
 ### Server: valid output
 
-- Strict JSON no longer stops on a drafted EOS before the outer object closes. With prompt lookup
-  alone, discarding the first draft now restores the logits for the next schema pick.
 - Responses are always valid UTF-8 (#50). `max_tokens` can end an answer inside a multi-byte
   character (Hangul, emoji). The server now drops an incomplete character at the end of the text,
   also directly before a stop string in a stream. Any other malformed byte sequence is written as
@@ -63,8 +62,10 @@ This section contains pull requests #49 to #64. **Thank you to
   - rejects repeated declared keys, and a comma after a closed object has used all its properties;
   - no longer lets a key of a closed object or an enum string start a JSON escape. Neither could
     ever be completed. In an open object an escape can no longer hide a declared name.
-- JSON output limits whitespace outside strings. A model that was not told to write JSON could repeat
-  newlines until `max_tokens`, and the reply was empty.
+- Strict JSON no longer stops on a drafted EOS before the outer object closes (#68). With prompt
+  lookup alone, discarding the first draft now restores the logits for the next schema pick.
+- JSON output limits whitespace outside strings (#70). A model that was not told to write JSON
+  could repeat newlines until `max_tokens`, and the reply was empty.
 - `/metrics` values have 15 significant digits (#51). With six digits, a counter above one million
   tokens moved in steps of 10, and short requests did not show.
 
@@ -75,12 +76,11 @@ This section contains pull requests #49 to #64. **Thank you to
   them, `thinking_budget` wins, then `reasoning_budget_tokens`, in any key order.
 - A hard thinking budget holds with speculative decoding (#63). A verified draft could run past it.
   The draft length is now limited to the rest of the budget (local head).
+- A `thinking` field without `budget_tokens` (such as `"thinking": true`, `null`, or
+  `{"type":"enabled"}`) no longer resets the priority rank of earlier budget keys (#66).
 
 ### Server: `response_language`
 
-- Quotes in reasoning no longer turn JSON literals such as `true` into words to retry. The check
-  skips closed-object keys and string enums in strict mode. A JSON escape such as `\n` no longer
-  hides a word from the prompt.
 - The retries stay active with local speculative decoding (#58). Verified drafts are checked before
   streaming, and an EOS during thinking is handled like a locally sampled EOS.
 - It also covers the strings of JSON output, `json_object` and `json_schema` (#61). The prompt of
@@ -88,6 +88,9 @@ This section contains pull requests #49 to #64. **Thank you to
   until the prompt or the answer has text in the selected script.
 - The English word check allows words of the prompt once the answer has begun in the selected
   language, sees words glued to punctuation ("-rich"), and tries harder on lowercase words (#61).
+- JSON `response_language` checks now track the JSON parser state (#69). Quotes in reasoning no
+  longer turn JSON literals such as `true` into words to retry, strict mode skips closed-object
+  keys and string enums, and a JSON escape such as `\n` no longer hides a word from the prompt.
 
 ### Qwen4 and BCQ: correctness
 
@@ -112,32 +115,35 @@ This section contains pull requests #49 to #64. **Thank you to
   almost empty.
 - `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it can go into the
   small VRAM carve-out of an APU (#60). It is off by default.
+- Vulkan pooled buffers are counted once in `p36_gpu_live_bytes` (#67). Draining or evicting the
+  reuse pool no longer subtracts a pooled buffer's size a second time.
 
 ### Sampled MTP
 
-- With top-k 1 to 64 and top-p up to 0.95, sampled MTP uses a narrower cutoff so more rows
-  fit within the GPU's 512 candidate slots. If rounding or omitted candidates could change the result,
-  MTP reads the full row without retrying. For these top-p settings,
-  penalties and logit biases keep the previous cutoff.
-- When a pack contains fewer than top-k candidates, the top-p and min-p checks now account
-  for rounding when the full row accumulates the remaining probabilities one at a time.
-  This also applies with top-p disabled: a weight just below min-p can survive normalization.
-- With a nonzero frequency penalty, sampled verification reads the raw target row from the
-  first repeated token onward. This avoids a ranking change from rounding a count times a
-  penalty instead of subtracting once per occurrence. Such requests can cost more reads.
+- With top-k 1 to 64 and top-p up to 0.95, sampled MTP uses a narrower cutoff so more rows fit
+  within the GPU's 512 candidate slots (#71). If rounding or omitted candidates could change the
+  result, MTP reads the full row without retrying. For these top-p settings, penalties and logit
+  biases keep the previous cutoff.
+- When a pack contains fewer than top-k candidates, the top-p and min-p checks now account for
+  rounding when the full row accumulates the remaining probabilities one at a time (#71). This also
+  applies with top-p disabled: a weight just below min-p can survive normalization.
+- With a nonzero frequency penalty, sampled verification reads the raw target row from the first
+  repeated token onward (#71). This avoids a ranking change from rounding a count times a penalty
+  instead of subtracting once per occurrence. Such requests can cost more reads.
 
 ### Tests
 
 - `test_autoplan` no longer fails when `MemAvailable` moves between two reads (#62).
-- `make check` now also runs the verify snapshot, router writer, KV padding and state machine tests.
+- `make check` now also runs the verify snapshot, router writer, KV padding, state machine, and
+  sampled MTP pack (`test_spec_pack`) tests (#71).
 
 ### Build
 
-- Fix GCC 15 and 16 diagnostics in the CPU and Vulkan release builds. Mark
-  optional helpers, keep GPU locals with their uses, make the language
-  defaults explicit and preserve the existing error message size limits.
-- Initialize the speculative language test's JSON state even if parsing
-  fails. Keep the truncated schema fixture unterminated on newer GCC.
+- Fix GCC 15 and 16 diagnostics in the CPU and Vulkan release builds (#72). Mark optional helpers,
+  keep GPU locals with their uses, make the language defaults explicit, and preserve the existing
+  error message size limits.
+- Initialize the speculative language test's JSON state even if parsing fails, and keep the
+  truncated schema fixture unterminated on newer GCC (#72).
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
