@@ -2,86 +2,81 @@
 
 ## Unreleased
 
-### Server: `/metrics` counters keep every token
+This section contains pull requests #49 to #64. **Thank you to
+[@renovys](https://github.com/renovys)**, who found, fixed, tested and documented all of this work.
 
-- The `llamacpp:` values had six significant digits. Above one million tokens
-  a counter moved in steps of 10, and above 100 million in steps of 1,000
-  (`1.23457e+08`), so short requests did not show and `rate()` was uneven. They now have
-  15 significant digits, and whole numbers below 10^15 print without an exponent.
-- Strict JSON Schema decoding preserves UTF-8 names and values and accepts
-  whitespace after commas in type arrays and annotation objects.
-- Strict JSON Schema decoding rejects repeated declared keys and prevents
-  another comma once a closed object has used all its properties.
-- Strict JSON Schema decoding no longer lets a key of a closed object or an enum
-  string start a JSON escape. Neither could ever be completed. In an open object
-  an escape can no longer hide a declared name.
-### Server: llama-server names for the thinking budget
+### Server: private requests and prompt cache
 
-- `thinking_budget_tokens` and `reasoning_budget_tokens` now set
-  `thinking_budget`. Clients written for llama-server sent them, and the server
-  ignored them without an error.
-### BCQ: two fixes to the MTP verify state
+- `"cache_prompt": false` now also bypasses the disk KV cache (#49). With `--kv-disk-dir`, such a
+  request still restored a matching checkpoint, so `cached_tokens` was not 0. It also wrote
+  checkpoints. It now reads and writes none.
+- New request field `"disk_cache": false` (#55). It keeps a conversation out of `--kv-disk-dir` and
+  still reuses its prefix in memory. A checkpoint file holds the prompt text, so a client can keep
+  private chats off the disk. A slot that changes between the two kinds of request starts empty.
+- Local Qwen4 text chats can roll back to the end of a user message or tool result when the next
+  turn drops a system reminder (#64). This saves a full prefill.
 
-- The verify router cleared the shared expert slots from one subgroup while
-  another could already have published its result, without a barrier between the
-  two. Each slot now has a single writer.
-- A rewind that discarded every verified row did not restore the hidden row that
-  the next draft starts from. It is now part of the snapshot.
-- Qwen4 session checkpoints now zero unused SealKV slots and incomplete QSA
-  index entries. This keeps data from an earlier request out of those bytes
-  without changing the payload format or the state needed to resume.
-- `response_language` now also covers the strings of JSON output (`json_object`
-  and `json_schema`). The prompt of such a request does not change.
-- The English word check of `response_language` allows words that occur in the
-  prompt once the answer has begun in the selected language, sees words glued to
-  punctuation ("-rich"), and tries harder on lowercase words.
+### Server: valid output
 
-- **Server:** Keep `response_language` retries active with local speculative
-  decoding. Check verified drafts before streaming and handle EOS during
-  thinking like a locally sampled EOS.
-- Qwen4 reuses attention and recurrent scratch after HC and PLE finish.
-  This saves 72 MiB at a prefill capacity of 1,024 rows or 36 MiB at 512 on a full model.
-  GPU recurrence also borrows the HC normalization buffer for Q and K, saving another
-  32 MiB at 1,024 rows or 16 MiB at 512. Quality mode and host recurrence keep mapped Q and K.
-- Grouped BCQ MoE can reuse its down-projection destination for the float gate output
-  before conversion to half precision, avoiding up to 16 MiB of temporary storage at 1,024 rows.
-### BCQ: weight arena
+- Responses are always valid UTF-8 (#50). `max_tokens` can end an answer inside a multi-byte
+  character (Hangul, emoji). The server now drops an incomplete character at the end of the text,
+  also directly before a stop string in a stream. Any other malformed byte sequence is written as
+  `U+FFFD`, also in `/tokenize` pieces and `/detokenize`. Valid text is unchanged.
+- Strict JSON Schema decoding (#53):
+  - keeps UTF-8 names and values, and accepts whitespace after commas in type arrays and annotation
+    objects;
+  - rejects repeated declared keys, and a comma after a closed object has used all its properties;
+  - no longer lets a key of a closed object or an enum string start a JSON escape. Neither could
+    ever be completed. In an open object an escape can no longer hide a declared name.
+- `/metrics` values have 15 significant digits (#51). With six digits, a counter above one million
+  tokens moved in steps of 10, and short requests did not show.
 
-- The arena plan now covers the two permutation views of the bucketed output
-  head and the row list of the MTP draft head. Without them the arena opened an
-  extra 256 MiB block that stayed almost empty.
-- `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it
-  can go into the small VRAM carve-out of an APU. Off by default.
-- Local Qwen4 sessions release oversized KV allocations after a reset for a short new prompt.
-  With Q8/Q4 KV and MTP, switching from 114,688 rows to the initial 32,768 returns 715 MiB.
-  A live prefix, paged KV and distributed stages keep their allocations.
-### Server: per-request `disk_cache`
+### Server: thinking budget
 
-- `"disk_cache": false` keeps a conversation out of `--kv-disk-dir` and still
-  reuses its prefix in memory. A checkpoint file holds the prompt text, so this
-  lets a client opt private chats out without giving up multi-turn reuse.
+- `thinking_budget_tokens` and `reasoning_budget_tokens`, the llama-server names, now set
+  `thinking_budget` (#52). The server ignored them without an error. When a request has several of
+  them, `thinking_budget` wins, then `reasoning_budget_tokens`, in any key order.
+- A hard thinking budget holds with speculative decoding (#63). A verified draft could run past it.
+  The draft length is now limited to the rest of the budget (local head).
 
-### Server: `"cache_prompt": false` also bypasses the disk KV cache
+### Server: `response_language`
 
-- With `--kv-disk-dir`, a request with `"cache_prompt": false` still restored
-  a matching disk checkpoint, so `cached_tokens` was not 0 and the answer could
-  depend on earlier requests. It also wrote `continued` and `evict`
-  checkpoints. Such a request now reads and writes no disk checkpoint. Other
-  requests are unchanged.
-### Server: responses are always valid UTF-8
+- The retries stay active with local speculative decoding (#58). Verified drafts are checked before
+  streaming, and an EOS during thinking is handled like a locally sampled EOS.
+- It also covers the strings of JSON output, `json_object` and `json_schema` (#61). The prompt of
+  such a request does not change. JSON validity has priority over the language. English words pass
+  until the prompt or the answer has text in the selected script.
+- The English word check allows words of the prompt once the answer has begun in the selected
+  language, sees words glued to punctuation ("-rich"), and tries harder on lowercase words (#61).
 
-- `max_tokens` can end an answer inside a multi-byte character (Hangul,
-  emoji). The JSON body and the last SSE event then held the partial bytes,
-  and strict clients failed to decode the whole response. The server now
-  drops an incomplete character at the end of the text. Any other malformed
-  byte sequence is written as `U+FFFD`, also in `/tokenize` pieces and
-  `/detokenize`. Valid text is unchanged.
-### Server: a hard thinking budget holds with speculative decoding
+### Qwen4 and BCQ: correctness
 
-- A verified draft could run past `thinking_budget`, because the forced close is only chosen at the start of the next
-  cycle. The draft length is now limited to the rest of the budget (local head).
-- Local Qwen4 text chats can roll back to the end of a user message or tool
-  result when the next turn drops a system reminder, saving a full prefill.
+- MTP verify state (#54): each shared expert slot of the verify router now has a single writer. One
+  subgroup could clear a slot after another had published its result. A rewind that discards every
+  verified row now also restores the hidden row that the next draft starts from.
+- Session checkpoints zero unused SealKV slots and incomplete QSA index entries (#57). This keeps
+  data of an earlier request out of those bytes. The payload format does not change.
+
+### Qwen4 and BCQ: memory
+
+- Attention and recurrent scratch is reused after HC and PLE finish (#56). This saves 72 MiB at a
+  prefill capacity of 1,024 rows, or 36 MiB at 512, on a full model. GPU recurrence also borrows the
+  HC normalization buffer for Q and K, which saves another 32 MiB or 16 MiB. Quality mode and host
+  recurrence keep mapped Q and K. Grouped BCQ MoE can reuse its down-projection destination for the
+  float gate output, which avoids up to 16 MiB at 1,024 rows.
+- Local sessions release oversized KV allocations after a reset for a short new prompt (#59). With
+  Q8/Q4 KV and MTP, the change from 114,688 rows to the initial 32,768 returns 715 MiB. A live
+  prefix, paged KV and distributed stages keep their allocations.
+- The BCQ arena plan covers the two permutation views of the bucketed output head and the row list
+  of the MTP draft head (#60). Without them the arena opened an extra 256 MiB block that stayed
+  almost empty.
+- `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it can go into the
+  small VRAM carve-out of an APU (#60). It is off by default.
+
+### Tests
+
+- `test_autoplan` no longer fails when `MemAvailable` moves between two reads (#62).
+- `make check` now also runs the verify snapshot, router writer, KV padding and state machine tests.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
