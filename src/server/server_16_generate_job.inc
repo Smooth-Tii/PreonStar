@@ -109,9 +109,16 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
     return loaded;
 }
 
-/* Only the local head has the logits needed to retry a candidate. */
-static const struct reply_language *reply_sampling_language(const request *r, bool head_remote) {
-    return head_remote || r->json_mode || r->n_bias ? NULL : r->response_language;
+/* Only the local head has the logits needed to retry a candidate. `own` is the
+ * request's copy of the language, with the prompt and the output format filled in. */
+static struct reply_language *reply_sampling_language(const request *r, bool head_remote,
+                                                      struct reply_language *own) {
+    if (head_remote || r->n_bias || !r->response_language) return NULL;
+    *own = *r->response_language;
+    own->prompt = r->prompt_text;
+    own->json = r->json_mode != 0;
+    own->begun = own->json;
+    return own;
 }
 
 /* A block can leave greedy tool syntax or acquire a repeat penalty before
@@ -126,12 +133,13 @@ static bool reply_sampler_changed(const request *r, bool greedy_tool_syntax,
 /* The leading token already went through the bounded retry loop. It must
  * advance even if the loop fell back to the original, mismatching token.
  * A later row may be the first prose after a think or tool boundary. */
-static bool reply_keep_piece(const struct reply_language *lang, struct reply_code *code,
+static bool reply_keep_piece(struct reply_language *lang, struct reply_code *code,
                              bool in_think, qwen_tool_decode_state tool, int depth,
                              const buf *text, const char *piece, size_t len) {
     if (!lang || in_think || qwen_tool_decode_state_is_tool(tool)) return true;
     if (depth > 0) {
         size_t safe = utf8_stream_safe_len(text->ptr, 0, text->len, false);
+        reply_note_output(lang, text->ptr, safe);
         if (!piece || reply_piece_mismatch(lang, *code, text->ptr ? text->ptr + safe : "",
                                            text->len - safe, piece, len)) return false;
     }
@@ -654,7 +662,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * order; the pending token after the loop is evaluated at the end, so the session ends where it would have.
      * head_remote is false on every path without --qpool: pend stays -1 and every line below reads as before. */
     const bool head_remote = s->qpool && p36_pool_head_remote(s->engine);
-    const struct reply_language *reply_lang = reply_sampling_language(&j->req, head_remote);
+    struct reply_language own_lang;
+    struct reply_language *reply_lang = reply_sampling_language(&j->req, head_remote, &own_lang);
     int retry_token = -1;   /* first discarded local draft, already sampled */
     int pend = -1;
     bool session_dropped = false;
@@ -963,6 +972,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 size_t safe = utf8_stream_safe_len(text.ptr, 0, text.len, false);
                 const char *tail = text.ptr ? text.ptr + safe : "";
                 size_t pending = text.len - safe;
+                reply_note_output(reply_lang, text.ptr, safe);
                 int candidate = token;
                 enum { MAX_RETRIES = 8 };
                 int rejected[MAX_RETRIES];
@@ -976,17 +986,21 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     char *piece = p36_token_text(s->engine, candidate, &len);
                     bool retry = !piece || reply_piece_mismatch(reply_lang, reply_code,
                                                               tail, pending, piece, len);
-                    bool strong = pending || !piece;
-                    for (size_t k = 0; retry && !strong && k < len; k++)
+                    /* A JSON string has no room for a gloss, so words are as firm as scripts. */
+                    bool strong = pending || !piece || reply_lang->json;
+                    bool lower = true;   /* a capital can be the start of a name: try less hard */
+                    for (size_t k = 0; retry && !strong && k < len; k++) {
                         strong = (unsigned char)piece[k] >= 0x80;
+                        if (piece[k] >= 'A' && piece[k] <= 'Z') lower = false;
+                    }
                     free(piece);
                     if (!retry) {
                         token = candidate;
                         break;
                     }
                     if (!reply_reject_once(rejected, i, MAX_RETRIES, candidate)) break;
-                    if (!strong && i >= 3) break;
-                    penalties[i] = strong ? -24.0f : -6.0f;
+                    if (!strong && i >= (lower ? 6 : 3)) break;
+                    penalties[i] = strong ? -24.0f : lower ? -12.0f : -6.0f;
                     const p36_logit_bias correction = {rejected, penalties, i + 1};
                     candidate = p36_session_sample_penalized(
                         slot->session, temperature, top_k, top_p, min_p,

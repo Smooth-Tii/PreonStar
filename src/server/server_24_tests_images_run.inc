@@ -662,9 +662,10 @@ static void test_response_language_speculative(void) {
     request r = {0};
     const char *p = "\"ko\"";
     TEST_ASSERT(parse_response_language(&p, &r) && r.response_language);
-    const struct reply_language *lang = reply_sampling_language(&r, false);
-    TEST_ASSERT(lang == r.response_language);
-    TEST_ASSERT(!reply_sampling_language(&r, true));
+    struct reply_language own;
+    struct reply_language *lang = reply_sampling_language(&r, false, &own);
+    TEST_ASSERT(lang == &own && !lang->json);
+    TEST_ASSERT(!reply_sampling_language(&r, true, &own));
     r.repeat_penalty = 1.0f;
     TEST_ASSERT(!reply_sampler_changed(&r, true, false, 1.0f));
     r.temperature = 0.35f;
@@ -673,10 +674,48 @@ static void test_response_language_speculative(void) {
     TEST_ASSERT(reply_sampler_changed(&r, false, true, 1.0f));
     TEST_ASSERT(!reply_sampler_changed(&r, false, true, SERVER_THINK_LOOP_REPEAT_PENALTY));
     r.n_bias = 1;
-    TEST_ASSERT(!reply_sampling_language(&r, false));
+    TEST_ASSERT(!reply_sampling_language(&r, false, &own));
     r.n_bias = 0;
+    /* JSON: a word counts only inside a string and when the prompt does not have it. */
+    struct reply_code none = {0};
     r.json_mode = P36_JSON_MODE_STRICT_SCHEMA;
-    TEST_ASSERT(!reply_sampling_language(&r, false));
+    r.prompt_text = "Service nginx restarted. unknown {\"severity\":";
+    struct reply_language json;
+    struct reply_language *strings = reply_sampling_language(&r, false, &json);
+    TEST_ASSERT(strings == &json && strings->json);
+    reply_note_output(strings, NULL, 0);
+    TEST_ASSERT(!strings->in_string && !strings->word[0]);
+    reply_note_output(strings, "{\"a\":\"b\\\"ngi", 12);
+    TEST_ASSERT(strings->in_string && !strcmp(strings->word, "ngi"));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "nxx", 2));      /* the rest of nginx */
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "nger", 4));      /* not a word of the prompt */
+    reply_note_output(strings, "{\"a\":", 5);
+    TEST_ASSERT(!strings->in_string);
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "漢字", 6));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "한글", 6));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "true", 4));
+    strings->in_string = true;
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, "severity", 8)); /* a schema key */
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " occurs", 7));
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " nginx", 6));   /* in the prompt */
+    TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " ngin", 5));    /* its first piece */
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " known", 6));    /* only inside a word */
+    r.prompt_text = NULL;
+    /* Prose: a prompt word passes once the answer has begun in the selected language. */
+    r.json_mode = 0;
+    r.prompt_text = "Say that the keyword is nginx.";
+    lang = reply_sampling_language(&r, false, &own);
+    reply_note_output(lang, "", 0);
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "keyword", 7));
+    reply_note_output(lang, "이름은 ", 10);
+    TEST_ASSERT(lang->begun && !reply_piece_mismatch(lang, none, "", 0, "nginx", 5));
+    r.prompt_text = NULL;
+    /* Words glued to the text before them count in prose. */
+    lang = reply_sampling_language(&r, false, &own);
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, "-rich", 5));
+    TEST_ASSERT(reply_piece_mismatch(lang, none, "", 0, ".action", 7));
+    TEST_ASSERT(!reply_piece_mismatch(lang, none, "", 0, ".com", 4));
+    TEST_ASSERT(!reply_piece_mismatch(lang, none, "", 0, "-12", 3));
 
     struct reply_code code = {0};
     buf text = {0};

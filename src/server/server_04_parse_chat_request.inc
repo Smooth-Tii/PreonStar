@@ -10,6 +10,12 @@ struct reply_language {
     const char *reminder;
     const char *tool_hint;
     const char *code_hint;
+    /* Set only in the per-request copy (see reply_sampling_language). */
+    const char *prompt;   /* words of the prompt may be repeated */
+    bool json;            /* JSON output: ASCII words count only inside a string */
+    bool in_string;       /* the token to check continues a JSON string */
+    bool begun;           /* the output already has text of the selected script, or is JSON */
+    char word[32];        /* ASCII letters the output ends in: the start of a split word */
 };
 
 static bool parse_response_language(const char **p, request *r) {
@@ -209,16 +215,60 @@ static bool reply_reject_once(int *ids, int n, int capacity, int candidate) {
     return true;
 }
 
+/* A word the user wrote may come back in the answer. The token can be any part of
+ * it, so look for what the output has of the word so far plus the token. */
+static bool reply_word_in_prompt(const char *prompt, const char *head, const char *word, size_t n) {
+    char key[96];
+    const size_t h = strlen(head);
+    if (!prompt || h + n >= sizeof(key)) return false;
+    memcpy(key, head, h);
+    memcpy(key + h, word, n);
+    key[h + n] = '\0';
+    for (const char *p = prompt; (p = strcasestr(p, key)); p++) {
+        unsigned char left = p == prompt ? ' ' : (unsigned char)p[-1];
+        if (!((left >= 'a' && left <= 'z') || (left >= 'A' && left <= 'Z'))) return true;
+    }
+    return false;
+}
+
+/* What the check needs to know about the output so far. */
+static void reply_note_output(struct reply_language *lang, const char *text, size_t len) {
+    size_t n = 0;
+    while (n < len && n + 1 < sizeof(lang->word) &&
+           ((text[len - n - 1] >= 'a' && text[len - n - 1] <= 'z') ||
+            (text[len - n - 1] >= 'A' && text[len - n - 1] <= 'Z'))) n++;
+    if (n) memcpy(lang->word, text + len - n, n);
+    lang->word[n] = '\0';
+    lang->in_string = false;
+    /* An answer that opens with words of a foreign prompt would go on in that language. */
+    for (size_t i = 0; !lang->json && !lang->begun && i + 1 < len; i++) {
+        const unsigned char *p = (const unsigned char *)text + i;
+        const int need = utf8_expected_len(p[0]);
+        if (p[0] < 0xc2 || need < 2 || i + (size_t)need > len) continue;
+        unsigned cp = p[0] & (0x7fu >> need);
+        for (int k = 1; k < need; k++) cp = (cp << 6) | (p[k] & 0x3f);
+        lang->begun = (reply_script_of(cp) & lang->scripts) != 0;
+    }
+    if (!lang->json) return;
+    for (size_t i = 0; i < len; i++) {
+        if (lang->in_string && text[i] == '\\') i++;
+        else if (text[i] == '"') lang->in_string = !lang->in_string;
+    }
+}
+
 static bool reply_script_mismatch(const struct reply_language *lang, const char *piece, size_t len) {
     if (!(lang->scripts & REPLY_LATIN) && len >= 3) {
-        size_t start = piece[0] == ' ' ? 1 : 0;
+        /* A word can also be glued to the text before it, as in "-rich" or ".action". */
+        size_t start = piece[0] && strchr(" -_.(*", piece[0]) ? 1 : 0;
         size_t n = len - start;
         const char *word = piece + start;
         if (n >= 3 && !(n == 4 && !memcmp(word, "http", 4)) &&
-            !(n == 5 && !memcmp(word, "https", 5)) && !(n == 3 && !memcmp(word, "www", 3))) {
+            !(n == 5 && !memcmp(word, "https", 5)) && !(n == 3 && !memcmp(word, "www", 3)) &&
+            !(n == 3 && piece[0] == '.')) {   /* ".com", ".pdf" */
             size_t i = word[0] >= 'A' && word[0] <= 'Z' ? 1 : 0;
             while (i < n && word[i] >= 'a' && word[i] <= 'z') i++;
-            if (i == n) return true;
+            if (i == n && (!lang->json || lang->in_string) &&
+                !(lang->begun && reply_word_in_prompt(lang->prompt, start ? "" : lang->word, word, n))) return true;
         }
     }
     for (size_t i = 0; i < len;) {
