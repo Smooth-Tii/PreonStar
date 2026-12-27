@@ -47,6 +47,15 @@ ifeq ($(HAVE_LIBURING),1)
 GPU_CFLAGS += -DP36_HAVE_LIBURING=1
 GPU_LDLIBS += -luring
 endif
+# make WITH_CUDA=1: builds the standalone native CUDA backend (src/p36_cuda.cu, select with --cuda or P36_CUDA_BACKEND=1). Off by default.
+WITH_CUDA ?= 0
+CUDA_DIR ?= /opt/cuda
+NVCC ?= $(CUDA_DIR)/bin/nvcc
+CUDA_ARCH ?= native
+ifeq ($(WITH_CUDA),1)
+GPU_CFLAGS += -DP36_HAVE_CUDA=1
+GPU_LDLIBS += -L$(CUDA_DIR)/lib64 -Wl,-rpath,$(CUDA_DIR)/lib64 -lcudart -lcublas -lstdc++
+endif
 VULKAN_SHADERS := \
 	vulkan/gdn_front.spv \
 	vulkan/matmul_f16.spv \
@@ -463,6 +472,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q6r_m8.spv \
 	vulkan/bcq_dense_q6r_m16.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
+	vulkan/bcq_dense_q6r_mm_cm.spv \
 	vulkan/bcq_dense_q6r_f32.spv \
 	vulkan/bcq_dense_q6r_f32_w64.spv \
 	vulkan/bcq_dense_q8r.spv \
@@ -475,6 +485,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q8r_f32_m8.spv \
 	vulkan/bcq_dense_q8r_f32_m16.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
+	vulkan/bcq_dense_q8r_mm_cm.spv \
 	vulkan/bcq_dense_q8r_perm_m1.spv \
 	vulkan/bcq_dense_q8r_perm_act_m1.spv \
 	vulkan/bcq_dense_q8r_perm_m2.spv \
@@ -515,7 +526,9 @@ VULKAN_SHADERS := \
 	vulkan/bcq_ink_moe_reduce_conv.spv \
 	vulkan/bcq_moe_tiles.spv \
 	vulkan/bcq_moe_gate_up_grp.spv \
+	vulkan/bcq_moe_gate_up_grp_cm.spv \
 	vulkan/bcq_moe_down_grp.spv \
+	vulkan/bcq_moe_down_grp_cm.spv \
 	vulkan/bcq_moe_reduce.spv \
 	vulkan/bcq_moe_reduce_tail.spv \
 	vulkan/delta_qk_hf.spv \
@@ -538,7 +551,9 @@ vulkan/bcq_moe_down_dedup_u8.spv: vulkan/bcq_moe_down_dedup.comp
 SPV_VK13 := \
 	vulkan/bcq_wht32.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
+	vulkan/bcq_dense_q6r_mm_cm.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
+	vulkan/bcq_dense_q8r_mm_cm.spv \
 	vulkan/bcq_fh_topp.spv \
 	vulkan/bcq_fh_lmhead.spv \
 	vulkan/bcq_fh_top2.spv \
@@ -557,7 +572,9 @@ SPV_VK13 := \
 	vulkan/bcq_ink_moe_reduce_conv.spv \
 	vulkan/bcq_moe_tiles.spv \
 	vulkan/bcq_moe_gate_up_grp.spv \
+	vulkan/bcq_moe_gate_up_grp_cm.spv \
 	vulkan/bcq_moe_down_grp.spv \
+	vulkan/bcq_moe_down_grp_cm.spv \
 	vulkan/bcq_moe_reduce.spv \
 	vulkan/qwen4_hc_norm.spv \
 	vulkan/qwen4_hc_lo.spv \
@@ -1359,6 +1376,13 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 # Vulkan is the default backend. CORE_OBJS holds the GPU engine; CPU_CORE_OBJS
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
 CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_expertprof.o p36_mflashkv.o
+ifeq ($(WITH_CUDA),1)
+CORE_OBJS += p36_cuda.o
+p36_cuda.o: src/p36_cuda.cu src/p36_cuda.h
+	$(NVCC) -O3 --use_fast_math -arch=$(CUDA_ARCH) -Isrc -c -o $@ $<
+tests/test_cuda: tests/test_cuda.cu src/p36_cuda.cu src/p36_cuda.h
+	$(NVCC) -O3 --use_fast_math -arch=$(CUDA_ARCH) -Isrc $< -o $@ -lcublas
+endif
 CPU_CORE_OBJS := p36_cpu.o p36_image.o p36_power_hint.o p36_expertprof.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
@@ -1644,8 +1668,8 @@ $(IQ1M_MMQ_TEST): tests/test_dense_iq1m_mmq.o p36_ssd.o p36_prompt_prefix.o $(CO
 STATE_MACHINE_TEST := tests/test_state_machine
 VK_STATE_TEST := tests/test_vk_state
 
-$(STATE_MACHINE_TEST): tests/test_state_machine.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) p36_ssd.o p36_prompt_prefix.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_mflashkv.o src/p36_expertprof.c
-	$(CC) $(GPU_CFLAGS) -o $@ tests/test_state_machine.c p36_ssd.o p36_prompt_prefix.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_mflashkv.o src/p36_expertprof.c $(GPU_LDLIBS)
+$(STATE_MACHINE_TEST): tests/test_state_machine.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o p36_expertprof.o,$(CORE_OBJS)) src/p36_expertprof.c
+	$(CC) $(GPU_CFLAGS) -o $@ tests/test_state_machine.c p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.o p36_expertprof.o,$(CORE_OBJS)) src/p36_expertprof.c $(GPU_LDLIBS)
 
 # Opens a Vulkan device for one 16-byte dispatch; skips itself when none exists.
 $(VK_STATE_TEST): tests/test_vk_state.c src/p36_vulkan.c src/p36_gpu.h $(VK_INCS) p36_ssd.o p36_gpu_core.o p36_image.o p36_expertprof.o p36_mflashkv.o
@@ -2353,6 +2377,7 @@ clean:
 	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_bcq_ple_check tests/test_ple_hint tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o tools/gguf-tools/quality-testing/score_openrouter tools/gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS) tests/test_qs_json tests/test_mtp_load tests/test_vk_pipeline_cache tests/test_config_toml tests/test_memguard tests/test_expertprof tests/test_autoplan tests/test_ramkv tests/test_mflashkv tests/test_kvstore_vision tests/test_payload_vision tests/test_kv_payload_padding tests/test_json_schema tests/test_qwen4_verify_snapshot $(STATE_MACHINE_TEST)
 	rm -f tests/test_qwen4_scratch
 	rm -f tests/test_qwen4_kv_reclaim
+	rm -f tests/test_cuda
 	rm -rf $(ASAN_DIR) $(TSAN_DIR) $(FUZZ_SMOKE_DIR)
 
 p36_prompt_prefix.o: src/p36_prompt_prefix.c src/p36_prompt_prefix.h src/p36.h

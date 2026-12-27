@@ -2370,6 +2370,10 @@ static void usage(FILE *fp) {
         "      Reserve memory before auto-sizing the streaming cache.\n"
         "  --vulkan | --cpu | --backend NAME\n"
         "      Select Vulkan or CPU.\n"
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+        "  --cuda\n"
+        "      Select standalone native CUDA backend (BCQ models, skips Vulkan init).\n"
+#endif
         "\n"
         "HTTP API:\n"
         "  --vision FILE\n"

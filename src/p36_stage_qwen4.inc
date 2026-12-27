@@ -33,6 +33,9 @@
 #include "src/core/p36_q4snap_fmt.h"   /* the record header (logits flag of a loaded record) */
 #include "p36_qstage_sample.h"
 #include "p36_qstage_pick.h"
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+#include "p36_gpu.h"
+#endif
 
 extern char **environ;
 
@@ -1506,6 +1509,14 @@ static int q4_main(int argc, char **argv) {
             if (g_sessions < 1 || g_sessions > (int)QS_MAX_SLOTS) { fprintf(stderr, "--sessions: 1..%u\n", QS_MAX_SLOTS); return 1; }
         }
         else if (!strcmp(argv[i], "--no-mtp")) mtp = false;
+        else if (!strcmp(argv[i], "--cuda")) {
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+            p36_gpu_select_cuda(true);
+#else
+            fprintf(stderr, "p36-stage --qwen4: --cuda requires a WITH_CUDA=1 build\n");
+            return 1;
+#endif
+        }
         else if (!strcmp(argv[i], "--no-spec")) spec = false;
         else if (!strcmp(argv[i], "--parity")) parity = true;
         else if (!strcmp(argv[i], "--mtp-fill") && i + 1 < argc) {   /* worker: request (default) or always (no MTP KV holes) */

@@ -18,6 +18,8 @@ typedef struct p36_gpu_tensor p36_gpu_tensor;
 
 int p36_gpu_init(void);
 void p36_gpu_cleanup(void);
+void p36_gpu_select_cuda(bool on);
+bool p36_gpu_cuda_selected(void);
 
 /* Host-side row splitter for Vulkan parity ops. Each callback must preserve
  * the serial arithmetic order inside every row/token it handles. */

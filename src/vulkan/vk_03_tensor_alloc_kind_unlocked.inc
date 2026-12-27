@@ -69,6 +69,7 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool de
         free(tensor);
         return NULL;
     }
+    tensor->memory_bytes = req.size;
     if (clear) memset(tensor->data, 0, (size_t)tensor->alloc_bytes);
     p36_vk_last_alloc_mem_flags = p36_vk.mem_props.memoryTypes[mt].propertyFlags;
 
@@ -174,6 +175,13 @@ static void p36_vk_tensor_free_unlocked(p36_gpu_tensor *tensor) {
     if (!tensor->owner) {
         p36_gpu_live_bytes -= tensor->bytes;
         if (tensor->private_scratch) p36_vk_private_bytes -= tensor->private_charge;
+#ifdef P36_HAVE_CUDA
+        if (p36_cu_on()) {
+            p36_cu_tensor_free_unlocked(tensor);
+            free(tensor);
+            return;
+        }
+#endif
         if (tensor->data) vkUnmapMemory(p36_vk.device, tensor->memory);
         if (tensor->memory) vkFreeMemory(p36_vk.device, tensor->memory, NULL);
         if (tensor->buffer) vkDestroyBuffer(p36_vk.device, tensor->buffer, NULL);

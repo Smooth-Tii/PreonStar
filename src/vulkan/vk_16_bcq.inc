@@ -187,6 +187,7 @@ static struct {
 } p36_vk_bcq;
 
 static void p36_vk_bcq_init_kernels_unlocked(void) {
+    if (p36_cu_on()) return;
     if (p36_vk_bcq.kernels_inited) return;
     p36_vk_bcq.wht32             = P36_VK_KERNEL("vulkan/bcq_wht32.spv",             3, 16, 1u << 2);
     p36_vk_bcq.dense_nf4b        = P36_VK_KERNEL("vulkan/bcq_dense_nf4b.spv",        4, 32, 1u << 2);
@@ -200,7 +201,7 @@ static void p36_vk_bcq_init_kernels_unlocked(void) {
     p36_vk_bcq.dense_q6r_m4      = P36_VK_KERNEL("vulkan/bcq_dense_q6r_m4.spv",      4, 32, 1u << 2);
     p36_vk_bcq.dense_q6r_m8      = P36_VK_KERNEL("vulkan/bcq_dense_q6r_m8.spv",      4, 32, 1u << 2);
     p36_vk_bcq.dense_q6r_m16     = P36_VK_KERNEL("vulkan/bcq_dense_q6r_m16.spv",     4, 32, 1u << 2);
-    p36_vk_bcq.dense_q6r_mm      = P36_VK_KERNEL("vulkan/bcq_dense_q6r_mm.spv",      4, 32, 1u << 2);
+    p36_vk_bcq.dense_q6r_mm      = P36_VK_KERNEL(p36_vk.have_coopmat ? "vulkan/bcq_dense_q6r_mm_cm.spv" : "vulkan/bcq_dense_q6r_mm.spv", 4, 32, 1u << 2);
     p36_vk_bcq.dense_q6r_f32     = P36_VK_KERNEL("vulkan/bcq_dense_q6r_f32.spv",     3, 32, 1u << 2);
     p36_vk_bcq.dense_q6r_f32_w64 = P36_VK_KERNEL("vulkan/bcq_dense_q6r_f32_w64.spv", 3, 32, 1u << 2);
     p36_vk_bcq.dense_q8r         = P36_VK_KERNEL("vulkan/bcq_dense_q8r.spv",         4, 32, 1u << 2);
@@ -212,7 +213,7 @@ static void p36_vk_bcq_init_kernels_unlocked(void) {
     p36_vk_bcq.dense_q8r_f32_m4     = P36_VK_KERNEL("vulkan/bcq_dense_q8r_f32_m4.spv",     3, 28, 1u << 2);
     p36_vk_bcq.dense_q8r_f32_m8     = P36_VK_KERNEL("vulkan/bcq_dense_q8r_f32_m8.spv",     3, 28, 1u << 2);
     p36_vk_bcq.dense_q8r_f32_m16    = P36_VK_KERNEL("vulkan/bcq_dense_q8r_f32_m16.spv",    3, 28, 1u << 2);
-    p36_vk_bcq.dense_q8r_mm         = P36_VK_KERNEL("vulkan/bcq_dense_q8r_mm.spv",         3, 28, 1u << 2);
+    p36_vk_bcq.dense_q8r_mm         = P36_VK_KERNEL(p36_vk.have_coopmat ? "vulkan/bcq_dense_q8r_mm_cm.spv" : "vulkan/bcq_dense_q8r_mm.spv", 3, 28, 1u << 2);
     p36_vk_bcq.dense_q8r_perm_m1    = P36_VK_KERNEL("vulkan/bcq_dense_q8r_perm_m1.spv",    4, 32, 1u << 2);
     p36_vk_bcq.dense_q8r_perm_act_m1 = P36_VK_KERNEL("vulkan/bcq_dense_q8r_perm_act_m1.spv", 5, 32, 1u << 2);
     p36_vk_bcq.dense_q8r_perm_m2    = P36_VK_KERNEL("vulkan/bcq_dense_q8r_perm_m2.spv",    4, 32, 1u << 2);
@@ -244,8 +245,8 @@ static void p36_vk_bcq_init_kernels_unlocked(void) {
     p36_vk_bcq.moe_dn            = P36_VK_KERNEL("vulkan/bcq_moe_down.spv",          7, 16, 1u << 5);
     p36_vk_bcq.moe_dn_tail       = P36_VK_KERNEL("vulkan/bcq_moe_down_tail.spv",     9, 16, 1u << 5);
     p36_vk_bcq.moe_tiles         = P36_VK_KERNEL("vulkan/bcq_moe_tiles.spv",         4, 16, (1u << 1) | (1u << 2) | (1u << 3));
-    p36_vk_bcq.moe_gu_grp        = P36_VK_KERNEL("vulkan/bcq_moe_gate_up_grp.spv",   8, 16, 1u << 6);
-    p36_vk_bcq.moe_dn_grp        = P36_VK_KERNEL("vulkan/bcq_moe_down_grp.spv",      9, 16, 1u << 7);
+    p36_vk_bcq.moe_gu_grp        = P36_VK_KERNEL(p36_vk.have_coopmat ? "vulkan/bcq_moe_gate_up_grp_cm.spv" : "vulkan/bcq_moe_gate_up_grp.spv", 8, 16, 1u << 6);
+    p36_vk_bcq.moe_dn_grp        = P36_VK_KERNEL(p36_vk.have_coopmat ? "vulkan/bcq_moe_down_grp_cm.spv" : "vulkan/bcq_moe_down_grp.spv", 9, 16, 1u << 7);
     p36_vk_bcq.moe_reduce        = P36_VK_KERNEL("vulkan/bcq_moe_reduce.spv",        2, 16, 1u << 1);
     p36_vk_bcq.moe_dn_slot       = P36_VK_KERNEL("vulkan/bcq_moe_down_slot.spv",     7, 16, 1u << 5); /* writes dtmp (binding 5) */
     p36_vk_bcq.moe_reduce_tail   = P36_VK_KERNEL("vulkan/bcq_moe_reduce_tail.spv",   4, 16, 1u << 1);
@@ -494,6 +495,9 @@ void p36_gpu_bcq_upload_prof_dump(const char *phase) {
 /* Weights and GPU-only scratch. On a discrete GPU the driver can cap the DEVICE_LOCAL|HOST_VISIBLE type far below the
  * heap (RTX 3080, 10 GiB: about 4.2 GB), so take unmapped VRAM there; uploads then go through stage_buf. */
 static p36_gpu_tensor *p36_vk_bcq_vram_alloc_unlocked(uint64_t bytes) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) return p36_cu_tensor_alloc_unlocked(bytes, false, false);
+#endif
     p36_gpu_tensor *t = p36_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
         ? p36_vk_tensor_alloc_dl_unlocked(bytes) : NULL;
     return t ? t : p36_vk_tensor_alloc_kind_unlocked(bytes, true, false);
@@ -577,6 +581,15 @@ static void p36_vk_bcq_copy_into_tensor_unlocked(p36_gpu_tensor *t, uint64_t dst
                                                  const void *src, uint64_t bytes) {
     uint64_t root_off = 0;
     p36_gpu_tensor *root = p36_gpu_tensor_root(t, &root_off);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (!root || !root->cuda_ptr || (bytes && !p36_cu_memcpy_h2d((unsigned char *)root->cuda_ptr + root_off + dst_off, src, bytes))) {
+            fprintf(stderr, "p36: CUDA BCQ weight upload failed\n");
+            exit(1);
+        }
+        return;
+    }
+#endif
     if (!root->data) {   /* unmapped VRAM (discrete GPU) */
         const uint64_t cap = 64ull << 20;
         if (!p36_vk_bcq.stage_buf) p36_vk_bcq.stage_buf = p36_vk_tensor_alloc_kind_unlocked(cap, false, false);
@@ -625,7 +638,13 @@ static void p36_vk_bcq_copy_into_tensor_unlocked(p36_gpu_tensor *t, uint64_t dst
 void p36_gpu_bcq_reset(void) {
     pthread_mutex_lock(&p36_vk_mu);
     if (p36_vk.ready) {
-        (void)p36_vk_flush_reason_unlocked("bcq_reset");
+        if (p36_cu_on()) {
+#ifdef P36_HAVE_CUDA
+            (void)p36_cu_sync();
+#endif
+        } else {
+            (void)p36_vk_flush_reason_unlocked("bcq_reset");
+        }
         p36_vk_bcq_reset_resources_unlocked();
     }
     pthread_mutex_unlock(&p36_vk_mu);
@@ -1050,6 +1069,23 @@ int p36_gpu_bcq_dense_hot_masked_tensor(p36_gpu_tensor *out, const p36_gpu_tenso
     }
 
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        p36_cu_dense_args a = {
+            .w = p36_cu_ptr(buf), .cb = p36_cu_ptr(p36_vk_bcq.cb_gu), .signs = NULL,
+            .perm = (const uint32_t *)p36_cu_ptr(perm_buf),
+            .act = (const uint32_t *)p36_cu_ptr(act_buf),
+            .x = (const float *)p36_cu_ptr(x), .out = (float *)p36_cu_ptr(out),
+            .codec = 8u, .N = cur_N, .K = cur_K, .M = 1u, .hi_off_w = 0u,
+            .sc_off_w = cur_sc, .lpr = 32u, .rotate = 0u, .signs_off = 0u,
+            .ldy = cur_ldy, .n_act = cur_n_act, .x_cached = 0,
+        };
+        int ok = p36_cu_bcq_dense(&a);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     p36_vk_bcq_init_kernels_unlocked();
     const uint32_t lpr = (cur_K >= 512u) ? 32u : ((cur_K >= 256u) ? 16u : 8u);
     const uint32_t rows_per_wg = 256u / lpr;
@@ -1096,6 +1132,46 @@ int p36_gpu_bcq_register_head_bucket(int32_t hot_id, int32_t cold_id, const uint
     return ok;
 }
 
+/* Standalone native CUDA dense BCQ dispatch (all codecs, all M, perm/act). */
+static int p36_cu_bcq_dense_unlocked(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                                     const p36_vk_bcq_dense_entry *d, uint32_t M) {
+#ifdef P36_HAVE_CUDA
+    const p36_gpu_tensor *signs = p36_vk_bcq.signs ? p36_vk_bcq.signs : p36_vk_bcq.cb_gu;
+    p36_cu_dense_args a = {
+        .w = p36_cu_ptr(d->buf), .cb = p36_cu_ptr(p36_vk_bcq.cb_gu),
+        .signs = p36_cu_ptr(signs),
+        .perm = d->perm_buf ? (const uint32_t *)p36_cu_ptr(d->perm_buf) : NULL,
+        .act = NULL,
+        .x = (const float *)p36_cu_ptr(x), .out = (float *)p36_cu_ptr(out),
+        .codec = d->codec_id, .N = d->N, .K = d->K, .M = M, .hi_off_w = d->hi_off_w,
+        .sc_off_w = d->sc_off_w, .lpr = d->lpr, .rotate = d->rotate ? 1u : 0u,
+        .signs_off = d->signs_off, .ldy = d->perm_buf ? d->ldy : d->N, .n_act = 0u, .x_cached = 0,
+    };
+    if (!a.w || !a.x || !a.out) return 0;
+    uint64_t xoff = 0;
+    const p36_gpu_tensor *xroot = p36_gpu_tensor_root((p36_gpu_tensor *)x, &xoff);
+    a.x_cached = p36_cu_state.x.root == xroot && p36_cu_state.x.off == xoff &&
+                 p36_cu_state.x.gen == xroot->write_gen &&
+                 p36_cu_state.x.M == M && p36_cu_state.x.K == d->K &&
+                 p36_cu_state.x.rot == a.rotate &&
+                 (!a.rotate || p36_cu_state.x.signs_off == d->signs_off);
+    int ok = p36_cu_bcq_dense(&a);
+    if (!ok) { p36_cu_state.x.root = NULL; return 0; }
+    if (M >= 16u && !d->perm_buf) {
+        p36_cu_state.x.root = xroot; p36_cu_state.x.off = xoff; p36_cu_state.x.gen = xroot->write_gen;
+        p36_cu_state.x.M = M; p36_cu_state.x.K = d->K; p36_cu_state.x.rot = a.rotate; p36_cu_state.x.signs_off = d->signs_off;
+    } else if (d->codec_id == 6u || (d->codec_id == 7u && (d->rotate || M > 1u))) {
+        p36_cu_state.x.root = xroot; p36_cu_state.x.off = xoff; p36_cu_state.x.gen = xroot->write_gen;
+        p36_cu_state.x.M = M; p36_cu_state.x.K = d->K; p36_cu_state.x.rot = a.rotate; p36_cu_state.x.signs_off = d->signs_off;
+    }
+    p36_cu_mark_written(out);
+    return 1;
+#else
+    (void)out; (void)x; (void)d; (void)M;
+    return 0;
+#endif
+}
+
 static int p36_gpu_bcq_dense_one(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                                  int32_t dense_id, uint32_t M) {
     if (!out || !x || M == 0 || dense_id < 0) return 0;
@@ -1110,6 +1186,11 @@ static int p36_gpu_bcq_dense_one(p36_gpu_tensor *out, const p36_gpu_tensor *x,
     const uint64_t y_bytes = (uint64_t)M * (d->perm_buf ? d->ldy : d->N) * sizeof(float);
     int ok = p36_gpu_tensor_range_ok(x, 0, x_bytes) &&
              p36_gpu_tensor_range_ok(out, 0, y_bytes);
+    if (p36_cu_on()) {
+        ok = ok && p36_cu_bcq_dense_unlocked(out, x, d, M);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
     if (ok && ((d->codec_id == 8u && !d->rotate) || d->codec_id == 16u)) {
         /* Direct F32-input fast path: skips bcq_wht32 completely! */
         if (d->perm_buf && d->codec_id == 8u) {
@@ -1323,6 +1404,17 @@ int p36_gpu_bcq_hc_down_lo_tensor(p36_gpu_tensor *lo, p36_gpu_tensor *inj,
              p36_gpu_tensor_range_ok(xn, 0, (uint64_t)M * 8192u * sizeof(float)) &&
              p36_gpu_tensor_range_ok(lo, 0, (uint64_t)M * 256u * sizeof(float)) &&
              p36_gpu_tensor_range_ok(inj, 0, (uint64_t)M * 4u * sizeof(float));
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_bcq_hc_down_lo(p36_cu_ptr(d->buf), (const float *)p36_cu_ptr(xn),
+                                       (float *)p36_cu_ptr(lo), (float *)p36_cu_ptr(inj), M, d->sc_off_w);
+            if (ok) { p36_cu_mark_written(lo); p36_cu_mark_written(inj); }
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const uint32_t bm = (M >= 3u) ? 4u : ((M == 2u) ? 2u : 1u);
         p36_vk_kernel *kh = (bm == 4u) ? &p36_vk_bcq.hc_down_lo_m4
@@ -1356,6 +1448,17 @@ int p36_gpu_bcq_hc_up_mean_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *lo,
              p36_gpu_tensor_range_ok(lo, 0, (uint64_t)M * 256u * sizeof(float)) &&
              p36_gpu_tensor_range_ok(xn, 0, (uint64_t)M * 8192u * sizeof(float)) &&
              p36_gpu_tensor_range_ok(out, 0, (uint64_t)M * 2048u * sizeof(float));
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (ok) {
+            ok = p36_cu_bcq_hc_up_mean(p36_cu_ptr(d->buf), (const float *)p36_cu_ptr(lo),
+                                       (const float *)p36_cu_ptr(xn), (float *)p36_cu_ptr(out), M, d->sc_off_w);
+            if (ok) p36_cu_mark_written(out);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     if (ok) {
         const uint32_t bm = (M >= 3u) ? 4u : ((M == 2u) ? 2u : 1u);
         p36_vk_kernel *ku = (bm == 4u) ? &p36_vk_bcq.hc_up_mean_m4
@@ -1382,6 +1485,15 @@ int p36_gpu_bcq_router_topk_dedup_tensor(p36_gpu_tensor *selected, p36_gpu_tenso
         pthread_mutex_unlock(&p36_vk_mu);
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        int ok = p36_cu_router_topk((uint32_t *)p36_cu_ptr(selected), (float *)p36_cu_ptr(weights),
+                                    (const float *)p36_cu_ptr(logits), n_expert, n_used, n_tok, route_scale);
+        if (ok) { p36_cu_mark_written(selected); p36_cu_mark_written(weights); }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     p36_vk_bcq_init_kernels_unlocked();
     const uint32_t n_pairs = n_tok * n_used;
     int ok = p36_vk_bcq_ensure_grp_scratch_unlocked(
@@ -1402,6 +1514,37 @@ int p36_gpu_bcq_router_topk_dedup_tensor(p36_gpu_tensor *selected, p36_gpu_tenso
     return ok;
 }
 
+/* Standalone native CUDA MoE dispatch (Tensor Core prefill + native decode). */
+static int p36_cu_bcq_moe_unlocked(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                                   const p36_gpu_tensor *ids, const p36_gpu_tensor *wts,
+                                   const p36_gpu_tensor *shared_out, const p36_gpu_tensor *shared_scalar,
+                                   const p36_vk_bcq_moe_entry *l, uint32_t top_k, uint32_t M) {
+#ifdef P36_HAVE_CUDA
+    const bool sh = shared_out && shared_scalar;
+    const p36_gpu_tensor *signs = l->signs_buf ? l->signs_buf : (p36_vk_bcq.signs ? p36_vk_bcq.signs : p36_vk_bcq.cb_gu);
+    p36_cu_moe_args a = {
+        .blob = p36_cu_ptr(l->blob), .et = p36_cu_ptr(l->et),
+        .cb_gu = p36_cu_ptr(p36_vk_bcq.cb_gu), .cb_dn = p36_cu_ptr(p36_vk_bcq.cb_dn),
+        .signs = p36_cu_ptr(signs), .x = (const float *)p36_cu_ptr(x),
+        .ids = (const uint32_t *)p36_cu_ptr(ids), .wts = (const float *)p36_cu_ptr(wts),
+        .shared_out = sh ? (const float *)p36_cu_ptr(shared_out) : NULL,
+        .shared_scalar = sh ? (const float *)p36_cu_ptr(shared_scalar) : NULL,
+        .out = (float *)p36_cu_ptr(out), .M = M, .K = l->K, .I = l->I, .top_k = top_k,
+        .gu_rot = l->gu_rot ? 1u : 0u, .gu_signs_off = l->gu_signs_off,
+        .dn_rot = l->dn_rot ? 1u : 0u, .dn_signs_off = l->dn_signs_off,
+    };
+    if (!a.blob || !a.et || !a.cb_gu || !a.cb_dn || !a.signs || !a.x || !a.ids || !a.wts || !a.out ||
+        (sh && (!a.shared_out || !a.shared_scalar))) return 0;
+    p36_cu_state.x.root = NULL;
+    if (!p36_cu_bcq_moe(&a)) return 0;
+    p36_cu_mark_written(out);
+    return 1;
+#else
+    (void)out; (void)x; (void)ids; (void)wts; (void)shared_out; (void)shared_scalar; (void)l; (void)top_k; (void)M;
+    return 0;
+#endif
+}
+
 int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                            const p36_gpu_tensor *topk_ids, const p36_gpu_tensor *topk_wts,
                            const p36_gpu_tensor *shared_out, const p36_gpu_tensor *shared_scalar,
@@ -1417,6 +1560,13 @@ int p36_gpu_bcq_moe_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
     p36_vk_bcq_init_kernels_unlocked();
     const uint64_t x_bytes     = (uint64_t)M * l->K * sizeof(float);
     const uint64_t tk_bytes    = (uint64_t)M * top_k * sizeof(uint32_t);
+    if (p36_cu_on()) {
+        int ok = p36_gpu_tensor_range_ok(x, 0, x_bytes) && p36_gpu_tensor_range_ok(out, 0, x_bytes) &&
+                 p36_gpu_tensor_range_ok(topk_ids, 0, tk_bytes) && p36_gpu_tensor_range_ok(topk_wts, 0, tk_bytes) &&
+                 p36_cu_bcq_moe_unlocked(out, x, topk_ids, topk_wts, shared_out, shared_scalar, l, top_k, M);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
     const uint64_t x16_need    = (uint64_t)M * l->K * sizeof(uint16_t);
     const uint64_t mid_need    = (uint64_t)M * top_k * l->I * sizeof(float);
     const uint64_t mid16_need  = (uint64_t)M * top_k * l->I * sizeof(uint16_t);
@@ -1959,6 +2109,18 @@ static int p36_vk_bcq_hash_tensor_unlocked(const p36_gpu_tensor *t, uint64_t *h)
     if (!t) return 1;
     uint64_t off = 0;
     p36_gpu_tensor *root = p36_gpu_tensor_root((p36_gpu_tensor *)t, &off);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        if (!root || !root->cuda_ptr) return 0;
+        if (!t->bytes) { *h = p36_vk_bcq_hash_bytes(*h, NULL, 0); return 1; }
+        unsigned char *buf = (unsigned char *)malloc((size_t)t->bytes);
+        if (!buf) return 0;
+        int ok = p36_cu_memcpy_d2h(buf, (const unsigned char *)root->cuda_ptr + off, t->bytes);
+        if (ok) *h = p36_vk_bcq_hash_bytes(*h, buf, t->bytes);
+        free(buf);
+        return ok;
+    }
+#endif
     if (!root || !root->data) return 0;
     *h = p36_vk_bcq_hash_bytes(*h, root->data + off, t->bytes);
     return 1;
@@ -2038,6 +2200,22 @@ static int p36_gpu_vision_matmul_q8r_dispatch(p36_gpu_tensor *out,
     uint32_t K = (uint32_t)in_dim;
 
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        p36_cu_dense_args a = {
+            .w = p36_cu_ptr(weights), .cb = p36_cu_ptr(p36_vk_bcq.cb_gu), .signs = NULL,
+            .perm = NULL, .act = NULL,
+            .x = (const float *)p36_cu_ptr(x), .out = (float *)p36_cu_ptr(out),
+            .codec = 8u, .N = N, .K = K, .M = M, .hi_off_w = 0u,
+            .sc_off_w = sc_off_w, .lpr = 32u, .rotate = 0u, .signs_off = 0u,
+            .ldy = N, .n_act = N, .x_cached = 0,
+        };
+        int ok = p36_cu_bcq_dense(&a);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     p36_vk_bcq_init_kernels_unlocked();
     const p36_gpu_tensor *db[3] = { weights, x, out };
     int ok = 0;
@@ -2121,6 +2299,22 @@ static int p36_gpu_vision_matmul_q6r_dispatch(p36_gpu_tensor *out,
     uint32_t sc_off_w = (uint32_t)((code_bytes + hi_bytes) >> 2u);
 
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        p36_cu_dense_args a = {
+            .w = p36_cu_ptr(weights), .cb = p36_cu_ptr(p36_vk_bcq.cb_gu), .signs = NULL,
+            .perm = NULL, .act = NULL,
+            .x = (const float *)p36_cu_ptr(x), .out = (float *)p36_cu_ptr(out),
+            .codec = 7u, .N = N, .K = K, .M = M, .hi_off_w = hi_off_w,
+            .sc_off_w = sc_off_w, .lpr = lpr, .rotate = 0u, .signs_off = 0u,
+            .ldy = N, .n_act = N, .x_cached = 0,
+        };
+        int ok = p36_cu_bcq_dense(&a);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     p36_vk_bcq_init_kernels_unlocked();
     uint64_t x16_need = (uint64_t)M * K * sizeof(uint16_t);
     int ok = p36_vk_bcq_ensure_scratch_unlocked(x16_need, 0, 0) &&

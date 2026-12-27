@@ -94,16 +94,33 @@ static bool p36_gpu_embed_tokens(const p36_model *m, const p36_tensor *t,
         return true;
     }
     float *p = p36_gpu_tensor_contents_named(dst, "submit_wait_embed_tokens");
-    if (!p) return false;
+    if (p) {
+        for (uint32_t i = 0; i < n_tok; i++) {
+            if (tokens[i] < 0 || tokens[i] >= (int)P36_N_VOCAB) return false;
+            float *row = p + (uint64_t)i * P36_N_EMBD;
+            if (!p36_tensor_row_to_float(m, t, (uint64_t)tokens[i], row, P36_N_EMBD)) {
+                return false;
+            }
+            if (t->hadamard_inverse) p36_hadamard_inverse_host(row, P36_N_EMBD);
+        }
+        return true;
+    }
+    const size_t nb = (size_t)n_tok * P36_N_EMBD * sizeof(float);
+    float *tmp = (float *)malloc(nb);
+    if (!tmp) return false;
+    bool ok = true;
     for (uint32_t i = 0; i < n_tok; i++) {
-        if (tokens[i] < 0 || tokens[i] >= (int)P36_N_VOCAB) return false;
-        float *row = p + (uint64_t)i * P36_N_EMBD;
+        if (tokens[i] < 0 || tokens[i] >= (int)P36_N_VOCAB) { ok = false; break; }
+        float *row = tmp + (uint64_t)i * P36_N_EMBD;
         if (!p36_tensor_row_to_float(m, t, (uint64_t)tokens[i], row, P36_N_EMBD)) {
-            return false;
+            ok = false;
+            break;
         }
         if (t->hadamard_inverse) p36_hadamard_inverse_host(row, P36_N_EMBD);
     }
-    return true;
+    ok = ok && p36_gpu_tensor_write(dst, 0, tmp, nb) != 0;
+    free(tmp);
+    return ok;
 }
 
 /* Build the n_tok conv windows in token order while sliding the persistent

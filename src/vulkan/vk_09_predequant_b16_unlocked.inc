@@ -710,6 +710,18 @@ static int p36_vk_rms_norm_tensor(p36_gpu_tensor *out,
     uint64_t bytes = 0;
     if (!p36_u64_mul_ok(n, rows, &elems) || !p36_u64_mul_ok(elems, sizeof(float), &bytes)) return 0;
     if (!p36_gpu_tensor_range_ok(out, 0, bytes) || !p36_gpu_tensor_range_ok(x, 0, bytes)) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *wt = weight ? p36_vk_weight_get_unlocked(weight, (uint64_t)n * sizeof(float)) : NULL;
+        int ok = (!weight || wt != NULL) &&
+                 p36_cu_rms_norm((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(x),
+                                 wt ? (const float *)p36_cu_ptr(wt) : NULL, n, rows, eps);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     /* Fast mode always norms on GPU: with f32-B dense matvecs the host no
      * longer reads activations afterwards, so a host norm here would be the
@@ -805,6 +817,16 @@ int p36_gpu_swiglu_tensor(p36_gpu_tensor *out,
         !p36_gpu_tensor_range_ok(up, 0, bytes)) {
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_swiglu((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(gate),
+                               (const float *)p36_cu_ptr(up), n, clamp, weight);
+        if (ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     if (!p36_gpu_quality && p36_vk_use_gpu_swiglu()) {
         struct {

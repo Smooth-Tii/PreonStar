@@ -19,6 +19,7 @@ static bool p36_vk_use_attn_fused(void) {
 }
 
 bool p36_gpu_attn_fused_enabled(void) {
+    if (p36_cu_on()) return !p36_gpu_quality;
     return !p36_gpu_quality && p36_vk_use_attn_fused();
 }
 
@@ -40,7 +41,7 @@ static bool p36_vk_use_delta_fast_prefill(void) {
 
 static bool p36_vk_use_delta_col_prefill(void) {
     const char *env = getenv("P36_VK_DELTA_COL_PREFILL");
-    bool enabled = env && env[0] ? env[0] != '0' : !p36_vk.bc250;
+    bool enabled = env && env[0] ? env[0] != '0' : (!p36_vk.bc250 && !p36_vk.subgroup_clustered);
     return p36_vk_have_subgroups(false) && p36_vk.subgroup_size_control &&
            enabled;
 }
@@ -536,6 +537,7 @@ static void *p36_read_file_at(const char *path, size_t *len_out) {
 }
 
 static int p36_vk_kernel_init(p36_vk_kernel *k) {
+    if (p36_cu_on()) return 0;
     if (k->ready) return 1;
     /* P36_VK_ACC_<KEY>=f32: load <stem>_f32acc.spv in place of the default
      * build. The path stays swapped for the kernel's life. */
@@ -765,6 +767,7 @@ static p36_gpu_tensor *p36_vk_tensor_alloc_dl_unlocked(uint64_t bytes) {
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(p36_vk.device, tensor->buffer, &req);
     tensor->private_charge = req.size;
+    tensor->memory_bytes = req.size;
     uint32_t mt = p36_vk_find_memory_type_avoiding(
             req.memoryTypeBits,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,

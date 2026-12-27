@@ -99,6 +99,9 @@ static void usage(FILE *fp) {
         "  -m, --model FILE       GGUF model path. Default: " P36_DEFAULT_MODEL_PATH "\n"
         "  --vulkan | --cpu | --backend NAME\n"
         "      Select Vulkan or CPU.\n"
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+        "  --cuda                 Standalone native CUDA backend (BCQ models).\n"
+#endif
         "  -t, --threads N        CPU helper threads.\n"
         "  --prefill-chunk N      Override GPU graph prefill width. Default: auto; resident GPU resolves to 1024.\n"
         "  --f32-fast-wide        Opt-in 256-thread f32 matvec: faster, but reassociates the MoE router gate.\n"
@@ -304,8 +307,13 @@ static bench_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--cpu")) {
             c.backend = P36_BACKEND_CPU;
         } else if (!strcmp(arg, "--cuda")) {
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+            c.backend = P36_BACKEND_VULKAN;
+            p36_gpu_select_cuda(true);
+#else
             fprintf(stderr, "p36-bench: %s is not supported; use --vulkan or --cpu\n", arg);
             exit(2);
+#endif
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
         } else if (!strcmp(arg, "-ctk") || !strcmp(arg, "--cache-type-k")) {

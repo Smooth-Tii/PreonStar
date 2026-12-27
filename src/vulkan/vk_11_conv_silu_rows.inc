@@ -207,6 +207,17 @@ int p36_gpu_delta_qkv_l2_norm_tensor(p36_gpu_tensor *q_out,
     } push = { n_heads, n_groups, state_dim, conv_stride, n_tok, eps };
     const p36_gpu_tensor *bindings[4] = { conv, q_out, k_out, v_out };
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        int ok = p36_cu_delta_qkv_l2((float *)p36_cu_ptr(q_out), (float *)p36_cu_ptr(k_out),
+                                     (float *)p36_cu_ptr(v_out), (const float *)p36_cu_ptr(conv),
+                                     n_heads, n_groups, state_dim, conv_stride, n_tok, eps,
+                                     p36_vk_group_interleaved ? 1 : 0);
+        if (ok) { p36_cu_mark_written(q_out); p36_cu_mark_written(k_out); p36_cu_mark_written(v_out); }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     p36_vk_kernel *k = p36_vk_group_interleaved ? &p36_vk_delta_qkv_hf : &p36_vk.delta_qkv;
     int ok = p36_vk_run_unlocked("delta_qkv_l2", k, bindings,
                                  &push, sizeof(push), n_heads, n_tok, 1);
@@ -270,6 +281,18 @@ int p36_gpu_delta_net_gates_tensor(p36_gpu_tensor *gb,
         p36_gpu_tensor *dt_t = p36_vk_weight_get_unlocked(dt, bytes);
         p36_gpu_tensor *a_t = dt_t ? p36_vk_weight_get_unlocked(a, bytes) : NULL;
         int ok = dt_t != NULL && a_t != NULL;
+#ifdef P36_HAVE_CUDA
+        if (p36_cu_on()) {
+            if (ok) {
+                ok = p36_cu_delta_gates((float *)p36_cu_ptr(gb), (const float *)p36_cu_ptr(alpha),
+                                        (const float *)p36_cu_ptr(beta), (const float *)p36_cu_ptr(dt_t),
+                                        (const float *)p36_cu_ptr(a_t), n_heads, n_tok);
+                if (ok) p36_cu_mark_written(gb);
+            }
+            pthread_mutex_unlock(&p36_vk_mu);
+            return ok;
+        }
+#endif
         if (ok) {
             const p36_gpu_tensor *bindings[5] = { alpha, beta, dt_t, a_t, gb };
             ok = p36_vk_run_unlocked("delta_gates", &p36_vk.delta_gates, bindings, &push, sizeof(push),
@@ -329,6 +352,18 @@ int p36_gpu_delta_net_decode_tensor(p36_gpu_tensor *state,
         !p36_gpu_tensor_range_ok(out, 0, vec_bytes * n_tok)) {
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_delta_net_decode(p36_cu_ptr(state), (const float *)p36_cu_ptr(q),
+                                         (const float *)p36_cu_ptr(k), (const float *)p36_cu_ptr(v),
+                                         (const float *)p36_cu_ptr(gb), (float *)p36_cu_ptr(out),
+                                         n_heads, state_dim, n_tok, state_f16 ? 1 : 0);
+        if (ok) { p36_cu_mark_written(state); p36_cu_mark_written(out); }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
 
     struct {
         uint32_t n_heads;
@@ -357,7 +392,7 @@ int p36_gpu_delta_net_decode_tensor(p36_gpu_tensor *state,
                                          state_f16 ? &p36_vk.delta_net_cols_f16 :
                                                      &p36_vk.delta_net_cols,
                                          bindings, &cpush, sizeof(cpush),
-                                         n_heads, (state_dim + 3u) / 4u, 1);
+                                         n_heads, (state_dim + 7u) / 8u, 1);
             }
             pthread_mutex_unlock(&p36_vk_mu);
             return ok;
@@ -424,6 +459,18 @@ int p36_gpu_clover_bd_gdn_tensor(const p36_gpu_tensor *state,
         !p36_gpu_tensor_range_ok(out, 0, vec_bytes * n_tok)) {
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_delta_net_decode(p36_cu_ptr(state), (const float *)p36_cu_ptr(q),
+                                         (const float *)p36_cu_ptr(k), (const float *)p36_cu_ptr(v),
+                                         (const float *)p36_cu_ptr(gb), (float *)p36_cu_ptr(out),
+                                         n_heads, state_dim, n_tok, state_f16 ? 1 : 0);
+        if (ok) { p36_cu_mark_written(state); p36_cu_mark_written(out); }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     const float *scale_w = (const float *)p36_gpu_weight_bytes(model_map, model_size, logit_scale_offset, head_vec_bytes);
     const float *bias_w = (const float *)p36_gpu_weight_bytes(model_map, model_size, hist_bias_offset, head_vec_bytes);
     const float *weight_w = (const float *)p36_gpu_weight_bytes(model_map, model_size, hist_weight_offset, head_vec_bytes);
@@ -485,6 +532,26 @@ int p36_gpu_attn_kv_store_tensor(p36_gpu_tensor *k_cache,
         !p36_gpu_tensor_range_ok(v_cache, 0, (uint64_t)cap * v_cache_row_bytes)) {
         return 0;
     }
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        if (k_cache_type == 0u && v_cache_type == 0u) {
+            ok = p36_cu_kv_store_f16(p36_cu_ptr(k_cache), p36_cu_ptr(v_cache),
+                                     (const float *)p36_cu_ptr(k), (const float *)p36_cu_ptr(v),
+                                     k_row, v_row, pos0, n_tok);
+        } else {
+            ok = (k_cache_type == 0u
+                    ? p36_cu_kv_store_f16(p36_cu_ptr(k_cache), p36_cu_ptr(k_cache), (const float *)p36_cu_ptr(k), (const float *)p36_cu_ptr(k), k_row, 0u, pos0, n_tok)
+                    : p36_cu_kv_store_quant(p36_cu_ptr(k_cache), (const float *)p36_cu_ptr(k), k_row, k_cache_row_bytes, pos0, n_tok, k_cache_type)) &&
+                 (v_cache_type == 0u
+                    ? p36_cu_kv_store_f16(p36_cu_ptr(v_cache), p36_cu_ptr(v_cache), (const float *)p36_cu_ptr(v), (const float *)p36_cu_ptr(v), 0u, v_row, pos0, n_tok)
+                    : p36_cu_kv_store_quant(p36_cu_ptr(v_cache), (const float *)p36_cu_ptr(v), v_row, v_cache_row_bytes, pos0, n_tok, v_cache_type));
+        }
+        if (ok) { p36_cu_mark_written(k_cache); p36_cu_mark_written(v_cache); }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     /* Fast decode appends KV on GPU; packHalf2x16 rounds to nearest-even,
      * matching P36's host half conversion. */
     if (k_cache_type == 0u && v_cache_type == 0u &&

@@ -2,6 +2,9 @@
  * server_qpool_check holds every refusal, so the unit tests can run it without the exit(2) of parse_options. */
 
 #include "p36_config.h"
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+#include "p36_gpu.h"
+#endif
 
 #define SERVER_QPOOL_MAX_SESSIONS 8   /* QS_MAX_SLOTS of the stage protocol */
 
@@ -754,8 +757,13 @@ static server_config parse_options(int argc, char **argv) {
             c.exit_on_device_loss = true;
             cli_set.has_exit_on_device_loss = true;
         } else if (!strcmp(arg, "--cuda")) {
+#if defined(P36_HAVE_CUDA) && !defined(P36_NO_GPU)
+            c.engine.backend = P36_BACKEND_VULKAN;
+            p36_gpu_select_cuda(true);
+#else
             server_log(P36_LOG_DEFAULT, "p36-server: %s is not supported; use --vulkan or --cpu", arg);
             exit(2);
+#endif
         } else {
             server_log(P36_LOG_DEFAULT, "p36-server: unknown option: %s", arg);
             usage(stderr);
