@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Server: `/metrics` counters keep every token
+
+- The `llamacpp:` values had six significant digits. Above one million tokens
+  a counter moved in steps of 10, and above 100 million in steps of 1,000
+  (`1.23457e+08`), so short requests did not show and `rate()` was uneven. They now have
+  15 significant digits, and whole numbers below 10^15 print without an exponent.
+
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
 ### BCQ: faster Qwen4 decode and MTP verify (BC-250)
