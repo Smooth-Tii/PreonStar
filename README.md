@@ -170,6 +170,7 @@ We measured these speeds on one AMD BC-250 (16 GB UMA, RADV, SMU governor active
 | Inkling-2-Mini, APEX-I-NanoPlus *(2026-12-02, `Q4_1` KV)* | 799 / **827 t/s** | **85.4 t/s** | **126–127 t/s** *(4× concurrent)* |
 | Inkling-2-Mini, APEX-I-MiniPlus *(2026-11-24)* | 775 / **848 t/s** | **83.2 t/s** | — |
 | Inkling-2-Mini, MiniPlus-R2 *(2026-12-02, `Q4_1` KV)* | 793 / **859 t/s** | **78.9 t/s** | **121.5 t/s** *(4× concurrent)* |
+| Muse-Glimmer-1.5-30B (dense), BCQ *(2026-12-27)* | **181 t/s** *(`chunk=256`)* | **22.0 t/s** | — |
 
 On the same board, `llama.cpp` Inkling-2 decodes Inkling-2-Mini at 47.1 t/s (`tg128`). PreonStar decodes it at 77.1 t/s under matching `tg128` conditions.
 

@@ -117,6 +117,7 @@ same build reads about 20-28% slower and looks like a regression.
 | | 32768 | 0→32k prefill (`chunk=1024` / `2048`) / tg128 | **559.4 / 602.0 t/s** (+7.6%) / **70.8–71.5 t/s** (`370 MiB` KV) | 2026-12-02, `p36-bench` (PR #5) |
 | | 65536 | 0→64k prefill (`chunk=1024`) / tg128 | **453.0 / 64.1 t/s** (`690 MiB` KV) | 2026-12-02, `p36-bench` (`08b0010`) |
 | | 4096 | `p36-server --batched-session 4`, K=4 gen 128 | **121.5 t/s** sum decode (`102.7 t/s` agg wall) | 2026-12-02, PR #1 |
+| Muse-Glimmer-1.5-30B BCQ (dense) | 2048 | 0→2k prefill (`chunk=256`) / tg128 | **180.7 / 22.0 t/s** (3 runs: 178.3–205.4 / 21.7–23.7; the first run was on a cool board) | 2026-12-27, `p36-bench` (`v2026.12.27`) |
 | Inkling-2-Mini NanoPlus-V2.1 (`Q4_1` KV) | 2048 | 0→2k prefill (`chunk=1024` / `2048`) / tg128 | **798.5 / 827.3 t/s** (+3.6%) / **85.4 t/s** | 2026-12-02, `p36-bench` (PR #5) |
 | | 4096 | 2k→4k prefill (`chunk=1024` / `2048`) / tg128 | **771.6 / 810.4 t/s** (+5.0%) / **85.1 t/s** | 2026-12-02, `p36-bench` (PR #5) |
 | | 8192 | 6k→8k prefill (`chunk=1024` / `2048`) / tg128 | **706.6 / 766.0 t/s** (+8.4%) / **82.6 t/s** | 2026-12-02, `p36-bench` (PR #5) |
