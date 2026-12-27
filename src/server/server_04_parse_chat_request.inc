@@ -224,6 +224,7 @@ static bool reply_word_in_prompt(const char *prompt, const char *head, const cha
     memcpy(key, head, h);
     memcpy(key + h, word, n);
     key[h + n] = '\0';
+    /* No right boundary on purpose: a token can be only the first part of a longer word. */
     for (const char *p = prompt; (p = strcasestr(p, key)); p++) {
         unsigned char left = p == prompt ? ' ' : (unsigned char)p[-1];
         if (!((left >= 'a' && left <= 'z') || (left >= 'A' && left <= 'Z'))) return true;
@@ -258,8 +259,10 @@ static void reply_note_output(struct reply_language *lang, const char *text, siz
 
 static bool reply_script_mismatch(const struct reply_language *lang, const char *piece, size_t len) {
     if (!(lang->scripts & REPLY_LATIN) && len >= 3) {
-        /* A word can also be glued to the text before it, as in "-rich" or ".action". */
-        size_t start = piece[0] && strchr(" -_.(*", piece[0]) ? 1 : 0;
+        /* A word can also be glued to the text before it, as in "-rich" or ".action". In JSON, a token that
+         * opens a string (in_string is still false here) has its word after the quote. */
+        const bool opens = lang->json && !lang->in_string && piece[0] == '"';
+        size_t start = opens || (piece[0] && strchr(" -_.(*", piece[0])) ? 1 : 0;
         size_t n = len - start;
         const char *word = piece + start;
         if (n >= 3 && !(n == 4 && !memcmp(word, "http", 4)) &&
@@ -267,7 +270,7 @@ static bool reply_script_mismatch(const struct reply_language *lang, const char 
             !(n == 3 && piece[0] == '.')) {   /* ".com", ".pdf" */
             size_t i = word[0] >= 'A' && word[0] <= 'Z' ? 1 : 0;
             while (i < n && word[i] >= 'a' && word[i] <= 'z') i++;
-            if (i == n && (!lang->json || lang->in_string) &&
+            if (i == n && (!lang->json || lang->in_string || opens) &&
                 !(lang->begun && reply_word_in_prompt(lang->prompt, start ? "" : lang->word, word, n))) return true;
         }
     }

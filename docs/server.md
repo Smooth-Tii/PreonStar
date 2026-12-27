@@ -681,7 +681,8 @@ All fields are optional and ignored unless sent:
   capitalized one. Once the answer has begun in the selected language, words
   that occur in the prompt are allowed. In JSON it only looks at strings,
   allows words of the prompt from the start, and is as firm as the script check. A repeated candidate ends
-  retries. If no alternative passes, the original token wins. The check skips thinking,
+  retries. If no alternative passes, the original token wins. In JSON output, a retried
+  candidate must also keep the JSON state valid: JSON validity has priority over the language. The check skips thinking,
   tool calls, and code spans. In a token that opens or closes a span, it checks
   only the prose outside the span. Delimiters can be split across tokens. It
   checks common Arabic, Cyrillic, Devanagari, Greek, Han, Hangul, and kana

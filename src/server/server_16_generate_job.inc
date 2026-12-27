@@ -121,6 +121,16 @@ static struct reply_language *reply_sampling_language(const request *r, bool hea
     return own;
 }
 
+/* JSON validity has priority over the language: a retried candidate must also keep the active JSON state
+ * valid. A NULL piece asks about the end of the answer, which needs a complete object. */
+static bool reply_retry_json_ok(bool json_active, const p36_json_state *jst, bool js_active,
+                                const p36_js_state *sst, const char *piece, size_t len) {
+    if (!piece) return (!json_active || p36_json_complete(jst)) && (!js_active || p36_js_complete(sst));
+    if (json_active) return p36_json_try(jst, piece, len, NULL);
+    if (js_active) return p36_js_try(sst, piece, len, NULL);
+    return true;
+}
+
 /* A block can leave greedy tool syntax or acquire a repeat penalty before
  * reaching prose. In either case the next row used a different sampler. */
 static bool reply_sampler_changed(const request *r, bool greedy_tool_syntax,
@@ -874,6 +884,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                  !in_tool_call && !greedy_tool_syntax;
         p36_remote_sample_result jres;
         memset(&jres, 0, sizeof(jres));
+        bool json_active = false, js_active = false;   /* set in the local branch: the head has no logits otherwise */
         if (head_remote) {
             p36_remote_sample rq = {
                 temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
@@ -972,6 +983,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 if (p36_json_complete(&json_st)) json_done = true;
             }
         } else {
+            json_active = !head_remote && j->req.json_mode && j->req.json_mode != P36_JSON_MODE_STRICT_SCHEMA &&
+                          !p36_session_in_think(slot->session) && !hard_think_close &&
+                          close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
+            js_active = !head_remote && j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema &&
+                        !p36_session_in_think(slot->session) && !hard_think_close &&
+                        close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
             token = close_rank > 0 || hard_think_close ? think_close_id :
                 retry_token >= 0 ? retry_token :
                 p36_session_sample_penalized(
@@ -990,13 +1007,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 float penalties[MAX_RETRIES];
                 for (int i = 0; candidate >= 0; i++) {
                     if (candidate == p36_token_eos(s->engine)) {
-                        if (!pending) token = candidate;
+                        if (!pending && (i == 0 || reply_retry_json_ok(json_active, &json_st, js_active, &js_st, NULL, 0)))
+                            token = candidate;
                         break;
                     }
                     size_t len = 0;
                     char *piece = p36_token_text(s->engine, candidate, &len);
+                    /* A retried candidate must also keep the JSON state valid, or the JSON pick below replaces it unchecked. */
                     bool retry = !piece || reply_piece_mismatch(reply_lang, reply_code,
-                                                              tail, pending, piece, len);
+                                                              tail, pending, piece, len) ||
+                                 (i > 0 && !reply_retry_json_ok(json_active, &json_st, js_active, &js_st, piece, len));
                     /* A JSON string has no room for a gloss, so words are as firm as scripts. */
                     bool strong = pending || !piece || reply_lang->json;
                     bool lower = true;   /* a capital can be the start of a name: try less hard */
@@ -1020,9 +1040,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 }
             }
         }
-        const bool json_active = !head_remote && j->req.json_mode && j->req.json_mode != P36_JSON_MODE_STRICT_SCHEMA &&
-                                 !p36_session_in_think(slot->session) && !hard_think_close &&
-                                 close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
         if (json_active) {
             int how = 0;
             const int jt = p36_session_json_pick(slot->session, token, &json_st, &how);
@@ -1047,9 +1064,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         /* Strict schema constraint, same activation rule as json_active. The pick advances js_st
          * over the kept token; js_t0_fed records that toks[0] of a following spec cycle is
          * already fed (cleared if the token is replaced below). */
-        const bool js_active = !head_remote && j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema &&
-                               !p36_session_in_think(slot->session) && !hard_think_close &&
-                               close_rank == 0 && !in_tool_call && !greedy_tool_syntax;
         bool js_t0_fed = false;
         if (js_active) {
             int how = 0;

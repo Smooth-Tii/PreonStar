@@ -700,6 +700,20 @@ static void test_response_language_speculative(void) {
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " nginx", 6));   /* in the prompt */
     TEST_ASSERT(!reply_piece_mismatch(strings, none, "", 0, " ngin", 5));    /* its first piece */
     TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, " known", 6));    /* only inside a word */
+    /* A token that opens a string is checked like string text (in_string is only known at token start). */
+    reply_note_output(strings, "{\"a\":", 5);
+    TEST_ASSERT(reply_piece_mismatch(strings, none, "", 0, "\"blue", 5));
+    /* JSON validity has priority: a retried candidate must also keep the JSON state valid. */
+    p36_json_state jst, next;
+    p36_json_init(&jst);
+    TEST_ASSERT(p36_json_try(&jst, "{\"a\":", 5, &next));
+    jst = next;
+    TEST_ASSERT(reply_retry_json_ok(true, &jst, false, NULL, "\"한글", 4));    /* a string opens: valid */
+    TEST_ASSERT(!reply_retry_json_ok(true, &jst, false, NULL, "한글", 6));     /* a value cannot start so */
+    TEST_ASSERT(reply_retry_json_ok(false, &jst, false, NULL, "한글", 6));     /* JSON off: nothing to keep */
+    TEST_ASSERT(!reply_retry_json_ok(true, &jst, false, NULL, NULL, 0));       /* no end before the object */
+    TEST_ASSERT(p36_json_try(&jst, "1}", 2, &next));
+    TEST_ASSERT(reply_retry_json_ok(true, &next, false, NULL, NULL, 0));       /* complete: the end is valid */
     r.prompt_text = NULL;
     /* Prose: a prompt word passes once the answer has begun in the selected language. */
     r.json_mode = 0;
