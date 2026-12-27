@@ -100,6 +100,7 @@ variables in launchers).
 | `P36_FH_DISABLE` | off | `=1` disables BCQ FlashHead MTP draft kernel (`bcq_fh_*`) and falls back to bucketed/full `lm_head` | `core_15_03_*:189` |
 | `P36_FH_TOPP` | `32` | FlashHead shortlist width (`1..64`) | `core_15_03_*:192` |
 | `P36_MTP_HOT_HEAD` | on | `=0` disables hot-row-only drafting on bucketed BCQ `lm_head` | `core_15_03_*:222` |
+| `P36_BCQ_VRAM_BLOCK_MIB` | off | Gives the first BCQ weight of 75-100% of this size a block of its own, so that it fits into the VRAM carve-out of an APU | `vk_16_bcq` |
 | `P36_MTP_SCRIPT_HEAD` | on | `=0` disables per-session script filtering on bucketed BCQ `lm_head` | `core_15_03_*:317` |
 | `P36_MTP_REFRESH` | on | `=0` skips MTP KV catch-up replay of accepted suffix tokens after partial accept/rewind | `core_15_05_*:382`, `core_19_*:137`, `core_qwen4_stage:477` |
 | `P36_MTP_SPEC_DISABLE` | off | Any non-NULL value disables speculative/MTP decoding in CLI, bench, and server | `p36_cli.c:638,1267`, `p36_bench.c:631`, `server_16_*:821` |

@@ -615,8 +615,25 @@ int p36_gpu_bcq_arena_plan(const uint64_t *sizes, uint32_t count) {
     }
     uint32_t nb = 0;
     uint64_t used = 0;
+    /* An APU has a small VRAM carve-out, and the driver places a buffer there only
+     * when all of it fits. Give the first weight of about this size its own block. */
+    uint64_t own = 0;
+    const char *env = getenv("P36_BCQ_VRAM_BLOCK_MIB");
+    if (env && *env) {
+        char *end = NULL;
+        const unsigned long mib = strtoul(env, &end, 10);
+        if (end && !*end && mib <= (P36_VK_BCQ_ARENA_CAP >> 20)) own = (uint64_t)mib << 20;
+        else fprintf(stderr, "p36: ignoring P36_BCQ_VRAM_BLOCK_MIB=%s\n", env);
+    }
     for (uint32_t i = 0; i < count; i++) {
         uint64_t need = p36_round_up_u64(sizes[i] ? sizes[i] : 4u, 256u);
+        if (own && need <= own && need > own - own / 4u) {
+            if (used) blocks[nb++] = used;
+            blocks[nb++] = need;
+            used = 0;
+            own = 0;
+            continue;
+        }
         if (used && (need > P36_VK_BCQ_ARENA_CAP || used > P36_VK_BCQ_ARENA_CAP - need)) {
             blocks[nb++] = used;
             used = 0;
