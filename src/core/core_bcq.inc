@@ -2014,6 +2014,7 @@ static bool p36_bcq_engine_load_muse_glimmer(p36_engine *e, const p36_engine_opt
 
     g_p36_shape = P36_SHAPE_MUSE_GLIMMER;
     e->variant = P36_VARIANT_MUSE_GLIMMER;
+    e->routed_quant_bits = 4;   /* pv3/nf4b mix; 0 would make the KV disk cache refuse every save */
     e->model.is_bcq = true;
     e->model.fd = -1;
     e->model.bcq_head_fd = -1;
