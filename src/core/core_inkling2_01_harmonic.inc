@@ -456,7 +456,7 @@ static bool p36_ink_harm_is_exit_token(const p36_ink_harmonic_sidecar *h, int to
     return false;
 }
 
-static bool p36_ink_harm_scan_phase(const p36_ink_harmonic_sidecar *h, const int *tokens,
+static P36_MAYBE_UNUSED bool p36_ink_harm_scan_phase(const p36_ink_harmonic_sidecar *h, const int *tokens,
                                     uint32_t n_tok, bool prev_in_thinking, bool is_cont) {
     if (!tokens || n_tok == 0) return is_cont ? prev_in_thinking : false;
     int last_enter = -1, last_exit = -1;
@@ -476,7 +476,7 @@ static void p36_ink_harm_rms_unit(const float *x, float *out, uint32_t D) {
 }
 
 /* Exact F32 implementation of Orbit2HarmonicSidecarPT.mix_orbit2 for one token. */
-static void p36_ink_harm_mix_token(const p36_ink_harmonic_sidecar *h,
+static P36_MAYBE_UNUSED void p36_ink_harm_mix_token(const p36_ink_harmonic_sidecar *h,
                                    const float *h1, const float *b1,
                                    const float *h2, const float *b2,
                                    float *h_out, float *b12_norm_out) {

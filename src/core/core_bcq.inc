@@ -1069,7 +1069,7 @@ typedef struct {
     uint32_t word_off;
 } bcq_sign_entry;
 
-static uint32_t bcq_find_signs_off(const bcq_sign_entry *tab, uint32_t n, const char *key, bool required) {
+static P36_MAYBE_UNUSED uint32_t bcq_find_signs_off(const bcq_sign_entry *tab, uint32_t n, const char *key, bool required) {
     if (!key || !key[0]) {
         if (required) p36_die("BCQ: missing required signs_key");
         return 0;
@@ -1081,7 +1081,7 @@ static uint32_t bcq_find_signs_off(const bcq_sign_entry *tab, uint32_t n, const 
     exit(1);
 }
 
-static uint32_t bcq_codec_to_p36_type(uint32_t cid) {
+static P36_MAYBE_UNUSED uint32_t bcq_codec_to_p36_type(uint32_t cid) {
     if (cid == 6u) return P36_TENSOR_BCQ_NF4B;
     if (cid == 7u) return P36_TENSOR_BCQ_Q6R;
     if (cid == 8u) return P36_TENSOR_BCQ_Q8R;
@@ -1593,7 +1593,6 @@ static bool p36_bcq_engine_load_inkling2(p36_engine *e, const p36_engine_options
     iw->loop_kv_res_query = bcq_copy_raw_tensor(&rb, &trunk_st, mf, "loop_kv_res_query", P36_TENSOR_F32, 2, hp->n_embd, 24u, 0);
 
     const uint32_t D = hp->n_embd;
-    const uint32_t Q = hp->n_head * hp->n_head_dim;
     const uint32_t KV = hp->n_head_kv * hp->n_head_dim;
     for (uint32_t ip = 0; ip < hp->n_phys_layer; ip++) {
         p36_inkling2_layer_weights *l = &iw->layer[ip];
@@ -1669,6 +1668,7 @@ static bool p36_bcq_engine_load_inkling2(p36_engine *e, const p36_engine_options
     uint64_t total_gpu_bytes = 0;
 #ifndef P36_NO_GPU
     if (p36_backend_uses_graph(opt->backend)) {
+        const uint32_t Q = hp->n_head * hp->n_head_dim;
         if (!p36_gpu_init()) {
             bcq_st_close(&trunk_st, false);
             return false;
@@ -1920,6 +1920,7 @@ static bool p36_bcq_engine_load_inkling2(p36_engine *e, const p36_engine_options
         bcq_st_close(&trunk_st, false);
     }
 #else
+    (void)t0;
     bcq_st_close(&trunk_st, false);
 #endif
 
@@ -2319,9 +2320,9 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     /* Optional Qwen4 BCQ MTP companion pack (opened before finalizing raw arena so norms prewarm together) */
     bcq_st_file mtp_st;
     memset(&mtp_st, 0, sizeof(mtp_st));
+#ifndef P36_NO_GPU
     bool has_mtp_file = false;
     char *mtp_path_buf = NULL;
-#ifndef P36_NO_GPU
     if (p36_backend_uses_graph(opt->backend) && st_last) {   /* MTP lives on the last stage */
         if (lp_on) lp_sub = p36_load_prof_now_ns();
         if (opt->mtp_path && opt->mtp_path[0]) {

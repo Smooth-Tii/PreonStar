@@ -156,7 +156,9 @@ static void test_compile_reject(void) {
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         CHECK(!compiles(bad[i]), "unsupported schema rejected");
     /* The caller supplies a byte span, with no sentinel after the last digit. */
-    const char truncated[sizeof("{\"title\":\"\\ud800\\udc0") - 1] = "{\"title\":\"\\ud800\\udc0";
+    const char partial[] = "{\"title\":\"\\ud800\\udc0";
+    char truncated[sizeof(partial) - 1];
+    memcpy(truncated, partial, sizeof(truncated));
     p36_js_schema sch;
     CHECK(!p36_js_compile(truncated, sizeof(truncated), &sch), "truncated low surrogate");
     p36_js_schema_free(&sch);
