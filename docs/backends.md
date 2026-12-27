@@ -1,33 +1,31 @@
 # Backends
 
-PreonStar targets the AMD BC-250 through Vulkan (production). A CPU runtime
-exists for reference and debugging. Each build produces the same command names:
-`p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval`, and `p36_test`.
+PreonStar targets the AMD BC-250 through Vulkan (production) and supports generic Vulkan and standalone CUDA GPUs. A CPU runtime exists for reference and debug use. Each build produces the same executables: `p36`, `p36-server`, `p36-bench`, `p36-agent`, `p36-eval`, `p36_test`, and `p36-stage`.
 
 | Runtime | Build | Explicit invocation |
 | --- | --- | --- |
 | Linux / generic Vulkan | `make` or `make vulkan-generic` | `./p36 --vulkan -p "Hello"` |
 | Linux / BC-250 checked Vulkan | `make vulkan-bc250` | `./p36 --vulkan -p "Hello"` |
+| Standalone CUDA (BCQ) | `make WITH_CUDA=1` | `./p36 --cuda -p "Hello"` |
 | CPU reference | `make cpu` | `./p36 --cpu -p "Hello"` |
 
-Building another runtime overwrites those local executable names. Use separate
-worktrees or copy build artifacts to keep Vulkan and CPU binaries side by side.
-The `--backend vulkan|cpu` spelling is equivalent to the short switches. The
-CLI, server, agent, benchmark, and evaluation harness all accept it.
+Building another runtime overwrites those local executable names. Use separate worktrees or copy build artifacts to keep Vulkan, CUDA, and CPU binaries side by side. The `--backend vulkan|cpu` flag is equivalent to `--vulkan` and `--cpu` across `p36`, `p36-server`, `p36-bench`, `p36-agent`, and `p36-eval`. Pass `--cuda` on `p36`, `p36-server`, `p36-bench`, or `p36-stage --qwen4` to select standalone CUDA.
 
 ## Vulkan device and compatibility policy
 
-The generic and BC-250 targets contain the same Vulkan backend and SPIR-V. The
-`vulkan-generic` target queries device capabilities and uses portable fallbacks
-when the subgroup or 16-bit features required by a tuned kernel are absent. The
-engine recognizes a BC-250 at runtime and keeps the current optimized path. The
-`vulkan-bc250` target adds a vendor/device check, so a board-specific release
-artifact cannot silently run on different hardware.
+The generic and BC-250 targets contain the same Vulkan backend and SPIR-V shaders. The `vulkan-generic` target queries device features at runtime and uses portable shaders when tuned subgroup or 16-bit features are absent. The engine recognizes an AMD BC-250 (`1002:13fe`) at runtime and keeps the tuned BC-250 path. The `vulkan-bc250` target adds a vendor/device check so a board-specific release artifact stops on other hardware.
 
-The generic target removes the hard device identity restriction. It does not
-remove the need to test a new GPU. Before you call another Vulkan device
-supported, run the isolated kernel suite and the short CPU/GPU parity gate.
-Then record prefill and decode throughput at the intended context sizes.
+### Generic Vulkan features
+
+On discrete GPUs (`VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`) and other Vulkan 1.1+ devices, the generic backend adapts automatically:
+
+| Capability | Behavior | Reference |
+| --- | --- | --- |
+| Cooperative matrix | Auto-enables `VK_KHR_cooperative_matrix` (`16x16x16` F16 to F32) for BCQ dense and MoE prefill when Vulkan 1.2+, F16, and 32-lane subgroups exist. | `P36_VK_COOPMAT` in [env-vars.md](env-vars.md#2-performance--kernel-tuning) |
+| Discrete VRAM residency | Allocates BCQ weights and GPU-only BCQ scratch in unmapped device-local VRAM via a 64 MiB staging buffer. Persistent tensors prefer device-local host-visible VRAM before system RAM. | `src/vulkan/vk_16_bcq.inc`, `src/vulkan/vk_06_prof_report.inc` |
+| GDN prefill tuning | Uses `delta_net_decode_reg_f16` by default on BC-250 and `subgroup_clustered` GPUs. Uses `delta_net_cols` on non-clustered GPUs with `subgroupSizeControl`. | `P36_VK_DELTA_COL_PREFILL` in [env-vars.md](env-vars.md#2-performance--kernel-tuning) |
+
+Remove the device identity check only after you test a new GPU. Before marking a Vulkan device supported in [COMPAT.md](COMPAT.md), run the isolated kernel suite and the short CPU/GPU parity gate. Then record prefill and decode throughput at the target context sizes.
 
 ### Prefill chunk safety clamp
 
@@ -67,7 +65,7 @@ token budget. A short-context logits diff will not catch this. Enable it only
 for measurement runs, never for a served endpoint.
 
 Prefill attention uses the flash-attention kernel by default (see
-[Performance](../README.md#performance)). It is **not bit-exact** with the
+[Speed, models, and memory](../README.md#speed-models-and-memory)). It is **not bit-exact** with the
 previous `attn_prefill_qtile2` kernel, because it adds f32 sums in a different
 order. On a teacher-forced next-token check at 8k, it moved scores less than
 changing `--prefill-chunk` from 256 to 128 does. Set `P36_VK_ATTN_FA=0` to go
@@ -79,6 +77,48 @@ measurement on one BC-250 at span 128 vs. the default 512 gave **+2.2% decode at
 ctx 2048, +1.2% at 8192, -1.9% at 16384**. It does not affect prefill. Measure both
 flags on your own board at the context length you actually run. The benefit
 depends on CU count, thermal headroom, and context.
+
+## Standalone native CUDA backend
+
+PreonStar includes a standalone native CUDA backend in [p36_cuda.cu](../src/p36_cuda.cu) and [p36_cuda.h](../src/p36_cuda.h). When active, it skips Vulkan startup completely and avoids Vulkan-to-CUDA semaphore switches. It owns a dedicated CUDA stream, a `cuBLAS` handle, double-buffered host-to-device staging, and native CUDA kernels.
+
+### Scope and error behavior
+
+The standalone CUDA backend supports `Qwen4-35B-A3B` BCQ models only. It does not support GGUF models or `Inkling-2-Mini`. If `--cuda` reaches a Vulkan-only or GGUF operation, it prints `p36: --cuda currently supports BCQ models; op '<op>' is Vulkan-only (use --vulkan)` to `stderr` and fails. Use `--vulkan` for GGUF models and `Inkling-2-Mini`.
+
+### Build options
+
+CUDA support is off by default (`WITH_CUDA=0`).
+
+1. Set `WITH_CUDA=1` when you run `make`:
+
+   ```sh
+   make WITH_CUDA=1
+   ```
+
+2. Override `CUDA_DIR` (default `/opt/cuda`) or `CUDA_ARCH` (default `native`) if your system needs another path or SM target:
+
+   ```sh
+   make WITH_CUDA=1 CUDA_DIR=/usr/local/cuda CUDA_ARCH=sm_75
+   ```
+
+3. Build `tests/test_cuda` to run the standalone CUDA kernel check:
+
+   ```sh
+   make WITH_CUDA=1 tests/test_cuda && ./tests/test_cuda
+   ```
+
+### Multi-SM portability and VRAM residency
+
+| Component | Behavior |
+| --- | --- |
+| Dense prefill (`M >= 16`) | Uses `cuBLAS` (`cublasGemmEx` and `cublasSgemm`) across NVIDIA GPU generations. |
+| MoE prefill (`M >= 16`, `I` and `K` divisible by 128) | Uses Ampere+ Tensor Core `mma.sync` (`m16n8k16` with `ldmatrix`) when `SM >= 8.0`. Uses a portable CUDA kernel when `SM < 8.0`. |
+| Decode and GDN/QSA/attention | Uses native CUDA kernels for BCQ decode, hyper-connections, PLE, GatedDeltaNet, QSA, and dense attention. |
+| VRAM residency | Queries free and total VRAM dynamically with `cudaMemGetInfo`. Stores weights, BCQ arenas, KV caches, and GPU scratch in `cudaMalloc` VRAM. |
+| Host-read buffers | Allocates host-readable outputs in mapped pinned memory (`cudaHostAllocMapped`). |
+
+Pass `--cuda` on `p36`, `p36-server`, `p36-bench`, or `p36-stage --qwen4` to run on CUDA. See [configuration.md](configuration.md#backend-selection) for CLI flags and [env-vars.md](env-vars.md#2-performance--kernel-tuning) for `P36_CUDA_BACKEND`, `P36_CUDA_DEVICE`, and `P36_CUDA_PROF`.
 
 ## CPU reference runtime
 

@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### 2026-12-27 — Standalone CUDA, Cooperative Matrix Vulkan, and Distributed Qwen4 (`feat/qwen4-dist-discrete`)
+
+#### Standalone native CUDA backend
+
+- Build the standalone CUDA backend with `make WITH_CUDA=1` (off by default). Select it at runtime with `--cuda` or `P36_CUDA_BACKEND=1` in [p36_cli.c](../src/p36_cli.c), [p36_bench.c](../src/p36_bench.c), [server_18_parse_options.inc](../src/server/server_18_parse_options.inc), and [p36_stage_qwen4.inc](../src/p36_stage_qwen4.inc).
+- The backend does not initialize Vulkan and runs only CUDA code in [p36_cuda.cu](../src/p36_cuda.cu), [p36_cuda.h](../src/p36_cuda.h), and [vk_01b_cuda.inc](../src/vulkan/vk_01b_cuda.inc). It owns one CUDA stream, one cuBLAS handle, and its own VRAM or mapped-pinned buffers.
+- Set `P36_CUDA_DEVICE` to choose a GPU index on multi-GPU hosts. Set `P36_CUDA_PROF=1` to print per-op GPU timings at exit.
+- MoE prefill runs Ampere `mma.sync` Tensor Core kernels (`k_moe_tc`, SM 8.0+) and runs a portable fallback kernel below SM 8.0.
+- Dense prefill uses cuBLAS (`cublasGemmEx` and `cublasSgemm`). Decode GEMVs use 4-row-per-CTA, 2x-unrolled `__ldg` kernels (`k_dense_q8r_gemv`, `k_dense_q6r_gemv`, `k_dense_nf4b_gemv`).
+- GDN prefill uses chunked shared-memory kernels (`k_delta_net_prefill_smem`). Attention uses `half2` tiles (`k_attn_gqa8`) for dense and QSA sparse paths.
+- `--cuda` currently runs only BCQ models. Unsupported Vulkan-only or GGUF ops print an error to `stderr` and exit.
+- Parity test [test_cuda.cu](../tests/test_cuda.cu) passed across MoE (`M=1, 4, 40`) and dense (`q8r`, `q6r`, `M=1, 4, 33`) codecs. Builds with `WITH_CUDA=0`, `CUDA_ARCH=sm_75`, and `make cpu` compiled with zero warnings.
+
+#### Generic Vulkan and discrete GPU VRAM
+
+- Generic Vulkan adds `VK_KHR_cooperative_matrix` (`16x16x16` FP16-to-FP32) BCQ prefill shaders: [bcq_dense_q6r_mm_cm.comp](../vulkan/bcq_dense_q6r_mm_cm.comp), [bcq_dense_q8r_mm_cm.comp](../vulkan/bcq_dense_q8r_mm_cm.comp), [bcq_moe_gate_up_grp_cm.comp](../vulkan/bcq_moe_gate_up_grp_cm.comp), and [bcq_moe_down_grp_cm.comp](../vulkan/bcq_moe_down_grp_cm.comp).
+- Vulkan enables these shaders automatically on supported GPUs. Set `P36_VK_COOPMAT=0` in [env-vars.md](env-vars.md) to disable them.
+- [delta_net_cols.comp](../vulkan/delta_net_cols.comp) now uses 8 columns and `BT=8` shared-memory tiles for GDN prefill. Vulkan also enables `delta_net_decode_reg_f16` by default on `subgroup_clustered` GPUs.
+- Discrete GPUs keep BCQ weights and scratch in unmapped VRAM through staged uploads, and keep session tensors in host-visible VRAM. Integrated GPUs such as the BC-250 keep their prior layout.
+- PreonStar removed the hybrid Vulkan-to-CUDA timeline semaphore bridge so Generic Vulkan runs without export flags or interop overhead.
+
+#### Distributed Qwen4-35B-A3B BCQ-M pipeline
+
+- [core_qwen4_pool.inc](../src/core/core_qwen4_pool.inc) adds the async ping-pong prefill sender thread (`q4p_tx_main`). This thread overlaps host-to-network 16 MiB TCP transfers with stage compute.
+- [core_qwen4_stage.inc](../src/core/core_qwen4_stage.inc) adds `P36_STAGE_TIMING=1` to print per-stage GPU wall time in milliseconds.
+- We verified distributed Qwen4-35B-A3B BCQ-M across an RTX 3080 (10 GiB) and AMD BC-250 (16 GiB) over 1 GbE (`chunk=512`, `-ctk q8_0 -ctv q4_0`):
+  - Order A (`A26 s1`, standalone `--cuda`): `2,609 t/s` plain prefill (`pp4096`), `150 ms` short TTFT, `100.0 t/s` plain decode, `134.5-162.0 t/s` MTP decode, `9,451 MiB` PC VRAM.
+  - Order A (`A24 s4`, standalone `--cuda`): `2,390 t/s` `pp4096`, `171.4 t/s` (`c2`) and `195.2 t/s` (`c4`) decode, `9,561 MiB` PC VRAM, `4/4` `c4` soak pass.
+  - Order A (`A24 s1`, Generic Vulkan + Cooperative Matrix): `2,417 t/s` `pp4096`, `107.8 t/s` plain decode, `127.9-152.4 t/s` MTP decode, `8,713 MiB` PC VRAM.
+  - Order B (`B20`, BC-250 `[0,20)` + `--cuda` `[20,40)` with bucketed `lm_head` and MTP): `147-150 t/s` MTP decode, bit-identical greedy `128` output (`sha12: 8990026cc564`), and `3/3` needle checks at 50% and 95%.
+
 This section contains pull requests #49 to #64. **Thank you to
 [@renovys](https://github.com/renovys)**, who found, fixed, tested and documented all of this work.
 
