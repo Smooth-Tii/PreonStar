@@ -583,7 +583,11 @@ reuse the saved prefix. They do not process the whole prompt again.
   against the constraint on the host; the sampler's token is kept when it
   extends the JSON prefix, otherwise the best valid token is taken (top 64 by
   logit, then the whole vocabulary, else the answer ends). This mode disables
-  MTP speculative decoding for the request.
+  MTP speculative decoding for the request. Whitespace outside strings has a
+  limit per run (4 bytes and 8 more per open container), in strict mode too
+  (not with a `--qpool` remote head, which does not see the run).
+  Without it, a model that was not told to write JSON can repeat newlines until
+  `max_tokens` and return an empty answer.
 - `{"type":"json_schema", ...}` without `"strict": true` behaves like
   `json_object`: the schema is **not** enforced.
 - `{"type":"json_schema","json_schema":{"strict":true,"schema":{...}}}`

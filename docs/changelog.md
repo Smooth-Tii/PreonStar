@@ -32,6 +32,8 @@ This section contains pull requests #49 to #64. **Thank you to
   - rejects repeated declared keys, and a comma after a closed object has used all its properties;
   - no longer lets a key of a closed object or an enum string start a JSON escape. Neither could
     ever be completed. In an open object an escape can no longer hide a declared name.
+- JSON output limits whitespace outside strings. A model that was not told to write JSON could repeat
+  newlines until `max_tokens`, and the reply was empty.
 - `/metrics` values have 15 significant digits (#51). With six digits, a counter above one million
   tokens moved in steps of 10, and short requests did not show.
 
