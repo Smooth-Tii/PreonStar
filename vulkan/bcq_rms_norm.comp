@@ -1,0 +1,75 @@
+#version 450
+/* Fast portable FP32 vec4 RMSNorm (optional weight), local_size_x = 256 (8 wave32 subgroups).
+ * Dispatch: (n_rows, 1, 1). Requires n % 4 == 0.
+ * Caches up to 7 vec4s/thread (n <= 7168) in registers to avoid a second DRAM read. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer WBuf { vec4 w4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { vec4 y4[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint has_weight;
+    float eps;
+} pc;
+
+shared float sh_s[8];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint n4  = pc.n >> 2u;
+    const uint base4 = row * n4;
+
+    if (n4 <= 1792u) {
+        vec4 r[7];
+        float ss = 0.0;
+        [[unroll]] for (uint k = 0u; k < 7u; k++) {
+            const uint i = lid + k * 256u;
+            if (i < n4) {
+                const vec4 v = x4[base4 + i];
+                r[k] = v;
+                ss += dot(v, v);
+            }
+        }
+        const float ws = subgroupAdd(ss);
+        if (gl_SubgroupInvocationID == 0u) sh_s[gl_SubgroupID] = ws;
+        barrier();
+        const float tot = (sh_s[0] + sh_s[1]) + (sh_s[2] + sh_s[3])
+                        + (sh_s[4] + sh_s[5]) + (sh_s[6] + sh_s[7]);
+        const float sc = inversesqrt(tot / float(pc.n) + pc.eps);
+        if (pc.has_weight != 0u) {
+            [[unroll]] for (uint k = 0u; k < 7u; k++) {
+                const uint i = lid + k * 256u;
+                if (i < n4) y4[base4 + i] = (r[k] * sc) * w4[i];
+            }
+        } else {
+            [[unroll]] for (uint k = 0u; k < 7u; k++) {
+                const uint i = lid + k * 256u;
+                if (i < n4) y4[base4 + i] = r[k] * sc;
+            }
+        }
+        return;
+    }
+
+    float ss = 0.0;
+    for (uint i = lid; i < n4; i += 256u) {
+        const vec4 v = x4[base4 + i];
+        ss += dot(v, v);
+    }
+    const float ws = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) sh_s[gl_SubgroupID] = ws;
+    barrier();
+    const float tot = (sh_s[0] + sh_s[1]) + (sh_s[2] + sh_s[3])
+                    + (sh_s[4] + sh_s[5]) + (sh_s[6] + sh_s[7]);
+    const float sc = inversesqrt(tot / float(pc.n) + pc.eps);
+    for (uint i = lid; i < n4; i += 256u) {
+        const vec4 v = x4[base4 + i] * sc;
+        y4[base4 + i] = (pc.has_weight != 0u) ? (v * w4[i]) : v;
+    }
+}

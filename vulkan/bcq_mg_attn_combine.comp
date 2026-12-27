@@ -1,0 +1,43 @@
+#version 450
+/* Muse-Glimmer Split-K FlashAttention combine pass (head_dim == 128).
+ * Dispatch: (n_q, n_tok, 1), local_size_x = 32 (1 wave32 per Q head; lane owns 4 dims). */
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PartBuf { vec4 part4[]; };
+layout(std430, binding = 1) writeonly buffer OBuf   { vec4 out4[]; };
+
+layout(push_constant) uniform PC {
+    uint n_q;
+    uint n_tok;
+    uint n_spans;
+} pc;
+
+void main() {
+    const uint qh   = gl_WorkGroupID.x;
+    const uint tok  = gl_WorkGroupID.y;
+    if (qh >= pc.n_q || tok >= pc.n_tok) return;
+    const uint lane = gl_LocalInvocationID.x; /* 0..31 */
+
+    const uint base = (tok * pc.n_q + qh) * pc.n_spans * 33u;
+    float m_all = -3.402823466e+38;
+    for (uint s = 0u; s < pc.n_spans; s++) {
+        const vec4 ml = part4[base + s * 33u + 32u];
+        if (ml.y > 0.0) m_all = max(m_all, ml.x);
+    }
+
+    float l_all = 0.0;
+    vec4 acc_all = vec4(0.0);
+    for (uint s = 0u; s < pc.n_spans; s++) {
+        const uint ps = base + s * 33u;
+        const vec4 ml = part4[ps + 32u];
+        if (ml.y > 0.0) {
+            const float e = exp2(ml.x - m_all);
+            l_all += ml.y * e;
+            acc_all += part4[ps + lane] * e;
+        }
+    }
+    const uint o_base = (tok * pc.n_q + qh) * 32u;
+    out4[o_base + lane] = (l_all > 0.0) ? (acc_all / l_all) : vec4(0.0);
+}

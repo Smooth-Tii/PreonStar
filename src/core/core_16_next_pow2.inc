@@ -667,6 +667,27 @@ void p36_chat_append_message(p36_engine *e, p36_tokens *tokens, const char *role
     if (!role) role = "user";
     if (!content) content = "";
     if (!strcmp(role, "developer")) role = "system";
+    if (e && e->variant == P36_VARIANT_MUSE_GLIMMER) {
+        bool controls = !strcmp(role, "system") || !strcmp(role, "user");
+        char *text = p36_chat_content_text(content, controls);
+        if (!strcmp(role, "system")) {
+            if (text[0]) {
+                p36_tokenize_rendered_chat(e, "<|start|>system<|message|>", tokens);
+                p36_tokenize_rendered_chat(e, text, tokens);
+                p36_tokenize_rendered_chat(e, "<|eot|>", tokens);
+            }
+        } else if (!strcmp(role, "assistant")) {
+            p36_tokenize_rendered_chat(e, "<|start|>assistant to=user<|message|>", tokens);
+            p36_tokenize_rendered_chat(e, text, tokens);
+            p36_tokenize_rendered_chat(e, "<|eot|>", tokens);
+        } else {
+            p36_tokenize_rendered_chat(e, "<|start|>user<|message|>", tokens);
+            p36_tokenize_rendered_chat(e, text, tokens);
+            p36_tokenize_rendered_chat(e, "<|eot|>", tokens);
+        }
+        free(text);
+        return;
+    }
     if (e && e->variant == P36_VARIANT_INKLING2_LOOP) {
         bool controls = !strcmp(role, "system") || !strcmp(role, "user");
         char *text = p36_chat_content_text(content, controls);
@@ -804,6 +825,14 @@ int p36_chat_append_vision_message(p36_engine *e, p36_tokens *tokens,
 
 void p36_chat_append_assistant_prefix(p36_engine *e, p36_tokens *tokens, p36_think_mode think_mode) {
     if (e && e->variant == P36_VARIANT_INKLING2_LOOP) return;
+    if (e && e->variant == P36_VARIANT_MUSE_GLIMMER) {
+        p36_tokenize_rendered_chat(e,
+            think_mode == P36_THINK_NONE
+                ? "<|start|>assistant to=user<|message|>"
+                : "<|start|>assistant to=self<|message|>",
+            tokens);
+        return;
+    }
     chat_append_open_role(e, tokens, "assistant");
     if (think_mode == P36_THINK_NONE) {
         p36_tokenize_rendered_chat(e, "<think>\n\n</think>\n\n", tokens);

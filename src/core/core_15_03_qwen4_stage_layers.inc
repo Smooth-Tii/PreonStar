@@ -523,6 +523,10 @@ static bool p36_forward_tokens_vulkan_into_range(p36_session *s,
         return p36_forward_tokens_inkling2_vulkan(s, tokens, embeddings, n_tok, pos0,
                                                   logits_out, logits_all_rows);
     }
+    if (e->variant == P36_VARIANT_MUSE_GLIMMER) {
+        return p36_forward_tokens_mg_vulkan(s, tokens, embeddings, n_tok, pos0,
+                                            logits_out, logits_all_rows);
+    }
     if (e->qpool && q4_lo == 0u && q4_hi == P36_N_LAYER) {
         /* --qpool: this engine holds layers [0,c1) only. Prefill and decode reach the pool through
          * p36_forward_tokens_vulkan; every other full-model caller (spec, clover, embeddings) is refused. */
@@ -872,7 +876,7 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
 
 static bool p36_vulkan_update_last_h(p36_vulkan_runtime *rt, uint32_t row) {
     if (!rt) return false;
-    if (rt->ink) return true;
+    if (rt->ink || rt->mg) return true;
     if (!rt->last_h) return false;
     if (p36_gpu_tensor_copy(rt->last_h,
                             0,

@@ -97,6 +97,7 @@ typedef enum {
     P36_VARIANT_27B,
     P36_VARIANT_CLOVER_35B_A3B,
     P36_VARIANT_INKLING2_LOOP,
+    P36_VARIANT_MUSE_GLIMMER,
     P36_VARIANT_QWEN4EXP,
 } p36_variant;
 
@@ -261,6 +262,25 @@ static const p36_shape P36_SHAPE_INKLING2_MINI = {
     .full_attention_interval = 6,
 };
 
+static const p36_shape P36_SHAPE_MUSE_GLIMMER = {
+    .name = "Muse-Glimmer-1.5-30B",
+    .arch = "muse_glimmer",
+    .variant = P36_VARIANT_MUSE_GLIMMER,
+    .n_layer = 52,
+    .n_embd = 6656,
+    .n_vocab = 202048,
+    .n_tensor = 420,
+    .ctx_train = 1048576,
+    .n_head = 32,
+    .n_head_kv = 2,
+    .n_head_dim = 128,
+    .n_value_dim = 128,
+    .n_rot = 128,
+    .n_ff_exp = 19968,
+    .full_attention_interval = 4,
+    .dense = true,
+};
+
 static p36_shape g_p36_shape = {
     .name = "Qwen 3.6 35B A3B",
     .arch = "qwen35moe",
@@ -414,6 +434,7 @@ enum {
     P36_TENSOR_Q2_0 = 42,
     P36_TENSOR_PQ2_0 = 142,
     P36_TENSOR_PTQ1_0 = 143,
+    P36_TENSOR_BCQ_PV3 = 204,
     P36_TENSOR_BCQ_NF4B = 206,
     P36_TENSOR_BCQ_Q6R = 207,
     P36_TENSOR_BCQ_Q8R = 208,
@@ -449,7 +470,8 @@ typedef struct {
 } p36_tensor;
 
 static bool p36_tensor_is_bcq(const p36_tensor *t) {
-    return t && (t->type == P36_TENSOR_BCQ_NF4B ||
+    return t && (t->type == P36_TENSOR_BCQ_PV3  ||
+                 t->type == P36_TENSOR_BCQ_NF4B ||
                  t->type == P36_TENSOR_BCQ_Q6R  ||
                  t->type == P36_TENSOR_BCQ_Q8R  ||
                  t->type == P36_TENSOR_BCQ_F16);
@@ -865,6 +887,7 @@ struct p36_engine {
     float clover_coreset_top_p;
     void *ink_hparams;
     void *ink_weights;
+    void *mg_weights;
     void *ink_harmonic; /* p36_ink_harmonic_sidecar, Adaptive-Harmonic Orbit-2 sidecar (NULL when off) */
     void *ink_batch;   /* p36_ink_batch_state, batched decode scratch */
     bool warm_weights;
@@ -1179,6 +1202,7 @@ typedef struct {
     uint32_t layer_lo;
     uint32_t layer_hi;
     void *ink;
+    void *mg;
     /* qwen4exp only (NULL otherwise).  q4_x is the 4-stream residual
      * [cap][4][n_embd]; xn/gate are the mixer's normalised streams and
      * sigmoid gates (PLE reuses them for gated/key).  q4_ple_state is the
@@ -1443,6 +1467,7 @@ static uint32_t p36_engine_gpu_prefill_cap(const p36_engine *e) {
     uint32_t cap;
     if (e->prefill_cap_override) cap = e->prefill_cap_override;
     else if (e->variant == P36_VARIANT_INKLING2_LOOP && !getenv("P36_VK_PREFILL_CHUNK")) cap = 1024;
+    else if (e->variant == P36_VARIANT_MUSE_GLIMMER && !getenv("P36_VK_PREFILL_CHUNK")) cap = 256;
     else if (e->ssd_streaming && !getenv("P36_VK_PREFILL_CHUNK")) cap = 512;
     /* Qwen4 BCQ: TILE_N=64 MoE GEMMs + coalesced q6r/q8r_mm gain +18-32% at 1024 vs 512.
      * Qwen4 GGUF: 512 beat 1024 on every interleaved pair (pp1536 692-720 vs

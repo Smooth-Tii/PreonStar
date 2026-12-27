@@ -1454,6 +1454,13 @@ void p36_engine_close(p36_engine *e) {
     free(e->chat_template);
     free(e->ink_hparams);
     free(e->ink_weights);
+#ifdef P36_HAVE_CUDA
+    if (e->mg_weights && ((p36_mg_weights *)e->mg_weights)->cuda_ctx) {
+        p36_mg_cuda_destroy((p36_mg_cuda_ctx *)((p36_mg_weights *)e->mg_weights)->cuda_ctx);
+        ((p36_mg_weights *)e->mg_weights)->cuda_ctx = NULL;
+    }
+#endif
+    free(e->mg_weights);
     p36_inkling2_harmonic_free(e);
     p36_ssd_memory_lock_release(&e->simulated_memory);
     free(e);
@@ -1567,6 +1574,7 @@ const char *p36_engine_model_name(p36_engine *e) {
     if (e && e->variant == P36_VARIANT_27B) return "qwen3.6-27b";
     if (e && e->variant == P36_VARIANT_CLOVER_35B_A3B) return "clover-35b-a3b";
     if (e && e->variant == P36_VARIANT_INKLING2_LOOP) return "inkling-2-mini";
+    if (e && e->variant == P36_VARIANT_MUSE_GLIMMER) return "muse-glimmer-1.5-30b";
     if (e && e->variant == P36_VARIANT_QWEN4EXP) return "qwen4-35b-a3b";
     return "qwen3.6-35b-a3b";
 }
@@ -1580,6 +1588,9 @@ int p36_engine_model_id(p36_engine *e) {
 
 uint32_t p36_engine_prefill_chunk(p36_engine *e) {
     if (!e) return 0;
+#ifdef P36_HAVE_CUDA
+    if (e->backend == P36_BACKEND_CUDA) return p36_engine_gpu_prefill_cap(e);
+#endif
 #ifndef P36_NO_GPU
     if (p36_engine_uses_vulkan_runtime(e)) return p36_engine_gpu_prefill_cap(e);
 #endif
@@ -1832,7 +1843,7 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0 || ctx_size > P36_CONTEXT_ALLOC_MAX) return 1;
     uint64_t reserved = 0;
 #ifndef P36_NO_GPU
-    if (!p36_streaming_reserve_session(e, ctx_size, &reserved)) {
+    if (e->backend != P36_BACKEND_CUDA && !p36_streaming_reserve_session(e, ctx_size, &reserved)) {
         fprintf(stderr, "p36: requested context leaves insufficient SSD streaming memory\n");
         return 1;
     }
@@ -1846,7 +1857,9 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     memset(s->logits, 0, (size_t)P36_N_VOCAB * sizeof(*s->logits));
     s->logits_host_valid = true;
     s->gpu_top2_valid = false;
-    if (p36_engine_uses_vulkan_runtime(e)) {
+    if (e->backend == P36_BACKEND_CUDA) {
+        s->runtime = (void *)1; /* CUDA state lives on e->mg_weights->cuda_ctx */
+    } else if (p36_engine_uses_vulkan_runtime(e)) {
 #ifdef P36_NO_GPU
         s->runtime = NULL;
 #else

@@ -1458,7 +1458,13 @@ static void p36_session_reset_runtime(p36_session *s) {
     s->logits_stale = false;
     s->logits_host_valid = false;
     s->gpu_top2_valid = false;
-    if (p36_engine_uses_vulkan_runtime(s->engine)) {
+    if (s->engine->backend == P36_BACKEND_CUDA) {
+#ifdef P36_HAVE_CUDA
+        if (s->engine->mg_weights && ((p36_mg_weights *)s->engine->mg_weights)->cuda_ctx) {
+            p36_mg_cuda_reset_kv((p36_mg_cuda_ctx *)((p36_mg_weights *)s->engine->mg_weights)->cuda_ctx);
+        }
+#endif
+    } else if (p36_engine_uses_vulkan_runtime(s->engine)) {
 #ifndef P36_NO_GPU
         (void)p36_vulkan_runtime_reset((p36_vulkan_runtime *)s->runtime);
 #endif

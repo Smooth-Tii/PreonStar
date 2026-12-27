@@ -42,6 +42,14 @@ GPU_CFLAGS += -DP36_VERSION='"$(P36_VERSION)"'
 VULKAN_CFLAGS ?=
 LDLIBS ?= -lm -pthread
 GPU_LDLIBS := $(LDLIBS) -ldl -lvulkan
+WITH_CUDA ?= 0
+NVCC ?= /opt/cuda/bin/nvcc
+CUDA_DIR ?= /opt/cuda
+CUDA_ARCH ?= native
+ifeq ($(WITH_CUDA),1)
+GPU_CFLAGS += -DP36_HAVE_CUDA=1
+GPU_LDLIBS += -L$(CUDA_DIR)/lib64 -Wl,-rpath,$(CUDA_DIR)/lib64 -lcudart -lcublas -lstdc++
+endif
 HAVE_LIBURING := $(shell printf '#include <liburing.h>\nint main(void){return 0;}\n' | $(CC) -x c - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
 ifeq ($(HAVE_LIBURING),1)
 GPU_CFLAGS += -DP36_HAVE_LIBURING=1
@@ -451,6 +459,10 @@ VULKAN_SHADERS := \
 	vulkan/recur_norm_gate_sigmoid.spv \
 	vulkan/recur_norm_gate_q8_k_sigmoid.spv \
 	vulkan/bcq_wht32.spv \
+	vulkan/bcq_dense_pv3.spv \
+	vulkan/bcq_dense_pv3_m8.spv \
+	vulkan/bcq_dense_pv3_m16.spv \
+	vulkan/bcq_dense_pv3_mm.spv \
 	vulkan/bcq_dense_nf4b.spv \
 	vulkan/bcq_dense_nf4b_m8.spv \
 	vulkan/bcq_dense_nf4b_m16.spv \
@@ -462,6 +474,14 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q6r_m4.spv \
 	vulkan/bcq_dense_q6r_m8.spv \
 	vulkan/bcq_dense_q6r_m16.spv \
+	vulkan/bcq_dense_nf4b_mm.spv \
+	vulkan/bcq_mg_qk_norm_rope_kv.spv \
+	vulkan/bcq_mg_attn.spv \
+	vulkan/bcq_mg_attn_split.spv \
+	vulkan/bcq_mg_attn_combine.spv \
+	vulkan/bcq_rms_norm.spv \
+	vulkan/bcq_mg_post_add_pre_norm.spv \
+	vulkan/bcq_mg_logit_post.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
 	vulkan/bcq_dense_q6r_f32.spv \
 	vulkan/bcq_dense_q6r_f32_w64.spv \
@@ -598,6 +618,42 @@ SPV_VK13 := \
 	vulkan/inkling2_moe_down_reduce_conv.spv
 
 $(SPV_VK13): vulkan/%.spv: vulkan/%.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_pv3.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=4 -DBM=1 -o $@ $<
+
+vulkan/bcq_dense_pv3_m8.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=4 -DBM=8 -o $@ $<
+
+vulkan/bcq_dense_pv3_m16.spv: vulkan/bcq_dense.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=4 -DBM=16 -o $@ $<
+
+vulkan/bcq_dense_pv3_mm.spv: vulkan/bcq_dense_pv3_mm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_nf4b_mm.spv: vulkan/bcq_dense_nf4b_mm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_mg_qk_norm_rope_kv.spv: vulkan/bcq_mg_qk_norm_rope_kv.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_mg_attn.spv: vulkan/bcq_mg_attn.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DMG_SPLIT_K=0 -o $@ $<
+
+vulkan/bcq_mg_attn_split.spv: vulkan/bcq_mg_attn.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DMG_SPLIT_K=1 -o $@ $<
+
+vulkan/bcq_mg_attn_combine.spv: vulkan/bcq_mg_attn_combine.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_rms_norm.spv: vulkan/bcq_rms_norm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_mg_post_add_pre_norm.spv: vulkan/bcq_mg_post_add_pre_norm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_mg_logit_post.spv: vulkan/bcq_mg_logit_post.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_dense_nf4b.spv: vulkan/bcq_dense.comp
@@ -1359,6 +1415,12 @@ vulkan/attn_decode_fa_f16_gqa8.spv: vulkan/attn_decode_fa.comp
 # Vulkan is the default backend. CORE_OBJS holds the GPU engine; CPU_CORE_OBJS
 # is the -DP36_NO_GPU reference build selected by `make cpu`.
 CORE_OBJS := p36_gpu_core.o p36_vulkan.o p36_image.o p36_rpc.o p36_ckpt.o p36_power_hint.o p36_expertprof.o p36_mflashkv.o
+ifeq ($(WITH_CUDA),1)
+CORE_OBJS += p36_mg_cuda.o
+endif
+
+p36_mg_cuda.o: src/p36_mg_cuda.cu src/p36_mg_cuda.h
+	$(NVCC) -O3 --use_fast_math -arch=$(CUDA_ARCH) -Isrc -c -o $@ $<
 CPU_CORE_OBJS := p36_cpu.o p36_image.o p36_power_hint.o p36_expertprof.o
 
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
@@ -1471,7 +1533,7 @@ tests/test_payload_roundtrip: tests/test_payload_roundtrip.c p36_ssd.o p36_promp
 	$(CC) $(GPU_CFLAGS) -I. -o $@ tests/test_payload_roundtrip.c p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 # Pipeline-stage worker and test coordinator (docs/distributed-inference.md).
-p36_stage.o: src/p36_stage.c src/p36_cli_args.h src/p36_stage_qwen4.inc src/core/p36_q4snap_fmt.h src/p36_qstage_proto.h src/p36_qstage_sample.h src/p36_qstage_pick.h src/p36.h src/p36_rpc.h src/p36_ckpt.h src/p36_ckpt_rep.h src/core/p36_rpc_boundary.h
+p36_stage.o: src/p36_stage.c src/p36_cli_args.h src/p36_stage_qwen4.inc src/p36_stage_mg.inc src/core/p36_q4snap_fmt.h src/p36_qstage_proto.h src/p36_qstage_sample.h src/p36_qstage_pick.h src/p36.h src/p36_rpc.h src/p36_ckpt.h src/p36_ckpt_rep.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
 
 p36-stage: p36_stage.o p36_ckpt_rep.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)

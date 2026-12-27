@@ -1880,6 +1880,25 @@ int p36_gpu_bcq_register_draft_scripts(int32_t hot_id, const uint8_t *vocab_cats
 int p36_gpu_bcq_dense_hot_masked_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                                         int32_t dense_id, uint32_t M, uint8_t script_mask,
                                         uint8_t *last_gpu_mask);
+int p36_gpu_mg_qk_norm_rope_kv_tensor(p36_gpu_tensor *q, const p36_gpu_tensor *k_in,
+                                      const p36_gpu_tensor *v_in, p36_gpu_tensor *k_cache,
+                                      p36_gpu_tensor *v_cache, uint32_t pos0, uint32_t n_tok,
+                                      uint32_t n_q, uint32_t n_kv, uint32_t win,
+                                      float eps, float qk_scale, float rope_theta);
+int p36_gpu_mg_attn_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *q,
+                           const p36_gpu_tensor *k_cache, const p36_gpu_tensor *v_cache,
+                           uint32_t pos0, uint32_t n_tok, uint32_t n_q, uint32_t n_kv,
+                           uint32_t win, float scale);
+int p36_gpu_mg_logit_post_tensor(p36_gpu_tensor *logits, uint32_t n, float mult, float softcap);
+int p36_gpu_bcq_rms_norm_rows_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                                     const void *model_map, uint64_t model_size,
+                                     uint64_t weight_offset, uint32_t has_weight,
+                                     uint32_t n, uint32_t rows, float eps);
+int p36_gpu_mg_post_add_pre_norm_tensor(p36_gpu_tensor *h, p36_gpu_tensor *norm_out,
+                                        const p36_gpu_tensor *proj_in,
+                                        const void *model_map, uint64_t model_size,
+                                        uint64_t w_post_off, uint64_t w_pre_off, uint32_t has_pre,
+                                        uint32_t n, uint32_t rows, float post_eps, float pre_eps);
 int p36_gpu_bcq_register_head_bucket(int32_t hot_id, int32_t cold_id, const uint32_t *perm, uint32_t V);
 #define P36_GPU_FH_TOPK 32u
 int p36_gpu_bcq_flashhead_top2(const p36_gpu_tensor *h, uint32_t top_p,

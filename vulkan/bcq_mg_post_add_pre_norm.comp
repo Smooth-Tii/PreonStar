@@ -1,0 +1,109 @@
+#version 450
+/* Fused Muse-Glimmer post_norm + residual_add + optional next pre_norm in ONE dispatch:
+ *   h_new    = h + rmsnorm(proj, post_eps) * w_post
+ *   norm_out = rmsnorm(h_new, pre_eps) * w_pre     (when has_pre != 0)
+ *
+ * Portable Vulkan 4.5 FP32 vec4, local_size_x = 256 (8 wave32 subgroups).
+ * Dispatch: (n_rows, 1, 1). Caches up to 7 vec4s/thread (n <= 7168) in registers. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer ProjBuf { vec4 p4[]; };
+layout(std430, binding = 1) readonly  buffer WPost   { vec4 wp4[]; };
+layout(std430, binding = 2)           buffer HBuf    { vec4 h4[]; };
+layout(std430, binding = 3) readonly  buffer WPre    { vec4 wpre4[]; };
+layout(std430, binding = 4) writeonly buffer NormOut { vec4 out4[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint has_pre;
+    float post_eps;
+    float pre_eps;
+} pc;
+
+shared float sh_s[8];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint n4  = pc.n >> 2u;
+    const uint base4 = row * n4;
+
+    if (n4 <= 1792u) {
+        vec4 r[7];
+        float ss1 = 0.0;
+        [[unroll]] for (uint k = 0u; k < 7u; k++) {
+            const uint i = lid + k * 256u;
+            if (i < n4) {
+                const vec4 v = p4[base4 + i];
+                r[k] = v;
+                ss1 += dot(v, v);
+            }
+        }
+        const float ws1 = subgroupAdd(ss1);
+        if (gl_SubgroupInvocationID == 0u) sh_s[gl_SubgroupID] = ws1;
+        barrier();
+        const float tot1 = (sh_s[0] + sh_s[1]) + (sh_s[2] + sh_s[3])
+                         + (sh_s[4] + sh_s[5]) + (sh_s[6] + sh_s[7]);
+        const float sc1 = inversesqrt(tot1 / float(pc.n) + pc.post_eps);
+
+        float ss2 = 0.0;
+        [[unroll]] for (uint k = 0u; k < 7u; k++) {
+            const uint i = lid + k * 256u;
+            if (i < n4) {
+                const vec4 hv = h4[base4 + i] + (r[k] * sc1) * wp4[i];
+                h4[base4 + i] = hv;
+                r[k] = hv;
+                ss2 += dot(hv, hv);
+            }
+        }
+        if (pc.has_pre != 0u) {
+            const float ws2 = subgroupAdd(ss2);
+            barrier(); /* ensure sh_s read from pass 1 completed across all warps */
+            if (gl_SubgroupInvocationID == 0u) sh_s[gl_SubgroupID] = ws2;
+            barrier();
+            const float tot2 = (sh_s[0] + sh_s[1]) + (sh_s[2] + sh_s[3])
+                             + (sh_s[4] + sh_s[5]) + (sh_s[6] + sh_s[7]);
+            const float sc2 = inversesqrt(tot2 / float(pc.n) + pc.pre_eps);
+            [[unroll]] for (uint k = 0u; k < 7u; k++) {
+                const uint i = lid + k * 256u;
+                if (i < n4) out4[base4 + i] = (r[k] * sc2) * wpre4[i];
+            }
+        }
+        return;
+    }
+
+    float ss1 = 0.0;
+    for (uint i = lid; i < n4; i += 256u) {
+        const vec4 v = p4[base4 + i];
+        ss1 += dot(v, v);
+    }
+    const float ws1 = subgroupAdd(ss1);
+    if (gl_SubgroupInvocationID == 0u) sh_s[gl_SubgroupID] = ws1;
+    barrier();
+    const float tot1 = (sh_s[0] + sh_s[1]) + (sh_s[2] + sh_s[3])
+                     + (sh_s[4] + sh_s[5]) + (sh_s[6] + sh_s[7]);
+    const float sc1 = inversesqrt(tot1 / float(pc.n) + pc.post_eps);
+
+    float ss2 = 0.0;
+    for (uint i = lid; i < n4; i += 256u) {
+        const vec4 hv = h4[base4 + i] + (p4[base4 + i] * sc1) * wp4[i];
+        h4[base4 + i] = hv;
+        ss2 += dot(hv, hv);
+    }
+    if (pc.has_pre != 0u) {
+        const float ws2 = subgroupAdd(ss2);
+        barrier();
+        if (gl_SubgroupInvocationID == 0u) sh_s[gl_SubgroupID] = ws2;
+        barrier();
+        const float tot2 = (sh_s[0] + sh_s[1]) + (sh_s[2] + sh_s[3])
+                         + (sh_s[4] + sh_s[5]) + (sh_s[6] + sh_s[7]);
+        const float sc2 = inversesqrt(tot2 / float(pc.n) + pc.pre_eps);
+        for (uint i = lid; i < n4; i += 256u) {
+            out4[base4 + i] = (h4[base4 + i] * sc2) * wpre4[i];
+        }
+    }
+}

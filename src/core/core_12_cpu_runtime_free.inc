@@ -327,12 +327,17 @@ static bool p36_inkling2_vulkan_runtime_reset(p36_vulkan_runtime *rt);
 static void p36_inkling2_vulkan_runtime_free(p36_vulkan_runtime *rt);
 static p36_vulkan_runtime *p36_inkling2_vulkan_runtime_create(int ctx_size, uint32_t prefill_cap);
 static bool p36_inkling2_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt, uint32_t need, uint32_t limit, uint32_t rows);
+static bool p36_mg_vulkan_runtime_reset(p36_vulkan_runtime *rt);
+static void p36_mg_vulkan_runtime_free(p36_vulkan_runtime *rt);
+static p36_vulkan_runtime *p36_mg_vulkan_runtime_create(int ctx_size, uint32_t prefill_cap);
+static bool p36_mg_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt, uint32_t need, uint32_t limit, uint32_t rows);
 
 static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
     uint64_t state_dim = (uint64_t)P36_N_SSM_STATE * P36_N_SSM_STATE * P36_N_SSM_DT_RANK;
     uint64_t state_bytes;
     if (!rt) return false;
     if (rt->ink) return p36_inkling2_vulkan_runtime_reset(rt);
+    if (rt->mg) return p36_mg_vulkan_runtime_reset(rt);
     rt->inp_q8_valid = false;
     rt->q4_snap_gen++;   /* a reset invalidates every stage snapshot slot */
     state_bytes = state_dim * (rt->recur_state_f16 ? sizeof(uint16_t) : sizeof(float));
@@ -359,6 +364,10 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     if (!rt) return;
     if (rt->ink) {
         p36_inkling2_vulkan_runtime_free(rt);
+        return;
+    }
+    if (rt->mg) {
+        p36_mg_vulkan_runtime_free(rt);
         return;
     }
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
@@ -582,6 +591,9 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     if (ctx_size <= 0 || !p36_gpu_init()) return NULL;
     if (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) {
         return p36_inkling2_vulkan_runtime_create(ctx_size, prefill_cap);
+    }
+    if (g_p36_shape.variant == P36_VARIANT_MUSE_GLIMMER) {
+        return p36_mg_vulkan_runtime_create(ctx_size, prefill_cap);
     }
     if (layer_hi > P36_N_LAYER || layer_lo >= layer_hi) {
         layer_lo = 0;

@@ -681,7 +681,22 @@ static bool p36_bcq_vocab_load(p36_vocab *vocab, const char *dir, int eos_id_hin
 
     vocab->bos_id = -1;
     vocab->add_bos = false;
-    if (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) {
+    if (g_p36_shape.variant == P36_VARIANT_MUSE_GLIMMER) {
+        vocab->bos_id          = vocab_lookup_opt(vocab, "<|begin_of_text|>");
+        if (vocab->bos_id < 0) vocab->bos_id = 200000;
+        vocab->add_bos         = true;
+        vocab->im_start_id     = vocab_lookup_opt(vocab, "<|start|>");
+        vocab->im_end_id       = vocab_lookup_opt(vocab, "<|eot|>");
+        vocab->think_start_id  = -1;
+        vocab->think_end_id    = vocab_lookup_opt(vocab, "<|eom|>");
+        vocab->text_start_id   = vocab_lookup_opt(vocab, "<|message|>");
+        vocab->vision_start_id = vocab_lookup_opt(vocab, "<|patch|>");
+        vocab->vision_end_id   = -1;
+        vocab->image_pad_id    = vocab->vision_start_id;
+        vocab->video_pad_id    = vocab_lookup_opt(vocab, "<|video|>");
+        vocab->eos_id          = eos_id_hint >= 0 ? eos_id_hint
+                               : (vocab->im_end_id >= 0 ? vocab->im_end_id : 200001);
+    } else if (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) {
         vocab->im_start_id     = vocab_lookup_opt(vocab, "<|message_model|>");
         vocab->im_end_id       = vocab_lookup_opt(vocab, "<|end_message|>");
         vocab->think_start_id  = vocab_lookup_opt(vocab, "<|content_thinking|>");
@@ -850,6 +865,9 @@ static bool bcq_parse_manifest(bcq_manifest *mf, const char *dir) {
                         else if (strcmp(fbuf, "cb_down_pv25") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_dn_pv25, 32);
                         else if (strcmp(fbuf, "cb_gate_up_pv3") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_gu_pv3, 64);
                         else if (strcmp(fbuf, "cb_down_pv3") == 0) ok = bcq_parse_f64_2d(&c, mf->cb_dn_pv3, 64);
+                        else if (strcmp(fbuf, "cb_pv2") == 0) { ok = bcq_parse_f64_2d(&c, mf->cb_gu_pv2, 16); if (ok) memcpy(mf->cb_dn_pv2, mf->cb_gu_pv2, sizeof(mf->cb_dn_pv2)); }
+                        else if (strcmp(fbuf, "cb_pv25") == 0) { ok = bcq_parse_f64_2d(&c, mf->cb_gu_pv25, 32); if (ok) memcpy(mf->cb_dn_pv25, mf->cb_gu_pv25, sizeof(mf->cb_dn_pv25)); }
+                        else if (strcmp(fbuf, "cb_pv3") == 0) { ok = bcq_parse_f64_2d(&c, mf->cb_gu_pv3, 64); if (ok) memcpy(mf->cb_dn_pv3, mf->cb_gu_pv3, sizeof(mf->cb_dn_pv3)); }
                         else ok = bcq_j_skip(&c);
                         if (!ok) break;
                         if (bcq_j_eat(&c, ',')) continue;
@@ -1082,6 +1100,7 @@ static uint32_t bcq_find_signs_off(const bcq_sign_entry *tab, uint32_t n, const 
 }
 
 static uint32_t bcq_codec_to_p36_type(uint32_t cid) {
+    if (cid == 4u) return P36_TENSOR_BCQ_PV3;
     if (cid == 6u) return P36_TENSOR_BCQ_NF4B;
     if (cid == 7u) return P36_TENSOR_BCQ_Q6R;
     if (cid == 8u) return P36_TENSOR_BCQ_Q8R;
@@ -1966,6 +1985,506 @@ static bool p36_bcq_engine_load_inkling2(p36_engine *e, const p36_engine_options
     return true;
 }
 
+
+static bool p36_bcq_engine_load_muse_glimmer(p36_engine *e, const p36_engine_options *opt,
+                                             bcq_manifest *mf, const char *dir, double t0,
+                                             bcq_load_prof_acc *lp) {
+    (void)lp;
+    if (mf->n_layers != P36_SHAPE_MUSE_GLIMMER.n_layer || !mf->has_cb) {
+        fprintf(stderr, "p36: BCQ MuseGlimmer: invalid n_layers=%u or missing codebooks\n", mf->n_layers);
+        return false;
+    }
+    for (uint32_t i = 0; i < mf->n_tensors; i++) {
+        const bcq_tmeta *tm = &mf->tensors[i];
+        if (strcmp(tm->codec, "raw") == 0 || strcmp(tm->codec, "bf16_u16") == 0) continue;
+        if (tm->codec_id != 4u && tm->codec_id != 6u && tm->codec_id != 7u && tm->codec_id != 8u) {
+            fprintf(stderr, "p36: BCQ MuseGlimmer: unsupported dense codec '%s' (id=%u) on %s\n",
+                    tm->codec, tm->codec_id, tm->name);
+            return false;
+        }
+    }
+
+    g_p36_shape = P36_SHAPE_MUSE_GLIMMER;
+    e->variant = P36_VARIANT_MUSE_GLIMMER;
+    e->model.is_bcq = true;
+    e->model.fd = -1;
+    e->model.bcq_head_fd = -1;
+    e->model.bcq_dir = p36_strdup(dir);
+    e->model.version = (uint32_t)mf->format_version;
+    e->model.owned = true;
+    {
+        const char *base = strrchr(dir, '/');
+        e->model.bcq_model_name = p36_strdup(base && base[1] ? base + 1 : dir);
+    }
+
+    int gen_eos_id = 200008; /* <|eot|> */
+    bcq_load_chat_template(e, opt, mf, dir);
+    if (!p36_bcq_vocab_load(&e->vocab, dir, gen_eos_id)) return false;
+
+    size_t dlen = strlen(dir);
+    char *trunk_path = xmalloc(dlen + 64);
+    char *head_path = xmalloc(dlen + 64);
+    snprintf(trunk_path, dlen + 64, "%s/trunk.safetensors", dir);
+    snprintf(head_path, dlen + 64, "%s/head.safetensors", dir);
+    bcq_st_file trunk_st, head_st;
+    memset(&head_st, 0, sizeof(head_st));
+    head_st.fd = -1;
+    if (!bcq_st_open(&trunk_st, trunk_path) || !bcq_st_open(&head_st, head_path)) {
+        fprintf(stderr, "p36: BCQ MuseGlimmer: cannot open trunk/head safetensors in %s\n", dir);
+        bcq_st_close(&trunk_st, false);
+        bcq_st_close(&head_st, false);
+        free(trunk_path); free(head_path);
+        return false;
+    }
+    free(trunk_path); free(head_path);
+
+    p36_mg_weights *mw = xcalloc(1, sizeof(*mw));
+    e->mg_weights = mw;
+    mw->n_layer = 52u;
+    mw->n_embd = 6656u;
+    mw->n_ff = 19968u;
+    mw->n_head = 32u;
+    mw->n_head_kv = 2u;
+    mw->n_head_dim = 128u;
+    mw->n_vocab = 202048u;
+    mw->swa_win = 2048u;
+    mw->stage_lo = 0u;
+    mw->stage_hi = mw->n_layer;
+    if (opt->stage_il_end > opt->stage_il_start) {
+        if (opt->stage_il_end > mw->n_layer) {
+            fprintf(stderr, "p36: BCQ MuseGlimmer: bad stage range [%u, %u)\n",
+                    opt->stage_il_start, opt->stage_il_end);
+            return false;
+        }
+        mw->stage_lo = opt->stage_il_start;
+        mw->stage_hi = opt->stage_il_end;
+    }
+    g_p36_mg_stage_lo = mw->stage_lo;
+    g_p36_mg_stage_hi = mw->stage_hi;
+    mw->rms_eps = 1.0e-5f;
+    mw->post_norm_eps = 1.0e-8f;
+    mw->qk_scale = 3.87f;
+    mw->rope_theta = 500000.0f;
+    mw->output_multiplier = 0.19611613513818404f;
+    mw->softcap = 20.0f;
+
+    const uint32_t H = mw->n_embd;
+    const uint32_t Q = mw->n_head * mw->n_head_dim;
+    const uint32_t KV = mw->n_head_kv * mw->n_head_dim;
+    const uint32_t I = mw->n_ff;
+
+    bcq_raw_builder rb;
+    memset(&rb, 0, sizeof(rb));
+    rb.cap = 32u << 20; /* 52*4 + 1 norms of 6656 F32 = ~5.5 MiB */
+    rb.buf = xcalloc(1, (size_t)rb.cap);
+    rb.cap_tensors = 1024u;
+    rb.tensors = xcalloc(rb.cap_tensors, sizeof(*rb.tensors));
+
+    e->model.bcq_head_fd = head_st.fd;
+    e->model.bcq_head_map = head_st.map;
+    e->model.bcq_head_size = head_st.file_size;
+
+    {
+        const bcq_tmeta *tm = bcq_mf_find(mf, "embed_tokens.weight");
+        const bcq_st_entry *se = tm ? bcq_st_find(&head_st, tm->key) : NULL;
+        if (!tm || !se) p36_die("BCQ MuseGlimmer: missing embed_tokens.weight");
+        uint64_t abs_off = head_st.data_base + se->off_start;
+        uint64_t nbytes = se->off_end - se->off_start;
+        mw->token_embd = bcq_add_tensor_slot(&rb, "token_embd.weight", P36_TENSOR_BF16,
+                                             2, H, mw->n_vocab, abs_off, nbytes, -1, true);
+#ifdef MADV_RANDOM
+        madvise((void *)(head_st.map + abs_off), (size_t)nbytes, MADV_RANDOM);
+#endif
+    }
+
+    mw->output_norm = bcq_copy_raw_tensor(&rb, &trunk_st, mf, "norm.weight", P36_TENSOR_F32, 1, H, 0, 0);
+    bcq_st_close(&trunk_st, true);
+
+    uint64_t total_gpu_bytes = 0;
+#ifdef P36_HAVE_CUDA
+    if (opt->backend == P36_BACKEND_CUDA) {
+        const uint32_t max_ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096u;
+        const uint32_t max_chunk = opt->prefill_chunk > 0 ? opt->prefill_chunk : 256u;
+        p36_mg_cuda_ctx *cc = p36_mg_cuda_create(
+            opt->cuda_device, mw->stage_lo, mw->stage_hi, max_ctx, max_chunk,
+            mw->n_layer, H, I, mw->n_head, mw->n_head_kv, mw->n_head_dim,
+            mw->n_vocab, mw->swa_win, mw->rms_eps, mw->post_norm_eps,
+            mw->qk_scale, mw->rope_theta, mw->output_multiplier, mw->softcap);
+        if (!cc) return false;
+        mw->cuda_ctx = cc;
+
+        uint32_t max_signs = mw->n_layer * 6u + 4u;
+        bcq_sign_entry *sign_tab = xcalloc(max_signs, sizeof(*sign_tab));
+        uint32_t n_signs = 0u;
+        uint64_t signs_words_cap = (uint64_t)mw->n_layer * (208u + 128u + 208u + 624u) + 512u;
+        uint32_t *signs_packed = xmalloc((size_t)signs_words_cap * sizeof(uint32_t));
+        uint32_t s_off = 0u;
+        const bool has_head = (mw->stage_hi == mw->n_layer);
+        const bcq_tmeta *cold_tm = (has_head && mf->has_hb) ? bcq_mf_find(mf, "lm_head_cold.weight") : NULL;
+        if (cold_tm && cold_tm->rotate && cold_tm->signs_key[0]) {
+            const bcq_st_entry *se = bcq_st_find(&head_st, cold_tm->signs_key);
+            if (!se) p36_die("BCQ MuseGlimmer CUDA: missing head signs");
+            uint64_t sb = 0;
+            const uint8_t *sp = bcq_st_ptr(&head_st, se, &sb);
+            uint32_t nw = (uint32_t)(sb / 4u);
+            snprintf(sign_tab[n_signs].key, sizeof(sign_tab[n_signs].key), "%s", se->name);
+            sign_tab[n_signs].word_off = s_off;
+            memcpy(signs_packed + s_off, sp, (size_t)sb);
+            s_off += nw;
+            n_signs++;
+        }
+
+        char *lpath = xmalloc(dlen + 64);
+        for (uint32_t il = mw->stage_lo; il < mw->stage_hi; il++) {
+            snprintf(lpath, dlen + 64, "%s/layers/layer_%02u.safetensors", dir, il);
+            bcq_st_file lst;
+            if (!bcq_st_open(&lst, lpath)) { free(lpath); free(sign_tab); free(signs_packed); return false; }
+            p36_mg_layer_weights *l = &mw->layer[il];
+            l->is_swa = ((il % 4u) != 3u);
+            l->rope_theta = l->is_swa ? mw->rope_theta : 0.0f;
+            char nm[160];
+            snprintf(nm, sizeof(nm), "layers.%u.input_layernorm.weight", il);
+            l->in_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            snprintf(nm, sizeof(nm), "layers.%u.post_attention_layernorm.weight", il);
+            l->post_attn_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            snprintf(nm, sizeof(nm), "layers.%u.pre_feedforward_layernorm.weight", il);
+            l->pre_ffn_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            snprintf(nm, sizeof(nm), "layers.%u.post_feedforward_layernorm.weight", il);
+            l->post_ffn_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            if (p36_mg_cuda_set_layer_norms(cc, il,
+                    (const float *)(rb.buf + l->in_norm->abs_offset),
+                    (const float *)(rb.buf + l->post_attn_norm->abs_offset),
+                    (const float *)(rb.buf + l->pre_ffn_norm->abs_offset),
+                    (const float *)(rb.buf + l->post_ffn_norm->abs_offset)) != 0) {
+                bcq_st_close(&lst, false); free(lpath); free(sign_tab); free(signs_packed); return false;
+            }
+            for (uint32_t ei = 0; ei < lst.n_entries; ei++) {
+                const bcq_st_entry *se = &lst.entries[ei];
+                if (strncmp(se->name, "signs__", 7) != 0) continue;
+                uint64_t sb = 0;
+                const uint8_t *sp = bcq_st_ptr(&lst, se, &sb);
+                uint32_t nw = (uint32_t)(sb / 4u);
+                if (n_signs >= max_signs || s_off + nw > signs_words_cap) p36_die("BCQ MuseGlimmer CUDA: signs overflow");
+                snprintf(sign_tab[n_signs].key, sizeof(sign_tab[n_signs].key), "%s", se->name);
+                sign_tab[n_signs].word_off = s_off;
+                memcpy(signs_packed + s_off, sp, (size_t)sb);
+                s_off += nw;
+                n_signs++;
+            }
+            bcq_st_close(&lst, false);
+        }
+
+        uint32_t cb_gu[P36_BCQ_CB_WORDS] = {0};
+        for (int i = 0; i < 16; i++) {
+            cb_gu[i] = (uint32_t)p36_f32_to_f16((float)mf->nf4[i]);
+            cb_gu[32 + i] = (uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv2[i][0]) |
+                            ((uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv2[i][1]) << 16);
+        }
+        for (int i = 0; i < 32; i++) {
+            cb_gu[64 + i] = (uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv25[i][0]) |
+                            ((uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv25[i][1]) << 16);
+        }
+        for (int i = 0; i < 64; i++) {
+            cb_gu[128 + i] = (uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv3[i][0]) |
+                             ((uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv3[i][1]) << 16);
+        }
+        if (p36_mg_cuda_set_codebooks(cc, cb_gu) != 0 ||
+            (s_off > 0u && p36_mg_cuda_set_signs(cc, signs_packed, s_off) != 0) ||
+            p36_mg_cuda_set_output_norm(cc, (const float *)(rb.buf + mw->output_norm->abs_offset), H) != 0) {
+            free(lpath); free(sign_tab); free(signs_packed); return false;
+        }
+        free(signs_packed);
+
+        const char *proj_suffix[8] = {
+            "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+            "self_attn.gate_proj.weight", "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"
+        };
+        for (uint32_t il = mw->stage_lo; il < mw->stage_hi; il++) {
+            snprintf(lpath, dlen + 64, "%s/layers/layer_%02u.safetensors", dir, il);
+            bcq_st_file lst;
+            if (!bcq_st_open(&lst, lpath)) { free(lpath); free(sign_tab); return false; }
+            for (int sl = 0; sl < 8; sl++) {
+                char nm[160];
+                snprintf(nm, sizeof(nm), "layers.%u.%s", il, proj_suffix[sl]);
+                const bcq_tmeta *tm = bcq_mf_find(mf, nm);
+                const bcq_st_entry *se = tm ? bcq_st_find(&lst, tm->key) : NULL;
+                if (!tm || !se) p36_die("BCQ MuseGlimmer CUDA: missing projection tensor");
+                uint64_t nb = 0;
+                const uint8_t *ptr = bcq_st_ptr(&lst, se, &nb);
+                uint32_t soff = tm->rotate ? bcq_find_signs_off(sign_tab, n_signs, tm->signs_key, true) : 0u;
+                int32_t did = p36_mg_cuda_register_dense(cc, ptr, nb, tm->codec_id,
+                                                         (uint32_t)tm->shape[0], (uint32_t)tm->shape[1],
+                                                         tm->hi_off_w, tm->sc_off_w, tm->lpr, soff, tm->rotate ? 1 : 0);
+                if (did < 0 || p36_mg_cuda_bind_layer_proj(cc, il, sl, did) != 0) {
+                    bcq_st_close(&lst, true); free(lpath); free(sign_tab); return false;
+                }
+                total_gpu_bytes += nb;
+            }
+            bcq_st_close(&lst, true);
+        }
+        free(lpath);
+
+        if (has_head) {
+            const bcq_tmeta *htm = bcq_mf_find(mf, "lm_head.weight");
+            const bcq_st_entry *hse = htm ? bcq_st_find(&head_st, htm->key) : NULL;
+            if (!htm || !hse) p36_die("BCQ MuseGlimmer CUDA: missing lm_head");
+            uint64_t hnb = 0;
+            const uint8_t *hptr = bcq_st_ptr(&head_st, hse, &hnb);
+            uint32_t hsoff = htm->rotate ? bcq_find_signs_off(sign_tab, n_signs, htm->signs_key, true) : 0u;
+            int32_t hot_id = p36_mg_cuda_register_dense(cc, hptr, hnb, htm->codec_id,
+                                                        (uint32_t)htm->shape[0], (uint32_t)htm->shape[1],
+                                                        htm->hi_off_w, htm->sc_off_w, htm->lpr, hsoff, htm->rotate ? 1 : 0);
+            total_gpu_bytes += hnb;
+            int32_t cold_id = -1;
+            const uint32_t *perm = NULL;
+            if (mf->has_hb) {
+                const bcq_st_entry *sp = bcq_st_find(&head_st, mf->hb_perm_key);
+                const bcq_st_entry *sc = cold_tm ? bcq_st_find(&head_st, cold_tm->key) : NULL;
+                if (!sp || !sc) p36_die("BCQ MuseGlimmer CUDA: missing head_bucket cold/perm");
+                uint64_t pbytes = 0, cnb = 0;
+                perm = (const uint32_t *)bcq_st_ptr(&head_st, sp, &pbytes);
+                const uint8_t *cptr = bcq_st_ptr(&head_st, sc, &cnb);
+                uint32_t csoff = cold_tm->rotate ? bcq_find_signs_off(sign_tab, n_signs, cold_tm->signs_key, true) : 0u;
+                cold_id = p36_mg_cuda_register_dense(cc, cptr, cnb, cold_tm->codec_id,
+                                                     (uint32_t)cold_tm->shape[0], (uint32_t)cold_tm->shape[1],
+                                                     cold_tm->hi_off_w, cold_tm->sc_off_w, cold_tm->lpr, csoff, cold_tm->rotate ? 1 : 0);
+                total_gpu_bytes += cnb;
+            }
+            if (hot_id < 0 || p36_mg_cuda_bind_lm_head(cc, hot_id, cold_id, perm, mw->n_vocab) != 0) {
+                free(sign_tab); return false;
+            }
+        }
+        free(sign_tab);
+    } else
+#endif
+#ifndef P36_NO_GPU
+    if (p36_backend_uses_graph(opt->backend)) {
+        if (!p36_gpu_init()) return false;
+        p36_gpu_bcq_reset();
+
+        /* Pre-scan signs across layers + head so we upload one packed signs buffer and exact arena plan! */
+        uint32_t max_signs = mw->n_layer * 6u + 4u;
+        bcq_sign_entry *sign_tab = xcalloc(max_signs, sizeof(*sign_tab));
+        uint32_t n_signs = 0u;
+        uint64_t signs_words_cap = (uint64_t)mw->n_layer * (208u + 128u + 208u + 624u) + 512u;
+        uint32_t *signs_packed = xmalloc((size_t)signs_words_cap * sizeof(uint32_t));
+        uint32_t s_off = 0u;
+
+        /* Plan VRAM arena from manifest tensor sizes */
+        uint64_t plan_cap = 1024u;
+        uint64_t *plan = xmalloc((size_t)plan_cap * sizeof(uint64_t));
+        uint32_t plan_n = 0u;
+        plan[plan_n++] = P36_BCQ_CB_WORDS * sizeof(uint32_t);
+        plan[plan_n++] = P36_BCQ_CB_WORDS * sizeof(uint32_t);
+
+        /* Collect signs from head (cold lm_head if bucketed, last stage only) and per-layer safetensors */
+        const bool has_head = (mw->stage_hi == mw->n_layer);
+        const bcq_tmeta *cold_tm = (has_head && mf->has_hb) ? bcq_mf_find(mf, "lm_head_cold.weight") : NULL;
+        if (cold_tm && cold_tm->rotate && cold_tm->signs_key[0]) {
+            const bcq_st_entry *se = bcq_st_find(&head_st, cold_tm->signs_key);
+            if (!se) p36_die("BCQ MuseGlimmer: missing head signs");
+            uint64_t sb = 0;
+            const uint8_t *sp = bcq_st_ptr(&head_st, se, &sb);
+            uint32_t nw = (uint32_t)(sb / 4u);
+            snprintf(sign_tab[n_signs].key, sizeof(sign_tab[n_signs].key), "%s", se->name);
+            sign_tab[n_signs].word_off = s_off;
+            memcpy(signs_packed + s_off, sp, (size_t)sb);
+            s_off += nw;
+            n_signs++;
+        }
+
+        char *lpath = xmalloc(dlen + 64);
+        for (uint32_t il = mw->stage_lo; il < mw->stage_hi; il++) {
+            snprintf(lpath, dlen + 64, "%s/layers/layer_%02u.safetensors", dir, il);
+            bcq_st_file lst;
+            if (!bcq_st_open(&lst, lpath)) {
+                fprintf(stderr, "p36: BCQ MuseGlimmer: cannot open %s\n", lpath);
+                free(lpath); free(plan); free(sign_tab); free(signs_packed);
+                return false;
+            }
+            /* Copy 4 pre-added centered norms into raw host arena */
+            p36_mg_layer_weights *l = &mw->layer[il];
+            l->is_swa = ((il % 4u) != 3u);
+            l->rope_theta = l->is_swa ? mw->rope_theta : 0.0f;
+            char nm[160];
+            snprintf(nm, sizeof(nm), "layers.%u.input_layernorm.weight", il);
+            l->in_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            snprintf(nm, sizeof(nm), "layers.%u.post_attention_layernorm.weight", il);
+            l->post_attn_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            snprintf(nm, sizeof(nm), "layers.%u.pre_feedforward_layernorm.weight", il);
+            l->pre_ffn_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+            snprintf(nm, sizeof(nm), "layers.%u.post_feedforward_layernorm.weight", il);
+            l->post_ffn_norm = bcq_copy_raw_tensor(&rb, &lst, mf, nm, P36_TENSOR_F32, 1, H, 0, 0);
+
+            for (uint32_t ei = 0; ei < lst.n_entries; ei++) {
+                const bcq_st_entry *se = &lst.entries[ei];
+                if (strncmp(se->name, "signs__", 7) != 0) continue;
+                uint64_t sb = 0;
+                const uint8_t *sp = bcq_st_ptr(&lst, se, &sb);
+                uint32_t nw = (uint32_t)(sb / 4u);
+                if (n_signs >= max_signs || s_off + nw > signs_words_cap) p36_die("BCQ MuseGlimmer: signs overflow");
+                snprintf(sign_tab[n_signs].key, sizeof(sign_tab[n_signs].key), "%s", se->name);
+                sign_tab[n_signs].word_off = s_off;
+                memcpy(signs_packed + s_off, sp, (size_t)sb);
+                s_off += nw;
+                n_signs++;
+            }
+            bcq_st_close(&lst, false);
+        }
+
+        if (s_off > 0u) plan[plan_n++] = (uint64_t)s_off * sizeof(uint32_t);
+        for (uint32_t i = 0; i < mf->n_tensors; i++) {
+            const bcq_tmeta *tm = &mf->tensors[i];
+            if (strcmp(tm->codec, "raw") == 0 || strcmp(tm->codec, "bf16_u16") == 0) continue;
+            if (strncmp(tm->name, "layers.", 7) == 0) {
+                uint32_t il = (uint32_t)atoi(tm->name + 7);
+                if (il < mw->stage_lo || il >= mw->stage_hi) continue;
+            } else if (strncmp(tm->name, "lm_head", 7) == 0) {
+                if (!has_head) continue;
+            }
+            if (plan_n < plan_cap) plan[plan_n++] = tm->nbytes;
+        }
+        if (has_head && mf->has_hb) {
+            plan[plan_n++] = (uint64_t)mf->hb_n_hot * sizeof(uint32_t);
+            plan[plan_n++] = (uint64_t)(mw->n_vocab - mf->hb_n_hot) * sizeof(uint32_t);
+        }
+        for (uint32_t i = 0; i < plan_n; i++) total_gpu_bytes += plan[i];
+        if (!p36_gpu_bcq_arena_plan(plan, plan_n)) {
+            free(lpath); free(plan); free(sign_tab); free(signs_packed);
+            return false;
+        }
+        free(plan);
+
+        /* Upload codebooks (NF4 + PV2/25/3) */
+        uint32_t cb_gu[P36_BCQ_CB_WORDS] = {0}, cb_dn[P36_BCQ_CB_WORDS] = {0};
+        for (int i = 0; i < 16; i++) {
+            uint16_t h16 = p36_f32_to_f16((float)mf->nf4[i]);
+            cb_gu[i] = cb_dn[i] = (uint32_t)h16;
+            cb_gu[32 + i] = cb_dn[32 + i] =
+                (uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv2[i][0]) |
+                ((uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv2[i][1]) << 16);
+        }
+        for (int i = 0; i < 32; i++) {
+            cb_gu[64 + i] = cb_dn[64 + i] =
+                (uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv25[i][0]) |
+                ((uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv25[i][1]) << 16);
+        }
+        for (int i = 0; i < 64; i++) {
+            cb_gu[128 + i] = cb_dn[128 + i] =
+                (uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv3[i][0]) |
+                ((uint32_t)p36_f32_to_f16((float)mf->cb_gu_pv3[i][1]) << 16);
+        }
+        if (!p36_gpu_bcq_set_codebooks(cb_gu, cb_dn)) {
+            free(lpath); free(sign_tab); free(signs_packed);
+            return false;
+        }
+        if (s_off > 0u) {
+            if (!p36_gpu_bcq_set_signs(signs_packed, s_off)) {
+                free(lpath); free(sign_tab); free(signs_packed);
+                return false;
+            }
+        }
+        free(signs_packed);
+
+        /* Upload each layer's 8 dense BCQ projections and drop its page cache immediately */
+        for (uint32_t il = mw->stage_lo; il < mw->stage_hi; il++) {
+            snprintf(lpath, dlen + 64, "%s/layers/layer_%02u.safetensors", dir, il);
+            bcq_st_file lst;
+            if (!bcq_st_open(&lst, lpath)) { free(lpath); free(sign_tab); return false; }
+            p36_mg_layer_weights *l = &mw->layer[il];
+            char nm[160];
+            snprintf(nm, sizeof(nm), "layers.%u.self_attn.q_proj.weight", il);
+            l->attn_q    = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, H, Q);
+            snprintf(nm, sizeof(nm), "layers.%u.self_attn.k_proj.weight", il);
+            l->attn_k    = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, H, KV);
+            snprintf(nm, sizeof(nm), "layers.%u.self_attn.v_proj.weight", il);
+            l->attn_v    = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, H, KV);
+            snprintf(nm, sizeof(nm), "layers.%u.self_attn.gate_proj.weight", il);
+            l->attn_gate = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, H, Q);
+            snprintf(nm, sizeof(nm), "layers.%u.self_attn.o_proj.weight", il);
+            l->attn_o    = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, Q, H);
+            snprintf(nm, sizeof(nm), "layers.%u.mlp.gate_proj.weight", il);
+            l->mlp_gate  = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, H, I);
+            snprintf(nm, sizeof(nm), "layers.%u.mlp.up_proj.weight", il);
+            l->mlp_up    = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, H, I);
+            snprintf(nm, sizeof(nm), "layers.%u.mlp.down_proj.weight", il);
+            l->mlp_down  = bcq_upload_dense_tensor(&rb, &lst, mf, nm, sign_tab, n_signs, I, H);
+            bcq_st_close(&lst, true);
+        }
+        free(lpath);
+
+        /* Upload lm_head (last stage only: bucketed hot q8r + cold nf4b OR full q8r) */
+        if (!has_head) {
+            mw->output = NULL;
+        } else if (mf->has_hb) {
+            const bcq_st_entry *sp = bcq_st_find(&head_st, mf->hb_perm_key);
+            if (!sp || !cold_tm) p36_die("BCQ MuseGlimmer: head_bucket missing perm or lm_head_cold");
+            mw->output = bcq_upload_dense_tensor(&rb, &head_st, mf, "lm_head.weight", sign_tab, n_signs, H, mf->hb_n_hot);
+            uint64_t pbytes = 0;
+            const uint32_t *perm = (const uint32_t *)bcq_st_ptr(&head_st, sp, &pbytes);
+            if (pbytes != (uint64_t)mw->n_vocab * sizeof(uint32_t))
+                p36_die("BCQ MuseGlimmer: head_bucket perm length != vocab_size");
+            const bcq_st_entry *sc = bcq_st_find(&head_st, cold_tm->key);
+            if (!sc) p36_die("BCQ MuseGlimmer: head_bucket missing lm_head_cold blob");
+            uint64_t cbytes = 0;
+            const uint8_t *cdata = bcq_st_ptr(&head_st, sc, &cbytes);
+            uint32_t cold_soff = cold_tm->rotate ? bcq_find_signs_off(sign_tab, n_signs, cold_tm->signs_key, true) : 0u;
+            int32_t cold_id = p36_gpu_bcq_register_dense(cdata, cbytes, cold_tm->codec_id,
+                                                         cold_tm->shape[0], cold_tm->shape[1],
+                                                         cold_tm->hi_off_w, cold_tm->sc_off_w,
+                                                         cold_tm->lpr, cold_soff, cold_tm->rotate);
+            if (cold_id < 0 || !p36_gpu_bcq_register_head_bucket(mw->output->bcq_id, cold_id, perm, mw->n_vocab))
+                p36_die("BCQ MuseGlimmer: head_bucket registration failed");
+            mw->output->dim[1] = mw->n_vocab;
+            mw->output->elements = (uint64_t)H * mw->n_vocab;
+            fprintf(stderr, "p36: BCQ MuseGlimmer bucketed lm_head: %u hot (q8r) + %u cold (nf4b)\n",
+                    mf->hb_n_hot, mw->n_vocab - mf->hb_n_hot);
+        } else {
+            mw->output = bcq_upload_dense_tensor(&rb, &head_st, mf, "lm_head.weight", sign_tab, n_signs, H, mw->n_vocab);
+        }
+        free(sign_tab);
+    }
+#endif
+
+    e->model.bcq_raw_arena = rb.buf;
+    e->model.bcq_raw_size = rb.used;
+    e->model.map = rb.buf;
+    e->model.size = rb.used;
+    e->model.file_size = rb.used;
+
+    for (uint32_t i = 0; i < head_st.n_entries; i++) free(head_st.entries[i].name);
+    free(head_st.entries);
+
+    e->weights.token_embd = mw->token_embd;
+    e->weights.output = mw->output;
+    e->weights.output_norm = mw->output_norm;
+    e->model.tensors = rb.tensors;
+    e->model.n_tensors = rb.n_tensors;
+
+#ifndef P36_NO_GPU
+    if (p36_backend_uses_graph(opt->backend)) {
+        p36_gpu_set_quality(opt->quality);
+        p36_gpu_set_dense_model(true);
+        p36_gpu_set_ssd_streaming(false);
+        if (!p36_vulkan_set_model_spans(e)) return false;
+        p36_vulkan_prewarm_weights(e);
+        if (!p36_gpu_finish_model_cache()) return false;
+        p36_gpu_synchronize();
+    }
+#endif
+    e->backend = opt->backend;
+    e->quality = opt->quality;
+    e->n_threads = opt->n_threads > 0 ? opt->n_threads : 4;
+    fprintf(stderr, "p36: BCQ Muse-Glimmer-1.5-30B loaded: %s [%u..%u) (%.2f GiB GPU + %.1f MiB raw arena in %.2fs)\n",
+            e->model.bcq_model_name, mw->stage_lo, mw->stage_hi,
+            (double)total_gpu_bytes / 1073741824.0,
+            (double)e->model.bcq_raw_size / 1048576.0,
+            p36_now_sec() - t0);
+    g_p36_bcq_live++;
+    return true;
+}
+
 static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     const char *dir = opt->model_path;
     double t0 = p36_now_sec();
@@ -1994,6 +2513,11 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                 mf.layout, mf.scale_group_size, mf.rot_block_size);
         free(mf.tensors);
         return false;
+    }
+    if (strcmp(mf.arch, "muse_glimmer") == 0) {
+        bool ok = p36_bcq_engine_load_muse_glimmer(e, opt, &mf, dir, t0, lp_on ? &lp : NULL);
+        free(mf.tensors);
+        return ok;
     }
     if (strcmp(mf.arch, "inkling2_loop") == 0) {
         bool ok = p36_bcq_engine_load_inkling2(e, opt, &mf, dir, t0, lp_on ? &lp : NULL);

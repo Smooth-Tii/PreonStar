@@ -1,0 +1,21 @@
+#version 450
+/* Muse-Glimmer logit post-processing: y[i] = softcap * tanh(y[i] * mult / softcap). */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Logits { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float mult;
+    float softcap;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float v = y[i] * pc.mult;
+    if (pc.softcap > 0.0) {
+        v = pc.softcap * tanh(v / pc.softcap);
+    }
+    y[i] = v;
+}

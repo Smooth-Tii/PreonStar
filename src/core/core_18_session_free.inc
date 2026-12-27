@@ -6,7 +6,9 @@ void p36_session_free(p36_session *s) {
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     p36_tokens_free(&s->checkpoint);
-    if (p36_engine_uses_vulkan_runtime(s->engine)) {
+    if (s->engine->backend == P36_BACKEND_CUDA) {
+        /* CUDA context is owned by engine->mg_weights */
+    } else if (p36_engine_uses_vulkan_runtime(s->engine)) {
 #ifndef P36_NO_GPU
         p36_vulkan_runtime_free((p36_vulkan_runtime *)s->runtime);
 #endif
@@ -39,6 +41,15 @@ static bool p36_session_reserve_kv(p36_session *s, uint32_t need,
         return false;
 #else
         return p36_inkling2_vulkan_runtime_reserve_kv(
+            (p36_vulkan_runtime *)s->runtime, need,
+            (uint32_t)s->ctx_size, rows);
+#endif
+    }
+    if (s->engine && s->engine->variant == P36_VARIANT_MUSE_GLIMMER) {
+#ifdef P36_NO_GPU
+        return false;
+#else
+        return p36_mg_vulkan_runtime_reserve_kv(
             (p36_vulkan_runtime *)s->runtime, need,
             (uint32_t)s->ctx_size, rows);
 #endif
@@ -1022,6 +1033,8 @@ static bool p36_sessions_eval_batch_vulkan_supported(p36_decode_item *items,
      * dereferenced layer[0].attn_norm == NULL). */
     if (e->variant == P36_VARIANT_QWEN4EXP)
         return p36_qwen4_sessions_batch_supported(items, count, e);
+    if (e->variant == P36_VARIANT_MUSE_GLIMMER)
+        return false;
     for (int i = 0; i < count; i++) {
         p36_session *s = items[i].session;
         if (s && s->vision_state) return false;

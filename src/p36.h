@@ -20,6 +20,7 @@
 typedef enum {
     P36_BACKEND_VULKAN,
     P36_BACKEND_CPU,
+    P36_BACKEND_CUDA,
 } p36_backend;
 
 typedef enum {
@@ -123,6 +124,7 @@ typedef struct {
     bool ssd_streaming_full_layers_set;
     uint32_t stage_il_start;
     uint32_t stage_il_end;
+    int cuda_device;
     uint32_t stage_il2_start;   /* optional second range (ring coordinator: the postlude), 0 and 0 = none */
     uint32_t stage_il2_end;
     bool stage_keep_head;       /* keep the final mix and LM head weights although no range reaches the last layer (head-local coordinator) */
@@ -783,6 +785,18 @@ void p36_qwen4_stage_spec_drop(p36_session *s, p36_stage_spec *st);
 void p36_qwen4_stage_spec_free(p36_session *s, p36_stage_spec *st);
 int p36_qwen4_stage_spec_draft(p36_session *s, p36_stage_spec *st, int t0, int max_tokens, int accepted_cap,
                                const p36_spec_params *sp, int *rows, int *n_mtp, char *err, size_t errlen);
+/* Muse-Glimmer pipeline stage forward: runs layers [stage_lo, stage_hi) of the loaded stage engine.
+ * stage_lo==0 embeds tokens (h_in ignored); stage_lo>0 ingests h_in [n_tok * 6656] f32.
+ * stage_hi<52 writes h_out [n_tok * 6656] f32; stage_hi==52 computes logits when compute_logits!=0,
+ * writes greedy top1 token id to *top1_id_out (if non-NULL), and full V logits to logits_out (if non-NULL). */
+int p36_mg_stage_forward(p36_engine *e, p36_session *s,
+                         const int *tokens, uint32_t n_tok, uint32_t pos0,
+                         const float *h_in, float *h_out,
+                         bool compute_logits, int32_t *top1_id_out,
+                         float *logits_out, char *err, size_t errlen);
+int p36_mg_stage_dims(const p36_engine *e, uint32_t *n_layer, uint32_t *n_embd,
+                      uint32_t *n_vocab, uint32_t *stage_lo, uint32_t *stage_hi);
+
 int p36_qwen4_stage_spec_verify(p36_engine *e, p36_session *s, p36_stage_spec *st, const int *verify, uint32_t n,
                                 uint32_t il_start, uint32_t il_end, const void *in_boundary, size_t in_bytes,
                                 const p36_spec_params *sp, uint32_t *commit_out, char *err, size_t errlen);

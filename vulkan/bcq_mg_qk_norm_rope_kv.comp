@@ -1,0 +1,75 @@
+#version 450
+/* Muse-Glimmer QK weightless RMSNorm (eps=1e-5) + Q *= qk_scale_factor + optional split-half RoPE + F16 KV store.
+ * Dispatch: (n_q + n_kv, n_tok, 1), local_size_x = 128 (head_dim == 128). Wave32 forced via bcq_ prefix. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer QBuf { float q[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float k_in[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float v_in[]; };
+layout(std430, binding = 3) writeonly buffer KCache { float16_t k_cache[]; };
+layout(std430, binding = 4) writeonly buffer VCache { float16_t v_cache[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint n_tok;
+    uint n_q;
+    uint n_kv;
+    uint win;            /* sliding window size (2048) or 0 for global */
+    float eps;
+    float qk_scale;      /* 3.87 */
+    float rope_theta;    /* 500000.0 for SWA, 0.0 for global NoPE */
+} pc;
+
+shared float sh_sq[4];
+shared float sh_x[128];
+
+void main() {
+    const uint hd = gl_LocalInvocationID.x; /* 0..127 */
+    const uint h  = gl_WorkGroupID.x;       /* 0..n_q+n_kv-1 */
+    const uint t  = gl_WorkGroupID.y;       /* 0..n_tok-1 */
+    if (t >= pc.n_tok) return;
+
+    const bool is_q = (h < pc.n_q);
+    const uint kvh  = h - pc.n_q;
+    const uint idx  = is_q ? ((t * pc.n_q + h) * 128u + hd)
+                           : ((t * pc.n_kv + kvh) * 128u + hd);
+
+    float x = is_q ? q[idx] : k_in[idx];
+    float wsum = subgroupAdd(x * x);
+    if (gl_SubgroupInvocationID == 0u) sh_sq[gl_SubgroupID] = wsum;
+    barrier();
+    float tot = sh_sq[0] + sh_sq[1] + sh_sq[2] + sh_sq[3];
+    float inv = inversesqrt(tot * (1.0 / 128.0) + pc.eps);
+    float xn = x * inv;
+    if (is_q) xn *= pc.qk_scale;
+
+    float out_val = xn;
+    if (pc.rope_theta > 0.0) {
+        sh_x[hd] = xn;
+        barrier();
+        const uint half_d = hd & 63u;
+        const float pos = float(pc.pos0 + t);
+        const float inv_freq = 1.0 / pow(pc.rope_theta, float(half_d * 2u) / 128.0);
+        const float ang = pos * inv_freq;
+        const float c = cos(ang);
+        const float s = sin(ang);
+        const float x1 = sh_x[half_d];
+        const float x2 = sh_x[half_d + 64u];
+        out_val = (hd < 64u) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+    }
+
+    if (is_q) {
+        q[idx] = out_val;
+    } else {
+        const uint pos = pc.pos0 + t;
+        const uint slot = (pc.win > 0u) ? (pos % pc.win) : pos;
+        const uint cidx = (slot * pc.n_kv + kvh) * 128u + hd;
+        k_cache[cidx] = float16_t(out_val);
+        v_cache[cidx] = float16_t(v_in[idx]);
+    }
+}

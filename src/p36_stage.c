@@ -1630,12 +1630,15 @@ static int run_coordinator_pool(p36_engine *e, const char *ip, int port, const c
 }
 
 #include "p36_stage_qwen4.inc"   /* --qwen4: Qwen4 BCQ stages */
+#include "p36_stage_mg.inc"      /* --muse-glimmer: Muse-Glimmer BCQ stages */
 
 int main(int argc, char **argv) {
     p36_cli_version(argc, argv, "p36-stage");
     setvbuf(stdout, NULL, _IOLBF, 0);   /* progress lines (POOL attached, TOKENS) must show up in a redirected log while the run is going */
-    for (int i = 1; i < argc; i++)
+    for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--qwen4")) return q4_main(argc, argv);
+        if (!strcmp(argv[i], "--muse-glimmer")) return mg_stage_main(argc, argv);
+    }
     const char *role = NULL, *host = "127.0.0.1", *model = NULL, *corpus = NULL;
     const char *auth_file = NULL, *spare_host = NULL;
     int spare_port = 0, budget_s = 120, grace_s = 10;

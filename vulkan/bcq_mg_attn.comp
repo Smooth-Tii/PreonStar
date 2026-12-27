@@ -1,0 +1,170 @@
+#version 450
+/* Muse-Glimmer GQA-16 FlashAttention with shared-KV staging (head_dim == 128, F16 KV cache,
+ * SWA-2048 ring buffer or global causal).
+ *
+ * One 256-thread workgroup (8 wave32 subgroups) handles ALL Q heads sharing one KV head
+ * (up to GQA=16: each subgroup owns 2 Q heads, each lane owns 4 dims of head_dim=128).
+ * Cooperatively stages BK=16 K/V rows into 8 KiB shared memory (16x less KV bandwidth).
+ *
+ * Compiled twice:
+ *   MG_SPLIT_K=0 (prefill / short context): Dispatch (n_kv, n_tok, 1), writes final O.
+ *   MG_SPLIT_K=1 (split-K decode):          Dispatch (n_kv, n_tok, n_spans), writes partials
+ *                                           (33 vec4s per (tok, qh, span): 32 acc + (m,l,0,0)).
+ * Portable across all Vulkan wave32 GPUs (AMD, NVIDIA, Intel, Apple). */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef MG_SPLIT_K
+#define MG_SPLIT_K 0
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf   { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KCache { f16vec4 kc4[]; };
+layout(std430, binding = 2) readonly buffer VCache { f16vec4 vc4[]; };
+layout(std430, binding = 3) writeonly buffer OBuf  { vec4 out4[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint n_tok;
+    uint n_q;
+    uint n_kv;
+    uint win;       /* 2048 (power of 2) for SWA, 0 for global */
+    float scale;    /* 1.0 / sqrt(128.0) */
+    uint span_keys; /* MG_SPLIT_K only: keys per span */
+    uint n_spans;   /* MG_SPLIT_K only: total spans */
+} pc;
+
+const uint BK = 16u;
+const float NEG_BIG = -3.402823466e+38;
+
+shared f16vec4 sh_k[BK][32]; /* 4 KiB */
+shared f16vec4 sh_v[BK][32]; /* 4 KiB */
+
+void main() {
+    const uint kvh  = gl_WorkGroupID.x;
+    const uint tok  = gl_WorkGroupID.y;
+    if (tok >= pc.n_tok || kvh >= pc.n_kv) return;
+
+    const uint lid  = gl_LocalInvocationID.x;   /* 0..255 */
+    const uint wid  = gl_SubgroupID;            /* 0..7 */
+    const uint lane = gl_SubgroupInvocationID;  /* 0..31 -> dims 4*lane..+3 */
+    const uint gqa  = pc.n_q / pc.n_kv;
+
+    const uint qh0 = kvh * gqa + wid;
+    const uint qh1 = qh0 + 8u;
+    const bool has_q0 = (wid < gqa);
+    const bool has_q1 = (wid + 8u < gqa);
+
+    const uint pos = pc.pos0 + tok;
+    const bool is_swa = pc.win > 0u;
+    const uint win_mask = pc.win - 1u;
+    const uint k_start_all = (is_swa && pos >= pc.win) ? (pos - pc.win + 1u) : 0u;
+    const uint k_end_all   = pos;
+
+#if MG_SPLIT_K
+    const uint span = gl_WorkGroupID.z;
+    const uint k_lo = k_start_all + span * pc.span_keys;
+    if (k_lo > k_end_all) {
+        if (has_q0) {
+            const uint p0 = ((tok * pc.n_q + qh0) * pc.n_spans + span) * 33u;
+            out4[p0 + lane] = vec4(0.0);
+            if (lane == 0u) out4[p0 + 32u] = vec4(NEG_BIG, 0.0, 0.0, 0.0);
+        }
+        if (has_q1) {
+            const uint p1 = ((tok * pc.n_q + qh1) * pc.n_spans + span) * 33u;
+            out4[p1 + lane] = vec4(0.0);
+            if (lane == 0u) out4[p1 + 32u] = vec4(NEG_BIG, 0.0, 0.0, 0.0);
+        }
+        return;
+    }
+    const uint k_hi = min(k_end_all, k_lo + pc.span_keys - 1u);
+#else
+    const uint k_lo = k_start_all;
+    const uint k_hi = k_end_all;
+#endif
+
+    const float LOG2E = 1.4426950408889634;
+    const float sc = pc.scale * LOG2E;
+    const uint q_base0 = (tok * pc.n_q + qh0) * 32u;
+    const uint q_base1 = (tok * pc.n_q + qh1) * 32u;
+    const vec4 qv0 = has_q0 ? (q4[q_base0 + lane] * sc) : vec4(0.0);
+    const vec4 qv1 = has_q1 ? (q4[q_base1 + lane] * sc) : vec4(0.0);
+
+    float m0 = NEG_BIG, l0 = 0.0;
+    vec4 acc0 = vec4(0.0);
+    float m1 = NEG_BIG, l1 = 0.0;
+    vec4 acc1 = vec4(0.0);
+
+    const uint st_k = lid >> 5u;   /* 0..7 */
+    const uint st_d = lid & 31u;   /* 0..31 */
+    const uint kv_stride = pc.n_kv * 32u;
+    const uint kv_base_d = kvh * 32u + st_d;
+
+    for (uint kb = k_lo; kb <= k_hi; kb += BK) {
+        const uint rem = k_hi - kb + 1u;
+        const uint cnt = min(BK, rem);
+
+        const uint k0 = kb + st_k;
+        if (st_k < cnt) {
+            const uint slot0 = is_swa ? (k0 & win_mask) : k0;
+            const uint idx0 = slot0 * kv_stride + kv_base_d;
+            sh_k[st_k][st_d] = kc4[idx0];
+            sh_v[st_k][st_d] = vc4[idx0];
+        }
+        const uint st_k1 = st_k + 8u;
+        if (st_k1 < cnt) {
+            const uint k1 = kb + st_k1;
+            const uint slot1 = is_swa ? (k1 & win_mask) : k1;
+            const uint idx1 = slot1 * kv_stride + kv_base_d;
+            sh_k[st_k1][st_d] = kc4[idx1];
+            sh_v[st_k1][st_d] = vc4[idx1];
+        }
+        barrier();
+
+        for (uint i = 0u; i < cnt; i++) {
+            const vec4 kv = vec4(sh_k[i][lane]);
+            const vec4 vv = vec4(sh_v[i][lane]);
+
+            if (has_q0) {
+                const float s0 = subgroupAdd(dot(qv0, kv));
+                const float m0_new = max(m0, s0);
+                const float a0 = (m0 > -1.0e37) ? exp2(m0 - m0_new) : 0.0;
+                const float p0 = exp2(s0 - m0_new);
+                acc0 = acc0 * a0 + vv * p0;
+                l0 = l0 * a0 + p0;
+                m0 = m0_new;
+            }
+            if (has_q1) {
+                const float s1 = subgroupAdd(dot(qv1, kv));
+                const float m1_new = max(m1, s1);
+                const float a1 = (m1 > -1.0e37) ? exp2(m1 - m1_new) : 0.0;
+                const float p1 = exp2(s1 - m1_new);
+                acc1 = acc1 * a1 + vv * p1;
+                l1 = l1 * a1 + p1;
+                m1 = m1_new;
+            }
+        }
+        barrier();
+    }
+
+#if MG_SPLIT_K
+    if (has_q0) {
+        const uint p0 = ((tok * pc.n_q + qh0) * pc.n_spans + span) * 33u;
+        out4[p0 + lane] = acc0;
+        if (lane == 0u) out4[p0 + 32u] = vec4(m0, l0, 0.0, 0.0);
+    }
+    if (has_q1) {
+        const uint p1 = ((tok * pc.n_q + qh1) * pc.n_spans + span) * 33u;
+        out4[p1 + lane] = acc1;
+        if (lane == 0u) out4[p1 + 32u] = vec4(m1, l1, 0.0, 0.0);
+    }
+#else
+    if (has_q0) out4[q_base0 + lane] = (l0 > 0.0) ? (acc0 / l0) : vec4(0.0);
+    if (has_q1) out4[q_base1 + lane] = (l1 > 0.0) ? (acc1 / l1) : vec4(0.0);
+#endif
+}
