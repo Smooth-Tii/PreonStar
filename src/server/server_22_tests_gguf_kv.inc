@@ -359,25 +359,36 @@ static void test_system_boundary_tokens(void) {
 }
 
 static void test_text_marks(void) {
-    enum { START = 1, USER, NL, END, TOOL, SYS, ASST, X };
-    int turns[] = {START, USER, NL, X, END, NL, START, ASST, NL, X, END, NL,
-                   START, USER, NL, X, END, NL, START, SYS, NL, X, END, NL, START, ASST, NL};
-    p36_tokens t = {.v = turns, .len = 9};
-    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 0);  /* no reminder */
-    t.len = (int)(sizeof(turns) / sizeof(turns[0]));
-    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 17);
-    turns[13] = TOOL;   /* Qwen4 renders a tool result as a turn of its own */
-    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 17);
-    int literal[] = {START, USER, NL, '<','|','i','m','_','e','n','d','|','>', END, NL,
-                     START, SYS, NL, X, END, NL, START, ASST, NL};
-    t.v = literal; t.len = (int)(sizeof(literal) / sizeof(literal[0]));
-    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 14);
-    literal[3] = START;   /* an actual nested special token is ambiguous */
-    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 0);
-    int long_hint[262] = {START, USER, NL, X, END, NL, START, SYS, NL,
-                          [257] = END, NL, START, ASST, NL};
-    t.v = long_hint; t.len = 262;
-    TEST_ASSERT(text_mark_boundary(&t, START, USER, NL, END, TOOL, SYS, ASST) == 0);
+    enum { START = 1, USER, NL, END, TOOL, SYS, ASST, X, LONG = 300 };
+#define MARK(ids, n) text_mark_boundary(&(p36_tokens){.v = (ids), .len = (n)}, START, USER, NL, END, TOOL, SYS, ASST)
+    int chat[] = {START, USER, NL, X, END, NL, START, ASST, NL, X, END, NL, START, USER, NL, X, END, NL, START, ASST, NL, X};
+    TEST_ASSERT(MARK(chat, 22) == 22);   /* no reminder: the prompt end, header and think tag included */
+    TEST_ASSERT(MARK(chat, 18) == 0);    /* no open answer */
+    TEST_ASSERT(MARK(chat + 6, 6) == 0);
+    TEST_ASSERT(MARK(chat + 18, 4) == 0);  /* no user turn to come back to */
+    chat[13] = TOOL;   /* Qwen4 renders a tool result as a turn of its own */
+    TEST_ASSERT(MARK(chat, 22) == 22);
+    chat[15] = START;  /* a nested special token is ambiguous */
+    TEST_ASSERT(MARK(chat, 22) == 0);
+
+    /* A reminder of any length: the mark is after the END of the turn before it, except in a short prompt. */
+    static const int cases[][2] = {{1, 1}, {1, LONG}, {TEXT_MARK_MIN_SPLIT - 5, LONG}, {TEXT_MARK_MIN_SPLIT - 4, 1}, {LONG, LONG}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        int note[2 * LONG + 24], n = 0;
+        note[n++] = START; note[n++] = c & 1 ? TOOL : USER; note[n++] = NL;
+        for (int i = 0; i < cases[c][0]; i++) note[n++] = X;
+        note[n++] = END;
+        const int want = n >= TEXT_MARK_MIN_SPLIT ? n : 0;
+        note[n++] = NL;
+        for (int twice = 0; twice < 2; twice++) {
+            note[n++] = START; note[n++] = SYS; note[n++] = NL;
+            for (int i = 0; i < cases[c][1] / 2 + 1; i++) note[n++] = X;
+            note[n++] = END; note[n++] = NL;
+        }
+        note[n++] = START; note[n++] = ASST; note[n++] = NL;
+        TEST_ASSERT(MARK(note, n) == (want ? want : n));
+    }
+#undef MARK
 
     request r = {.qwen4 = true};
     TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 17);

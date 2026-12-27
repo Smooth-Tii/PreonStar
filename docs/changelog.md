@@ -15,6 +15,8 @@ This section contains pull requests #49 to #64. **Thank you to
   private chats off the disk. A slot that changes between the two kinds of request starts empty.
 - Local Qwen4 text chats can roll back to the end of a user message or tool result when the next
   turn drops a system reminder (#64). This saves a full prefill.
+- Every Qwen4 text chat now marks its prompt end. A chat with thinking, whose client does not send the
+  reasoning back, no longer prefills the whole conversation on each turn. The reminder can have any length.
 
 ### Server: valid output
 

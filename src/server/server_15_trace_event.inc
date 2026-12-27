@@ -1761,8 +1761,12 @@ static int system_boundary_tokens(const p36_tokens *t, int im_start, int system_
     return i < t->len ? i : 0;
 }
 
-/* A short run of system reminders after the last user or tool result disappears
- * from the next turn. Include that turn's im_end. Ordinary chats need no split. */
+/* Where to mark a text prompt so that the next turn can roll back to it. 0: no mark.
+ * Usually the prompt end, as for images: the next turn repeats the prompt, but not always the sampled tokens
+ * after it. Clients drop the reasoning, and a reply can be tokenized with another split.
+ * System reminders after the last user message or tool result are often gone from the next turn. The mark then
+ * goes before them. This splits the prefill, so a short prompt keeps the mark at its end. */
+#define TEXT_MARK_MIN_SPLIT 256
 static int text_mark_boundary(const p36_tokens *t, int start, int user, int nl, int end,
                               int tool, int system, int assistant) {
     int boundary = 0;
@@ -1772,8 +1776,10 @@ static int text_mark_boundary(const p36_tokens *t, int start, int user, int nl, 
         int role = t->v[i + 1];
         for (i += 3; i < t->len && t->v[i] != end; i++)
             if (t->v[i] == start) return 0;   /* ambiguous delimiter in content */
-        if (i == t->len)
-            return role == assistant && reminder && t->len - boundary <= 256 ? boundary : 0;
+        if (i == t->len) {
+            if (role != assistant || !boundary) return 0;
+            return reminder && boundary >= TEXT_MARK_MIN_SPLIT ? boundary : t->len;
+        }
         if (i + 1 >= t->len || t->v[i + 1] != nl) return 0;
         if (role == system) reminder = boundary > 0;
         else {
