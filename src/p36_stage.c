@@ -13,6 +13,7 @@
 #include "p36_cli_args.h"
 #include "p36_ckpt.h"
 #include "p36_ckpt_rep.h"
+#include "p36_gpu.h"
 #include "p36_rpc.h"
 
 static uint32_t g_n_logical = 48u, g_n_embd = 2304u, g_loop_start = 6u, g_loop_end = 18u, g_loop_count = 3u;
