@@ -2372,6 +2372,7 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
     e->model.size = rb.used;
     e->model.file_size = rb.used;
 
+    /* Load report, not a budget: omits the MTP draft row list, which is allocated on first use. */
     uint64_t total_gpu_bytes = 0;
 #ifndef P36_NO_GPU
     if (p36_backend_uses_graph(opt->backend)) {

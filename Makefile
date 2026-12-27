@@ -1475,6 +1475,14 @@ PAYLOAD_PADDING_OBJS := p36_ssd.o p36_prompt_prefix.o $(filter-out p36_gpu_core.
 tests/test_kv_payload_padding: tests/test_kv_payload_padding.c src/p36.c src/p36.h src/p36_gpu.h $(CORE_INCS) $(PAYLOAD_PADDING_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $< $(PAYLOAD_PADDING_OBJS) $(GPU_LDLIBS)
 
+check: tests/test_kv_payload_padding
+
+# Speculative snapshot test (#54). No model or device: the test supplies its own tensor ops; gc-sections drops the rest.
+tests/test_qwen4_verify_snapshot: tests/test_qwen4_verify_snapshot.c src/p36.c src/p36.h $(CORE_INCS)
+	$(CC) $(GPU_CFLAGS) -O1 -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections $(GPU_LDLIBS)
+
+check: tests/test_qwen4_verify_snapshot
+
 # Pipeline-stage worker and test coordinator (docs/distributed-inference.md).
 p36_stage.o: src/p36_stage.c src/p36_cli_args.h src/p36_stage_qwen4.inc src/core/p36_q4snap_fmt.h src/p36_qstage_proto.h src/p36_qstage_sample.h src/p36_qstage_pick.h src/p36.h src/p36_rpc.h src/p36_ckpt.h src/p36_ckpt_rep.h src/core/p36_rpc_boundary.h
 	$(CC) $(GPU_CFLAGS) -I. -c -o $@ $<
@@ -1646,6 +1654,9 @@ $(VK_STATE_TEST): tests/test_vk_state.c src/p36_vulkan.c src/p36_gpu.h $(VK_INCS
 test-state-machine: $(STATE_MACHINE_TEST) $(VK_STATE_TEST)
 	./$(STATE_MACHINE_TEST)
 	./$(VK_STATE_TEST)
+
+# Model-free part only. VK_STATE_TEST opens a Vulkan device, so it stays manual.
+check: $(STATE_MACHINE_TEST)
 
 
 p36-quality-score: tools/gguf-tools/quality-testing/score_openrouter
@@ -2053,6 +2064,12 @@ check: all $(WEB_STATE_TEST) tests/test_bcq_ple_check tests/test_ple_hint tests/
 	./tests/test_config_toml
 	./tests/test_kvstore_vision
 	./tests/test_payload_vision
+	./tests/test_qwen4_verify_snapshot
+	./tests/test_kv_payload_padding
+	./$(STATE_MACHINE_TEST)
+	@if command -v python3 >/dev/null 2>&1; then \
+		python3 -m unittest discover -v -s tests -p test_router_topk_dedup.py; \
+	else echo "check: SKIPPED tests/test_router_topk_dedup.py (python3 not found)"; fi
 	./$(WEB_STATE_TEST)
 	./tests/test_json_mode
 	./tests/test_json_schema
@@ -2333,7 +2350,7 @@ dist: $(INSTALL_BINS) $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 	cd dist && sha256sum $(DIST_NAME).tar.gz > $(DIST_NAME).tar.gz.sha256
 
 clean:
-	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_bcq_ple_check tests/test_ple_hint tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o tools/gguf-tools/quality-testing/score_openrouter tools/gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS) tests/test_qs_json tests/test_mtp_load tests/test_vk_pipeline_cache tests/test_config_toml tests/test_memguard tests/test_expertprof tests/test_autoplan tests/test_ramkv tests/test_mflashkv tests/test_kvstore_vision tests/test_payload_vision tests/test_kv_payload_padding tests/test_json_schema
+	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_bcq_ple_check tests/test_ple_hint tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o tools/gguf-tools/quality-testing/score_openrouter tools/gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS) tests/test_qs_json tests/test_mtp_load tests/test_vk_pipeline_cache tests/test_config_toml tests/test_memguard tests/test_expertprof tests/test_autoplan tests/test_ramkv tests/test_mflashkv tests/test_kvstore_vision tests/test_payload_vision tests/test_kv_payload_padding tests/test_json_schema tests/test_qwen4_verify_snapshot $(STATE_MACHINE_TEST)
 	rm -f tests/test_qwen4_scratch
 	rm -f tests/test_qwen4_kv_reclaim
 	rm -rf $(ASAN_DIR) $(TSAN_DIR) $(FUZZ_SMOKE_DIR)
