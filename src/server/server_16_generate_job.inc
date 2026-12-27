@@ -126,16 +126,22 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
 /* Only the local head has the logits needed to retry a candidate. `own` is the
  * request's copy of the language, with the prompt and the output format filled in. */
 static struct reply_language *reply_sampling_language(const request *r, bool head_remote,
+                                                      const p36_json_state *json,
                                                       struct reply_language *own) {
     if (head_remote || r->n_bias || !r->response_language) return NULL;
     *own = *r->response_language;
     own->prompt = r->prompt_text;
-    own->json = r->json_mode != 0;
-    own->begun = own->json;
+    own->json = r->json_mode ? json : NULL;
+    own->begun = own->json != NULL;
     /* JSON gets no language instruction. When the prompt has no text in the selected language, the model
      * may write English, and rejecting it word by word only garbles it. */
     own->hold_words = own->json && !(own->prompt && reply_has_script(own->prompt, strlen(own->prompt), own->scripts));
     return own;
+}
+
+/* Decide before the schema consumes the token, for both the pick and the drafts. */
+static struct reply_language *reply_token_language(struct reply_language *lang, const p36_js_state *schema) {
+    return lang && p36_js_text_fixed(schema) ? NULL : lang;
 }
 
 /* JSON validity has priority over the language: a retried candidate must also keep the active JSON state
@@ -710,8 +716,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * order; the pending token after the loop is evaluated at the end, so the session ends where it would have.
      * head_remote is false on every path without --qpool: pend stays -1 and every line below reads as before. */
     const bool head_remote = s->qpool && p36_pool_head_remote(s->engine);
-    struct reply_language own_lang;
-    struct reply_language *reply_lang = reply_sampling_language(&j->req, head_remote, &own_lang);
     int retry_token = -1;   /* first discarded local draft, already sampled */
     int pend = -1;
     bool session_dropped = false;
@@ -755,6 +759,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     p36_js_snapshot js_snaps[P36_POOL_SPEC_MAX_VERIFY];   /* per draft depth, sized like toks[] */
     if (j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && j->req.json_schema)
         p36_js_init(&js_st, j->req.json_schema);
+    struct reply_language own_lang;
+    struct reply_language *reply_lang = reply_sampling_language(&j->req, head_remote,
+                                                                js_st.sch ? &js_st.g : &json_st, &own_lang);
     if (j->req.json_mode)
         server_log(P36_LOG_GENERATION, "p36-server: response_format %s%s",
                    j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA ? "json_schema strict" :
@@ -912,6 +919,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         p36_remote_sample_result jres;
         memset(&jres, 0, sizeof(jres));
         bool json_active = false, js_active = false;   /* set in the local branch: the head has no logits otherwise */
+        struct reply_language *token_lang = reply_lang;
         if (head_remote) {
             p36_remote_sample rq = {
                 temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k,
@@ -1023,11 +1031,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     generated_tokens.v, generated_tokens.len,
                     presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng);
             retry_token = -1;
-            if (reply_lang && token >= 0 && !in_think_now && !in_tool_call) {
+            if (js_active) token_lang = reply_token_language(reply_lang, &js_st);
+            if (token_lang && token >= 0 && !in_think_now && !in_tool_call) {
                 size_t safe = utf8_stream_safe_len(text.ptr, 0, text.len, false);
                 const char *tail = text.ptr ? text.ptr + safe : "";
                 size_t pending = text.len - safe;
-                reply_note_output(reply_lang, text.ptr, safe);
+                reply_note_output(token_lang, text.ptr, safe);
                 int candidate = token;
                 enum { MAX_RETRIES = 8 };
                 int rejected[MAX_RETRIES];
@@ -1041,11 +1050,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     size_t len = 0;
                     char *piece = p36_token_text(s->engine, candidate, &len);
                     /* A retried candidate must also keep the JSON state valid, or the JSON pick below replaces it unchecked. */
-                    bool retry = !piece || reply_piece_mismatch(reply_lang, reply_code,
+                    bool retry = !piece || reply_piece_mismatch(token_lang, reply_code,
                                                               tail, pending, piece, len) ||
                                  (i > 0 && !reply_retry_json_ok(json_active, &json_st, js_active, &js_st, piece, len));
                     /* A JSON string has no room for a gloss, so words are as firm as scripts. */
-                    bool strong = pending || !piece || reply_lang->json;
+                    bool strong = pending || !piece || token_lang->json;
                     bool lower = true;   /* a capital can be the start of a name: try less hard */
                     for (size_t k = 0; retry && !strong && k < len; k++) {
                         strong = (unsigned char)piece[k] >= 0x80;
@@ -1318,7 +1327,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             size_t piece_len = 0;
             char *piece = p36_token_text(s->engine, token, &piece_len);
             const struct reply_code code_before = reply_code;
-            if (!reply_keep_piece(reply_lang, &reply_code, ti > 0 ? thinking.inside : in_think_now,
+            if (ti > 0 && js_spec_ran) token_lang = reply_token_language(reply_lang, &js_st);
+            if (!reply_keep_piece(token_lang, &reply_code, ti > 0 ? thinking.inside : in_think_now,
                                   qwen_tool_tracker.decode, ti, &text, piece, piece_len)) {
                 /* Rewind to this row's prefix before retrying. A fresh unbiased
                  * draw here would lose the penalty on the verified candidate. */

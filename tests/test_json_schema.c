@@ -349,6 +349,30 @@ static void test_object_keys(void) {
     CHECK(run_done(schema, output), "all 64 keys accepted once");
 }
 
+static void test_fixed_text(void) {
+    const char *s = "{\"properties\":{\"a\":{\"items\":{\"enum\":[\"yes\",\"no\"]}},"
+        "\"b\":{\"const\":\"ok\"},\"c\":{\"type\":\"integer\"},\"d\":{\"const\":true},"
+        "\"e\":{\"type\":\"object\"}},\"additionalProperties\":false}";
+    p36_js_schema sch;
+    CHECK(p36_js_compile(s, strlen(s), &sch), "fixed text schema");
+    p36_js_state st;
+    p36_js_init(&st, &sch);
+    CHECK(feed_str(&st, "{") && p36_js_text_fixed(&st), "closed key can open");
+    CHECK(feed_str(&st, "\"a") && p36_js_text_fixed(&st), "closed key can continue");
+    CHECK(feed_str(&st, "\":") && !p36_js_text_fixed(&st), "array value");
+    CHECK(feed_str(&st, "[") && p36_js_text_fixed(&st), "first enum item");
+    CHECK(feed_str(&st, "\"yes\",") && p36_js_text_fixed(&st), "next enum item");
+    CHECK(feed_str(&st, "\"n") && p36_js_text_fixed(&st), "inside enum");
+    CHECK(feed_str(&st, "o\"],") && p36_js_text_fixed(&st), "next closed key");
+    CHECK(feed_str(&st, "\"b\":\"") && p36_js_text_fixed(&st), "string const");
+    CHECK(feed_str(&st, "ok\",\"c\":") && !p36_js_text_fixed(&st), "integer");
+    CHECK(feed_str(&st, "1,\"d\":") && !p36_js_text_fixed(&st), "boolean const");
+    CHECK(feed_str(&st, "true,\"e\":{\"") && !p36_js_text_fixed(&st), "open key");
+    CHECK(feed_str(&st, "x\":\"") && !p36_js_text_fixed(&st), "free string");
+    CHECK(feed_str(&st, "\"}}") && !p36_js_text_fixed(&st), "complete object");
+    p36_js_schema_free(&sch);
+}
+
 static void test_pick(void) {
     const char *S = "{\"type\":\"object\",\"properties\":{"
         "\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\",\"enum\":[\"x\",\"y\"]}"
@@ -563,6 +587,7 @@ int main(void) {
     test_fsm_valid();
     test_fsm_invalid();
     test_object_keys();
+    test_fixed_text();
     test_pick();
     test_snapshot_rewind_pairing();
     test_try_consistency();

@@ -12,7 +12,8 @@ struct reply_language {
     const char *code_hint;
     /* Set only in the per-request copy (see reply_sampling_language). */
     const char *prompt;   /* words of the prompt may be repeated */
-    bool json;            /* JSON output: ASCII words count only inside a string */
+    const p36_json_state *json;  /* JSON syntax before the candidate, also in strict mode */
+    size_t from;          /* start of JSON output, past any reasoning */
     bool in_string;       /* the token to check continues a JSON string */
     bool begun;           /* the output already has text of the selected script, or is JSON */
     bool hold_words;      /* JSON, and neither prompt nor output has the selected script yet: no ASCII word check */
@@ -216,9 +217,18 @@ static bool reply_reject_once(int *ids, int n, int capacity, int candidate) {
     return true;
 }
 
+/* An odd run of backslashes makes the letter in \n, \t, etc. part of the escape. */
+static bool reply_escape_letter(const char *start, const char *p) {
+    if (!strchr("bfnrt", *p)) return false;
+    const char *q = p;
+    while (q > start && q[-1] == '\\') q--;
+    return (p - q) & 1;
+}
+
 /* A word the user wrote may come back in the answer. The token can be any part of
  * it, so look for what the output has of the word so far plus the token. */
-static bool reply_word_in_prompt(const char *prompt, const char *head, const char *word, size_t n) {
+static bool reply_word_in_prompt(const struct reply_language *lang, const char *head, const char *word, size_t n) {
+    const char *prompt = lang->prompt;
     char key[96];
     const size_t h = strlen(head);
     if (!prompt || h + n >= sizeof(key)) return false;
@@ -229,6 +239,7 @@ static bool reply_word_in_prompt(const char *prompt, const char *head, const cha
     for (const char *p = prompt; (p = strcasestr(p, key)); p++) {
         unsigned char left = p == prompt ? ' ' : (unsigned char)p[-1];
         if (!((left >= 'a' && left <= 'z') || (left >= 'A' && left <= 'Z'))) return true;
+        if (lang->json && reply_escape_letter(prompt, p - 1)) return true;
     }
     return false;
 }
@@ -247,21 +258,26 @@ static bool reply_has_script(const char *text, size_t len, unsigned scripts) {
 
 /* What the check needs to know about the output so far. */
 static void reply_note_output(struct reply_language *lang, const char *text, size_t len) {
+    /* The JSON parser never sees quotes in reasoning or tool calls. */
+    if (lang->json) {
+        const p36_json_st st = lang->json->st;
+        lang->in_string = st == P36_JS_STR || st == P36_JS_ESC || st == P36_JS_UNI;
+        if (st == P36_JS_START || lang->from > len) lang->from = len;
+        if (lang->from) {
+            text += lang->from;
+            len -= lang->from;
+        }
+    }
     size_t n = 0;
     while (n < len && n + 1 < sizeof(lang->word) &&
            ((text[len - n - 1] >= 'a' && text[len - n - 1] <= 'z') ||
             (text[len - n - 1] >= 'A' && text[len - n - 1] <= 'Z'))) n++;
+    if (lang->json && n && reply_escape_letter(text, text + len - n)) n--;
     if (n) memcpy(lang->word, text + len - n, n);
     lang->word[n] = '\0';
-    lang->in_string = false;
     /* An answer that opens with words of a foreign prompt would go on in that language. */
     if (!lang->begun) lang->begun = reply_has_script(text, len, lang->scripts);
     if (lang->hold_words) lang->hold_words = !reply_has_script(text, len, lang->scripts);
-    if (!lang->json) return;
-    for (size_t i = 0; i < len; i++) {
-        if (lang->in_string && text[i] == '\\') i++;
-        else if (text[i] == '"') lang->in_string = !lang->in_string;
-    }
 }
 
 static bool reply_script_mismatch(const struct reply_language *lang, const char *piece, size_t len) {
@@ -269,7 +285,8 @@ static bool reply_script_mismatch(const struct reply_language *lang, const char 
         /* A word can also be glued to the text before it, as in "-rich" or ".action". In JSON, a token that
          * opens a string (in_string is still false here) has its word after the quote. */
         const bool opens = lang->json && !lang->in_string && piece[0] == '"';
-        size_t start = opens || (piece[0] && strchr(" -_.(*", piece[0])) ? 1 : 0;
+        const bool escape = lang->json && lang->json->st == P36_JS_ESC && strchr("bfnrt", piece[0]);
+        size_t start = opens || escape || (piece[0] && strchr(" -_.(*", piece[0])) ? 1 : 0;
         size_t n = len - start;
         const char *word = piece + start;
         if (n >= 3 && !(n == 4 && !memcmp(word, "http", 4)) &&
@@ -278,7 +295,7 @@ static bool reply_script_mismatch(const struct reply_language *lang, const char 
             size_t i = word[0] >= 'A' && word[0] <= 'Z' ? 1 : 0;
             while (i < n && word[i] >= 'a' && word[i] <= 'z') i++;
             if (i == n && !lang->hold_words && (!lang->json || lang->in_string || opens) &&
-                !(lang->begun && reply_word_in_prompt(lang->prompt, start ? "" : lang->word, word, n))) return true;
+                !(lang->begun && reply_word_in_prompt(lang, start ? "" : lang->word, word, n))) return true;
         }
     }
     for (size_t i = 0; i < len;) {

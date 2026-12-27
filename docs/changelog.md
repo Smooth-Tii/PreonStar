@@ -45,6 +45,9 @@ This section contains pull requests #49 to #64. **Thank you to
 
 ### Server: `response_language`
 
+- Quotes in reasoning no longer turn JSON literals such as `true` into words to retry. The check
+  skips closed-object keys and string enums in strict mode. A JSON escape such as `\n` no longer
+  hides a word from the prompt.
 - The retries stay active with local speculative decoding (#58). Verified drafts are checked before
   streaming, and an EOS during thinking is handled like a locally sampled EOS.
 - It also covers the strings of JSON output, `json_object` and `json_schema` (#61). The prompt of
