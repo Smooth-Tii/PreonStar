@@ -912,6 +912,44 @@ static void test_streaming_holds_partial_utf8(void) {
     close(sv[1]);
 }
 
+static void test_json_escape_keeps_utf8_valid(void) {
+#define FFFD "\xef\xbf\xbd"
+    static const struct { const char *in, *out; } cases[] = {
+        {"a\"\n\x01", "\"a\\\"\\n\\u0001\""},
+        /* Valid text of every length passes unchanged, including the limits. */
+        {"\xc2\x80\xed\x95\x9c\xed\x9f\xbf\xee\x80\x80\xf0\x9f\x98\x80\xf4\x8f\xbf\xbf",
+         "\"\xc2\x80\xed\x95\x9c\xed\x9f\xbf\xee\x80\x80\xf0\x9f\x98\x80\xf4\x8f\xbf\xbf\""},
+        /* Cut characters: one replacement each. */
+        {"\xed\x95\x9c\xed\x95", "\"\xed\x95\x9c" FFFD "\""},
+        {"\xf0\x9f\x98", "\"" FFFD "\""},
+        {"\xf0\x9f" "A", "\"" FFFD "A\""},
+        {"\xed\x95\xed\x95\x9c", "\"" FFFD "\xed\x95\x9c\""},
+        {"\xed\"", "\"" FFFD "\\\"\""},
+        /* Stray continuation, overlong, surrogate, above U+10FFFF, never valid. */
+        {"\x9c", "\"" FFFD "\""},
+        {"\xc0\xaf", "\"" FFFD FFFD "\""},
+        {"\xe0\x9f\xbf", "\"" FFFD FFFD FFFD "\""},
+        {"\xed\xa0\x80", "\"" FFFD FFFD FFFD "\""},
+        {"\xf4\x90\x80\x80", "\"" FFFD FFFD FFFD FFFD "\""},
+        {"\xff", "\"" FFFD "\""},
+    };
+#undef FFFD
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        buf a = {0}, b = {0};
+        json_escape(&a, cases[i].in);
+        json_escape_n(&b, cases[i].in, strlen(cases[i].in));
+        TEST_ASSERT(!strcmp(a.ptr, cases[i].out));
+        TEST_ASSERT(!strcmp(b.ptr, cases[i].out));
+        buf_free(&a);
+        buf_free(&b);
+    }
+    /* The length bounds the read: the third byte is outside the fragment. */
+    buf c = {0};
+    json_escape_fragment_n(&c, "\xed\x95\x9c", 2);
+    TEST_ASSERT(!strcmp(c.ptr, "\xef\xbf\xbd"));
+    buf_free(&c);
+}
+
 static void test_prompt_progress_parse_and_sse(void) {
     request r;
     char err[160];
