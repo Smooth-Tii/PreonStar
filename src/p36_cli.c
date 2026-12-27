@@ -431,6 +431,7 @@ typedef struct {
     bool last_output_newline;
     char pending[16];
     size_t pending_len;
+    bool mg_header;   /* Muse-Glimmer: between <|eom|> and the next <|message|> */
 } token_printer;
 
 static bool bytes_has_prefix(const char *p, size_t n, const char *prefix) {
@@ -546,6 +547,19 @@ static void generation_done(void *ud) {
 }
 
 static void token_printer_write_text(token_printer *p, const char *text, size_t len) {
+    if (p36_engine_is_muse_glimmer(p->engine)) {
+        /* "<|eom|><|start|>assistant to=user<|message|>" ends the reasoning; none of it is reply text. */
+        const bool body = len == 11 && !memcmp(text, "<|message|>", 11);
+        if (len == 7 && !memcmp(text, "<|eom|>", 7)) {
+            p->mg_header = true;
+            if (p->in_think) token_printer_process(p, "</think>", 8, false);
+            return;
+        }
+        if (p->mg_header || body) {
+            if (body) p->mg_header = false;
+            return;
+        }
+    }
     if (p->format_thinking) {
         token_printer_process(p, text, len, false);
     } else if (len) {
