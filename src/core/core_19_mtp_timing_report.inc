@@ -207,6 +207,7 @@ typedef struct {
     float repeat_penalty;
     float presence_penalty;
     float frequency_penalty;
+    int first_repeat_row;
 } p36_spec_pen_table;
 
 static bool p36_spec_pen_reserve(p36_spec_pen_table *pt, uint32_t need) {
@@ -241,6 +242,7 @@ static bool p36_spec_pen_init(p36_session *s, const p36_spec_params *sp,
     pt->repeat_penalty = sp->repeat_penalty > 0.0f ? sp->repeat_penalty : 1.0f;
     pt->presence_penalty = sp->presence_penalty;
     pt->frequency_penalty = sp->frequency_penalty;
+    pt->first_repeat_row = P36_MTP_MAX_DRAFT;
     pt->pen_active = (pt->presence_penalty != 0.0f ||
                       pt->frequency_penalty != 0.0f ||
                       pt->repeat_penalty != 1.0f);
@@ -263,7 +265,7 @@ static bool p36_spec_pen_init(p36_session *s, const p36_spec_params *sp,
             if (tok < 0 || (uint32_t)tok >= P36_N_VOCAB) continue;
             int32_t idx = p36_spec_pen_get_or_add(s, pt, (uint32_t)tok);
             if (idx < 0) return false;
-            pt->entries[idx].base_count++;
+            if (++pt->entries[idx].base_count > 1u) pt->first_repeat_row = 0;
         }
     }
     for (int i = 0; i < n_bias; i++) {
@@ -284,7 +286,11 @@ static bool p36_spec_pen_finalize_verify(p36_session *s, p36_spec_pen_table *pt,
         if (tok < 0 || (uint32_t)tok >= P36_N_VOCAB) continue;
         int32_t idx = p36_spec_pen_get_or_add(s, pt, (uint32_t)tok);
         if (idx < 0) return false;
-        pt->entries[idx].verify_mask |= (1u << (uint32_t)j);
+        const uint32_t bit = 1u << (uint32_t)j;
+        if (j < pt->first_repeat_row &&
+            (pt->entries[idx].base_count || (pt->entries[idx].verify_mask & (bit - 1u))))
+            pt->first_repeat_row = j;
+        pt->entries[idx].verify_mask |= bit;
     }
     return true;
 }
@@ -299,12 +305,11 @@ static void p36_spec_pen_cleanup(p36_session *s, p36_spec_pen_table *pt) {
     memset(pt, 0, sizeof(*pt));
 }
 
-static void p36_spec_pack_choose_params(float temperature, int top_k,
+static void p36_spec_pack_choose_params(const p36_spec_pen_table *pt, int top_k,
                                         float top_p, float min_p,
                                         bool *out_use_pack,
                                         float *out_cut_scaled,
                                         bool *out_need_full_sum) {
-    (void)temperature;
     if (top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
     if (min_p < 0.0f) min_p = 0.0f;
     float reject_minp = P36_NEG_INF;
@@ -342,9 +347,17 @@ static void p36_spec_pack_choose_params(float temperature, int top_k,
     *out_use_pack = true;
     *out_need_full_sum = false;
     if (top_p >= 1.0f && have_minp) {
-        *out_cut_scaled = reject_minp;
+        /* Leave room for the missing mass in the normalized min-p test.
+         * c = min_p / (1 + k * min_p) gives c * (1 + k * c) < min_p.
+         * The decoder still checks the actual rounded interval. */
+        const int k = top_k < 1024 ? top_k : 1024;
+        *out_cut_scaled = reject_minp - log1pf((float)k * min_p);
+    } else if (!(pt && pt->active) && top_k <= 64 && top_p <= 0.95f) {
+        /* Leave penalties and biases on the wider cut. A single cut
+         * bounds the omitted weight by ~0.0064 at k=64. */
+        *out_cut_scaled = -9.21034f; /* log(1e-4) */
     } else {
-        *out_cut_scaled = -11.5129f; /* log(1e-5) */
+        *out_cut_scaled = p36_spec_wide_cut;
     }
 }
 
@@ -525,7 +538,7 @@ static int p36_mtp_pick_spec(p36_session *s,
     /* Stochastic full-vocab MTP draft: GPU pack -> exact draft distribution. */
     bool use_pack = false, need_full_sum = false;
     float cut_scaled = P36_NEG_INF;
-    p36_spec_pack_choose_params(sp->temperature, sp->top_k, sp->top_p, sp->min_p,
+    p36_spec_pack_choose_params(pt, sp->top_k, sp->top_p, sp->min_p,
                                 &use_pack, &cut_scaled, &need_full_sum);
     bool got_dist = false;
     if (use_pack && rt->spec_pack && (gpu_pen_applied || !(pt && pt->active))) {
@@ -676,7 +689,13 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
         verify_n > P36_MTP_MAX_DRAFT) return false;
 
     bool pen_applied = false;
-    if (pt && pt->active && pt->n > 0u && pen_uploaded) {
+    /* The CPU subtracts frequency once per occurrence. The GPU multiplies
+     * by the count, which can turn a near tie into a tie. From the first
+     * repeat on, build the sampled target from the raw row. The draft still
+     * uses its actual proposal distribution for rejection sampling. */
+    const int pack_until = stochastic && pt && pt->frequency_penalty != 0.0f
+                         ? pt->first_repeat_row : verify_n;
+    if (pack_until > 0 && pt && pt->active && pt->n > 0u && pen_uploaded) {
         pen_applied = p36_gpu_logits_penalize_rows_apply(
             rt->spec_logits, (uint32_t)verify_n, P36_N_VOCAB, pt->n,
             pt->repeat_penalty, pt->presence_penalty, pt->frequency_penalty,
@@ -757,7 +776,7 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
     /* Stochastic verification: GPU multi-row candidate pack -> exact rejection + residual. */
     bool use_pack = false, need_full_sum = false;
     float cut_scaled = P36_NEG_INF;
-    p36_spec_pack_choose_params(sp->temperature, sp->top_k, sp->top_p, sp->min_p,
+    p36_spec_pack_choose_params(pt, sp->top_k, sp->top_p, sp->min_p,
                                 &use_pack, &cut_scaled, &need_full_sum);
     bool pack_dispatched = false;
     if (use_pack && rt->spec_pack && (pen_applied || !(pt && pt->active))) {
@@ -792,7 +811,7 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
     for (int i = 0; i + 1 < verify_n; i++) {
         if (verify[i] == eos_token) break;
         bool got_p = false;
-        if (pack_u) {
+        if (pack_u && i < pack_until) {
             got_p = p36_spec_dist_from_packed(
                 &p_row, pack_u, (uint32_t)i, (uint32_t)verify_n,
                 P36_GPU_SPEC_PACK_CAP, P36_N_VOCAB,
@@ -821,7 +840,7 @@ static bool p36_vulkan_verify_suffix_spec_post(p36_session *s,
 
     if (!rejected && commit_n == verify_n && verify[verify_n - 1] != eos_token) {
         bool got_p = false;
-        if (pack_u) {
+        if (pack_u && verify_n - 1 < pack_until) {
             got_p = p36_spec_dist_from_packed(
                 &p_row, pack_u, (uint32_t)(verify_n - 1), (uint32_t)verify_n,
                 P36_GPU_SPEC_PACK_CAP, P36_N_VOCAB,

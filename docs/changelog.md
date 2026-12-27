@@ -82,6 +82,19 @@ This section contains pull requests #49 to #64. **Thank you to
 - `P36_BCQ_VRAM_BLOCK_MIB` gives one large weight a block of its own, so that it can go into the
   small VRAM carve-out of an APU (#60). It is off by default.
 
+### Sampled MTP
+
+- With top-k 1 to 64 and top-p up to 0.95, sampled MTP uses a narrower cutoff so more rows
+  fit within the GPU's 512 candidate slots. If rounding or omitted candidates could change the result,
+  MTP reads the full row without retrying. For these top-p settings,
+  penalties and logit biases keep the previous cutoff.
+- When a pack contains fewer than top-k candidates, the top-p and min-p checks now account
+  for rounding when the full row accumulates the remaining probabilities one at a time.
+  This also applies with top-p disabled: a weight just below min-p can survive normalization.
+- With a nonzero frequency penalty, sampled verification reads the raw target row from the
+  first repeated token onward. This avoids a ranking change from rounding a count times a
+  penalty instead of subtracting once per occurrence. Such requests can cost more reads.
+
 ### Tests
 
 - `test_autoplan` no longer fails when `MemAvailable` moves between two reads (#62).
