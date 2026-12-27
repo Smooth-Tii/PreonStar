@@ -21,6 +21,18 @@ static void test_request_defaults_match_qwen_api(void) {
     request_free(&r);
 }
 
+static void test_request_thinking_budget_names(void) {
+    static const char *const names[] = {"thinking_budget", "thinking_budget_tokens", "reasoning_budget_tokens"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char err[160], body[160];
+        request r;
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\":7}", names[i]);
+        TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
+        request_free(&r);
+    }
+}
+
 static void test_explicit_sampling_wins_in_thinking_mode(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);

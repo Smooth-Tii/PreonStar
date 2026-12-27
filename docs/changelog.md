@@ -15,6 +15,11 @@
 - Strict JSON Schema decoding no longer lets a key of a closed object or an enum
   string start a JSON escape. Neither could ever be completed. In an open object
   an escape can no longer hide a declared name.
+### Server: llama-server names for the thinking budget
+
+- `thinking_budget_tokens` and `reasoning_budget_tokens` now set
+  `thinking_budget`. Clients written for llama-server sent them, and the server
+  ignored them without an error.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 

@@ -895,6 +895,7 @@ static void p36_server_unit_tests_run(void) {
     test_http_query_parsing();
     test_kv_cache_open_sweeps_dead_writer_tmp_files();
     test_request_defaults_match_qwen_api();
+    test_request_thinking_budget_names();
     test_explicit_sampling_wins_in_thinking_mode();
     test_request_peek_model();
     test_reasoning_effort_mapping();
