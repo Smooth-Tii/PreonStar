@@ -164,6 +164,12 @@ static bool p36_vulkan_spec_frontier_snapshot_range(p36_vulkan_runtime *rt, uint
     if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER) && rt->q4_ple_state && rt->q4_ple_spec_state &&
         !p36_gpu_tensor_copy(rt->q4_ple_spec_state, 0, rt->q4_ple_state, 0,
                              9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
+    /* A zero-row rewind needs the hidden state from before the commit.
+     * The shifted input is idle from verify through MTP refresh (which
+     * reads q4_x directly). The next prefill invalidates this snapshot. */
+    if (hi == P36_N_LAYER && rt->q4_mtp_h_in &&
+        !p36_gpu_tensor_copy(rt->q4_mtp_h_in, 0, rt->q4_last_h, 0,
+                             P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
 }
 
@@ -181,6 +187,9 @@ static bool p36_vulkan_spec_frontier_restore_range(p36_vulkan_runtime *rt, uint3
     if (p36_qwen4_range_has(lo, hi, P36_Q4_PLE_LAYER) && rt->q4_ple_state && rt->q4_ple_spec_state &&
         !p36_gpu_tensor_copy(rt->q4_ple_state, 0, rt->q4_ple_spec_state, 0,
                              9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
+    if (hi == P36_N_LAYER && rt->q4_mtp_h_in &&
+        !p36_gpu_tensor_copy(rt->q4_last_h, 0, rt->q4_mtp_h_in, 0,
+                             P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
 }
 
