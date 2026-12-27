@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
+
 ### 2026-12-27 — Standalone CUDA, Cooperative Matrix Vulkan, and Distributed Qwen4 (`feat/qwen4-dist-discrete`)
 
 #### Standalone native CUDA backend
