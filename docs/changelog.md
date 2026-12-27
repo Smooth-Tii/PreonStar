@@ -8,6 +8,13 @@
   a counter moved in steps of 10, and above 100 million in steps of 1,000
   (`1.23457e+08`), so short requests did not show and `rate()` was uneven. They now have
   15 significant digits, and whole numbers below 10^15 print without an exponent.
+- Strict JSON Schema decoding preserves UTF-8 names and values and accepts
+  whitespace after commas in type arrays and annotation objects.
+- Strict JSON Schema decoding rejects repeated declared keys and prevents
+  another comma once a closed object has used all its properties.
+- Strict JSON Schema decoding no longer lets a key of a closed object or an enum
+  string start a JSON escape. Neither could ever be completed. In an open object
+  an escape can no longer hide a declared name.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 

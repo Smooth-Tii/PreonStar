@@ -600,7 +600,12 @@ ignored or downgraded:
 - Limits: schema nesting ≤ 16, ≤ 64 properties or enum values per node,
   property names and enum strings ≤ 63 bytes and free of characters that need
   JSON escaping in the output (`"`, `\`, control bytes). Output nesting deeper
-  than 16 open containers is rejected. Duplicate object keys are allowed.
+  than 16 open containers is rejected.
+- A declared property can appear at most once per object, in any order.
+  With `additionalProperties: false`, only whitespace and the closing brace
+  can follow the last available property value. With `true` or the default,
+  unlisted keys are still allowed and may repeat. Their names are unbounded
+  and are not stored in the fixed-size rollback snapshots.
 
 Refused (HTTP 400 with the reason): `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`/
 `not`, `if`/`then`/`else`, `pattern`, `format`, numeric bounds

@@ -47,13 +47,14 @@
  * enum values per node, property names and enum strings <= P36_JS_MAX_STRLEN
  * bytes and must not contain bytes that need JSON escaping in the OUTPUT
  * ('"', '\\', < 0x20): the FSM byte-matches keys and enum strings, and an
- * escaped output key/string cannot be byte-matched (it is treated as an
- * unlisted "other" key when additionalProperties allows, else rejected).
+ * escape is allowed in an output key only after its prefix rules out all
+ * declared properties. Unconstrained strings may use any JSON escape.
  *
  * Runtime notes:
  *   - Output nesting deeper than P36_JS_MAX_DEPTH open containers is rejected
  *     (the generic mode allows 64; the schema cursor stack is smaller).
- *   - Duplicate object keys are allowed (last value wins, as in JSON).
+ *   - Each declared property can occur once per object. Unlisted names in
+ *     open objects are unconstrained and are not tracked for duplicates.
  *   - Unconstrained positions (no subschema, additionalProperties default,
  *     items absent) accept any JSON value.
  *
@@ -192,7 +193,7 @@ static bool p36_js_add_str(p36_js_parser *ps, const char *s, size_t n, uint32_t 
     *off = sch->n_strs;
     memcpy(sch->strs + sch->n_strs, s, n);
     sch->n_strs += (uint32_t)n;
-    sch->strs[sch->n_strs] = '\0';
+    sch->strs[sch->n_strs++] = '\0';  /* keep names terminated for diagnostics */
     return true;
 }
 
@@ -203,20 +204,39 @@ static int p36_js_hex(unsigned char c) {
     return -1;
 }
 
+/* Validate raw UTF-8 incrementally. Only the first continuation can make
+ * a sequence overlong, encode a surrogate, or exceed U+10FFFF. */
+static inline bool p36_js_utf8_byte(uint8_t *left, uint8_t *lead, unsigned char c) {
+    if (*left) {
+        if (c < 0x80 || c > 0xbf ||
+            (*lead == 0xe0 && c < 0xa0) || (*lead == 0xed && c > 0x9f) ||
+            (*lead == 0xf0 && c < 0x90) || (*lead == 0xf4 && c > 0x8f)) return false;
+        *lead = 0;
+        --*left;
+    } else if (c >= 0x80) {
+        if (c < 0xc2 || c > 0xf4) return false;
+        *lead = c;
+        *left = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+    }
+    return true;
+}
+
 /* Parse a JSON string at *ps->p (which must be '"') into malloc'd decoded
  * UTF-8 bytes. Handles the standard escapes and \uXXXX including surrogate
  * pairs. */
 static bool p36_js_parse_string(p36_js_parser *ps, char **out, size_t *out_len) {
-    p36_js_schema *sch = ps->sch;
     if (ps->p >= ps->end || *ps->p != '"') { p36_js_perr(ps, "expected a string"); return false; }
     ps->p++;
     size_t cap = 16, n = 0;
     char *buf = malloc(cap);
     if (!buf) { p36_js_perr(ps, "out of memory"); return false; }
+    uint8_t left = 0, lead = 0;
     while (ps->p < ps->end && *ps->p != '"') {
         unsigned char c = (unsigned char)*ps->p;
+        if (c < 0x20 || !p36_js_utf8_byte(&left, &lead, c)) goto bad;
+        const bool raw = c != '\\';
         unsigned long cp = c;
-        if (c == '\\') {
+        if (!raw) {
             ps->p++;
             if (ps->p >= ps->end) goto bad;
             c = (unsigned char)*ps->p;
@@ -241,7 +261,7 @@ static bool p36_js_parse_string(p36_js_parser *ps, char **out, size_t *out_len) 
                 cp = (unsigned long)h;
                 if (cp >= 0xD800 && cp <= 0xDBFF) {
                     /* high surrogate: require a low surrogate */
-                    if (ps->end - ps->p < 6 || ps->p[1] != '\\' || ps->p[2] != 'u') goto bad;
+                    if (ps->end - ps->p < 7 || ps->p[1] != '\\' || ps->p[2] != 'u') goto bad;
                     int lo = 0;
                     for (int i = 3; i <= 6; i++) {
                         const int d = p36_js_hex((unsigned char)ps->p[i]);
@@ -258,14 +278,12 @@ static bool p36_js_parse_string(p36_js_parser *ps, char **out, size_t *out_len) 
             }
             default: goto bad;
             }
-        } else if (c < 0x20) {
-            goto bad;
         }
         ps->p++;
-        /* append cp as UTF-8 */
+        /* Raw bytes are already UTF-8. Only escapes need encoding. */
         char enc[4];
         size_t en = 0;
-        if (cp < 0x80) { enc[0] = (char)cp; en = 1; }
+        if (raw || cp < 0x80) { enc[0] = (char)cp; en = 1; }
         else if (cp < 0x800) {
             enc[0] = (char)(0xC0 | (cp >> 6)); enc[1] = (char)(0x80 | (cp & 0x3F)); en = 2;
         } else if (cp < 0x10000) {
@@ -284,12 +302,11 @@ static bool p36_js_parse_string(p36_js_parser *ps, char **out, size_t *out_len) 
         memcpy(buf + n, enc, en);
         n += en;
     }
-    if (ps->p >= ps->end) goto bad;
+    if (left || ps->p >= ps->end) goto bad;
     ps->p++;   /* closing quote */
     buf[n] = '\0';
     *out = buf;
     *out_len = n;
-    (void)sch;
     return true;
 bad:
     free(buf);
@@ -329,15 +346,23 @@ static bool p36_js_skip_value(p36_js_parser *ps, int depth) {
             if (*ps->p == close) { ps->p++; return true; }
             if (*ps->p != ',') { p36_js_perr(ps, "expected ',' in annotation"); return false; }
             ps->p++;
+            p36_js_skip_ws(ps);
         }
     }
-    /* number / true / false / null: consume until a delimiter */
+    /* Check a number or literal as if it were an array element. */
+    p36_json_state j;
+    p36_json_init(&j);
+    j.depth = 1;
+    j.st = P36_JS_VALUE;
     while (ps->p < ps->end) {
         const char d = *ps->p;
         if (p36_json_ws((unsigned char)d) || d == ',' || d == '}' || d == ']') break;
+        if (!p36_json_feed(&j, (unsigned char)d)) break;
         ps->p++;
     }
-    return true;
+    if (p36_json_feed(&j, ' ') && j.st == P36_JS_AFTER) return true;
+    p36_js_perr(ps, "invalid annotation value");
+    return false;
 }
 
 static bool p36_js_expect(p36_js_parser *ps, char c, const char *what) {
@@ -378,7 +403,7 @@ static bool p36_js_parse_type(p36_js_parser *ps, uint32_t *mask) {
         char *s = NULL; size_t n = 0;
         if (!p36_js_parse_string(ps, &s, &n)) return false;
         uint32_t bit = 0;
-        const bool ok = p36_js_type_bit(s, &bit);
+        const bool ok = strlen(s) == n && p36_js_type_bit(s, &bit);
         if (!ok) p36_js_perr1(ps, "unsupported type", s);
         free(s);
         if (!ok) return false;
@@ -393,7 +418,7 @@ static bool p36_js_parse_type(p36_js_parser *ps, uint32_t *mask) {
         char *s = NULL; size_t n = 0;
         if (!p36_js_parse_string(ps, &s, &n)) return false;
         uint32_t bit = 0;
-        const bool ok = p36_js_type_bit(s, &bit);
+        const bool ok = strlen(s) == n && p36_js_type_bit(s, &bit);
         if (!ok) p36_js_perr1(ps, "unsupported type", s);
         free(s);
         if (!ok) return false;
@@ -403,6 +428,7 @@ static bool p36_js_parse_type(p36_js_parser *ps, uint32_t *mask) {
         if (*ps->p == ']') { ps->p++; return true; }
         if (*ps->p != ',') { p36_js_perr(ps, "expected ',' in type array"); return false; }
         ps->p++;
+        p36_js_skip_ws(ps);
     }
 }
 
@@ -490,12 +516,13 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
     /* required names, collected as arena offsets (properties may come later) */
     uint32_t req_off[P36_JS_MAX_CAND], req_len[P36_JS_MAX_CAND], req_n = 0;
 
-    for (;;) {
+    for (bool first = true; ; first = false) {
         p36_js_skip_ws(ps);
         if (ps->p >= ps->end) { p36_js_perr(ps, "unexpected end of schema"); return false; }
-        if (*ps->p == '}') { ps->p++; break; }
+        if (first && *ps->p == '}') { ps->p++; break; }
         char *key = NULL; size_t kn = 0;
         if (!p36_js_parse_string(ps, &key, &kn)) return false;
+        if (strlen(key) != kn) { free(key); p36_js_perr(ps, "invalid schema keyword"); return false; }
         if (!p36_js_expect(ps, ':', "after a schema keyword")) { free(key); return false; }
         bool ok = true;
         if (!strcmp(key, "type")) {
@@ -516,7 +543,7 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
                 while (ok) {
                     p36_js_skip_ws(ps);
                     if (ps->p >= ps->end) { p36_js_perr(ps, "unexpected end of schema"); ok = false; break; }
-                    if (*ps->p == '}') { ps->p++; break; }
+                    if (!pn && *ps->p == '}') { ps->p++; break; }
                     char *name = NULL; size_t nn = 0;
                     if (!p36_js_parse_string(ps, &name, &nn)) { ok = false; break; }
                     bool name_bad = nn > P36_JS_MAX_STRLEN;
@@ -580,7 +607,7 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
                 while (ok) {
                     p36_js_skip_ws(ps);
                     if (ps->p >= ps->end) { p36_js_perr(ps, "unexpected end of schema"); ok = false; break; }
-                    if (*ps->p == ']') { ps->p++; break; }
+                    if (!req_n && *ps->p == ']') { ps->p++; break; }
                     char *name = NULL; size_t nn = 0;
                     if (!p36_js_parse_string(ps, &name, &nn)) { ok = false; break; }
                     if (req_n >= P36_JS_MAX_CAND) {
@@ -647,7 +674,7 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
                     while (ok) {
                         p36_js_skip_ws(ps);
                         if (ps->p >= ps->end) { p36_js_perr(ps, "unexpected end of schema"); ok = false; break; }
-                        if (*ps->p == ']') { ps->p++; break; }
+                        if (!enum_n && *ps->p == ']') { ps->p++; break; }
                         if (enum_n >= P36_JS_MAX_CAND) {
                             p36_js_perr(ps, "too many enum values (max 64)");
                             ok = false; break;
@@ -819,7 +846,7 @@ typedef struct {
     uint32_t node;       /* schema node of this container, P36_JS_NODE_ANY = unconstrained */
     uint32_t pend_node;  /* node of the value expected / in progress */
     uint64_t cand;       /* PH_KEY: property candidates; PH_STR: enum candidates */
-    uint64_t seen;       /* object frames: required properties already emitted */
+    uint64_t seen;       /* object frames: all declared properties already emitted */
     uint16_t pend_len;   /* bytes matched so far in the key / enum string */
     uint8_t  phase;
     uint8_t  flags;
@@ -854,7 +881,7 @@ static inline void p36_js_init(p36_js_state *st, const p36_js_schema *sch) {
 }
 
 static inline bool p36_js_complete(const p36_js_state *st) {
-    return st->g.st == P36_JS_DONE;
+    return !st->bad && st->g.st == P36_JS_DONE;
 }
 
 static inline uint64_t p36_js_bits(uint32_t n) {
@@ -868,12 +895,19 @@ static inline void p36_js_esc_byte(p36_js_frame *f, unsigned char c) {
     else f->esc_left--;
 }
 
+static inline bool p36_js_keys_exhausted(const p36_js_frame *f, const p36_js_node *nd) {
+    return nd && nd->additional == 2 && f->seen == p36_js_bits(nd->props_n);
+}
+
 static inline void p36_js_key_start(p36_js_frame *f, const p36_js_node *nd) {
     f->phase = P36_JS_PH_KEY;
     f->pend_len = 0;
     f->esc_left = 0;
     f->flags &= (uint8_t)~(P36_JS_F_KEY_ESC | P36_JS_F_KEY_OTHER);
     f->cand = nd ? p36_js_bits(nd->props_n) : 0;
+    /* In open objects a seen name may prefix an unlisted key. Keep it
+     * recognizable until the quote so it cannot pass as unlisted itself. */
+    if (nd && nd->additional == 2) f->cand &= ~f->seen;
 }
 
 static inline void p36_js_key_byte(p36_js_state *st, p36_js_frame *f,
@@ -909,6 +943,7 @@ static inline bool p36_js_key_end(p36_js_state *st, p36_js_frame *f, const p36_j
         }
     }
     if (prop != UINT32_MAX) {
+        if (f->seen & (1ull << prop)) { st->bad = 1; return false; }
         f->pend_node = st->sch->props[nd->props_off + prop].node;
         f->seen |= 1ull << prop;
     } else if (!nd || nd->additional != 2) {
@@ -1045,8 +1080,8 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
             break;
         case P36_JS_PH_OBJ_FIRST:
             if (p36_json_ws(c)) return true;
-            if (c == '"') { p36_js_key_start(f, nd); return true; }
             if (c == '}') return p36_js_close(st, f, nd);
+            if (c == '"' && !p36_js_keys_exhausted(f, nd)) { p36_js_key_start(f, nd); return true; }
             break;
         case P36_JS_PH_OBJ_KEY:
             if (p36_json_ws(c)) return true;
@@ -1055,7 +1090,14 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
         case P36_JS_PH_KEY:
             if (f->esc_left) { p36_js_esc_byte(f, c); return true; }
             if (c == '"') return p36_js_key_end(st, f, nd);
-            if (c == '\\') { f->esc_left = 1; f->flags |= P36_JS_F_KEY_ESC; return true; }
+            if (c == '\\') {
+                /* A closed key could never end. In an open object an escape
+                 * could disguise a declared key until its closing quote. */
+                if (f->cand || (nd && nd->additional == 2)) break;
+                f->esc_left = 1;
+                f->flags |= P36_JS_F_KEY_ESC;
+                return true;
+            }
             p36_js_key_byte(st, f, nd, c);
             return !st->bad;
         case P36_JS_PH_COLON:
@@ -1067,7 +1109,7 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
             return p36_js_begin_value(st, f, c);
         case P36_JS_PH_OBJ_AFTER:
             if (p36_json_ws(c)) return true;
-            if (c == ',') { f->phase = P36_JS_PH_OBJ_KEY; return true; }
+            if (c == ',' && !p36_js_keys_exhausted(f, nd)) { f->phase = P36_JS_PH_OBJ_KEY; return true; }
             if (c == '}') return p36_js_close(st, f, nd);
             break;
         case P36_JS_PH_ARR_FIRST:
@@ -1085,7 +1127,13 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
         case P36_JS_PH_STR:
             if (f->esc_left) { p36_js_esc_byte(f, c); return true; }
             if (c == '"') return p36_js_str_end(st, f);
-            if (c == '\\') { f->esc_left = 1; f->flags |= P36_JS_F_STR_ESC; return true; }
+            if (c == '\\') {
+                const p36_js_node *pn = p36_js_node_at(st->sch, f->pend_node);
+                if (pn && pn->enum_n) break;  /* p36_js_str_end cannot accept an escaped enum */
+                f->esc_left = 1;
+                f->flags |= P36_JS_F_STR_ESC;
+                return true;
+            }
             p36_js_str_byte(st, f, c);
             return !st->bad;
         case P36_JS_PH_NUM:
