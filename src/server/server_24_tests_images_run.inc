@@ -658,6 +658,19 @@ static void test_server_audit_regressions(void) {
     chat_msgs_free(&amsgs);
 }
 
+/* Draft depth under a hard thinking budget (server_spec_limit): only a hard budget, while thinking, with the
+ * think close known, and with budget left, cuts the draft below the rest of max_tokens. */
+static void test_spec_limit_hard_budget(void) {
+    TEST_ASSERT(server_spec_limit(100, true, true, false, 10, 50) == 100);   /* budget not hard */
+    TEST_ASSERT(server_spec_limit(100, false, true, true, 10, 50) == 100);   /* not thinking */
+    TEST_ASSERT(server_spec_limit(100, true, false, true, 10, 50) == 100);   /* no think close token */
+    TEST_ASSERT(server_spec_limit(1, true, true, true, 10, 50) == 1);        /* one row left */
+    TEST_ASSERT(server_spec_limit(100, true, true, true, 10, 50) == 40);     /* cut to the budget left */
+    TEST_ASSERT(server_spec_limit(40, true, true, true, 10, 50) == 40);      /* budget left equals the rest */
+    TEST_ASSERT(server_spec_limit(100, true, true, true, 50, 50) == 100);    /* budget reached: close comes next cycle */
+    TEST_ASSERT(server_spec_limit(100, true, true, true, 60, 50) == 100);
+}
+
 static void test_response_language_speculative(void) {
     request r = {0};
     const char *p = "\"ko\"";
@@ -1010,6 +1023,7 @@ static void p36_server_unit_tests_run(void) {
     test_request_thinking_budget_names();
     test_explicit_sampling_wins_in_thinking_mode();
     test_response_language_speculative();
+    test_spec_limit_hard_budget();
     test_request_peek_model();
     test_reasoning_effort_mapping();
     test_qwen38_effort_prompt();

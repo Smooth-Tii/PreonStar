@@ -11,6 +11,13 @@ static int server_default_thinking_budget(int max_tokens) {
     return budget > 0 ? budget : 0;
 }
 
+/* The speculative draft may not run past a hard thinking cap while the think close is still ahead.
+ * rest = max_tokens - completion, used = thinking_tokens. Returns the draft depth limit. */
+static int server_spec_limit(int rest, bool in_think, bool close_known, bool hard, int used, int budget) {
+    if (in_think && close_known && hard && used < budget && budget - used < rest) return budget - used;
+    return rest;
+}
+
 /* Repeat penalty applied once a thinking loop is detected. 1.1 is the value
  * measured on the Inkling-2 family to leave a degenerate "#? " cycle while
  * keeping the rest of the reasoning intact. */
@@ -1232,11 +1239,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 presence_penalty, frequency_penalty, repeat_penalty, &bias, &rng,
             };
             /* The hard close is chosen at the start of the next cycle. */
-            int spec_limit = max_tokens - completion;
-            if (in_think_now && think_close_id >= 0 && effective_thinking_budget_hard &&
-                thinking_tokens < effective_thinking_budget &&
-                effective_thinking_budget - thinking_tokens < spec_limit)
-                spec_limit = effective_thinking_budget - thinking_tokens;
+            const int spec_limit = server_spec_limit(max_tokens - completion, in_think_now, think_close_id >= 0,
+                                                     effective_thinking_budget_hard, thinking_tokens,
+                                                     effective_thinking_budget);
             pthread_mutex_lock(&s->inference_mu);
             ntok = p36_session_eval_speculative(slot->session,
                                                 token,
