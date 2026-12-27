@@ -1,5 +1,29 @@
 /* unit tests: GGUF count checks, KV quantization, KV cache lookup/eviction.
  * Split out of server_18_parse_options.inc (textual include, order matters: see MAP.md). */
+/* "cache_prompt": false: the slot must not reach the disk KV cache.  Without a
+ * model every lookup is a miss, so the miss counter shows whether one ran. */
+static void test_kv_bypass_skips_disk_lookup(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    s.kv.enabled = true;
+    server_slot slot;
+    memset(&slot, 0, sizeof(slot));
+    p36_tokens effective = {0};
+    char *path = NULL;
+    uint64_t before = 0, after = 0;
+
+    kv_disk_stats_get(NULL, &before, NULL, NULL);
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slot, "prompt", true, &effective, &path) == 0);
+    kv_disk_stats_get(NULL, &after, NULL, NULL);
+    TEST_ASSERT(after == before + 1);
+
+    slot.kv_bypass = true;
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slot, "prompt", true, &effective, &path) == 0);
+    kv_disk_stats_get(NULL, &before, NULL, NULL);
+    TEST_ASSERT(before == after);
+    TEST_ASSERT(path == NULL && effective.len == 0);
+}
+
 static void test_gguf_counts_are_rejected_before_allocation(void) {
     char path[] = "/tmp/p36-bad-counts.XXXXXX";
     int fd = mkstemp(path);

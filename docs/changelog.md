@@ -49,6 +49,13 @@
 - Local Qwen4 sessions release oversized KV allocations after a reset for a short new prompt.
   With Q8/Q4 KV and MTP, switching from 114,688 rows to the initial 32,768 returns 715 MiB.
   A live prefix, paged KV and distributed stages keep their allocations.
+### Server: `"cache_prompt": false` also bypasses the disk KV cache
+
+- With `--kv-disk-dir`, a request with `"cache_prompt": false` still restored
+  a matching disk checkpoint, so `cached_tokens` was not 0 and the answer could
+  depend on earlier requests. It also wrote `continued` and `evict`
+  checkpoints. Such a request now reads and writes no disk checkpoint. Other
+  requests are unchanged.
 
 ## v2026.12.21 — Qwen4 BCQ decode & MTP speedups (BC-250)
 
