@@ -5,11 +5,15 @@ python3 -m unittest discover -s tests -p test_router_topk_dedup.py
 """
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 
+# Skip, do not fail, when the SPIR-V tools are missing. The message is shown in the test output.
+@unittest.skipUnless(shutil.which('spirv-dis') and shutil.which('glslangValidator'),
+                     'SKIPPED: needs spirv-dis and glslangValidator on PATH')
 class RouterStores(unittest.TestCase):
     def test_unique_writer(self):
         # On wave64 the first workgroup barrier is *after* publishing the
