@@ -43,11 +43,15 @@ uses the original single graph worker. Stateless clients that resend a longer
 version of the same prompt can reuse that prefix instead of pre-filling from
 token zero.
 
-Local Qwen4 text chats mark the end of a user message or tool result when a
-system reminder follows and at most 256 tokens remain. If the next turn drops
-the reminder (e.g. from `response_language`), the slot tries the longest matching
-mark before disk KV. This also works without disk caching. `cached_tokens`
-includes the restored prefix. `"cache_prompt": false` turns this off.
+Local Qwen4 text chats mark the recurrent state at the end of each prompt. The
+next turn can leave the live tokens after that point: most clients do not send
+the reasoning back, and a reply can be tokenized with another split. The slot
+then goes back to the longest matching mark and prefills only the rest. If
+system reminders follow the last user message or tool result (e.g. from
+`response_language`), the mark is before them, because the next turn may not have
+them. The marks come before disk KV and also work without it. They use about
+34 MiB each, two per slot, allocated on first use. `cached_tokens` includes the
+restored prefix. `"cache_prompt": false` turns this off.
 
 `--batched-session N` opts into `N` independent resident sessions:
 
