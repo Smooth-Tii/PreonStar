@@ -582,6 +582,42 @@ static void test_try_consistency(void) {
     p36_js_schema_free(&sch);
 }
 
+static void test_item_counts(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[]", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1,2,3]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1,2,3,", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1,2,", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":0}}}", "{\"a\":[]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":0}}}", "{\"a\":[1", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2}}}}", "{\"a\":[[1,2]]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2}}}}", "{\"a\":[[1]", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2}}}}", "{\"a\":[[1,2],", 0},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"string\"],\"minItems\":2}}}", "{\"a\":\"x\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"string\"],\"minItems\":2}}}", "{\"a\":[\"x\"]", 0},
+        {"{\"properties\":{\"a\":{\"minItems\":2}}}", "{\"a\":1}", 2},
+        {"{\"properties\":{\"a\":{\"minItems\":2}}}", "{\"a\":[1]", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":9999999999}}}", "{\"a\":[1,2]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":1.0}}}", "{\"a\":[1,", 0},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"null\"],\"minItems\":3,\"maxItems\":2}}}", "{\"a\":null}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"null\"],\"minItems\":3,\"maxItems\":2}}}", "{\"a\":[", 0},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    CHECK(!compiles("{\"type\":\"object\",\"minItems\":1}"), "minItems on an object");
+    CHECK(!compiles("{\"minItems\":-1}") && !compiles("{\"minItems\":1.5}") && !compiles("{\"minItems\":01}"), "bad count");
+    CHECK(!compiles("{\"minItems\":\"1\"}") && !compiles("{\"minItems\":}"), "count of another type");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":2}}}"), "empty count range");
+    CHECK(!compiles("{\"minItems\":99999999999999999999}") && !compiles("{\"minItems\":1e}") &&
+          !compiles("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":4294967295}}}"), "count out of range");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"minItems\":1,\"minItems\":1}}}"), "duplicate minItems");
+}
+
 int main(void) {
     test_compile_accept();
     test_compile_reject();
@@ -593,6 +629,7 @@ int main(void) {
     test_pick();
     test_snapshot_rewind_pairing();
     test_try_consistency();
+    test_item_counts();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }

@@ -12,6 +12,7 @@
   language message made it look like a new conversation.
 - `/v1/messages`: a plain string next to a `tool_result` block is the user's text. The Qwen4 and
   Inkling-2 prompts dropped it.
+- Strict `json_schema` supports `minItems` and `maxItems`.
 
 ## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
 

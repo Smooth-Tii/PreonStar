@@ -147,7 +147,7 @@ the launcher too:
 - No `llama-cli` drop-in, and no `/tokenize`, `/detokenize`, `/completion`
   (without `v1`), `/apply-template`, `/v1/embeddings` or `/infill`.
 - `response_format` with `"strict": true` enforces a practical JSON Schema
-  subset (type/properties/required/enum/const/items/additionalProperties; see
+  subset (type/properties/required/enum/const/items/additionalProperties/minItems/maxItems; see
   [server.md](server.md) "Structured output") and keeps MTP speculative
   decoding on for it. Schemas outside the subset ( `$ref`, `anyOf`,
   `pattern`, numeric bounds, number enums, ... ) are refused with HTTP 400

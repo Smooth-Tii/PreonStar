@@ -35,13 +35,16 @@
  *   - "enum": [ scalar, ... ] and "const": scalar, for STRING, BOOLEAN and
  *     NULL values only (number enum/const is rejected; "const" compiles to a
  *     one-entry "enum"). The node must have exactly one scalar type.
+ *   - "minItems"/"maxItems": element count of an ARRAY.
+ *     A limit applies to values of its own type, which "type" must allow. Limits that no value
+ *     can meet remove that type; it is an error when no type is left.
  *   - Annotations are accepted and ignored: "title", "description", "$schema",
  *     "$id", "id", "$comment", "default", "examples", "name", "strict".
  *   - The top-level schema must allow type "object" (the response is a JSON
  *     object, as in the generic json_object mode).
  * Rejected (fail fast): $ref/$defs/definitions, anyOf/oneOf/allOf/not,
  * if/then/else, pattern, format, minimum/maximum/exclusiveMinimum/exclusiveMaximum/multipleOf,
- * minLength/maxLength, minItems/maxItems/uniqueItems, propertyNames,
+ * minLength/maxLength, uniqueItems, propertyNames,
  * patternProperties, dependencies, content*, and any other unknown keyword.
  * Limits: schema nesting <= P36_JS_MAX_DEPTH, <= P36_JS_MAX_CAND properties or
  * enum values per node, property names and enum strings <= P36_JS_MAX_STRLEN
@@ -110,6 +113,7 @@ typedef struct {
     uint64_t required_bits;        /* bit i: props[props_off + i] is required */
     uint32_t items;                /* node index, P36_JS_NODE_ANY when absent */
     uint32_t enum_off, enum_n;     /* into sch->vals; enum_n == 0: no enum/const */
+    uint32_t items_min, items_max; /* array elements; UINT32_MAX: no upper limit */
     uint8_t  additional;           /* 0 default (allow), 1 allow (true), 2 deny (false) */
     uint8_t  pad[3];
 } p36_js_node;
@@ -314,6 +318,21 @@ bad:
     return false;
 }
 
+/* Check a number or literal as if it were an array element. */
+static bool p36_js_skip_scalar(p36_js_parser *ps) {
+    p36_json_state j;
+    p36_json_init(&j);
+    j.depth = 1;
+    j.st = P36_JS_VALUE;
+    while (ps->p < ps->end) {
+        const char d = *ps->p;
+        if (p36_json_ws((unsigned char)d) || d == ',' || d == '}' || d == ']') break;
+        if (!p36_json_feed(&j, (unsigned char)d)) break;
+        ps->p++;
+    }
+    return p36_json_feed(&j, ' ') && j.st == P36_JS_AFTER;
+}
+
 /* Skip any JSON value (annotations). Depth-capped. */
 static bool p36_js_skip_value(p36_js_parser *ps, int depth) {
     if (depth > 64) { p36_js_perr(ps, "annotation value nested too deep"); return false; }
@@ -349,18 +368,7 @@ static bool p36_js_skip_value(p36_js_parser *ps, int depth) {
             p36_js_skip_ws(ps);
         }
     }
-    /* Check a number or literal as if it were an array element. */
-    p36_json_state j;
-    p36_json_init(&j);
-    j.depth = 1;
-    j.st = P36_JS_VALUE;
-    while (ps->p < ps->end) {
-        const char d = *ps->p;
-        if (p36_json_ws((unsigned char)d) || d == ',' || d == '}' || d == ']') break;
-        if (!p36_json_feed(&j, (unsigned char)d)) break;
-        ps->p++;
-    }
-    if (p36_json_feed(&j, ' ') && j.st == P36_JS_AFTER) return true;
+    if (p36_js_skip_scalar(ps)) return true;
     p36_js_perr(ps, "invalid annotation value");
     return false;
 }
@@ -477,6 +485,88 @@ static bool p36_js_parse_scalar(p36_js_parser *ps, p36_js_val *v) {
     return false;
 }
 
+/* Keywords that limit a value of one type. */
+enum { P36_JS_L_MIN_ITEMS = 0, P36_JS_L_MAX_ITEMS, P36_JS_L_N };
+
+static const struct { const char *name, *type; uint32_t bit; } p36_js_limits[P36_JS_L_N] = {
+    {"minItems", "array", P36_JS_T_ARR},
+    {"maxItems", "array", P36_JS_T_ARR},
+};
+
+static int p36_js_limit(const char *key) {
+    for (int i = 0; i < P36_JS_L_N; i++)
+        if (!strcmp(key, p36_js_limits[i].name)) return i;
+    return -1;
+}
+
+/* A number of the schema, exact: mant * 10^exp, with no trailing zero in mant. */
+typedef struct { uint64_t mant; int64_t exp; bool neg; } p36_js_dec;
+
+static bool p36_js_parse_dec(p36_js_parser *ps, const char *key, p36_js_dec *out) {
+    p36_js_skip_ws(ps);
+    const char *s = ps->p;
+    if (s >= ps->end || (*s != '-' && (*s < '0' || *s > '9')) || !p36_js_skip_scalar(ps)) {
+        p36_js_perr1(ps, "a number is needed for", key);
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const bool neg = *s == '-';
+    bool frac = false, big = false;
+    uint64_t m = 0;
+    int64_t e = 0, zeros = 0;   /* zeros: seen after m, they join it only when another digit follows */
+    for (s += neg; s < ps->p && *s != 'e' && *s != 'E'; s++) {
+        if (*s == '.') { frac = true; continue; }
+        e -= frac;
+        if (*s == '0') { zeros += m != 0; continue; }
+        for (; zeros >= 0 && !big; zeros--) {
+            const uint64_t d = zeros ? 0 : (uint64_t)(*s - '0');
+            if (m > (UINT64_MAX - d) / 10) big = true;
+            else m = m * 10 + d;
+        }
+        zeros = 0;
+    }
+    if (s < ps->p) {
+        const bool eneg = s[1] == '-';
+        int64_t x = 0;
+        for (s += 1 + (s[1] == '-' || s[1] == '+'); s < ps->p; s++) {
+            if (x > INT64_MAX / 100) big = true;
+            else x = x * 10 + (*s - '0');
+        }
+        e += eneg ? -x : x;
+    }
+    if (!m) return true;
+    e += zeros;
+    if (big || e < -18 || e > 19) {
+        p36_js_perr1(ps, "too many digits in", key);
+        return false;
+    }
+    out->mant = m;
+    out->exp = e;
+    out->neg = neg;
+    return true;
+}
+
+/* m * 10^n, or false when it does not fit. */
+static bool p36_js_shift10(uint64_t *m, int64_t n) {
+    for (; n > 0; n--) {
+        if (*m > UINT64_MAX / 10) return false;
+        *m *= 10;
+    }
+    return true;
+}
+
+/* A count. From UINT32_MAX on, a maximum is no limit. */
+static bool p36_js_parse_count(p36_js_parser *ps, const char *key, uint32_t *out) {
+    p36_js_dec d;
+    if (!p36_js_parse_dec(ps, key, &d)) return false;
+    if (d.neg || d.exp < 0) {
+        p36_js_perr1(ps, "a non-negative integer is needed for", key);
+        return false;
+    }
+    *out = p36_js_shift10(&d.mant, d.exp) && d.mant < UINT32_MAX ? (uint32_t)d.mant : UINT32_MAX;
+    return true;
+}
+
 static bool p36_js_is_annotation(const char *key) {
     static const char *const ann[] = {
         "title", "description", "$schema", "$id", "id", "$comment",
@@ -513,6 +603,9 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
     uint8_t additional = 0;
     uint32_t enum_off = 0, enum_n = 0;
     int enum_class = -1;   /* 0 string, 1 boolean, 2 null; -1 unset */
+    uint32_t limits = 0;   /* bit i: p36_js_limits[i] was given */
+    uint32_t count[P36_JS_L_N] = {0};
+    int lim;
     /* required names, collected as arena offsets (properties may come later) */
     uint32_t req_off[P36_JS_MAX_CAND], req_len[P36_JS_MAX_CAND], req_n = 0;
 
@@ -707,6 +800,10 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
                     enum_class = v->kind == P36_JS_V_STR ? 0 : v->kind == P36_JS_V_NULL ? 2 : 1;
                 }
             }
+        } else if ((lim = p36_js_limit(key)) >= 0) {
+            if (limits & (1u << lim)) { p36_js_perr1(ps, "duplicate", key); ok = false; }
+            else ok = p36_js_parse_count(ps, key, &count[lim]);
+            limits |= 1u << lim;
         } else if (p36_js_is_annotation(key)) {
             ok = p36_js_skip_value(ps, 0);
         } else {
@@ -778,7 +875,27 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
     }
 
     p36_js_node *nd = &sch->nodes[idx];
+    /* A limit alone does not imply a type. */
+    for (int i = 0; i < P36_JS_L_N; i++) {
+        if ((limits & (1u << i)) && !(type_mask & p36_js_limits[i].bit)) {
+            if (!sch->err[0])
+                snprintf(sch->err, sizeof(sch->err), "\"%s\" requires type \"%s\"",
+                         p36_js_limits[i].name, p36_js_limits[i].type);
+            return false;
+        }
+    }
+    for (int i = 0; i < P36_JS_L_N; i += 2) {
+        if (!(limits & (2u << i))) count[i + 1] = UINT32_MAX;
+        if (count[i] > count[i + 1] || count[i] == UINT32_MAX) type_mask &= ~p36_js_limits[i].bit;
+    }
+    if (!type_mask) {
+        p36_js_perr(ps, "no value can meet the limits");
+        return false;
+    }
+
     nd->type_mask = type_mask;
+    nd->items_min = count[P36_JS_L_MIN_ITEMS];
+    nd->items_max = count[P36_JS_L_MAX_ITEMS];
     nd->props_off = props_off;
     nd->props_n = props_n;
     nd->required_bits = required_bits;
@@ -846,7 +963,7 @@ typedef struct {
     uint32_t node;       /* schema node of this container, P36_JS_NODE_ANY = unconstrained */
     uint32_t pend_node;  /* node of the value expected / in progress */
     uint64_t cand;       /* PH_KEY: property candidates; PH_STR: enum candidates */
-    uint64_t seen;       /* object frames: all declared properties already emitted */
+    uint64_t seen;       /* object frames: declared properties already emitted; array frames: elements begun */
     uint16_t pend_len;   /* bytes matched so far in the key / enum string */
     uint8_t  phase;
     uint8_t  flags;
@@ -1065,9 +1182,23 @@ static inline bool p36_js_begin_value(p36_js_state *st, p36_js_frame *f, unsigne
     return true;
 }
 
-/* A container closes ('}' or ']'). Required check, pop, resume the parent. */
+static inline bool p36_js_array_full(const p36_js_frame *f, const p36_js_node *nd) {
+    return nd && f->seen >= nd->items_max;
+}
+
+/* An element starts at byte c. The limit was checked at the comma, or here for the first one, so
+ * that a comma is never accepted without room for the element after it. */
+static inline bool p36_js_begin_element(p36_js_state *st, p36_js_frame *f,
+                                        const p36_js_node *nd, unsigned char c) {
+    if (p36_js_array_full(f, nd)) { st->bad = 1; return false; }
+    if (f->seen < UINT32_MAX) f->seen++;
+    return p36_js_begin_value(st, f, c);
+}
+
+/* A container closes ('}' or ']'). Required and minItems check, pop, resume the parent. */
 static inline bool p36_js_close(p36_js_state *st, p36_js_frame *f, const p36_js_node *nd) {
-    if (f->is_obj && nd && (f->seen & nd->required_bits) != nd->required_bits) {
+    if (nd && (f->is_obj ? (f->seen & nd->required_bits) != nd->required_bits
+                         : f->seen < nd->items_min)) {
         st->bad = 1;
         return false;
     }
@@ -1130,13 +1261,13 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
         case P36_JS_PH_ARR_FIRST:
             if (p36_json_ws(c)) return true;
             if (c == ']') return p36_js_close(st, f, nd);
-            return p36_js_begin_value(st, f, c);
+            return p36_js_begin_element(st, f, nd, c);
         case P36_JS_PH_ARR_VALUE:
             if (p36_json_ws(c)) return true;
-            return p36_js_begin_value(st, f, c);
+            return p36_js_begin_element(st, f, nd, c);
         case P36_JS_PH_ARR_AFTER:
             if (p36_json_ws(c)) return true;
-            if (c == ',') { f->phase = P36_JS_PH_ARR_VALUE; return true; }
+            if (c == ',' && !p36_js_array_full(f, nd)) { f->phase = P36_JS_PH_ARR_VALUE; return true; }
             if (c == ']') return p36_js_close(st, f, nd);
             break;
         case P36_JS_PH_STR:

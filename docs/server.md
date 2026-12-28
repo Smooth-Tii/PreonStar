@@ -606,6 +606,14 @@ ignored or downgraded:
   must allow `"object"` (the answer is a JSON object).
 - `properties`, `required`, `additionalProperties` (`true`/`false` only),
   `items` (single schema; without `type` it implies an array node).
+- `minItems`, `maxItems`: a comma is refused when there is no room for another
+  element, and `]` is refused before `minItems`.
+- Stricter than JSON Schema: a limit on a type that the node does not allow is
+  refused, not ignored. Limits that no value can meet remove that type. When no
+  type is left, the schema is refused, also for an optional property.
+- Limits steer the text and do not correct the value. With a maximum of 100, a
+  model that wants to write `150` can end at `15`. A large minimum can end with
+  `finish_reason: "length"`.
 - `enum` / `const` for **string, boolean and null** values only (number
   enum/const is refused; `const` compiles to a one-entry `enum`). The node
   must have exactly one scalar type. Enum strings are byte-matched, so they
@@ -625,7 +633,7 @@ ignored or downgraded:
 Refused (HTTP 400 with the reason): `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`/
 `not`, `if`/`then`/`else`, `pattern`, `format`, numeric bounds
 (`minimum`/`maximum`/`multipleOf`), `minLength`/`maxLength`,
-`minItems`/`maxItems`/`uniqueItems`, `propertyNames`, `patternProperties`,
+`uniqueItems`, `propertyNames`, `patternProperties`,
 `dependencies`, tuple-form `items`, schema-form `additionalProperties`, and
 any other unknown keyword.
 
