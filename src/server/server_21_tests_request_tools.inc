@@ -1602,6 +1602,14 @@ static void test_response_format_parse(void) {
         "{}",
     };
     const int want[] = {0, 1, P36_JSON_MODE_STRICT_SCHEMA, 2, 2, 0, 0};
+    /* A repeated key: the first schema is freed (the ASan job sees a leak), and the last value counts. */
+    p36_js_schema *twice = NULL;
+    for (int i = 0; i < 3; i++) {
+        const char *p = shapes[i < 2 ? 2 : 0];
+        int mode = -1;
+        TEST_ASSERT(parse_response_format(&p, &mode, &twice, err, sizeof(err)));
+        TEST_ASSERT((twice != NULL) == (i < 2) && mode == (i < 2 ? P36_JSON_MODE_STRICT_SCHEMA : 0));
+    }
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         const char *p = shapes[i];
         int mode = -1;

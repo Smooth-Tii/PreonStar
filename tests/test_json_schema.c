@@ -818,6 +818,26 @@ static void test_root_array(void) {
     p36_js_schema_free(&sch);
 }
 
+static void test_schema_size(void) {
+    /* 70 objects with 60 properties each: over 4096 subschemas. With 60 objects it is under. */
+    for (int objects = 60; objects <= 70; objects += 10) {
+        static char big[200000];
+        size_t n = 0;
+        n += (size_t)snprintf(big + n, sizeof(big) - n, "{\"properties\":{\"x\":{\"properties\":{");
+        for (int i = 0; i < objects; i++) {
+            if (i == 60) n += (size_t)snprintf(big + n, sizeof(big) - n, "}},\"y\":{\"properties\":{");
+            n += (size_t)snprintf(big + n, sizeof(big) - n, "%s\"o%d\":{\"properties\":{", i % 60 ? "," : "", i);
+            for (int k = 0; k < 60; k++)
+                n += (size_t)snprintf(big + n, sizeof(big) - n, "%s\"p%d\":{}", k ? "," : "", k);
+            n += (size_t)snprintf(big + n, sizeof(big) - n, "}}");
+        }
+        snprintf(big + n, sizeof(big) - n, "}}}}");
+        CHECK(compiles(big) == (objects == 60), "subschema limit");
+    }
+    CHECK(!compiles("{\"properties\":{\"a\":{}},\"required\":[\"0123456789012345678901234567890123456789012345678901234567890123\"]}"),
+          "a required name longer than any property name");
+}
+
 int main(void) {
     test_compile_accept();
     test_compile_reject();
@@ -833,6 +853,7 @@ int main(void) {
     test_string_length();
     test_number_bounds();
     test_root_array();
+    test_schema_size();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }

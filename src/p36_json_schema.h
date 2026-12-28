@@ -98,6 +98,7 @@
 #define P36_JS_MAX_DEPTH 16     /* schema nesting (compile) and open containers (runtime) */
 #define P36_JS_MAX_CAND 64      /* properties per object / enum values per node */
 #define P36_JS_MAX_STRLEN 63    /* property name / enum string bytes */
+#define P36_JS_MAX_NODES 4096   /* subschemas in one schema */
 #define P36_JS_MAX_ZEROS 18      /* zeros after an excluded 0, before another digit is needed */
 #define P36_JS_NEAR_ZEROS 6      /* the same after another bound: 1.0000001 is still not 1 as a double */
 #define P36_JS_NODE_ANY 0xFFFFFFFFu   /* unconstrained node */
@@ -677,6 +678,10 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
     if (!p36_js_expect(ps, '{', "(schema must be an object)")) return false;
 
     const uint32_t idx = sch->n_nodes;
+    if (idx >= P36_JS_MAX_NODES) {
+        p36_js_perr(ps, "too many subschemas (max 4096)");
+        return false;
+    }
     if (!p36_js_reserve((void **)&sch->nodes, &sch->cap_nodes, idx + 1, sizeof(p36_js_node))) {
         p36_js_perr(ps, "out of memory");
         return false;
@@ -794,6 +799,10 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
                     if (!req_n && *ps->p == ']') { ps->p++; break; }
                     char *name = NULL; size_t nn = 0;
                     if (!p36_js_parse_string(ps, &name, &nn)) { ok = false; break; }
+                    if (nn > P36_JS_MAX_STRLEN) {   /* no property has such a name */
+                        p36_js_perr(ps, "required property name too long");
+                        free(name); ok = false; break;
+                    }
                     if (req_n >= P36_JS_MAX_CAND) {
                         p36_js_perr(ps, "too many required entries (max 64)");
                         free(name); ok = false; break;

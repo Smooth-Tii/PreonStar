@@ -515,7 +515,11 @@ static bool parse_json_schema_strict(const char **p, bool *strict, char **schema
 #define P36_JSON_MODE_STRICT_SCHEMA 3
 static bool parse_response_format(const char **p, int *mode, p36_js_schema **out_schema,
                                   char *err, size_t errlen) {
-    *out_schema = NULL;
+    if (*out_schema) {   /* a repeated key replaces the first schema */
+        p36_js_schema_free(*out_schema);
+        free(*out_schema);
+        *out_schema = NULL;
+    }
     json_ws(p);
     if (!strncmp(*p, "null", 4)) { *p += 4; *mode = 0; return true; }
     if (**p != '{') return false;

@@ -634,7 +634,7 @@ ignored or downgraded:
   must be emitted without JSON escapes.
 - Annotations are accepted and ignored: `title`, `description`, `$schema`,
   `$id`, `id`, `$comment`, `default`, `examples`, `name`, `strict`.
-- Limits: schema nesting ≤ 16, ≤ 64 properties or enum values per node,
+- Limits: ≤ 4096 subschemas, schema nesting ≤ 16, ≤ 64 properties or enum values per node,
   property names and enum strings ≤ 63 bytes and free of characters that need
   JSON escaping in the output (`"`, `\`, control bytes). Output nesting deeper
   than 16 open containers is rejected.
