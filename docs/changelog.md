@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- `null` in `thinking_budget`, `thinking_budget_tokens` or `reasoning_budget_tokens` now means
-  "not set", as in llama-server. The server refused the request with HTTP 400.
+- `null` in `thinking_budget`, `thinking_budget_tokens`, `reasoning_budget_tokens` or
+  `thinking.budget_tokens` is now the same as leaving that key out. The server refused the
+  request with HTTP 400.
 
 ## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
 
