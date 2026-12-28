@@ -1737,6 +1737,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
         slot->pending_ids[slot->pending_count++] = xstrdup(calls->v[i].id);
     slot->pending_pos = p36_session_pos(slot->session);
     slot->pending_api = r->api;
+    slot->pending_language = r->response_language;
     slot->pending_tools = xstrdup(r->tool_schema_key ? r->tool_schema_key : "");
 }
 

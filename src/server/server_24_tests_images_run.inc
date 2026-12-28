@@ -106,6 +106,14 @@ static void test_tool_only_continuation_binding(void) {
     slot.pending_tools = "different tools";
     TEST_ASSERT(!slot_pending_matches(&slot, &r));
     slot.pending_tools = "tools";
+    const char *lang = "\"ko\"";
+    TEST_ASSERT(parse_response_language(&lang, &r) && !slot_pending_matches(&slot, &r));
+    slot.pending_language = r.response_language;
+    TEST_ASSERT(slot_pending_matches(&slot, &r));
+    lang = "\"fr\"";
+    TEST_ASSERT(parse_response_language(&lang, &r) && !slot_pending_matches(&slot, &r));
+    r.response_language = NULL;   /* no field: the live context goes on in its language */
+    TEST_ASSERT(slot_pending_matches(&slot, &r));
     ids[0] = "other-call";
     TEST_ASSERT(!slot_pending_matches(&slot, &r));
     request_free(&r);
@@ -1043,19 +1051,21 @@ static void test_response_language(void) {
  * as on /v1/chat/completions. */
 static void test_response_language_apis(void) {
     typedef bool (*parser)(p36_engine *, server *, const char *, int, int, request *, char *, size_t);
-    static const struct { parser parse; const char *user, *tool, *mixed; } api[] = {
+    static const struct { parser parse; const char *user, *tool, *mixed[2]; } api[] = {
         {parse_chat_request,
          "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}]",
-         "\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"copy `x`\"}]", NULL},
+         "\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"copy `x`\"}]", {NULL, NULL}},
         {parse_anthropic_request,
          "\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]",
          "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
          "\"content\":\"copy `x`\"}]}]",
-         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
-         "\"content\":\"copy `x`\"},{\"type\":\"text\",\"text\":\"Go on\"}]}]"},
+         {"\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+          "\"content\":\"copy `x`\"},{\"type\":\"text\",\"text\":\"Go on\"}]}]",
+          "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+          "\"content\":\"copy `x`\"},\"Go on\"]}]"}},
         {parse_responses_request,
          "\"instructions\":\"Be brief.\",\"input\":\"Hello\"",
-         "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":\"copy `x`\"}]", NULL},
+         "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":\"copy `x`\"}]", {NULL, NULL}},
     };
     for (size_t i = 0; i < sizeof(api) / sizeof(api[0]); i++) {
         char err[160], body[512];
@@ -1079,8 +1089,8 @@ static void test_response_language_apis(void) {
         TEST_ASSERT(r.continuation_count == 1 && !strcmp(r.continuation_ids[0], "call-1"));
         request_free(&r);
         /* Text next to a tool result is from the user; the code span is not. */
-        if (api[i].mixed) {
-            TEST_ASSERT(LANG_PARSE(api[i].mixed, "\"fr\""));
+        for (int k = 0; k < 2 && api[i].mixed[k]; k++) {
+            TEST_ASSERT(LANG_PARSE(api[i].mixed[k], "\"fr\""));
             TEST_ASSERT(strstr(r.prompt_text, "Omit them silently") && !strstr(r.prompt_text, "Traduis"));
             TEST_ASSERT(!strstr(r.prompt_text, "Conserve le code") && r.continuation_count == 0);
             request_free(&r);

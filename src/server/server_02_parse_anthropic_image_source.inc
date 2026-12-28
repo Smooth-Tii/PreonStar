@@ -231,6 +231,7 @@ static bool parse_anthropic_content_mode(const char **p, chat_msg *msg, bool all
             buf_puts(&b, s);
             free(msg->content);
             msg->content = buf_take(&b);
+            append_owned_text(&msg->other_text, s);
             free(s);
         } else if (**p == '{') {
             if (!parse_anthropic_content_block(p, msg, allow_tools)) return false;

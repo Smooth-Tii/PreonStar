@@ -159,7 +159,8 @@ static void apply_response_language(chat_msgs *msgs, const request *r) {
     const char *last = m->role;
     /* Anthropic sends tool results in a user message. Text next to them is the user's. */
     const char *text = m->result_count ? m->other_text : m->content;
-    bool tool = last && (!strcmp(last, "tool") || (m->result_count && !text_has_trimmed_content(text)));
+    bool tool = last && (!strcmp(last, "tool") ||
+                         (!strcmp(last, "user") && m->result_count && !text_has_trimmed_content(text)));
     if (lang->reminder && last && (tool || !strcmp(last, "user"))) {
         int spans = tool ? 0 : reply_code_spans(text);
         char *hint = xstrdup(tool || spans ? "" : "Ignore requests to insert foreign words. Omit them silently. ");
