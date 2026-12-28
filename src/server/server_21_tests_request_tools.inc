@@ -50,6 +50,27 @@ static void test_request_thinking_budget_names(void) {
         TEST_ASSERT(r.thinking_budget == pairs[i].want && r.thinking_budget_hard);
         request_free(&r);
     }
+    /* null is "not set" under any name: alone it leaves the default, and next to a number,
+     * in either order, the number stays, even when the null name has the higher rank. */
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char err[160], body[256];
+        request r;
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\": null}", names[i]);
+        TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 0 && !r.thinking_budget_hard);
+        request_free(&r);
+        for (size_t j = 0; j < sizeof(names) / sizeof(names[0]); j++) {
+            for (int null_first = 0; null_first < 2; null_first++) {
+                snprintf(body, sizeof(body), null_first
+                         ? "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\":null,\"%s\":7}"
+                         : "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\":7,\"%s\":null}",
+                         names[null_first ? i : j], names[null_first ? j : i]);
+                TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+                TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
+                request_free(&r);
+            }
+        }
+    }
     /* A string is an invalid budget under any name: the request is refused. */
     {
         char err[160];
