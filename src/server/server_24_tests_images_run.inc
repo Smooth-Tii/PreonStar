@@ -112,6 +112,9 @@ static void test_tool_only_continuation_binding(void) {
     TEST_ASSERT(slot_pending_matches(&slot, &r));
     lang = "\"fr\"";
     TEST_ASSERT(parse_response_language(&lang, &r) && !slot_pending_matches(&slot, &r));
+    r.json_mode = 1;
+    TEST_ASSERT(slot_pending_matches(&slot, &r));
+    r.json_mode = 0;
     r.response_language = NULL;   /* no field: the live context goes on in its language */
     TEST_ASSERT(slot_pending_matches(&slot, &r));
     ids[0] = "other-call";

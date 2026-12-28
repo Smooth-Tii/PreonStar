@@ -652,8 +652,9 @@ static bool slot_pending_matches(const server_slot *slot, const request *r) {
     if (!slot->pending_count || slot->pending_count != r->continuation_count ||
         slot->pending_api != r->api || slot->pending_pos != p36_session_pos(slot->session) ||
         strcmp(slot->pending_tools, r->tool_schema_key ? r->tool_schema_key : "")) return false;
-    /* The instruction for the language is at the start of the live context: another one needs a new prompt. */
-    if (r->response_language && r->response_language != slot->pending_language) return false;
+    /* The instruction for the language is at the start of the live context: another one needs a new prompt.
+     * JSON output has no instruction. */
+    if (!r->json_mode && r->response_language && r->response_language != slot->pending_language) return false;
     for (size_t i = 0; i < r->continuation_count; i++) {
         bool found = false;
         for (size_t k = 0; k < i; k++)
