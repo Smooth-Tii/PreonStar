@@ -144,7 +144,7 @@ static int reply_code_spans(const char *text) {
     return count;
 }
 
-static void apply_response_language(chat_msgs *msgs, const request *r) {
+static void apply_response_language(chat_msgs *msgs, request *r) {
     if (!r->response_language || !msgs->len || r->json_mode) return;
     if (!role_is_system(msgs->v[0].role)) {
         chat_msgs_push(msgs, (chat_msg){0});
@@ -153,7 +153,7 @@ static void apply_response_language(chat_msgs *msgs, const request *r) {
     }
     char **content = &msgs->v[0].content;
     if (*content && **content) append_owned_text(content, "\n\n");
-    const struct reply_language *lang = r->response_language;
+    const struct reply_language *lang = r->context_language = r->response_language;
     append_owned_text(content, lang->instruction);
     const chat_msg *m = &msgs->v[msgs->len - 1];
     const char *last = m->role;

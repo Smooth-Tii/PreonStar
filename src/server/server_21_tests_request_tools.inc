@@ -89,6 +89,21 @@ static void test_request_thinking_budget_names(void) {
         }
         g_default_thinking_budget = saved;
     }
+    /* Keys after a null are still read, and a null between two names does not reset the rank. */
+    {
+        const char *p = "{\"budget_tokens\":null,\"type\":\"disabled\"}";
+        bool enabled = true, got = false;
+        int budget = 5;
+        TEST_ASSERT(parse_thinking_control_value(&p, &enabled, &got, &budget));
+        TEST_ASSERT(got && !enabled && budget == 5);
+        char err[160];
+        request r;
+        TEST_ASSERT(parse_chat_request(NULL, NULL,
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_budget\":7,"
+            "\"thinking\":{\"budget_tokens\":null},\"reasoning_budget_tokens\":70}", 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
+        request_free(&r);
+    }
     /* A string is an invalid budget under any name: the request is refused. */
     {
         char err[160];

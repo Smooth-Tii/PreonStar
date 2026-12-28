@@ -1080,6 +1080,7 @@ static void test_response_language_apis(void) {
         snprintf(body, sizeof(body), "{\"response_language\":\"ko\",%s}", api[i].user);
         TEST_ASSERT(api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
         TEST_ASSERT(r.response_language && !strcmp(r.response_language->code, "ko"));
+        TEST_ASSERT(r.context_language == r.response_language);
         TEST_ASSERT(strstr(r.prompt_text, "Be brief.\n\n") && strstr(r.prompt_text, "자연스러운 한국어"));
         request_free(&r);
         TEST_ASSERT(LANG_PARSE(api[i].user, "\"fr\""));
@@ -1113,6 +1114,32 @@ static void test_response_language_apis(void) {
         TEST_ASSERT(!LANG_PARSE(api[i].user, "\"unknown\"") && strstr(err, "unsupported response_language"));
         TEST_ASSERT(!LANG_PARSE(api[i].user, "123") && strstr(err, "unsupported response_language"));
 #undef LANG_PARSE
+    }
+}
+
+/* The renderers that split tool results from the user's text keep a plain string, once, and skip blanks. */
+static void test_tool_result_with_string(void) {
+    for (int blank = 0; blank < 2; blank++) {
+        char body[256];
+        snprintf(body, sizeof(body), "[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c\","
+                 "\"content\":\"done\"},\"%s\"]}]", blank ? " " : "Go on");
+        const char *p = body;
+        chat_msgs msgs = {0};
+        TEST_ASSERT(parse_anthropic_messages(&p, &msgs));
+        char *text[] = {
+            render_qwen4_chat_prompt_text(&msgs, NULL, NULL, P36_THINK_NONE, false, true),
+            render_inkling2_chat_prompt_text(&msgs, NULL, P36_THINK_NONE, false),
+            render_mg_chat_prompt_text(&msgs, NULL, P36_THINK_NONE, false, true),
+        };
+        static const char *const user[] = {"<|im_start|>user\n", "<|message_user|>", NULL};
+        for (size_t i = 0; i < sizeof(text) / sizeof(text[0]); i++) {
+            const char *at = strstr(text[i], "Go on");
+            TEST_ASSERT(strstr(text[i], "done") && (at != NULL) == !blank);
+            TEST_ASSERT(!at || !strstr(at + 1, "Go on"));
+            if (user[i]) TEST_ASSERT((strstr(text[i], user[i]) != NULL) == !blank);
+            free(text[i]);
+        }
+        chat_msgs_free(&msgs);
     }
 }
 
@@ -1209,6 +1236,7 @@ static void p36_server_unit_tests_run(void) {
     test_request_disk_cache();
     test_response_language();
     test_response_language_apis();
+    test_tool_result_with_string();
     test_response_format_parse();
     test_qwen4_official_prompt();
     test_inkling2_prompt_and_tool_round();
