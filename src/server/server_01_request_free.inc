@@ -519,6 +519,7 @@ static bool parse_response_format(const char **p, int *mode, p36_js_schema **out
         p36_js_schema_free(*out_schema);
         free(*out_schema);
         *out_schema = NULL;
+        *mode = 0;
     }
     json_ws(p);
     if (!strncmp(*p, "null", 4)) { *p += 4; *mode = 0; return true; }

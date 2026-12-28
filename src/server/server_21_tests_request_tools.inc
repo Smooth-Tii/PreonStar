@@ -1617,6 +1617,9 @@ static void test_response_format_parse(void) {
         "{}",
     };
     const int want[] = {0, 1, P36_JSON_MODE_STRICT_SCHEMA, 2, 2, 0, 0};
+    TEST_ASSERT(!parse_chat_request(NULL, NULL,
+        "{\"messages\":[],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"strict\":true,"
+        "\"schema\":{\"type\":\"object\"}}},\"response_format\":{\"type\":\"xml\"}}", 128, 4096, &r, err, sizeof(err)));
     /* A repeated key: the first schema is freed (the ASan job sees a leak), and the last value counts. */
     p36_js_schema *twice = NULL;
     for (int i = 0; i < 3; i++) {

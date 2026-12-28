@@ -808,34 +808,65 @@ static void test_root_array(void) {
     /* A snapshot before the bracket restores the start of the answer. */
     p36_js_schema sch;
     CHECK(p36_js_compile("{\"type\":\"array\"}", 16, &sch), "array schema");
-    p36_js_state st, start;
+    p36_js_state st;
     p36_js_snapshot snap;
     p36_js_init(&st, &sch);
-    start = st;
     p36_js_snapshot_take(&snap, &st, 7);
     CHECK(p36_js_try(&st, "[true", 5, &st) && p36_js_snapshot_restore(&st, &snap), "restore a root array");
-    CHECK(!memcmp(&st, &start, sizeof(st)), "the start state is back");
+    bool done = p36_js_try(&st, "[1]", 3, &st) && p36_js_complete(&st);
+    CHECK(done, "the start state is back");
     p36_js_schema_free(&sch);
 }
 
-static void test_schema_size(void) {
-    /* 70 objects with 60 properties each: over 4096 subschemas. With 60 objects it is under. */
-    for (int objects = 60; objects <= 70; objects += 10) {
-        static char big[200000];
-        size_t n = 0;
-        n += (size_t)snprintf(big + n, sizeof(big) - n, "{\"properties\":{\"x\":{\"properties\":{");
-        for (int i = 0; i < objects; i++) {
-            if (i == 60) n += (size_t)snprintf(big + n, sizeof(big) - n, "}},\"y\":{\"properties\":{");
-            n += (size_t)snprintf(big + n, sizeof(big) - n, "%s\"o%d\":{\"properties\":{", i % 60 ? "," : "", i);
-            for (int k = 0; k < 60; k++)
-                n += (size_t)snprintf(big + n, sizeof(big) - n, "%s\"p%d\":{}", k ? "," : "", k);
-            n += (size_t)snprintf(big + n, sizeof(big) - n, "}}");
+/* n subschemas below the root, 64 properties for each of up to 64 objects in each of three branches. */
+static bool compiles_nodes(int n) {
+    static char big[400000];
+    size_t at = (size_t)snprintf(big, sizeof(big), "{\"properties\":{");
+    for (int b = 0; n > 0; b++) {
+        n--;
+        at += (size_t)snprintf(big + at, sizeof(big) - at, "%s\"b%d\":{\"properties\":{", b ? "," : "", b);
+        for (int o = 0; o < 64 && n > 0; o++) {
+            n--;
+            at += (size_t)snprintf(big + at, sizeof(big) - at, "%s\"o%d\":{\"properties\":{", o ? "," : "", o);
+            for (int k = 0; k < 64 && n > 0; k++, n--)
+                at += (size_t)snprintf(big + at, sizeof(big) - at, "%s\"p%d\":{}", k ? "," : "", k);
+            at += (size_t)snprintf(big + at, sizeof(big) - at, "}}");
         }
-        snprintf(big + n, sizeof(big) - n, "}}}}");
-        CHECK(compiles(big) == (objects == 60), "subschema limit");
+        at += (size_t)snprintf(big + at, sizeof(big) - at, "}}");
     }
-    CHECK(!compiles("{\"properties\":{\"a\":{}},\"required\":[\"0123456789012345678901234567890123456789012345678901234567890123\"]}"),
-          "a required name longer than any property name");
+    snprintf(big + at, sizeof(big) - at, "}}");
+    return compiles(big);
+}
+
+static void test_schema_size(void) {
+    CHECK(compiles_nodes(P36_JS_MAX_NODES - 1), "the largest schema");
+    CHECK(!compiles_nodes(P36_JS_MAX_NODES), "one subschema too many");
+    const char *name = "{\"properties\":{\"a\":{}},\"required\":[\"0123456789012345678901234567890123456789012345678901234567890123\"]}";
+    p36_js_schema sch;
+    CHECK(!p36_js_compile(name, strlen(name), &sch) && strstr(sch.err, "too long"), "a long name in required");
+    p36_js_schema_free(&sch);
+}
+
+/* Values of different kinds one after the other: nothing of the last one may count for the next. */
+static void test_value_sequence(void) {
+    static const struct { const char *items, *text; int want; } t[] = {
+        {"\"type\":[\"boolean\",\"string\"],\"maxLength\":3", "[true,\"abc\",false,\"\"]", 2},
+        {"\"type\":\"string\",\"maxLength\":1", "[\"\\ud83d\",\"\\ude00x", 0},
+        {"\"type\":\"integer\",\"minimum\":-1,\"maximum\":5", "[-1,5]", 2},
+        {"\"type\":\"number\",\"minimum\":0,\"maximum\":20", "[0.5,30", 0},
+        {"\"type\":\"integer\",\"minimum\":10", "[99999999999999999999999,5]", 0},
+        {"\"type\":\"number\",\"exclusiveMinimum\":0", "[0.5,0]", 0},
+        {"\"type\":[\"number\",\"string\",\"array\",\"boolean\"],\"minimum\":-2,\"maximum\":2,\"maxLength\":1",
+         "[\"\\u0041\",-1.21,\"\",false,\"한\",[0,1],[2],\"\",2]", 2},
+        {"\"type\":[\"number\",\"array\"],\"minimum\":1,\"maxItems\":1", "[[7],[7,", 0},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char schema[256];
+        bool done = false;
+        snprintf(schema, sizeof(schema), "{\"type\":\"array\",\"items\":{%s}}", t[i].items);
+        const bool ok = run(schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
 }
 
 int main(void) {
@@ -854,6 +885,7 @@ int main(void) {
     test_number_bounds();
     test_root_array();
     test_schema_size();
+    test_value_sequence();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }

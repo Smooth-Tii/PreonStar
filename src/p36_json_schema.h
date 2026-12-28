@@ -98,7 +98,7 @@
 #define P36_JS_MAX_DEPTH 16     /* schema nesting (compile) and open containers (runtime) */
 #define P36_JS_MAX_CAND 64      /* properties per object / enum values per node */
 #define P36_JS_MAX_STRLEN 63    /* property name / enum string bytes */
-#define P36_JS_MAX_NODES 4096   /* subschemas in one schema */
+#define P36_JS_MAX_NODES 8192   /* subschemas in one schema, the root included */
 #define P36_JS_MAX_ZEROS 18      /* zeros after an excluded 0, before another digit is needed */
 #define P36_JS_NEAR_ZEROS 6      /* the same after another bound: 1.0000001 is still not 1 as a double */
 #define P36_JS_NODE_ANY 0xFFFFFFFFu   /* unconstrained node */
@@ -172,6 +172,7 @@ static inline void p36_js_schema_free(p36_js_schema *sch) {
     sch->n_props = sch->cap_props = 0;
     sch->n_vals = sch->cap_vals = 0;
     sch->n_strs = sch->cap_strs = 0;
+    sch->typed_root = false;
     /* sch->err is kept: it holds the compile failure message */
 }
 
@@ -679,7 +680,7 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
 
     const uint32_t idx = sch->n_nodes;
     if (idx >= P36_JS_MAX_NODES) {
-        p36_js_perr(ps, "too many subschemas (max 4096)");
+        p36_js_perr(ps, "too many subschemas (max 8192)");
         return false;
     }
     if (!p36_js_reserve((void **)&sch->nodes, &sch->cap_nodes, idx + 1, sizeof(p36_js_node))) {
@@ -1384,6 +1385,13 @@ static inline bool p36_js_num_byte(p36_js_frame *f, const p36_js_node *pn, unsig
 static inline bool p36_js_begin_value(p36_js_state *st, p36_js_frame *f, unsigned char c) {
     const p36_js_node *pn = p36_js_node_at(st->sch, f->pend_node);
     const uint32_t mask = pn ? pn->type_mask : P36_JS_T_ALL;
+    /* Nothing of the last key or value may reach this one. Only `seen` lives as long as the container. */
+    f->cand = 0;
+    f->pend_len = 0;
+    f->esc_left = 0;
+    f->lit_len = 0;
+    f->lit_pos = 0;
+    f->flags = 0;
     uint32_t need;
     switch (c) {
     case '{': need = P36_JS_T_OBJ; break;
@@ -1429,25 +1437,13 @@ static inline bool p36_js_begin_value(p36_js_state *st, p36_js_frame *f, unsigne
     }
     if (c == '"') {
         f->phase = P36_JS_PH_STR;
-        f->pend_len = 0;
-        f->esc_left = 0;
-        f->lit_len = 0;
-        f->lit_pos = 0;
-        f->flags &= (uint8_t)~(P36_JS_F_STR_ESC | P36_JS_F_STR_HIGH | P36_JS_F_STR_UNI);
         f->cand = (pn && pn->enum_n) ? p36_js_bits(pn->enum_n) : 0;
         return true;
     }
     /* number */
     f->phase = P36_JS_PH_NUM;
-    f->flags &= (uint8_t)~(P36_JS_F_INT | P36_JS_F_NEG | P36_JS_F_DOT);
     if ((mask & P36_JS_T_INT) && !(mask & P36_JS_T_NUM)) f->flags |= P36_JS_F_INT;
-    if (pn && pn->num_flags) {
-        f->cand = 0;
-        f->pend_len = 0;
-        f->lit_len = 0;
-        f->lit_pos = 0;
-        if (!p36_js_num_byte(f, pn, c)) { st->bad = 1; return false; }
-    }
+    if (pn && pn->num_flags && !p36_js_num_byte(f, pn, c)) { st->bad = 1; return false; }
     return true;
 }
 
