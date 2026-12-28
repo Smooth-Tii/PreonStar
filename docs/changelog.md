@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- `null` in `thinking_budget`, `thinking_budget_tokens` or `reasoning_budget_tokens` now means
-  "not set", as in llama-server. The server refused the request with HTTP 400.
+- `null` in `thinking_budget`, `thinking_budget_tokens`, `reasoning_budget_tokens` or
+  `thinking.budget_tokens` is now the same as leaving that key out. The server refused the
+  request with HTTP 400.
 - `/v1/messages` and `/v1/responses` accept `response_language`, with the same effect as in
   `/v1/chat/completions`. They ignored it without an error.
 - With `response_language`, a request that has only tool results can continue the live image

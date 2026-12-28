@@ -71,6 +71,24 @@ static void test_request_thinking_budget_names(void) {
             }
         }
     }
+    /* A server default stays, and the thinking object takes null too. */
+    {
+        static const char *const none[] = {
+            "\"thinking_budget\":null", "\"reasoning_budget_tokens\":null",
+            "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\": null}",
+        };
+        const int saved = g_default_thinking_budget;
+        g_default_thinking_budget = 512;
+        for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+            char err[160], body[256];
+            request r;
+            snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s}", none[i]);
+            TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+            TEST_ASSERT(r.thinking_budget == 512 && r.thinking_budget_hard);
+            request_free(&r);
+        }
+        g_default_thinking_budget = saved;
+    }
     /* A string is an invalid budget under any name: the request is refused. */
     {
         char err[160];

@@ -712,7 +712,8 @@ All fields are optional and ignored unless sent:
 - `thinking_budget` (int): hard cap. `</think>` is forced at N reasoning
   tokens. The llama-server names `thinking_budget_tokens` and
   `reasoning_budget_tokens` are accepted too; when several are sent, `thinking_budget` wins over `reasoning_budget_tokens`, which wins over `thinking_budget_tokens`, whatever the key order.
-  `null` under any of the three names means "not set".
+  `null` under any of the three names, or in `thinking.budget_tokens`, is the same as leaving
+  that key out.
 - `action_budget` (int): leak abort as above. The reply ends with
   `finish_reason: "action_budget"`.
 - `repetition_guard` (boolean, default `false`, Chat Completions only):

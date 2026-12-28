@@ -463,7 +463,7 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
              * priority), then thinking_budget_tokens. A later key of equal rank still wins. */
             const int rank = !strcmp(key, "thinking_budget") ? 3 :
                              !strcmp(key, "reasoning_budget_tokens") ? 2 : 1;
-            /* null means "not set", as in llama-server: it is not a writer and keeps no rank. */
+            /* null is the same as leaving the key out: an earlier value or the server default stays. */
             int budget = 0;
             json_ws(&p);
             const bool unset = json_lit(&p, "null");
