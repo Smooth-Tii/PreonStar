@@ -123,7 +123,7 @@ are in [bcq-quant](https://github.com/Trecto34/bcq-quant).
 | [ThinkingCap-Qwen4-35B-A3B-BCQ](https://huggingface.co/Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ) (v3.0) | ThinkingCap-Qwen4-35B-A3B | 11.81 GiB |
 | [Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ](https://huggingface.co/Trecto/Qwen4-35B-A3B-Fable-5-Coding-Distilled-BCQ) (v3.0) | Qwen4-35B-A3B-Fable-5-Coding-Distilled | 11.81 GiB |
 | [Inkling-2-Mini-BCQ](https://huggingface.co/Trecto/Inkling-2-Mini-BCQ) (v1.0) | Inkling-2-Mini + Adaptive-Harmonic sidecar | 11.63 GiB |
-| [Muse-Glimmer-1.5-30B-BCQ](https://huggingface.co/Trecto/Muse-Glimmer-1.5-30B-BCQ) | meta-models/Muse-Glimmer-1.5-30B (text only) | 11.07 GiB |
+| [Muse-Glimmer-1.5-30B-BCQ](https://huggingface.co/Trecto/Muse-Glimmer-1.5-30B-BCQ) (v1.0) | meta-models/Muse-Glimmer-1.5-30B (text only) | 11.07 GiB |
 
 The Qwen4 packs also need the 10.13 GiB q4 PLE n-gram table (`ple_ngram.bin`,
 mmap'd from disk) and optionally the MTP draft head. The Inkling-2 pack bundles
@@ -143,7 +143,7 @@ Muse-Glimmer-1.5-30B is a dense model with 52 layers. PreonStar runs its text pa
 
 - `p36-server` supports chat, reasoning, parallel tool calls, strict JSON schemas, `/v1/messages`, `/v1/responses`, and the KV disk cache.
 - The server renders the prompt with its own code, not with `chat_template.jinja`.
-- Speed on one BC-250 (2026-12-26, `p36-bench`, before the KV correction): 206.9 t/s prefill and 24.3 t/s decode at 512 tokens, 160.6 and 20.8 t/s at 4096 tokens.
+- Speed on one BC-250 (2026-12-27, `p36-bench`, `v2026.12.27`): 180.7 t/s prefill (`chunk=256`) and 22.0 t/s decode at 2048 tokens. See [benchmarks.md](benchmarks.md).
 - Limits: no images, no MTP, no `p36-agent`, no CPU backend, and no `--batched-session` test. The longest tested context is 4406 tokens.
 - To check a build on a GPU, run `python3 tests/muse_glimmer_check.py MODEL_DIR`.
 
