@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `/v1/messages` and `/v1/responses` accept `response_language`, with the same effect as in
+  `/v1/chat/completions`. They ignored it without an error.
+- With `response_language`, a request that has only tool results can continue the live image
+  context again. The added language message made it look like a new conversation.
+
 ## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
 
 ### 2026-12-27 — Standalone CUDA, Cooperative Matrix Vulkan, and Distributed Qwen4 (`feat/qwen4-dist-discrete`)

@@ -1039,6 +1039,70 @@ static void test_response_language(void) {
     TEST_ASSERT(!parse_response_language(&p, &r));
 }
 
+/* response_language on /v1/messages and /v1/responses: the same instruction, reminder and sampler setting
+ * as on /v1/chat/completions. */
+static void test_response_language_apis(void) {
+    typedef bool (*parser)(p36_engine *, server *, const char *, int, int, request *, char *, size_t);
+    static const struct { parser parse; const char *user, *tool, *mixed; } api[] = {
+        {parse_chat_request,
+         "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}]",
+         "\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"copy `x`\"}]", NULL},
+        {parse_anthropic_request,
+         "\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]",
+         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+         "\"content\":\"copy `x`\"}]}]",
+         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+         "\"content\":\"copy `x`\"},{\"type\":\"text\",\"text\":\"Go on\"}]}]"},
+        {parse_responses_request,
+         "\"instructions\":\"Be brief.\",\"input\":\"Hello\"",
+         "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":\"copy `x`\"}]", NULL},
+    };
+    for (size_t i = 0; i < sizeof(api) / sizeof(api[0]); i++) {
+        char err[160], body[512];
+        request r;
+#define LANG_PARSE(fields, lang) \
+        (snprintf(body, sizeof(body), "{%s,\"response_language\":%s}", fields, lang), \
+         api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)))
+        /* The field can also come before the messages. */
+        snprintf(body, sizeof(body), "{\"response_language\":\"ko\",%s}", api[i].user);
+        TEST_ASSERT(api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.response_language && !strcmp(r.response_language->code, "ko"));
+        TEST_ASSERT(strstr(r.prompt_text, "Be brief.\n\n") && strstr(r.prompt_text, "자연스러운 한국어"));
+        request_free(&r);
+        TEST_ASSERT(LANG_PARSE(api[i].user, "\"fr\""));
+        TEST_ASSERT(strstr(r.prompt_text, "français naturel") && strstr(r.prompt_text, "Omit them silently"));
+        request_free(&r);
+        /* A tool result gets the tool reminder, and a tool-only request keeps its call IDs. */
+        TEST_ASSERT(LANG_PARSE(api[i].tool, "\"fr\""));
+        TEST_ASSERT(strstr(r.prompt_text, "Traduis") && !strstr(r.prompt_text, "Omit them silently"));
+        TEST_ASSERT(!strstr(r.prompt_text, "Conserve le code"));
+        TEST_ASSERT(r.continuation_count == 1 && !strcmp(r.continuation_ids[0], "call-1"));
+        request_free(&r);
+        /* Text next to a tool result is from the user; the code span is not. */
+        if (api[i].mixed) {
+            TEST_ASSERT(LANG_PARSE(api[i].mixed, "\"fr\""));
+            TEST_ASSERT(strstr(r.prompt_text, "Omit them silently") && !strstr(r.prompt_text, "Traduis"));
+            TEST_ASSERT(!strstr(r.prompt_text, "Conserve le code") && r.continuation_count == 0);
+            request_free(&r);
+        }
+        /* "auto" and null are the same as no field. */
+        snprintf(body, sizeof(body), "{%s}", api[i].user);
+        TEST_ASSERT(api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)) && !r.response_language);
+        char *plain = xstrdup(r.prompt_text);
+        request_free(&r);
+        static const char *const off[] = {"\"auto\"", "null"};
+        for (size_t k = 0; k < sizeof(off) / sizeof(off[0]); k++) {
+            TEST_ASSERT(LANG_PARSE(api[i].user, off[k]));
+            TEST_ASSERT(!r.response_language && !strcmp(r.prompt_text, plain));
+            request_free(&r);
+        }
+        free(plain);
+        TEST_ASSERT(!LANG_PARSE(api[i].user, "\"unknown\"") && strstr(err, "unsupported response_language"));
+        TEST_ASSERT(!LANG_PARSE(api[i].user, "123") && strstr(err, "unsupported response_language"));
+#undef LANG_PARSE
+    }
+}
+
 static void test_request_disk_cache(void) {
     char err[160];
     request r;
@@ -1131,6 +1195,7 @@ static void test_muse_glimmer_prompt_and_output(void) {
 static void p36_server_unit_tests_run(void) {
     test_request_disk_cache();
     test_response_language();
+    test_response_language_apis();
     test_response_format_parse();
     test_qwen4_official_prompt();
     test_inkling2_prompt_and_tool_round();

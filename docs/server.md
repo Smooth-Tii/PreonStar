@@ -658,7 +658,8 @@ schemas; GBNF grammar constraints; constraint-aware drafting.
 
 All fields are optional and ignored unless sent:
 
-- `response_language` (string) requests a language for the final answer. For
+- `response_language` (string) requests a language for the final answer.
+  `/v1/messages` and `/v1/responses` accept it too, with the same effect. For
   example, send
   `{"messages":[{"role":"user","content":"Why is the sky blue?"}],"response_language":"ja"}`.
   Supported codes are `ar`, `de`, `el`, `en`, `es`, `fr`, `hi`, `it`, `ja`,

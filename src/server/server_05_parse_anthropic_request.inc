@@ -183,6 +183,12 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "response_language")) {
+            if (!parse_response_language(&p, r)) {
+                free(key);
+                snprintf(err, errlen, "unsupported response_language (expected a supported language code, auto or null)");
+                goto image_error;
+            }
         } else if (!strcmp(key, "output_config")) {
             if (!parse_output_config_effort(&p, &reasoning_effort)) {
                 free(key);
@@ -235,19 +241,23 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     apply_chat_thinking_controls(&msgs, &thinking_enabled);
+    const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
+    request_note_tool_continuation(r, &msgs, active_tool_schemas);   /* before the language messages */
+    apply_response_language(&msgs, r);
     r->think_mode = p36_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled,
             think_mode_from_budget(r, reasoning_effort)), ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
-    const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_prompt_preserves_reasoning(&msgs, r->preserve_thinking);
     r->prompt_text = render_request_chat_prompt_text(
         r, &msgs, active_tool_schemas, err, errlen);
     if (!r->prompt_text) goto image_error;
-    request_note_tool_continuation(r, &msgs, active_tool_schemas);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, ctx_size, err, errlen)) goto image_error;
+    bool has_images = false;
+    for (int i = 0; i < msgs.len && !has_images; i++) has_images = msgs.v[i].images.len != 0;
+    if ((e || has_images) &&
+        !request_tokenize_multimodal_prompt(e, s, r, &msgs, ctx_size, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(system);
     free(tool_schemas);
