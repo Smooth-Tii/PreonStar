@@ -36,6 +36,9 @@
  *     NULL values only (number enum/const is rejected; "const" compiles to a
  *     one-entry "enum"). The node must have exactly one scalar type.
  *   - "minItems"/"maxItems": element count of an ARRAY.
+ *   - "minLength"/"maxLength": Unicode code points of a STRING. An escape is one, also a
+ *     \uXXXX surrogate pair or a lone half of one. The raw bytes of such a string must be valid UTF-8.
+ *     Next to "enum"/"const" the values that do not fit are dropped.
  *     A limit applies to values of its own type, which "type" must allow. Limits that no value
  *     can meet remove that type; it is an error when no type is left.
  *   - Annotations are accepted and ignored: "title", "description", "$schema",
@@ -44,7 +47,7 @@
  *     object, as in the generic json_object mode).
  * Rejected (fail fast): $ref/$defs/definitions, anyOf/oneOf/allOf/not,
  * if/then/else, pattern, format, minimum/maximum/exclusiveMinimum/exclusiveMaximum/multipleOf,
- * minLength/maxLength, uniqueItems, propertyNames,
+ * uniqueItems, propertyNames,
  * patternProperties, dependencies, content*, and any other unknown keyword.
  * Limits: schema nesting <= P36_JS_MAX_DEPTH, <= P36_JS_MAX_CAND properties or
  * enum values per node, property names and enum strings <= P36_JS_MAX_STRLEN
@@ -114,6 +117,7 @@ typedef struct {
     uint32_t items;                /* node index, P36_JS_NODE_ANY when absent */
     uint32_t enum_off, enum_n;     /* into sch->vals; enum_n == 0: no enum/const */
     uint32_t items_min, items_max; /* array elements; UINT32_MAX: no upper limit */
+    uint32_t len_min, len_max;     /* string code points; UINT32_MAX: no upper limit */
     uint8_t  additional;           /* 0 default (allow), 1 allow (true), 2 deny (false) */
     uint8_t  pad[3];
 } p36_js_node;
@@ -486,11 +490,13 @@ static bool p36_js_parse_scalar(p36_js_parser *ps, p36_js_val *v) {
 }
 
 /* Keywords that limit a value of one type. */
-enum { P36_JS_L_MIN_ITEMS = 0, P36_JS_L_MAX_ITEMS, P36_JS_L_N };
+enum { P36_JS_L_MIN_ITEMS = 0, P36_JS_L_MAX_ITEMS, P36_JS_L_MIN_LEN, P36_JS_L_MAX_LEN, P36_JS_L_N };
 
 static const struct { const char *name, *type; uint32_t bit; } p36_js_limits[P36_JS_L_N] = {
     {"minItems", "array", P36_JS_T_ARR},
     {"maxItems", "array", P36_JS_T_ARR},
+    {"minLength", "string", P36_JS_T_STR},
+    {"maxLength", "string", P36_JS_T_STR},
 };
 
 static int p36_js_limit(const char *key) {
@@ -888,6 +894,20 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
         if (!(limits & (2u << i))) count[i + 1] = UINT32_MAX;
         if (count[i] > count[i + 1] || count[i] == UINT32_MAX) type_mask &= ~p36_js_limits[i].bit;
     }
+    /* Enum strings match byte for byte: drop the ones with a wrong length here. */
+    if (enum_class == 0) {
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < enum_n; i++) {
+            const p36_js_val v = sch->vals[enum_off + i];
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < v.len; k++)
+                n += ((unsigned char)sch->strs[v.off + k] & 0xc0) != 0x80;
+            if (n >= count[P36_JS_L_MIN_LEN] && n <= count[P36_JS_L_MAX_LEN])
+                sch->vals[enum_off + kept++] = v;
+        }
+        enum_n = kept;
+        if (!kept) type_mask = 0;
+    }
     if (!type_mask) {
         p36_js_perr(ps, "no value can meet the limits");
         return false;
@@ -896,6 +916,8 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
     nd->type_mask = type_mask;
     nd->items_min = count[P36_JS_L_MIN_ITEMS];
     nd->items_max = count[P36_JS_L_MAX_ITEMS];
+    nd->len_min = count[P36_JS_L_MIN_LEN];
+    nd->len_max = count[P36_JS_L_MAX_LEN];
     nd->props_off = props_off;
     nd->props_n = props_n;
     nd->required_bits = required_bits;
@@ -958,18 +980,20 @@ enum {
 #define P36_JS_F_KEY_OTHER 0x02u   /* the key matched no property name prefix */
 #define P36_JS_F_STR_ESC   0x04u   /* the pending enum string had an escape */
 #define P36_JS_F_INT       0x08u   /* the pending number must stay an integer */
+#define P36_JS_F_STR_HIGH  0x40u   /* the last character was a \uXXXX high surrogate */
+#define P36_JS_F_STR_UNI   0x80u   /* the pending string escape is \uXXXX */
 
 typedef struct {
     uint32_t node;       /* schema node of this container, P36_JS_NODE_ANY = unconstrained */
     uint32_t pend_node;  /* node of the value expected / in progress */
-    uint64_t cand;       /* PH_KEY: property candidates; PH_STR: enum candidates */
+    uint64_t cand;       /* PH_KEY: property candidates; PH_STR: enum candidates, or the code points so far */
     uint64_t seen;       /* object frames: declared properties already emitted; array frames: elements begun */
-    uint16_t pend_len;   /* bytes matched so far in the key / enum string */
+    uint16_t pend_len;   /* bytes matched so far in the key / enum string; \uXXXX value in a counted string */
     uint8_t  phase;
     uint8_t  flags;
     uint8_t  is_obj;     /* this frame is an object (vs array) container */
-    uint8_t  lit_len;    /* PH_LIT: total literal length */
-    uint8_t  lit_pos;    /* PH_LIT: bytes consumed */
+    uint8_t  lit_len;    /* PH_LIT: total literal length; counted string: UTF-8 bytes still owed */
+    uint8_t  lit_pos;    /* PH_LIT: bytes consumed; counted string: UTF-8 lead byte */
     uint8_t  esc_left;   /* escape bytes to skip without narrowing */
 } p36_js_frame;
 
@@ -1119,6 +1143,62 @@ static inline bool p36_js_str_end(p36_js_state *st, p36_js_frame *f) {
     return true;
 }
 
+static inline bool p36_js_counted(const p36_js_node *pn) {
+    return pn && !pn->enum_n && (pn->len_min || pn->len_max != UINT32_MAX);
+}
+
+/* One byte of a string with a length limit, the closing quote included. The generic machine has
+ * already taken it. The limit is checked when a character starts, so a prefix that is accepted can
+ * always be completed. The second half of a surrogate pair is not a new character: with no room
+ * left, an escape can only be that half. */
+static inline bool p36_js_counted_byte(p36_js_state *st, p36_js_frame *f,
+                                       const p36_js_node *pn, unsigned char c) {
+    const bool full = f->cand >= pn->len_max;
+    if (f->esc_left) {
+        bool one = false;   /* the escape is complete and is a character */
+        if (!(f->flags & P36_JS_F_STR_UNI)) {
+            if (c == 'u') {
+                f->flags |= P36_JS_F_STR_UNI;
+                f->pend_len = 0;
+                return true;
+            }
+            one = true;
+        } else {
+            f->pend_len = (uint16_t)(f->pend_len << 4 | p36_js_hex(c));
+            if (st->g.st == P36_JS_UNI) {
+                if (full && ((st->g.uni_left == 3 && f->pend_len != 0xd) ||
+                             (st->g.uni_left == 2 && f->pend_len < 0xdc))) return false;
+                return true;
+            }
+            const bool low = f->pend_len >= 0xdc00 && f->pend_len <= 0xdfff;
+            one = !(low && (f->flags & P36_JS_F_STR_HIGH));
+        }
+        if (one && full) return false;
+        const bool high = (f->flags & P36_JS_F_STR_UNI) && f->pend_len >= 0xd800 && f->pend_len <= 0xdbff;
+        f->flags &= (uint8_t)~(P36_JS_F_STR_UNI | P36_JS_F_STR_HIGH);
+        if (high) f->flags |= P36_JS_F_STR_HIGH;
+        f->esc_left = 0;
+        f->cand += one;
+        return true;
+    }
+    const bool inside = f->lit_len != 0;
+    if (!p36_js_utf8_byte(&f->lit_len, &f->lit_pos, c)) return false;
+    if (inside) return true;
+    if (c == '"') {
+        if (f->cand < pn->len_min) return false;
+        f->phase = f->is_obj ? P36_JS_PH_OBJ_AFTER : P36_JS_PH_ARR_AFTER;
+        return true;
+    }
+    if (c == '\\') {
+        f->esc_left = 1;
+        return !full || (f->flags & P36_JS_F_STR_HIGH);
+    }
+    if (full) return false;
+    f->flags &= (uint8_t)~P36_JS_F_STR_HIGH;
+    f->cand++;
+    return true;
+}
+
 /* A value starts at byte c for pend_node. Pushes a frame for containers,
  * sets up scalar tracking otherwise. */
 static inline bool p36_js_begin_value(p36_js_state *st, p36_js_frame *f, unsigned char c) {
@@ -1171,7 +1251,9 @@ static inline bool p36_js_begin_value(p36_js_state *st, p36_js_frame *f, unsigne
         f->phase = P36_JS_PH_STR;
         f->pend_len = 0;
         f->esc_left = 0;
-        f->flags &= (uint8_t)~P36_JS_F_STR_ESC;
+        f->lit_len = 0;
+        f->lit_pos = 0;
+        f->flags &= (uint8_t)~(P36_JS_F_STR_ESC | P36_JS_F_STR_HIGH | P36_JS_F_STR_UNI);
         f->cand = (pn && pn->enum_n) ? p36_js_bits(pn->enum_n) : 0;
         return true;
     }
@@ -1270,11 +1352,15 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
             if (c == ',' && !p36_js_array_full(f, nd)) { f->phase = P36_JS_PH_ARR_VALUE; return true; }
             if (c == ']') return p36_js_close(st, f, nd);
             break;
-        case P36_JS_PH_STR:
+        case P36_JS_PH_STR: {
+            const p36_js_node *pn = p36_js_node_at(st->sch, f->pend_node);
+            if (p36_js_counted(pn)) {
+                if (p36_js_counted_byte(st, f, pn, c)) return true;
+                break;
+            }
             if (f->esc_left) { p36_js_esc_byte(f, c); return true; }
             if (c == '"') return p36_js_str_end(st, f);
             if (c == '\\') {
-                const p36_js_node *pn = p36_js_node_at(st->sch, f->pend_node);
                 if (pn && pn->enum_n) break;  /* p36_js_str_end cannot accept an escaped enum */
                 f->esc_left = 1;
                 f->flags |= P36_JS_F_STR_ESC;
@@ -1282,6 +1368,7 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
             }
             p36_js_str_byte(st, f, c);
             return !st->bad;
+        }
         case P36_JS_PH_NUM:
             if ((c >= '0' && c <= '9') || c == '+' || c == '-') return true;
             if (c == '.' || c == 'e' || c == 'E') {

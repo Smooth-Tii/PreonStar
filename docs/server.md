@@ -608,6 +608,9 @@ ignored or downgraded:
   `items` (single schema; without `type` it implies an array node).
 - `minItems`, `maxItems`: a comma is refused when there is no room for another
   element, and `]` is refused before `minItems`.
+- `minLength`, `maxLength`: Unicode code points of the decoded string. At
+  `maxLength` the string can only close, so a long text is cut there. Next to
+  `enum`/`const`, the strings with another length are dropped.
 - Stricter than JSON Schema: a limit on a type that the node does not allow is
   refused, not ignored. Limits that no value can meet remove that type. When no
   type is left, the schema is refused, also for an optional property.
@@ -632,8 +635,7 @@ ignored or downgraded:
 
 Refused (HTTP 400 with the reason): `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`/
 `not`, `if`/`then`/`else`, `pattern`, `format`, numeric bounds
-(`minimum`/`maximum`/`multipleOf`), `minLength`/`maxLength`,
-`uniqueItems`, `propertyNames`, `patternProperties`,
+(`minimum`/`maximum`/`multipleOf`), `uniqueItems`, `propertyNames`, `patternProperties`,
 `dependencies`, tuple-form `items`, schema-form `additionalProperties`, and
 any other unknown keyword.
 

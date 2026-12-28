@@ -113,7 +113,6 @@ static void test_compile_reject(void) {
         "{\"type\":\"object\",\"properties\":{\"a\":{\"anyOf\":[{}]}}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"allOf\":[{}]}}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"not\":{}}}}",
-        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":1}}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}", /* tuple items */
         "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}",  /* schema form */
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"b\"]}", /* unknown required */
@@ -618,6 +617,53 @@ static void test_item_counts(void) {
     CHECK(!compiles("{\"properties\":{\"a\":{\"minItems\":1,\"minItems\":1}}}"), "duplicate minItems");
 }
 
+static void test_string_length(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"x\"", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"xy\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"xyz\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"xyzw", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한국어\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한국어요", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한\"", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"\\n\\u0041\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"\\n\"", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"abc\\", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ude00\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\n", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\u0", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ud8", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\uDC", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ude00x", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"😀\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"😀\\", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2}}}", "{\"a\":\"\\ud83d\\ude00\"", 0},
+        {"{\"properties\":{\"a\":{\"enum\":[\"a\",\"한국\",\"abcd\"],\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한국\"}", 2},
+        {"{\"properties\":{\"a\":{\"enum\":[\"a\",\"한국\",\"abcd\"],\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"a", 0},
+        {"{\"properties\":{\"a\":{\"type\":[\"string\",\"null\"],\"minLength\":1}}}", "{\"a\":null}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":0}}}", "{\"a\":\"\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ude00\\", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud800\\udc00\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":2}}}", "{\"a\":\"\\ud83dx\\", 0},
+        {"{\"properties\":{\"a\":{\"enum\":[\"abc\"],\"maxLength\":3}}}", "{\"a\":\"abc\"}", 2},
+        {"{\"properties\":{\"a\":{\"enum\":[\"abc\",\"abcd\"],\"maxLength\":3}}}", "{\"a\":\"abcd", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ude00\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ud83d", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":2}}}", "{\"a\":\"\\ud83d\\ud83d\\ude00\"}", 2},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    CHECK(!run(t[0].schema, "{\"a\":\"\x80", NULL) && !run(t[0].schema, "{\"a\":\"\xed\x95\"", NULL),
+          "a counted string must be UTF-8");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"type\":\"integer\",\"minLength\":1}}}"), "minLength on an integer");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"enum\":[\"a\"],\"minLength\":2}}}"), "no enum value left");
+}
+
 int main(void) {
     test_compile_accept();
     test_compile_reject();
@@ -630,6 +676,7 @@ int main(void) {
     test_snapshot_rewind_pairing();
     test_try_consistency();
     test_item_counts();
+    test_string_length();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }
