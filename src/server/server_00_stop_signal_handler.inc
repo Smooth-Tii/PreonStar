@@ -909,6 +909,7 @@ typedef struct {
     float frequency_penalty;
     float repeat_penalty;        /* multiplicative; 1.0 = off */
     const struct reply_language *response_language;
+    const struct reply_language *context_language;   /* of the instruction in the prompt; NULL: none */
     int *bias_ids;               /* logit_bias: server --ban-text defaults, then client entries */
     float *bias_vals;
     int n_bias;

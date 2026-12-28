@@ -1707,8 +1707,9 @@ static bool request_continue_vision(server *s, server_slot *slot, request *r) {
     r->prompt_text = render_tokens_text(s->engine, &next, NULL);
     p36_tokens_free(&r->prompt);
     r->prompt = next;
-    /* Without the field, the live context keeps its instruction, so the check goes on with it. */
-    if (!r->response_language) r->response_language = slot->pending_language;
+    /* The live context keeps its instruction. Without the field, the check goes on with it too. */
+    r->context_language = slot->pending_language;
+    if (!r->response_language && !r->json_mode) r->response_language = slot->pending_language;
     return true;
 }
 
@@ -1739,7 +1740,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
         slot->pending_ids[slot->pending_count++] = xstrdup(calls->v[i].id);
     slot->pending_pos = p36_session_pos(slot->session);
     slot->pending_api = r->api;
-    slot->pending_language = r->json_mode ? NULL : r->response_language;   /* JSON gets no instruction */
+    slot->pending_language = r->context_language;
     slot->pending_tools = xstrdup(r->tool_schema_key ? r->tool_schema_key : "");
 }
 
