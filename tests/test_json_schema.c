@@ -664,6 +664,123 @@ static void test_string_length(void) {
     CHECK(!compiles("{\"properties\":{\"a\":{\"enum\":[\"a\"],\"minLength\":2}}}"), "no enum value left");
 }
 
+static void test_number_bounds(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":1", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":1}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":3", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":25}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":26", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":100", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":-", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":10.", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":1e", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.4", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.5}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.50}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.51}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":1.999}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":2", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":1e", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":1", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1.4999}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1.5}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1.51", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-0", 0},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":3}", 2},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":2}", 0},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":25}", 2},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":\"x\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":1.2,\"exclusiveMaximum\":3}}}", "{\"a\":2}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":1.2,\"exclusiveMaximum\":3}}}", "{\"a\":3", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0}}}", "{\"a\":-", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0}}}", "{\"a\":99999999999999999999999}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":9223372036854775807}}}", "{\"a\":9223372036854775807}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":9223372036854775807}}}", "{\"a\":9223372036854775808", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5e2,\"maximum\":1E+2}}}", "{\"a\":-150}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5e2,\"maximum\":1E+2}}}", "{\"a\":101", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":1,\"exclusiveMinimum\":1}}}", "{\"a\":1}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"maximum\":1e-18}}}", "{\"a\":0.000000000000000001}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-9223372036854775808}}}", "{\"a\":-9223372036854775808}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-9223372036854775808}}}", "{\"a\":-9223372036854775809", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":18446744073709551615}}}", "{\"a\":18446744073709551615}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":18446744073709551615}}}", "{\"a\":18446744073709551616", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":9223372036854775807}}}", "{\"a\":9223372036854775807}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":9223372036854775807}}}", "{\"a\":9223372036854775808}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0.1,\"maximum\":1000000000000000000}}}", "{\"a\":0", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0.1,\"maximum\":1000000000000000000}}}", "{\"a\":1000000000000000000}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"integer\",\"null\"],\"minimum\":2,\"maximum\":1}}}", "{\"a\":null}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"integer\",\"null\"],\"minimum\":2,\"maximum\":1}}}", "{\"a\":1", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}", "{\"a\":0.000000000000000000", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}", "{\"a\":0.0000000000000000000", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}", "{\"a\":0.000000000000000001}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":1}}}", "{\"a\":1.0000001}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":1}}}", "{\"a\":1.0000000", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":1}}}", "{\"a\":1.00000000000000000000000}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":-0.5}}}", "{\"a\":-0.5000000", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":-0.5}}}", "{\"a\":-0.50000000", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMaximum\":0}}}", "{\"a\":0", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMaximum\":0}}}", "{\"a\":-1}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":5,\"exclusiveMinimum\":3}}}", "{\"a\":4}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":3,\"minimum\":2}}}", "{\"a\":3}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"maximum\":1}}}", "{\"a\":1.01", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":1.5}}}", "{\"a\":1.4", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5}}}", "{\"a\":-2}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5}}}", "{\"a\":-1}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":0}}}", "{\"a\":-0}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":0}}}", "{\"a\":-0.1}", 2},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    /* A prefix is accepted when a number in the range starts with it, and only then. */
+    for (int lo = -12; lo <= 105; lo += lo < 12 ? 1 : 31) {
+        for (int hi = lo; hi <= lo + 115; hi += 5) {
+            char schema[160];
+            snprintf(schema, sizeof(schema),
+                     "{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":%d,\"maximum\":%d}}}", lo, hi);
+            for (int n = -30; n <= 230; n++) {
+                char prefix[16], text[40], number[16];
+                snprintf(prefix, sizeof(prefix), "%d", n);
+                bool want = false;
+                for (int k = lo; k <= hi && !want; k++) {
+                    snprintf(number, sizeof(number), "%d", k);
+                    want = !strncmp(number, prefix, strlen(prefix));
+                }
+                snprintf(text, sizeof(text), "{\"a\":%s", prefix);
+                CHECK(run(schema, text, NULL) == want, text);
+                strcat(text, "}");
+                CHECK(run_done(schema, text) == (n >= lo && n <= hi), text);
+            }
+        }
+    }
+    /* Zeros that only the exponent takes back: the bound is 10, then 1.5. */
+    static char zeros[10002], longer[10200];
+    memset(zeros, '0', sizeof(zeros) - 1);
+    snprintf(longer, sizeof(longer), "{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1%se-10000}}}", zeros);
+    CHECK(!run_done(longer, "{\"a\":9}") && run_done(longer, "{\"a\":10}"), "long mantissa and exponent");
+    snprintf(longer, sizeof(longer), "{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":1.5%s}}}", zeros);
+    CHECK(!run_done(longer, "{\"a\":14}") && run_done(longer, "{\"a\":1}"), "long fraction");
+    static const char *const bad[] = {
+        "\"type\":\"integer\",\"minimum\":1.2,\"maximum\":1.8", "\"type\":\"number\",\"minimum\":2,\"maximum\":1",
+        "\"type\":\"number\",\"minimum\":1,\"exclusiveMaximum\":1", "\"minimum\":18446744073709551616", "\"minimum\":1e-19",
+        "\"minimum\":0.1,\"maximum\":9223372036854775807", "\"minimum\":1e99999999999", "\"minimum\":true",
+        "\"exclusiveMinimum\":true", "\"minimum\":\"1\"", "\"minimum\":1,\"minimum\":1", "\"minimum\":-",
+        "\"type\":\"string\",\"minimum\":1", "\"multipleOf\":2",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char schema[160];
+        snprintf(schema, sizeof(schema), "{\"properties\":{\"a\":{%s}}}", bad[i]);
+        CHECK(!compiles(schema), bad[i]);
+    }
+}
+
 int main(void) {
     test_compile_accept();
     test_compile_reject();
@@ -677,6 +794,7 @@ int main(void) {
     test_try_consistency();
     test_item_counts();
     test_string_length();
+    test_number_bounds();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }

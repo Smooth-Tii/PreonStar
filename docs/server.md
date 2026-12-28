@@ -611,6 +611,16 @@ ignored or downgraded:
 - `minLength`, `maxLength`: Unicode code points of the decoded string. At
   `maxLength` the string can only close, so a long text is cut there. Next to
   `enum`/`const`, the strings with another length are dropped.
+- `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numbers): every
+  digit is checked, so `3` is refused for a range of 10 to 25 and `1` is not.
+  The bounds are compared as exact decimals. A bound with more than 18 decimals
+  is refused, and so are bounds that do not fit in 64 bits (without the sign)
+  when they are written with the same number of decimals. A number with a bound
+  is written without an exponent, and as `0`, not `-0`, when the minimum is 0.
+  An `integer` is never written as `1.0`. After an excluded bound, as in `0.000`
+  for an `exclusiveMinimum` of 0, the zeros past the decimals of the bounds are
+  limited to 18 after 0 and 6 after another bound, so that the number ends. A
+  client that reads numbers as doubles can still round a long one onto a bound.
 - Stricter than JSON Schema: a limit on a type that the node does not allow is
   refused, not ignored. Limits that no value can meet remove that type. When no
   type is left, the schema is refused, also for an optional property.
@@ -634,8 +644,7 @@ ignored or downgraded:
   and are not stored in the fixed-size rollback snapshots.
 
 Refused (HTTP 400 with the reason): `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`/
-`not`, `if`/`then`/`else`, `pattern`, `format`, numeric bounds
-(`minimum`/`maximum`/`multipleOf`), `uniqueItems`, `propertyNames`, `patternProperties`,
+`not`, `if`/`then`/`else`, `pattern`, `format`, `multipleOf`, `uniqueItems`, `propertyNames`, `patternProperties`,
 `dependencies`, tuple-form `items`, schema-form `additionalProperties`, and
 any other unknown keyword.
 
