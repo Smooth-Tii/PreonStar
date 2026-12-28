@@ -46,8 +46,9 @@
  *     written without an exponent, so that each digit can be checked against the bounds.
  *   - Annotations are accepted and ignored: "title", "description", "$schema",
  *     "$id", "id", "$comment", "default", "examples", "name", "strict".
- *   - The top-level schema must allow type "object" (the response is a JSON
- *     object, as in the generic json_object mode).
+ *   - The top-level schema must allow type "object" or "array". When neither "type"
+ *     nor "properties"/"items" tells the type, the response is an object, as in the generic
+ *     json_object mode.
  * Rejected (fail fast): $ref/$defs/definitions, anyOf/oneOf/allOf/not,
  * if/then/else, pattern, format, multipleOf,
  * uniqueItems, propertyNames,
@@ -155,6 +156,7 @@ typedef struct {
     p36_js_prop *props; uint32_t n_props, cap_props;
     p36_js_val  *vals;  uint32_t n_vals,  cap_vals;
     char        *strs;  uint32_t n_strs, cap_strs;   /* byte arena: names, enum strings */
+    bool typed_root;                                 /* the top level tells its type */
     char err[192];                                   /* set on compile failure */
 } p36_js_schema;
 
@@ -953,6 +955,7 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
         if (props_n) type_mask |= P36_JS_T_OBJ;
         if (items != P36_JS_NODE_ANY) type_mask |= P36_JS_T_ARR;
         if (!type_mask) type_mask = P36_JS_T_ALL;
+        else have_type = true;
     } else {
         if (props_n && !(type_mask & P36_JS_T_OBJ)) {
             p36_js_perr(ps, "\"properties\" requires type \"object\"");
@@ -1002,6 +1005,7 @@ static bool p36_js_parse_node(p36_js_parser *ps, uint32_t depth, uint32_t *out) 
         return false;
     }
 
+    if (!depth) sch->typed_root = have_type;
     nd->type_mask = type_mask;
     nd->items_min = count[P36_JS_L_MIN_ITEMS];
     nd->items_max = count[P36_JS_L_MAX_ITEMS];
@@ -1036,8 +1040,8 @@ static inline bool p36_js_compile(const char *text, size_t len, p36_js_schema *s
         p36_js_perr(&ps, "internal error: root is not node 0");
         ok = false;
     }
-    if (ok && !(sch->nodes[0].type_mask & P36_JS_T_OBJ)) {
-        p36_js_perr(&ps, "top-level schema must allow type \"object\"");
+    if (ok && !(sch->nodes[0].type_mask & (P36_JS_T_OBJ | P36_JS_T_ARR))) {
+        p36_js_perr(&ps, "top-level schema must allow type \"object\" or \"array\"");
         ok = false;
     }
     if (!ok) p36_js_schema_free(sch);
@@ -1049,7 +1053,7 @@ static inline bool p36_js_compile(const char *text, size_t len, p36_js_schema *s
 /* ------------------------------------------------------------------ */
 
 enum {
-    P36_JS_PH_ROOT = 0,   /* before the top-level '{' */
+    P36_JS_PH_ROOT = 0,   /* before the top-level '{' or '[' */
     P36_JS_PH_OBJ_FIRST, /* after '{': ws, '"' (key) or '}' */
     P36_JS_PH_OBJ_KEY,   /* after ',' in an object: ws or '"' */
     P36_JS_PH_KEY,       /* inside a key string (cand/pend_len narrow it) */
@@ -1096,7 +1100,7 @@ typedef struct {
     p36_json_state g;                  /* generic JSON syntax oracle */
     const p36_js_schema *sch;          /* compiled schema, not owned */
     p36_js_frame stack[P36_JS_MAX_DEPTH];
-    uint8_t depth;                     /* open frames; 0 = top-level object closed */
+    uint8_t depth;                     /* open frames; 0 = top-level value closed */
     uint8_t bad;
 } p36_js_state;
 
@@ -1459,17 +1463,32 @@ static inline bool p36_js_close(p36_js_state *st, p36_js_frame *f, const p36_js_
         return false;
     }
     st->depth--;
-    if (st->depth == 0) return true;   /* top-level object closed */
+    if (st->depth == 0) return true;   /* top-level value closed */
     p36_js_frame *par = &st->stack[st->depth - 1];
     if (par->phase == P36_JS_PH_CHILD)
         par->phase = par->is_obj ? P36_JS_PH_OBJ_AFTER : P36_JS_PH_ARR_AFTER;
     return true;
 }
 
+/* A schema that does not tell its type keeps the object of the generic mode. */
+static inline bool p36_js_root_array(const p36_js_schema *sch) {
+    return sch && sch->typed_root && (sch->nodes[0].type_mask & P36_JS_T_ARR);
+}
+
 /* Feed one byte. Returns false (and latches bad) when the byte would break
  * JSON syntax or the schema. */
 static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
     if (st->bad) return false;
+    if (c == '[' && st->g.st == P36_JS_START && p36_js_root_array(st->sch)) {
+        /* The generic machine starts with an object only. */
+        st->g.ws = 0;
+        p36_json_begin_value(&st->g, c);
+        p36_js_frame *root = &st->stack[0];
+        root->is_obj = 0;
+        root->phase = P36_JS_PH_ARR_FIRST;
+        root->pend_node = st->sch->nodes[0].items;
+        return true;
+    }
     if (!p36_json_feed(&st->g, c)) { st->bad = 1; return false; }
     for (;;) {
         if (st->depth == 0) return true;   /* closed; the generic machine allows only ws */
@@ -1478,7 +1497,7 @@ static inline bool p36_js_feed(p36_js_state *st, unsigned char c) {
         switch (f->phase) {
         case P36_JS_PH_ROOT:
             if (p36_json_ws(c)) return true;
-            if (c == '{') { f->phase = P36_JS_PH_OBJ_FIRST; return true; }
+            if (c == '{' && nd && (nd->type_mask & P36_JS_T_OBJ)) { f->phase = P36_JS_PH_OBJ_FIRST; return true; }
             break;
         case P36_JS_PH_OBJ_FIRST:
             if (p36_json_ws(c)) return true;

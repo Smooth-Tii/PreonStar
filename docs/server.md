@@ -603,7 +603,8 @@ ignored or downgraded:
 
 - `type`: `"object"`, `"array"`, `"string"`, `"number"`, `"integer"`,
   `"boolean"`, `"null"`, or an array of those strings. The top-level schema
-  must allow `"object"` (the answer is a JSON object).
+  must allow `"object"` or `"array"`. When it has no `type`, `properties` or
+  `items`, the answer is an object.
 - `properties`, `required`, `additionalProperties` (`true`/`false` only),
   `items` (single schema; without `type` it implies an array node).
 - `minItems`, `maxItems`: a comma is refused when there is no room for another
@@ -666,7 +667,7 @@ costs one rewind + re-pick; greedy decoding without penalties is exact, while
 sampled decoding after a cut can deviate slightly from an uninterrupted decode
 (the restored logits row may carry the cycle's penalty finalization).
 
-A drafted EOS before the outer object closes goes back to the constrained pick without another draw.
+A drafted EOS before the outer object or array closes goes back to the constrained pick without another draw.
 
 Deferred (not in this slice): pooled `--qpool` heads refuse strict schemas
 (the remote worker only serves the generic JSON pick); generic

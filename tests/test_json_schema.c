@@ -103,8 +103,7 @@ static void test_compile_accept(void) {
 
 static void test_compile_reject(void) {
     const char *bad[] = {
-        "{\"type\":\"array\"}",                                     /* top level not object */
-        "{\"type\":\"string\"}",
+        "{\"type\":\"string\"}",                                    /* top level not object or array */
         "{\"type\":\"object\",\"pattern\":\"^x\"}",                 /* unsupported keyword */
         "{\"type\":\"object\",\"format\":\"email\"}",
         "{\"type\":\"object\",\"minimum\":1}",
@@ -781,6 +780,44 @@ static void test_number_bounds(void) {
     }
 }
 
+static void test_root_array(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", " [ \"a\", \"b\" ] ", 2},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "[\"a\",\"b\",", 0},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "[]", 0},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "{", 0},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "[1", 0},
+        {"{\"items\":{\"type\":\"object\",\"properties\":{\"a\":{}},\"required\":[\"a\"]}}", "[{\"a\":[1]},{\"a\":2}]", 2},
+        {"{\"items\":{\"type\":\"object\",\"properties\":{\"a\":{}},\"required\":[\"a\"]}}", "[{}", 0},
+        {"{\"type\":[\"array\",\"object\"]}", "{\"a\":1}", 2},
+        {"{\"type\":[\"array\",\"object\"]}", "[1]", 2},
+        {"{\"type\":[\"object\",\"null\"]}", "[", 0},
+        {"{\"type\":[\"array\",\"object\",\"string\",\"number\",\"integer\",\"boolean\",\"null\"]}", "[1]", 2},
+        {"{\"properties\":{\"a\":{}},\"items\":{}}", "[1]", 2},
+        {"{}", "[", 0},
+        {"{\"type\":\"array\"}", "[1][", 0},
+        {"{\"type\":\"array\"}", "\"a\"", 0},
+        {"{\"type\":\"array\"}", "    [            1]", 2},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    /* A snapshot before the bracket restores the start of the answer. */
+    p36_js_schema sch;
+    CHECK(p36_js_compile("{\"type\":\"array\"}", 16, &sch), "array schema");
+    p36_js_state st, start;
+    p36_js_snapshot snap;
+    p36_js_init(&st, &sch);
+    start = st;
+    p36_js_snapshot_take(&snap, &st, 7);
+    CHECK(p36_js_try(&st, "[true", 5, &st) && p36_js_snapshot_restore(&st, &snap), "restore a root array");
+    CHECK(!memcmp(&st, &start, sizeof(st)), "the start state is back");
+    p36_js_schema_free(&sch);
+}
+
 int main(void) {
     test_compile_accept();
     test_compile_reject();
@@ -795,6 +832,7 @@ int main(void) {
     test_item_counts();
     test_string_length();
     test_number_bounds();
+    test_root_array();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }
