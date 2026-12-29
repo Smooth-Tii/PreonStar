@@ -10,7 +10,7 @@
  *        stage sets the same mode flags around its forward as the full path does.
  *  - MTP embed: the last stage embeds the tokens for the MTP KV fill itself (p36_qwen4_stage_rows).
  *  - FP32: the boundary is FP32 only.
- * Vision input (embeddings, M-RoPE positions) is out of scope here: the API takes token ids only.
+ * Images: the first stage takes the embeddings, every other stage gets the M-RoPE state through p36_qwen4_stage_set_pos3.
  * The qwen35 multi-session batched decode (p36_sessions_eval_batch_vulkan) is never used.  A multi-row
  * stage_run_f runs its rows through the Qwen4 batched rows driver on this range when
  * p36_qwen4_batch_rows_supported holds (pool batch), else each row as its own
@@ -26,10 +26,8 @@
 enum { Q4S_MODE_NORMAL = 0, Q4S_MODE_VERIFY = 1, Q4S_MODE_CLOVER = 2 };
 
 /* Common checks of every stage call.  Fills *rt_out. */
-/* allow_vision: only the whole-model mark/rollback (core_qwen4_stage_snap.inc) takes vision sessions; the stage
- * forward cannot carry image rows. */
-static int q4s_check_vis(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                         p36_vulkan_runtime **rt_out, char *err, size_t errlen, bool allow_vision) {
+static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
     if (!e || e->variant != P36_VARIANT_QWEN4EXP || !p36_engine_uses_vulkan_runtime(e)) {
         if (err && errlen) snprintf(err, errlen, "qwen4 stage: needs a Qwen4 engine on the Vulkan backend");
         return -EINVAL;
@@ -48,24 +46,16 @@ static int q4s_check_vis(p36_engine *e, p36_session *s, uint32_t il_start, uint3
                      il_start, il_end, elo, ehi, rt->layer_lo, rt->layer_hi);
         return -EINVAL;
     }
-    if (s->vision_state && !allow_vision) {
-        if (err && errlen) snprintf(err, errlen, "qwen4 stage: vision sessions are not supported in stage mode");
-        return -ENOTSUP;
-    }
     *rt_out = rt;
     return 0;
-}
-
-static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
-    return q4s_check_vis(e, s, il_start, il_end, rt_out, err, errlen, true);
 }
 
 void p36_qwen4_stage_set_pos3(p36_session *s, bool vision_on, int32_t rope_delta, const uint32_t pre[9]) {
     if (!s) return;
     s->vision_state = vision_on;
     s->rope_delta = vision_on ? rope_delta : 0;
-    if (vision_on && pre) {
+    /* all zero = no row of the block is below the step (or row 0 itself, which the fallback gives too) */
+    if (vision_on && pre && (pre[0] | pre[1] | pre[2])) {
         memcpy(s->q4s_pre, pre, sizeof(s->q4s_pre));
         s->q4s_pre_valid = true;
     } else {
@@ -535,7 +525,7 @@ int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uin
             p36_gpu_tensor *h_slice = p36_gpu_tensor_view(
                 rt->q4_x, 0, (uint64_t)(commit_n - 1u) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
             bool ok = h_slice && p36_qwen4_mtp_forward_slice(
-                s, verify + 1, h_slice, start_pos + 1u, commit_n - 1u, false, true, NULL, 0u);
+                s, verify + 1, h_slice, start_pos + 1u, commit_n - 1u, false, true, NULL, 0u, NULL);
             p36_gpu_tensor_free(h_slice);
             (void)ok;
         }
@@ -793,7 +783,7 @@ int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margi
     p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
     if (!rt || !draft || !rt->mtp_enabled || !g_p36_qwen4.mtp_bcq_ready) return -ENOTSUP;
     if (!p36_qwen4_mtp_forward_slice(s, &token, rt->q4_last_h, (uint32_t)s->checkpoint.len, 1u, true, false,
-                                     NULL, 0u)) return -EIO;
+                                     NULL, 0u, NULL)) return -EIO;
     float m = 0.0f;
     *draft = p36_mtp_pick(s, &m);
     if (margin) *margin = m;

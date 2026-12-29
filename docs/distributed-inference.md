@@ -163,6 +163,7 @@ Use Order B to run `lm_head` and MTP on the NVIDIA GPU (`PC_IP`) instead of the 
 - **FP16 hidden-state wire (`QS_F_HIDDEN_F16`)**: Automatically negotiated via `QS_CAP_HIDDEN_F16` when `--parity` is off (halving boundary wire bytes from 32 KiB → 16 KiB per token, clamped to `±65504` with AVX2+F16C SIMD; set `P36_QPOOL_HOP_F16=0` to force FP32). Older workers without `QS_CAP_HIDDEN_F16` seamlessly stay on FP32.
 - **Cross-slot RAMKV (`--ram-kv-pool-mib`)**: Start both coordinator and workers with `--ram-kv-pool-mib N` so slots share pinned system+tools KV + GDN + MTP KV snapshots in RAM (zero disk I/O, zero MTP holes, auto-cleared on worker reconnect).
 - **CUDA Graphs (`P36_CUDA_GRAPHS`)**: On standalone `--cuda` coordinators/workers, decode (`n_tok=1`) and MTP verify (`n_tok=2..15`) run via zero-patching CUDA Graphs (`d_step` updated asynchronously per step; set `P36_CUDA_GRAPHS=0` to disable).
+- **Images**: Image sessions use MTP, CUDA Graphs, and rollback marks, as text sessions do. A rollback can go back only to a mark after the last image; a change before it needs a full prefill.
 - **Adaptive MTP draft depth (`P36_MTP_ADAPT=1`)**: Opt-in per-request EMA controller that trims verify depth during sustained low-acceptance thinking while ramping back up on full accepts.
 
 See [env-vars.md](env-vars.md) for `P36_CUDA_BACKEND`, `P36_CUDA_DEVICE`, `P36_CUDA_GRAPHS`, `P36_QPOOL_HOP_F16`, `P36_QSTAGE_RAM_KV_MIB`, `P36_MTP_ADAPT`, `P36_VK_COOPMAT`, `P36_CUDA_PROF`, and `P36_STAGE_TIMING`.

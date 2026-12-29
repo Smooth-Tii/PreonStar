@@ -59,11 +59,13 @@ static void wht(float *v, uint32_t K, const uint32_t *sg) {
 template <class T> static T *up(const std::vector<T> &v) {
     T *d = NULL;
     if (cudaMalloc(&d, v.size() * sizeof(T)) != cudaSuccess || cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) exit(1);
+    cudaDeviceSynchronize();   /* the engine stream is non-blocking: it does not wait for the default stream */
     return d;
 }
 
 static std::vector<float> down(const float *d, size_t n) {
     std::vector<float> v(n);
+    cudaDeviceSynchronize();
     if (cudaMemcpy(v.data(), d, n * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) exit(1);
     return v;
 }

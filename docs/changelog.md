@@ -12,6 +12,13 @@
   1716x1330 image looked like a freeze for minutes. New: a Tensor Core flash attention kernel (cuBLAS below SM 8.0), CUDA versions
   of the vision operations and of the F16 / Q8_0 weights, and layer streaming through mapped host memory with one fence for each
   buffer. An RTX 3080 encodes 2268 tokens in about 0.44 s and 4000 tokens in about 0.88 s, and frees all vision VRAM afterwards.
+- Images with `--qpool`: decode now uses MTP and CUDA Graphs, as text does. Before, each image session ran plain decode without
+  graphs. The last stage now also fills the MTP KV of the image rows. **Update `p36-stage` on the workers too.**
+- Images with `--qpool`: a changed tool call or a repeated prompt now rolls back to a mark after the last image. Before, the pool
+  refused every mark in an image session, and the server prefilled the whole prompt again (`WARN vision: live KV shares ...`).
+- `--qpool`, wrong answers after an image: a text prompt that loaded its prefix from the RAM or disk KV store kept the image
+  position offset of the earlier session on the worker, so the worker layers ran at shifted positions. A load now clears it.
+- `--cuda`: a large upload from pageable memory could still be in flight when the next kernel started. It now runs on the engine stream.
 - Strict `json_schema` with MTP or prompt lookup: a control token in a draft, for example `<|im_start|>`, could get into a JSON
   string as text. The server now refuses it there, as it does for every other token.
 - Images with Qwen3.8-27B on Vulkan: a work buffer of the encoder was too small for the last step (4608 floats for each image token,

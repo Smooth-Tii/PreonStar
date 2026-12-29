@@ -25,7 +25,7 @@
  * broken pool fails every call. The next position-0 forward or session create with no step in flight tries ONE
  * reconnect (at most every 10 s) and re-creates the registered slots; their sessions restart at position 0.
  *
- * Not here: vision. Pooled MTP (p36_pool_spec_*) is at the end of this file. Snapshot / rollback / save / load on
+ * Pooled MTP (p36_pool_spec_*) is at the end of this file. Snapshot / rollback / save / load on
  * every stage (frames 37..40) is the block before the forward hook. */
 
 /* Cuts: "c1" (one worker) or "c1,c2" (two). NULL = 20 for one worker, 13,27 for two. The HELLO refuses a worker whose
@@ -1050,6 +1050,9 @@ static bool q4p_push_send(q4p_pool *Q, const q4p_ent *tmpl, const int *tokens, c
     return true;
 }
 
+/* Does a plain step of s fill the MTP KV on the last stage? (an MTP-on request, or --qpool-mtp-fill always) */
+static bool q4p_row_fill(const q4p_pool *Q, const p36_session *s) { return s->q4p_mtp || Q->mtp_fill == 2; }
+
 /* One step of one session through every stage. need_head: the last stage computes the logits of the last row, and
  * samples them when the session is armed (p36_pool_sample_arm). With --parity the rows come back instead
  * (QS_F_LOGITS_OUT) and *sample_after asks the caller for a sample-only step. cont: a continuous decode step. */
@@ -1083,9 +1086,8 @@ static bool q4p_step_ex(q4p_pool *Q, p36_session *s, const int *tokens, const fl
             t.lflags |= QS_F_LOGITS;
         }
     }
-    /* an MTP-on request (or --qpool-mtp-fill always) fills the MTP KV of text rows on the last stage;
-     * image chunks (positions != NULL) skip MTP KV fill just like single-node does. */
-    const bool fill = !positions && (s->q4p_mtp || Q->mtp_fill == 2);
+    /* an MTP-on request (or --qpool-mtp-fill always) fills the MTP KV on the last stage, image rows too */
+    const bool fill = q4p_row_fill(Q, s);
     if (fill) t.lflags |= QS_F_MTP_FILL;
     const uint32_t first = Q->nw == 1 ? t.lflags : (QS_F_NEED_HIDDEN | (prio ? QS_F_PRIO : 0u) | (pos3 ? QS_F_POS3 : 0u) | (f16 ? QS_F_HIDDEN_F16 : 0u));
     qs_pos3_hdr p3;
@@ -1908,6 +1910,7 @@ int p36_pool_rewind(p36_session *s, int keep) {
         }
         if (best < 0) break;
         const uint32_t at = Q->snap_pos[slot][best];
+        if (q4w_mark_vision_reaches_end(s, at)) break;   /* rope_delta and the spans are not in a snapshot */
         const int rc = q4pool_rollback(Q, s, (uint32_t)best);
         if (rc == 0) got = (int)at;
         else if (rc == -EIO) { got = 0; break; }
@@ -1924,7 +1927,7 @@ int p36_pool_mark_prompt(p36_session *s, bool pinned) {
     if (!Q) return 0;
     int rc = 0;
     pthread_mutex_lock(&Q->op_mu);
-    if (Q->snap_off || !Q->snap_on || s->vision_state) goto out;
+    if (Q->snap_off || !Q->snap_on || q4w_mark_vision_reaches_end(s, (uint32_t)s->checkpoint.len)) goto out;
     if (q4p_is_broken(Q) || s->q4p_slot < 0 || !Q->used[s->q4p_slot] ||
         Q->cont_sess[s->q4p_slot] || !s->checkpoint_valid) {
         rc = -ESTALE;
@@ -1955,7 +1958,7 @@ out:
 
 static int q4p_reusable_prefix(const p36_session *s, int common, int prompt_len) {
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
-    if (!Q || Q->snap_off || s->q4p_slot < 0 || s->vision_state || !s->checkpoint_valid) return 0;
+    if (!Q || Q->snap_off || s->q4p_slot < 0 || !s->checkpoint_valid) return 0;
     const uint32_t slot = (uint32_t)s->q4p_slot;
     const int max_pos = common < prompt_len ? common : prompt_len - 1;
     if (max_pos <= 0 || !Q->used[slot] || Q->remote_len[slot] != (uint32_t)s->checkpoint.len) return 0;
@@ -1963,13 +1966,13 @@ static int q4p_reusable_prefix(const p36_session *s, int common, int prompt_len)
     pthread_mutex_lock(&Q->mu);
     for (uint32_t k = 0; k < Q->snap_slots; k++) {
         const uint32_t p = Q->snap_pos[slot][k];
-        if (p != UINT32_MAX && p > 0u && (int)p <= max_pos && p > best) best = p;
+        if (p != UINT32_MAX && p > 0u && (int)p <= max_pos && p > best && !q4w_mark_vision_reaches_end(s, p)) best = p;
     }
     for (uint32_t i = Q->head; i != Q->tail; i++) {
         const q4p_ent *en = &Q->ring[i % Q4P_RING];
         if (en->st == Q4P_ST_LAST && en->rk == Q4P_R_SNAP && en->slot == slot &&
             en->snap_ep == Q->snap_ep[slot][en->snap_id] && en->pos0 > 0u &&
-            (int)en->pos0 <= max_pos && en->pos0 > best)
+            (int)en->pos0 <= max_pos && en->pos0 > best && !q4w_mark_vision_reaches_end(s, en->pos0))
             best = en->pos0;
     }
     pthread_mutex_unlock(&Q->mu);
@@ -2099,9 +2102,6 @@ int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen) 
 static bool q4p_batch_ok(q4p_pool *Q) {
     return Q->batch_on && Q->nw == 1 && qs_caps_batch(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE));
 }
-
-/* Does a plain step of s fill the MTP KV on the last stage? (as q4p_step: an MTP-on request, or --qpool-mtp-fill always) */
-static bool q4p_row_fill(const q4p_pool *Q, const p36_session *s) { return s->q4p_mtp || Q->mtp_fill == 2; }
 
 /* Push a batch ring entry, then send the QS_STEP_BATCH frame in Q->m1 to the worker (one worker: the last stage). */
 static bool q4p_push_send_batch(q4p_pool *Q, const q4p_ent *tmpl, size_t frame_len) {

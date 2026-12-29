@@ -607,9 +607,11 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
      * the rest.  The image check runs after the rollback, because a new image
      * may start below the old live end but above the mark. */
     int rolled_back = 0;
+    /* A pool rollback brings no logits back: mark one token before the prompt end, so a repeated prompt can use it. */
+    const int mark_at = s->qpool ? prompt->len - 1 : prompt->len;
     if (live > 0 && done == 0 && common > 0) {
         char rerr[160] = {0};
-        int pos = p36_session_rollback_to_mark(slot->session, common, rerr, sizeof(rerr));
+        int pos = p36_session_rollback_to_mark(slot->session, common < mark_at ? common : mark_at, rerr, sizeof(rerr));
         if (pos > 0 && p36_session_vision_prefix_matches(slot->session, images, count))
             done = rolled_back = pos;
         else if (g_log_level >= 2)
@@ -639,6 +641,7 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
     while (!g_stop_requested && (!called || done < prompt->len)) {
         int quantum = s->batched_mode ? server_prefill_quantum(s) : prompt->len;
         int target = done > prompt->len - quantum ? prompt->len : done + quantum;
+        if (done < mark_at && target > mark_at) target = mark_at;
         for (size_t i = 0; i < count; i++) {
             int start = (int)images[i].token_start - 1;
             int end = (int)(images[i].token_start + images[i].embedding.token_count + 1);
@@ -660,19 +663,20 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
             if (err && errlen) snprintf(err, errlen, "multimodal prefill made no progress");
             return 1;
         }
+        /* The mark for the rollback above.  A GPU copy of the recurrent
+         * state recorded into the command stream; other engines refuse it cheaply. */
+        if (done == mark_at) {
+            char merr[160] = {0};
+            pthread_mutex_lock(&s->inference_mu);
+            const int mrc = p36_session_mark(slot->session, merr, sizeof(merr));
+            pthread_mutex_unlock(&s->inference_mu);
+            if (mrc && g_log_level >= 2) server_log(P36_LOG_KVCACHE, "vision: mark skipped (%s)", merr);
+        }
     }
     if (rebuild && !g_stop_requested)
         server_log(P36_LOG_WARNING, "WARN vision: rebuild done, %d tokens in %.1fs",
                    prompt->len, now_sec() - rebuild_t0);
-    if (g_stop_requested) return P36_SESSION_SYNC_INTERRUPTED;
-    /* Mark the prompt end for the rollback above.  A GPU copy of the recurrent
-     * state recorded into the command stream; other engines refuse it cheaply. */
-    char merr[160] = {0};
-    pthread_mutex_lock(&s->inference_mu);
-    const int mrc = p36_session_mark(slot->session, merr, sizeof(merr));
-    pthread_mutex_unlock(&s->inference_mu);
-    if (mrc && g_log_level >= 2) server_log(P36_LOG_KVCACHE, "vision: mark skipped (%s)", merr);
-    return 0;
+    return g_stop_requested ? P36_SESSION_SYNC_INTERRUPTED : 0;
 }
 
 static void server_generation_enter(server *s) {

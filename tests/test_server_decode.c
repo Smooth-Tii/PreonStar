@@ -96,6 +96,11 @@ static int fake_speculative(p36_session *s, int t0, int max, int eos, const p36_
     return len;
 }
 
+/* no system turn in these prompts */
+static void fake_tokenize(p36_engine *e, const char *text, p36_tokens *out) { (void)e; (void)text; (void)out; }
+
+#define p36_tokenize_rendered_chat fake_tokenize
+#define p36_tokenize_text fake_tokenize
 #define p36_token_text fake_token_text
 #define p36_engine_json_token_text fake_json_token_text
 #define p36_token_eos fake_token_eos

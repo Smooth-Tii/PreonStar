@@ -402,7 +402,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     bool req_mtp = false;
     if (s->qpool) {
         req_mtp = j->req.mtp_set ? j->req.mtp : s->qpool_mtp_default;
-        if (req_mtp && (multimodal || !p36_pool_spec_supported(s->engine))) req_mtp = false;
+        if (req_mtp && !p36_pool_spec_supported(s->engine)) req_mtp = false;
         /* response_format on a POOLED head still never speculates: the schema/generic constraint is
          * enforced by the head's own pick (single-node path below keeps MTP on for strict schemas),
          * but a remote last stage only serves the generic JSON pick (QS_CAP_JSON), so pooled MTP
@@ -794,7 +794,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     /* Pooled MTP: a cycle verifies [t0, d1..dk] in one pool step and returns the committed tokens, the
      * next t0 and its drafts. pool_spec is false unless this request runs MTP on a pool that can. In this mode `pend`
      * stays -1 (everything before t0 is evaluated) and spec_have says t0 and the drafts below are already chosen. */
-    bool pool_spec = head_remote && req_mtp && !multimodal && p36_pool_spec_supported(s->engine);
+    bool pool_spec = head_remote && req_mtp && p36_pool_spec_supported(s->engine);
     /* MTP by load (--qpool-mtp-load, rebase/mtp_by_load/DESIGN.md section 2): an MTP-eligible request switches between
      * plain steps (k = 0) and spec cycles (k > 0) at the top of each iteration, k from the active decode streams. Its
      * plain steps keep filling the MTP KV (q4p_mtp), so a switch back to spec needs no catch-up. ml_on = false: the
@@ -811,7 +811,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     p36_mtp_adapt_state mta;
     {
         const char *ae = getenv("P36_MTP_ADAPT");
-        const int adapt_on = head_remote && req_mtp && !multimodal && p36_pool_spec_supported(s->engine) &&
+        const int adapt_on = head_remote && req_mtp && p36_pool_spec_supported(s->engine) &&
                              !s->qpool_parity && !getenv("P36_VK_STRICT_PARITY") && mlf.n == 0 &&
                              (ae && ae[0] && ae[0] != '0');
         const int w_draft = p36_pool_mtp_draft_tokens(s->engine);
@@ -1567,7 +1567,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             if (!qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
             if (was_thinking && !thinking.inside && !mid_gen_marked &&
-                j->req.kind == REQ_CHAT && j->req.qwen4 && !multimodal &&
+                j->req.kind == REQ_CHAT && j->req.qwen4 &&
                 !j->req.cache_prompt_off && j->req.has_tools && thinking_tokens >= 64) {
                 need_midgen_mark = true;
             }
@@ -1715,7 +1715,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     if (saw_tool_start && !old_start) {
                         trace_event(s, trace_id, "entered tool-call block after %d generated tokens", completion);
                         if (!mid_gen_marked && !need_midgen_mark &&
-                            j->req.kind == REQ_CHAT && j->req.qwen4 && !multimodal &&
+                            j->req.kind == REQ_CHAT && j->req.qwen4 &&
                             !j->req.cache_prompt_off && j->req.has_tools && completion >= 64) {
                             need_midgen_mark = true;
                         }

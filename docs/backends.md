@@ -117,7 +117,7 @@ CUDA support is off by default (`WITH_CUDA=0`).
 | Dense prefill (`M >= 16`) | Uses `cuBLAS` (`cublasGemmEx` and `cublasSgemm`) across NVIDIA GPU generations. |
 | MoE prefill (`M >= 16`, `I` and `K` divisible by 128) | Uses Ampere+ Tensor Core `mma.sync` (`m16n8k16` with `ldmatrix`) when `SM >= 8.0`. Uses a portable CUDA kernel when `SM < 8.0`. |
 | Decode and GDN/QSA/attention | Uses native CUDA kernels for BCQ decode, hyper-connections, PLE, GatedDeltaNet, QSA, and dense attention. |
-| CUDA Graphs (`P36_CUDA_GRAPHS`) | On by default for decode (`n_tok=1`) and MTP verify (`n_tok=2..15`): hoists CPU PLE gather before launch, updates a 32-byte `d_step` struct asynchronously, and replays the full stage in one `cudaGraphLaunch` (16-entry LRU cache, auto-invalidated on VRAM free; bypassed for vision/M-RoPE, paged KV, `--quality`, and `P36_CUDA_PROF=1`). |
+| CUDA Graphs (`P36_CUDA_GRAPHS`) | On by default for decode (`n_tok=1`) and MTP verify (`n_tok=2..15`): hoists CPU PLE gather before launch, updates a 32-byte `d_step` struct asynchronously, and replays the full stage in one `cudaGraphLaunch` (16-entry LRU cache, auto-invalidated on VRAM free; image sessions use them too, except for a step whose QSA block still holds image rows; bypassed for paged KV, `--quality`, and `P36_CUDA_PROF=1`). |
 | VRAM residency | Queries free and total VRAM dynamically with `cudaMemGetInfo`. Stores weights, BCQ arenas, KV caches, and GPU scratch in `cudaMalloc` VRAM. |
 | Host-read buffers | Allocates host-readable outputs in mapped pinned memory (`cudaHostAllocMapped`). |
 

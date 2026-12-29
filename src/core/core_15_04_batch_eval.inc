@@ -471,7 +471,7 @@ static bool p36_qwen4_batch_rows(p36_session **ss, const int *tok_in, int count,
             p36_gpu_tensor *h_row = p36_gpu_tensor_view(b->q4_x, (uint64_t)r * hc_dim * sizeof(float),
                                                         (uint64_t)hc_dim * sizeof(float));
             const bool ok = h_row && p36_gpu_embed_tokens(&e->model, e->weights.token_embd, &tokens[r], 1u, stage) &&
-                            p36_qwen4_mtp_prefill_kv(row[r].s, &tokens[r], rt->q4_last_h, h_row, stage, row[r].pos, 1u);
+                            p36_qwen4_mtp_prefill_kv(row[r].s, &tokens[r], rt->q4_last_h, h_row, stage, NULL, row[r].pos, 1u);
             p36_gpu_tensor_free(h_row);
             if (!ok) {
                 fprintf(stderr, "p36: qwen4 batch MTP KV fill of row %u failed at pos=%u\n", r, row[r].pos);

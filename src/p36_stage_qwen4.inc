@@ -642,7 +642,7 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         return 1;
     }
     const bool has_mpos = v.has_pos3 && v.pos3.has_mpos != 0u;
-    const bool fill = !has_mpos && W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
+    const bool fill = W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
     const bool verify = (h.flags & QS_F_VERIFY) != 0u;
     if (verify && (h.flags & QS_F_DRAFT)) {   /* a pooled MTP cycle (parse: SAMPLE set, 2..16 rows) */
         int32_t vt[QS_MAX_VERIFY];
@@ -678,7 +678,7 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
                 memcpy(W->mpos_buf, v.mpos, (size_t)h.n_tok * 3u * sizeof(uint32_t));
                 mpos_ptr = W->mpos_buf;
             }
-        } else if (h.pos0 == 0u) {
+        } else {
             p36_qwen4_stage_set_pos3(sl->s, false, 0, NULL);
         }
         /* LOGITS_OUT / TOP2 reply rows to the host. SAMPLE / LOGITS keep the logits on the GPU (P36_STAGE_LOGITS_DEV):

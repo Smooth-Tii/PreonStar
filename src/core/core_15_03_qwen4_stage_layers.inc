@@ -120,7 +120,8 @@ static void p36_qwen4_note_draft_tokens(p36_engine *e, p36_vulkan_runtime *rt,
 static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
                                         const p36_gpu_tensor *h_in, uint32_t pos0,
                                         uint32_t n_tok, bool need_logits, bool kv_only,
-                                        const p36_gpu_tensor *emb_rows, uint32_t emb_row0) {
+                                        const p36_gpu_tensor *emb_rows, uint32_t emb_row0,
+                                        const uint32_t *positions) {
     p36_engine *e = s->engine;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const p36_qwen4_weights *q = &g_p36_qwen4;
@@ -175,7 +176,7 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
     const bool attn_ok = p36_forward_full_attn_vulkan_model(rt, s, &e->model, ml, &rt->mtp_full,
                                             e->quality, P36_N_LAYER, pos0,
                                             (uint32_t)((int32_t)pos0 + s->rope_delta),
-                                            NULL, n_tok, rt->norm, rt->next_hidden);
+                                            positions, n_tok, rt->norm, rt->next_hidden);
     rt->attn_kv_only = false;
     if (!attn_ok) return false;
     if (kv_only) return true;
@@ -370,6 +371,7 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
                                      const p36_gpu_tensor *h_before,
                                      const p36_gpu_tensor *h_rows,
                                      const p36_gpu_tensor *emb_rows,
+                                     const uint32_t *positions,
                                      uint32_t pos0, uint32_t n_tok) {
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     if (pos0 == 0u && rt->q4_mtp_hot_script_init) {
@@ -379,9 +381,11 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     const uint64_t row_b = (uint64_t)hc_dim * sizeof(float);
     const uint32_t mcap = rt->prefill_cap < 64u ? rt->prefill_cap : 64u;
-    for (uint32_t off = 0; off < n_tok; off += mcap) {
-        uint32_t sn = n_tok - off;
-        if (sn > mcap) sn = mcap;
+    /* image session: the first slice ends on a QSA block, so no later slice needs positions of rows below it */
+    const uint32_t cut = s->vision_state && mcap > 3u ? pos0 & 3u : 0u;
+    for (uint32_t off = 0, sn = 0; off < n_tok; off += sn) {
+        sn = n_tok - off;
+        if (sn > mcap - (off ? 0u : cut)) sn = mcap - (off ? 0u : cut);
         /* Row 0 gets h[pos0 + off - 1] */
         if (off == 0u) {
             if (pos0 == 0u || !h_before) {
@@ -400,10 +404,19 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
                 return false;
         }
         if (!p36_qwen4_mtp_forward_slice(s, tokens + off, rt->q4_mtp_h_in, pos0 + off, sn, false, true,
-                                         emb_rows, off))
+                                         emb_rows, off, positions ? positions + 3u * off : NULL))
             return false;
     }
     return true;
+}
+
+/* Is the QSA block of pos0 free of image rows? A CUDA graph derives the position of the block from rope_pos0. */
+static bool p36_qwen4_block_is_text(const p36_session *s, uint32_t pos0) {
+    if (!s->vision_state || !(pos0 & 3u)) return true;
+    uint32_t pre[9];
+    p36_session_qsa_pre(s, pos0, pre);
+    const uint32_t rp = (uint32_t)((int32_t)(pos0 & ~3u) + s->rope_delta);
+    return pre[0] == rp && pre[1] == rp && pre[2] == rp;
 }
 
 /* Layers [lo, hi) of the Qwen4 forward.  lo == 0 embeds the tokens (or takes the
@@ -429,7 +442,7 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
      * then replays all ~350-700 layer kernels via a single cudaGraphLaunch with dynamic d_step. */
     const bool cu_graph_ok = p36_gpu_cuda_graphs_active() &&
                              n_tok >= 1u && n_tok <= 15u &&
-                             !embeddings && !positions && !s->vision_state &&
+                             !embeddings && !positions && p36_qwen4_block_is_text(s, pos0) &&
                              !e->quality && !rt->clover_preview && !rt->attn_kv_only &&
                              !rt->mflashkv && !p36_kv_is_sealkv(e->cache_type_k) &&
                              !getenv("P36_VK_DUMP_LAYER") && !getenv("P36_VK_SWEEP_LAYERS");
@@ -449,6 +462,7 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
         const uint64_t key_lo = ((uint64_t)lo) | ((uint64_t)hi << 8) | ((uint64_t)n_tok << 16) |
                                 ((uint64_t)(include_head ? 1u : 0u) << 24) |
                                 ((uint64_t)(rt->qsa_split_verify ? 1u : 0u) << 25) |
+                                ((uint64_t)(s->vision_state ? 1u : 0u) << 26) |
                                 ((uint64_t)regime << 32);
         p36_gpu_tensor *emb_stage = rt->embed_stage[0];
         p36_gpu_tensor *ple_stage = rt->q4_e_stage[0];
@@ -520,7 +534,7 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
             fprintf(stderr, "p36: qwen4 MTP embed failed at pos=%u\n", pos0);
             return false;
         }
-        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, emb_stage, pos0, n_tok)) {
+        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, emb_stage, NULL, pos0, n_tok)) {
             fprintf(stderr, "p36: qwen4 MTP KV prefill failed at pos=%u\n", pos0);
             return false;
         }
@@ -586,8 +600,9 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
         }
         return true;   /* not the last stage: the boundary stays in rt->q4_x */
     }
-    /* Prefill Qwen4 BCQ MTP KV + QSA cache on prompt chunks (0 overhead when MTP off) */
-    if (!is_spec_verify && !embeddings && !positions && rt->mtp_enabled && q->mtp_bcq_ready) {
+    /* Prefill Qwen4 BCQ MTP KV + QSA cache on prompt chunks (0 overhead when MTP off).
+     * Image rows: only a --qpool last stage fills them (positions without embeddings, image_pad as the token). */
+    if (!is_spec_verify && !embeddings && rt->mtp_enabled && q->mtp_bcq_ready) {
         if (pending_b) {
             if (!p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, pending_b, rt->q4_inj, n_tok)) {
                 fprintf(stderr, "p36: qwen4 MTP pre-combine failed at pos=%u\n", pos0);
@@ -601,7 +616,7 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
             fprintf(stderr, "p36: qwen4 MTP embed failed at pos=%u\n", pos0);
             return false;
         }
-        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, stage, pos0, n_tok)) {
+        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, stage, positions, pos0, n_tok)) {
             fprintf(stderr, "p36: qwen4 MTP KV prefill failed at pos=%u\n", pos0);
             return false;
         }

@@ -1255,7 +1255,7 @@ __global__ void k_qsa_pool_qrope(float * __restrict__ q_out, float * __restrict_
     __shared__ uint8_t sh_q8[128];
 
     auto row_pos = [&](uint32_t p) -> uint3 {
-        if (p < pos0) {
+        if (p < pos0 && !step) {   /* graph replay: pre_s is stale, the block is text (p36_qwen4_block_is_text) */
             uint32_t i = 3u * (p - ((pos0 >> 2u) << 2u));
             return make_uint3(pre_s.pre[i], pre_s.pre[i + 1u], pre_s.pre[i + 2u]);
         }
@@ -3094,8 +3094,9 @@ extern "C" int p36_cu_memcpy_h2d(void *dst_dev, const void *src_host, uint64_t b
             return 1;
         }
     }
+    /* On g.stream: cudaMemcpy from pageable memory can return before its DMA ends, and a non-blocking stream does not wait for it. */
+    CHK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, g.stream));
     CHK(cudaStreamSynchronize(g.stream));
-    CHK(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice));
     prof_end(P_MEM);
     return 1;
 }
