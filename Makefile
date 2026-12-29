@@ -1,3 +1,7 @@
+# make P36_EXPERIMENTAL_POOL=1 <targets> also builds the code in src/exp, in its own folder build-exp/on (docs/exp).
+ifeq ($(P36_EXPERIMENTAL_POOL)-$(P36X_TREE),1-)
+include src/exp/tree.mk
+else
 comma := ,
 CC ?= cc
 CXX ?= c++
@@ -1443,6 +1447,7 @@ SERVER_INCS := $(wildcard src/server/*.inc)
 EVAL_INCS := $(wildcard src/eval/*.inc)
 AGENT_INCS := $(wildcard src/agent/*.inc)
 VK_INCS := $(wildcard src/vulkan/*.inc)
+include src/exp/exp.mk
 
 .PHONY: dist llama-compat test-llama-compat install test-rpc test-distributed test-state-machine test-mflashkv test-quality test-cli all help cpu gpu vulkan vulkan-generic vulkan-bc250 p36-quality-score test test-qwen27b-vulkan-parity test-qwen27b-llama-parity test-quick test-all test-unit test-vulkan test-streaming test-mtp test-model test-session-batch test-server-live test-server-batching test-release release-build-check benchmark-gate benchmark-session-batch benchmark-qwen27b benchmark-qwen27b-gate benchmark-qwen27b-vulkan benchmark-qwen27b-llama test-reference test-reference-local test-vectors-local reference-openrouter test-llama test-llama-long test-llama-batch test-llama-all clean
 
@@ -2702,4 +2707,4 @@ vulkan/moe_down_gemm_iq4xs.spv: vulkan/moe_down_gemm.comp
 
 vulkan/moe_down_gemm_iq4xs_t16.spv: vulkan/moe_down_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_IQ4XS -DP36_SLOT_TILE=16u -o $@ $<
-
+endif
