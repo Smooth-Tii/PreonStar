@@ -58,12 +58,12 @@
 #define QS_F_PRIO 8u             /* may overtake older queued STEPs of other slots (p36_qstage_pick.h) */
 #define QS_F_SAMPLE 16u          /* last stage: compute logits, sample (qs_sample_req follows the header), reply qs_sample_res */
 #define QS_F_LOGITS 32u          /* last stage: compute the logits and keep them in the slot's session, reply the ack */
-#define QS_F_POS3 64u            /* RESERVED, vision M-RoPE positions: refused */
+#define QS_F_POS3 64u            /* vision M-RoPE metadata + optional per-token (t,h,w) positions follow tokens */
 #define QS_F_DRAFT 128u          /* last stage, with SAMPLE: draft for the sampled token; qs_spec_req in, qs_spec_res out */
 #define QS_F_MTP_FILL 256u       /* last stage only: fill the MTP KV for these rows; the slot keeps mtp_kv_end */
 #define QS_F_LOGITS_OUT 512u     /* last stage, parity: reply rows x n_vocab f32 (VERIFY: all rows). Worker needs --parity */
 #define QS_F_TOP2 1024u          /* last stage: reply rows x 2 int32 (argmax, second), found on the GPU */
-#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
+#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 | QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
 #define QS_F_HEAD_MASK (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
 
 /* HELLO_EXT reply: status 0 = the env lists agree. Else -EINVAL, n_diff = number of differing names, and the text after
@@ -94,8 +94,11 @@ static inline uint32_t qs_caps_batch_bit(int mtp_sessions, int disabled) {
     return (mtp_sessions || disabled) ? 0u : QS_CAP_BATCH;
 }
 /* JSON mode: bit 3 = this last stage serves QS_SF_JSON on a QS_F_SAMPLE STEP (p36_qstage_sample.h). An older worker sends
- * 0 and refuses the flag; the coordinator then keeps refusing response_format with --qpool. Bits 4..7 stay reserved: 0. */
+ * 0 and refuses the flag; the coordinator then keeps refusing response_format with --qpool.
+ * Vision M-RoPE: bit 4 = this worker serves QS_F_POS3 on QS_STEP (vision embeddings run on coordinator, worker receives
+ * rope_delta + QSA pre[9] + optional per-token (t,h,w) positions). Bits 5..7 stay reserved: 0. */
 #define QS_CAP_JSON 8u
+#define QS_CAP_POS3 16u
 #define QS_CAP_MTP_DRAFT_MASK 0xff00u   /* bits 8..15: mtp_draft_tokens (qs_caps_make) */
 /* MTP by load (rebase/mtp_by_load/DESIGN.md, PROPOSED, needs Enki's sign-off): bit 2 QS_CAP_BATCH_MTP = this last stage
  * holds an MTP head AND runs a QS_STEP_BATCH whose rows carry QS_BR_MTP_FILL as one forward plus a per-row MTP fill
@@ -111,12 +114,28 @@ static inline uint32_t qs_caps_batch_bits(int mtp_sessions, int disabled, int ba
 /* May a plain continuous row go into a QS_STEP_BATCH? fill = the row fills the MTP KV on the last stage. */
 static inline int qs_batch_row_ok(uint32_t caps, int fill) { return fill ? qs_caps_batch_mtp(caps) : qs_caps_batch(caps); }
 /* every capability bit is its own: OR == sum means no two share a bit (as the STEP flag check) */
-_Static_assert((QS_CAP_MTP | QS_CAP_BATCH | QS_CAP_BATCH_MTP | QS_CAP_JSON | QS_CAP_MTP_DRAFT_MASK) ==
-               (QS_CAP_MTP + QS_CAP_BATCH + QS_CAP_BATCH_MTP + QS_CAP_JSON + QS_CAP_MTP_DRAFT_MASK),
+_Static_assert((QS_CAP_MTP | QS_CAP_BATCH | QS_CAP_BATCH_MTP | QS_CAP_JSON | QS_CAP_POS3 | QS_CAP_MTP_DRAFT_MASK) ==
+               (QS_CAP_MTP + QS_CAP_BATCH + QS_CAP_BATCH_MTP + QS_CAP_JSON + QS_CAP_POS3 + QS_CAP_MTP_DRAFT_MASK),
                "QS_CAP_* bits are disjoint");
-_Static_assert(QS_CAP_BATCH_MTP == 4u && QS_CAP_JSON == 8u, "caps bit 2 = BATCH_MTP, bit 3 = JSON");
+_Static_assert(QS_CAP_BATCH_MTP == 4u && QS_CAP_JSON == 8u && QS_CAP_POS3 == 16u, "caps bit 2 = BATCH_MTP, bit 3 = JSON, bit 4 = POS3");
 static inline int qs_caps_json(uint32_t caps) { return (caps & QS_CAP_JSON) != 0u; }
+static inline int qs_caps_pos3(uint32_t caps) { return (caps & QS_CAP_POS3) != 0u; }
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
+/* Follows tokens when QS_F_POS3 is set on a QS_STEP (n_tok > 0): vision session M-RoPE state.
+ * rope_delta: current session M-RoPE offset for text/MTP rows.
+ * has_mpos: 1 = n_tok * 3 uint32_t (t,h,w) positions immediately follow this struct (image rows);
+ *           0 = post-image text rows (every row sits at pos + rope_delta on all 3 axes).
+ * pre[9]: 3D M-RoPE (t,h,w) for the (pos0 & 3) preceding rows in [pos0 & ~3, pos0) for QSA block pooling. */
+typedef struct {
+    int32_t rope_delta;
+    uint32_t has_mpos;
+    uint32_t pre[9];
+    uint32_t pad;
+} qs_pos3_hdr;
+_Static_assert(sizeof(qs_pos3_hdr) == 48, "qs_pos3_hdr fixed wire size");
+static inline size_t qs_pos3_bytes(uint32_t has_mpos, uint32_t n_tok) {
+    return sizeof(qs_pos3_hdr) + (has_mpos ? (size_t)n_tok * 3u * sizeof(uint32_t) : 0u);
+}
 /* QS_STEP_BATCH header and row. magic tells a batch reply from a STEP reply (a STEP echo starts with its slot, which is
  * < QS_MAX_SLOTS). seq: chosen by the coordinator, echoed, matches the reply to its ring entry. extra_len: bytes of this
  * row's qs_sample_req (+ bias pairs) in the extras block, 0 without QS_F_SAMPLE. */

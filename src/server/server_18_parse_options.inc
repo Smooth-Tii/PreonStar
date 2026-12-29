@@ -96,10 +96,7 @@ static bool server_qpool_check(const server_config *c, const char *continuous_en
         snprintf(err, errlen, "--qpool cannot be combined with --models-dir (a model swap would leave the workers on the old model)");
         return false;
     }
-    if (e->vision_path || c->n_vision_dirs) {
-        snprintf(err, errlen, "--qpool cannot be combined with --vision or --vision-dir (the stage protocol takes token ids only)");
-        return false;
-    }
+    /* --vision / --vision-dir works with --qpool: ViT runs on the coordinator and M-RoPE positions travel via QS_F_POS3. */
     if (e->backend == P36_BACKEND_CPU) {
         snprintf(err, errlen, "--qpool needs the Vulkan backend (the stage forward has no CPU path)");
         return false;

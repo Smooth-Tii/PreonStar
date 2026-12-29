@@ -161,8 +161,12 @@ static bool p36_vulkan_qsa_index_pool(p36_vulkan_runtime *rt,
     if (vs && vs->vision_state) {
         qrope.rope_pos0 = rope_pos0;
         qrope.mpos = positions;
-        for (uint32_t p = pos0 & ~3u; p < pos0; p++)
-            p36_session_row_mrope(vs, p, qrope.pre + 3u * (p - (pos0 & ~3u)));
+        if (vs->q4s_pre_valid) {
+            memcpy(qrope.pre, vs->q4s_pre, sizeof(qrope.pre));
+        } else {
+            for (uint32_t p = pos0 & ~3u; p < pos0; p++)
+                p36_session_row_mrope(vs, p, qrope.pre + 3u * (p - (pos0 & ~3u)));
+        }
         qrope_p = &qrope;
     }
     const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];

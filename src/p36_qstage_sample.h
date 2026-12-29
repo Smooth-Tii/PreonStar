@@ -170,6 +170,9 @@ typedef struct {
     const uint8_t *bias_vals;
     const uint8_t *json;           /* QS_SF_JSON: a qs_json_wire (copy out with memcpy), else NULL */
     const uint8_t *toks;           /* n_tok int32 */
+    int has_pos3;                  /* QS_F_POS3 set on STEP */
+    qs_pos3_hdr pos3;              /* zero without QS_F_POS3 */
+    const uint8_t *mpos;           /* pos3.has_mpos ? n_tok * 3 uint32_t (copy out with memcpy) : NULL */
     const uint8_t *bnd;            /* the boundary message (n_tok > 0), NULL for a sample-only step */
     size_t bnd_bytes;
     int prefill;                   /* boundary carries P36_RPC_F_PREFILL: stage_prefill_f, else stage_run_f */
@@ -197,7 +200,7 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
     if ((f & QS_F_VERIFY) && (f & QS_F_DRAFT) && v->h.n_tok < 2u) return QS_PE_NTOK;
     if (v->h.n_tok > QS_MAX_CHUNK) return QS_PE_NTOK;
     if (v->h.n_tok == 0u && !(f & QS_F_SAMPLE)) return QS_PE_NTOK;          /* only a sample-only step carries no rows */
-    if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN | QS_F_MTP_FILL))) return QS_PE_NTOK;
+    if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN | QS_F_MTP_FILL | QS_F_POS3))) return QS_PE_NTOK;
     if ((f & QS_F_VERIFY) && v->h.n_tok > QS_MAX_VERIFY) return QS_PE_NTOK;
     size_t off = sizeof(qs_step);
     if (f & QS_F_SAMPLE) {
@@ -233,6 +236,19 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
     v->toks = buf + off;
     off += tb;
     if (v->h.n_tok == 0u) return len == off ? 0 : QS_PE_SHORT;
+    if (f & QS_F_POS3) {
+        if (len < off + sizeof(qs_pos3_hdr)) return QS_PE_SHORT;
+        memcpy(&v->pos3, buf + off, sizeof(qs_pos3_hdr));
+        if (v->pos3.has_mpos > 1u || v->pos3.pad != 0u) return QS_PE_FLAGS;
+        off += sizeof(qs_pos3_hdr);
+        if (v->pos3.has_mpos) {
+            const size_t mb = (size_t)v->h.n_tok * 3u * sizeof(uint32_t);
+            if (len < off + mb) return QS_PE_SHORT;
+            v->mpos = buf + off;
+            off += mb;
+        }
+        v->has_pos3 = 1;
+    }
     /* the boundary: the rest of the frame, a v2 FP32 message with no blocks that agrees with the STEP header */
     if (len - off < sizeof(p36_rpc_boundary_hdr)) return QS_PE_BOUNDARY;
     p36_rpc_boundary_hdr bh;
@@ -242,6 +258,7 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
         return QS_PE_BOUNDARY;
     if (p36_rpc_boundary_bytes_v2(&bh, QS_EMBD) != len - off) return QS_PE_BOUNDARY;
     v->prefill = (bh.flags & P36_RPC_F_PREFILL) != 0u;
+    if (v->has_pos3 && v->pos3.has_mpos && !v->prefill) return QS_PE_BOUNDARY;
     if (p36_rpc_boundary_vec_rows(&bh) != v->h.n_tok) return QS_PE_BOUNDARY;
     if (!v->prefill && v->h.n_tok != 1u) return QS_PE_NTOK;                 /* one slot per STEP: decode = 1 row */
     if (((bh.flags & P36_RPC_F_VERIFY) != 0u) != ((f & QS_F_VERIFY) != 0u)) return QS_PE_BOUNDARY;   /* verify flag: wire == boundary */

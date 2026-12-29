@@ -713,16 +713,30 @@ static bool p36_vulkan_rope_heads(p36_gpu_tensor *x, uint32_t n_head,
         return p36_gpu_rope_qwen_rows_tensor(x, n_head, pos0, n_tok) != 0;
     p36_vulkan_rope_ctx ctx;
     float *xp;
+    float *bounce = NULL;
     uint64_t bytes = (uint64_t)n_tok * n_head * P36_N_HEAD_DIM * sizeof(float);
     if (p36_gpu_tensor_bytes(x) < bytes) return false;
     xp = p36_gpu_tensor_contents_named(x, "submit_wait_host_rope");
-    if (!xp) return false;
+    if (!xp) {
+        /* Device-local VRAM tensor (e.g. standalone CUDA or discrete Vulkan): bounce through host for M-RoPE. */
+        bounce = (float *)malloc((size_t)bytes);
+        if (!bounce || !p36_gpu_tensor_read(x, 0, bounce, bytes)) {
+            free(bounce);
+            return false;
+        }
+        xp = bounce;
+    }
     ctx.x = xp;
     ctx.n_head = n_head;
     ctx.pos0 = pos0;
     ctx.positions = positions;
     if ((uint64_t)n_tok * n_head * P36_N_HEAD_DIM >= 4096u) p36_gpu_parallel_for_rows(n_tok, 2, p36_vulkan_rope_rows, &ctx);
     else p36_vulkan_rope_rows(&ctx, 0, n_tok);
+    if (bounce) {
+        const bool ok = p36_gpu_tensor_write(x, 0, bounce, bytes) != 0;
+        free(bounce);
+        return ok;
+    }
     return true;
 }
 
@@ -745,6 +759,14 @@ static bool p36_vulkan_prepare_attn_heads(p36_gpu_tensor *dst,
                                                        src_stride, n_head,
                                                        pos0, n_tok,
                                                        P36_RMS_EPS) != 0;
+    }
+    if (positions && !quality && fused && p36_gpu_cuda_selected()) {
+        return p36_gpu_rms_norm_mrope_qwen_rows_tensor(dst, src,
+                                                        m->map, m->size,
+                                                        norm->abs_offset,
+                                                        src_stride, n_head,
+                                                        positions, n_tok,
+                                                        P36_RMS_EPS) != 0;
     }
     if (dst != src && !p36_gpu_extract_full_attn_q_tensor_ex(dst, src, n_tok, n_head)) return false;
     if (!p36_gpu_rms_norm_weight_rows_tensor(dst, dst,

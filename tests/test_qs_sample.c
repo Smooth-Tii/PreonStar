@@ -126,8 +126,8 @@ int main(void) {
     }
     /* reserved and conflicting flags */
     {
-        const uint32_t reserved[4] = { QS_F_HIDDEN_F16, QS_F_POS3, QS_F_DRAFT, 1u << 20 };
-        for (int i = 0; i < 4; i++) {
+        const uint32_t reserved[3] = { QS_F_HIDDEN_F16, QS_F_DRAFT, 1u << 20 };
+        for (int i = 0; i < 3; i++) {
             qs_step h = { 0u, 0u, 1u, reserved[i] };
             size_t len = frame(&h, NULL, NULL, NULL, toks, P36_RPC_F_PREFILL, 0u);
             qs_step_view v;
@@ -209,6 +209,85 @@ int main(void) {
         qs_create_res nw = { 0, qs_caps_make(1, 4), 2ull }, rt2;
         uint8_t wire[sizeof(nw)]; memcpy(wire, &nw, sizeof(nw)); memcpy(&rt2, wire, sizeof(rt2));
         CHECK(qs_caps_mtp(rt2.pad) && qs_create_check(&rt2, 2ull, NULL, 0) == 0, "caps ride the CREATE reply, the hash check is unchanged");
+    }
+    /* vision M-RoPE on STEP (QS_F_POS3, qs_pos3_hdr, QS_CAP_POS3) */
+    {
+        CHECK(!qs_caps_pos3(0u) && qs_caps_pos3(QS_CAP_POS3) && qs_caps_pos3(qs_caps_make(1, 4) | QS_CAP_POS3),
+              "QS_CAP_POS3 capability bit");
+        CHECK(sizeof(qs_pos3_hdr) == 48u && qs_pos3_bytes(0u, 4u) == 48u && qs_pos3_bytes(1u, 4u) == 96u,
+              "qs_pos3_hdr layout and byte length");
+        /* build helper: STEP + tokens + pos3 (+ mpos) + boundary */
+        const uint32_t mpos[12] = { 10u, 10u, 10u,  10u, 10u, 11u,  10u, 11u, 10u,  10u, 11u, 11u };
+        qs_pos3_hdr p3;
+        memset(&p3, 0, sizeof(p3));
+        p3.rope_delta = -24;
+        p3.has_mpos = 1u;
+        p3.pre[0] = 7u; p3.pre[1] = 7u; p3.pre[2] = 7u;
+        qs_step h = { 1u, 10u, 4u, QS_F_POS3 };
+        size_t off = qs_step_build_spec(buf, &h, NULL, NULL, NULL, NULL, toks);
+        memcpy(buf + off, &p3, sizeof(p3)); off += sizeof(p3);
+        memcpy(buf + off, mpos, sizeof(mpos)); off += sizeof(mpos);
+        p36_rpc_boundary_hdr bh; memset(&bh, 0, sizeof(bh));
+        bh.il = 20; bh.pass = -1; bh.n_rows = 1u; bh.n_tok = 4u;
+        bh.dtype = P36_RPC_DTYPE_FP32; bh.flags = P36_RPC_F_PREFILL;
+        p36_rpc_row_desc rd = { 0u, 10u };
+        size_t nb = 0;
+        CHECK(p36_rpc_boundary_pack(buf + off, (size_t)64 << 20, &nb, &bh, &rd, rows, rows, 4u * QS_EMBD, QS_EMBD) == 0,
+              "pack pos3 image chunk boundary");
+        qs_step_view v;
+        CHECK(qs_step_parse(buf, off + nb, 1, 0, &v) == 0 && v.has_pos3 && v.pos3.rope_delta == -24 &&
+              v.pos3.has_mpos == 1u && v.pos3.pre[0] == 7u && v.mpos != NULL && v.prefill,
+              "QS_F_POS3 image chunk with mpos parses on last stage");
+        uint32_t m_last = 0;
+        memcpy(&m_last, v.mpos + 11u * 4u, 4u);
+        CHECK(m_last == 11u, "mpos round trip");
+        h.flags = QS_F_POS3 | QS_F_NEED_HIDDEN;
+        memcpy(buf, &h, sizeof(h));
+        CHECK(qs_step_parse(buf, off + nb, 0, 0, &v) == 0 && v.has_pos3 && v.pos3.has_mpos == 1u,
+              "QS_F_POS3 with NEED_HIDDEN parses on middle stage");
+        /* invalid has_mpos / pad */
+        qs_pos3_hdr bad = p3;
+        bad.has_mpos = 2u;
+        memcpy(buf + sizeof(qs_step) + 4u * 4u, &bad, sizeof(bad));
+        CHECK(qs_step_parse(buf, off + nb, 0, 0, &v) == QS_PE_FLAGS, "pos3 has_mpos > 1 is refused");
+        bad = p3; bad.pad = 1u;
+        memcpy(buf + sizeof(qs_step) + 4u * 4u, &bad, sizeof(bad));
+        CHECK(qs_step_parse(buf, off + nb, 0, 0, &v) == QS_PE_FLAGS, "pos3 nonzero pad is refused");
+        /* truncated pos3 */
+        memcpy(buf + sizeof(qs_step) + 4u * 4u, &p3, sizeof(p3));
+        CHECK(qs_step_parse(buf, sizeof(qs_step) + 4u * 4u + 16u, 0, 0, &v) == QS_PE_SHORT,
+              "truncated pos3 header is refused");
+        /* decode step with QS_F_POS3 and has_mpos == 0 */
+        qs_step hd = { 2u, 41u, 1u, QS_F_POS3 | QS_F_SAMPLE | QS_F_PRIO };
+        qs_sample_req r = req(0u, 0u);
+        off = qs_step_build_spec(buf, &hd, &r, NULL, NULL, NULL, toks);
+        qs_pos3_hdr p3d;
+        memset(&p3d, 0, sizeof(p3d));
+        p3d.rope_delta = -100; p3d.has_mpos = 0u;
+        p3d.pre[0] = 30u;
+        memcpy(buf + off, &p3d, sizeof(p3d)); off += sizeof(p3d);
+        memset(&bh, 0, sizeof(bh));
+        bh.il = 20; bh.pass = -1; bh.n_rows = 1u; bh.n_tok = 1u;
+        bh.dtype = P36_RPC_DTYPE_FP32; bh.flags = 0u;
+        rd.slot_id = 0u; rd.pos = 41u;
+        CHECK(p36_rpc_boundary_pack(buf + off, (size_t)64 << 20, &nb, &bh, &rd, rows, rows, QS_EMBD, QS_EMBD) == 0,
+              "pack pos3 decode boundary");
+        CHECK(qs_step_parse(buf, off + nb, 1, 0, &v) == 0 && v.has_pos3 && v.pos3.rope_delta == -100 &&
+              v.pos3.has_mpos == 0u && v.mpos == NULL && !v.prefill,
+              "QS_F_POS3 decode step with has_mpos=0 parses");
+        /* has_mpos=1 on a non-prefill decode boundary is refused */
+        p3d.has_mpos = 1u;
+        off = qs_step_build_spec(buf, &hd, &r, NULL, NULL, NULL, toks);
+        memcpy(buf + off, &p3d, sizeof(p3d)); off += sizeof(p3d);
+        memcpy(buf + off, mpos, 12u); off += 12u;
+        CHECK(p36_rpc_boundary_pack(buf + off, (size_t)64 << 20, &nb, &bh, &rd, rows, rows, QS_EMBD, QS_EMBD) == 0,
+              "pack decode boundary for mpos check");
+        CHECK(qs_step_parse(buf, off + nb, 1, 0, &v) == QS_PE_BOUNDARY,
+              "QS_F_POS3 has_mpos=1 without prefill boundary is refused");
+        /* QS_F_POS3 on sample-only (n_tok=0) is refused */
+        qs_step h0 = { 2u, 41u, 0u, QS_F_POS3 | QS_F_SAMPLE };
+        off = qs_step_build_spec(buf, &h0, &r, NULL, NULL, NULL, toks);
+        CHECK(qs_step_parse(buf, off, 1, 0, &v) == QS_PE_NTOK, "QS_F_POS3 on sample-only step is refused");
     }
     /* snapshot frames 37..40 are served (snapshot, rollback, save, load) */
     CHECK(QS_SNAPSHOT == 37u && QS_ROLLBACK == 38u && QS_SAVE_STAGE == 39u && QS_LOAD_STAGE == 40u &&

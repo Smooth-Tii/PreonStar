@@ -1973,9 +1973,9 @@ static void test_qpool_options(void) {
     r = ok; r.n_models_dirs = 1;
     TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--models-dir"));
     r = ok; r.engine.vision_path = "/tmp/v.gguf";
-    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--vision"));
+    TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));   /* --vision is allowed with --qpool (QS_F_POS3) */
     r = ok; r.n_vision_dirs = 1;
-    TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "--vision"));
+    TEST_ASSERT(server_qpool_check(&r, NULL, NULL, err, sizeof(err)));   /* --vision-dir is allowed with --qpool */
     r = ok; r.engine.backend = P36_BACKEND_CPU;
     TEST_ASSERT(!server_qpool_check(&r, NULL, NULL, err, sizeof(err)) && strstr(err, "Vulkan"));
     r = ok; r.engine.pool_connect = "h:2";

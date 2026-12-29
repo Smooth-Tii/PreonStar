@@ -35,6 +35,8 @@ static void p36_logits_dump_row(const float *row) {
 }
 
 static bool q4pool_forward(p36_session *s, const int *tokens, uint32_t n_tok, uint32_t pos0, bool compute_logits);
+static bool q4pool_forward_ex(p36_session *s, const int *tokens, const float *embeddings,
+                              const uint32_t *positions, uint32_t n_tok, uint32_t pos0, bool compute_logits);
 
 static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_t n_tok,
                                       uint32_t pos0, bool compute_logits) {
@@ -116,7 +118,10 @@ static bool p36_forward_embeddings_vulkan(p36_session *s, const int *tokens,
                                            const uint32_t *positions,
                                            uint32_t n_tok, uint32_t pos0,
                                            bool compute_logits) {
-    p36_vulkan_runtime *rt = s ? s->runtime : NULL;
+    if (!s) return false;
+    if (s->engine && s->engine->qpool)
+        return q4pool_forward_ex(s, tokens, embeddings, positions, n_tok, pos0, compute_logits);
+    p36_vulkan_runtime *rt = s->runtime;
     if (!rt || !p36_forward_tokens_vulkan_into(
             s, tokens, embeddings, positions, n_tok, pos0,
             compute_logits ? rt->logits : NULL, false) ||
@@ -319,8 +324,12 @@ static bool p36_vulkan_spec_commit_partial_range(p36_session *s, uint32_t commit
                 if (s->vision_state) {
                     const uint32_t p0 = rt->qsa_spec_pos0;
                     qrope.rope_pos0 = (uint32_t)((int32_t)p0 + s->rope_delta);
-                    for (uint32_t p = p0 & ~3u; p < p0; p++)
-                        p36_session_row_mrope(s, p, qrope.pre + 3u * (p - (p0 & ~3u)));
+                    if (s->q4s_pre_valid) {
+                        memcpy(qrope.pre, s->q4s_pre, sizeof(qrope.pre));
+                    } else {
+                        for (uint32_t p = p0 & ~3u; p < p0; p++)
+                            p36_session_row_mrope(s, p, qrope.pre + 3u * (p - (p0 & ~3u)));
+                    }
                 }
                 if (!p36_gpu_qsa_pool_qrope_tensor(
                         rt->qsa_q, rt->qsa_kraw_tail[il], rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],

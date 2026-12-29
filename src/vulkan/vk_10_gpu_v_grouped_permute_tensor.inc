@@ -721,6 +721,17 @@ int p36_gpu_extract_full_attn_q_tensor_ex(p36_gpu_tensor *dst,
                                           uint32_t n_tok,
                                           uint32_t n_head) {
     if (n_tok == 0 || n_head == 0) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_copy_rows_f32((float *)p36_cu_ptr(dst), (const float *)p36_cu_ptr(qg),
+                                      P36_VK_N_HEAD_DIM * 2u, P36_VK_N_HEAD_DIM, 0u,
+                                      P36_VK_N_HEAD_DIM, n_tok * n_head);
+        if (ok) p36_cu_mark_written(dst);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     struct {
         uint32_t src_stride;
         uint32_t dst_stride;
@@ -771,6 +782,15 @@ int p36_gpu_rope_qwen_rows_tensor(p36_gpu_tensor *x,
                                   uint32_t pos0,
                                   uint32_t n_tok) {
     if (n_head == 0 || n_tok == 0) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_rope_qwen((float *)p36_cu_ptr(x), n_head, P36_VK_N_HEAD_DIM, pos0, n_tok);
+        if (ok) p36_cu_mark_written(x);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     struct {
         uint32_t n_head;
         uint32_t head_dim;
@@ -789,6 +809,15 @@ int p36_gpu_rope_qwen_mrope_rows_tensor(p36_gpu_tensor *x,
                                         const uint32_t *positions,
                                         uint32_t n_tok) {
     if (n_head == 0 || n_tok == 0 || !positions) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_cu_rope_qwen_mrope((float *)p36_cu_ptr(x), n_head, P36_VK_N_HEAD_DIM, positions, n_tok);
+        if (ok) p36_cu_mark_written(x);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
     p36_gpu_tensor *gpos = p36_gpu_tensor_alloc((uint64_t)n_tok * 3u * sizeof(*positions));
     if (!gpos || !p36_gpu_tensor_write(gpos, 0, positions,
                                         (uint64_t)n_tok * 3u * sizeof(*positions))) {
@@ -807,6 +836,49 @@ int p36_gpu_rope_qwen_mrope_rows_tensor(p36_gpu_tensor *x,
     pthread_mutex_unlock(&p36_vk_mu);
     p36_gpu_tensor_free(gpos);
     return ok;
+}
+
+int p36_gpu_rms_norm_mrope_qwen_rows_tensor(p36_gpu_tensor *dst,
+                                            const p36_gpu_tensor *src,
+                                            const void *model_map,
+                                            uint64_t model_size,
+                                            uint64_t weight_offset,
+                                            uint32_t src_stride,
+                                            uint32_t n_head,
+                                            const uint32_t *positions,
+                                            uint32_t n_tok,
+                                            float eps) {
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        const uint32_t head_dim = P36_VK_N_HEAD_DIM;
+        uint64_t rows = (uint64_t)n_head * n_tok;
+        if (src_stride < head_dim || rows == 0 || !positions) return 0;
+        uint64_t src_floats = (rows - 1u) * src_stride + head_dim;
+        uint64_t dst_floats = rows * head_dim;
+        if (!p36_gpu_tensor_range_ok(src, 0, src_floats * sizeof(float)) ||
+            !p36_gpu_tensor_range_ok(dst, 0, dst_floats * sizeof(float))) {
+            return 0;
+        }
+        const float *weight = (const float *)p36_gpu_weight_bytes(model_map, model_size,
+                                                                  weight_offset,
+                                                                  head_dim * sizeof(float));
+        if (!weight) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        p36_gpu_tensor *wt = p36_vk_weight_get_unlocked(weight, head_dim * sizeof(float));
+        int ok = wt != NULL;
+        if (ok) {
+            ok = p36_cu_rms_norm_mrope_qwen((float *)p36_cu_ptr(dst), (const float *)p36_cu_ptr(src),
+                                            (const float *)p36_cu_ptr(wt), src_stride, n_head,
+                                            positions, n_tok, eps);
+            if (ok) p36_cu_mark_written(dst);
+        }
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
+#endif
+    (void)dst; (void)src; (void)model_map; (void)model_size; (void)weight_offset;
+    (void)src_stride; (void)n_head; (void)positions; (void)n_tok; (void)eps;
+    return 0;
 }
 
 int p36_gpu_rms_norm_rope_qwen_rows_tensor(p36_gpu_tensor *dst,

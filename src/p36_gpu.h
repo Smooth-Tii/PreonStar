@@ -729,6 +729,18 @@ int p36_gpu_rms_norm_rope_qwen_rows_tensor(
         uint32_t              n_tok,
         float                 eps);
 
+int p36_gpu_rms_norm_mrope_qwen_rows_tensor(
+        p36_gpu_tensor       *dst,
+        const p36_gpu_tensor *src,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint32_t              src_stride,
+        uint32_t              n_head,
+        const uint32_t       *positions,
+        uint32_t              n_tok,
+        float                 eps);
+
 int p36_gpu_rms_norm_rope_qwen_kv_store_tensor_at(
         p36_gpu_tensor       *k_cache,
         p36_gpu_tensor       *v_cache,

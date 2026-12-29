@@ -508,8 +508,8 @@ static bool p36_vision_mm(p36_engine *e, const p36_tensor *weight,
         (weight->ndim == 2 &&
          (weight->dim[0] != in_dim || weight->dim[1] != out_dim)))
         return false;
-    if (e->backend == P36_BACKEND_VULKAN) {
 #if !defined(P36_NO_GPU)
+    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
         uint64_t in_bytes = (uint64_t)rows * in_dim * sizeof(float);
         uint64_t out_bytes = (uint64_t)rows * out_dim * sizeof(float);
         p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(in_bytes);
@@ -526,8 +526,8 @@ static bool p36_vision_mm(p36_engine *e, const p36_tensor *weight,
         p36_gpu_tensor_free(gy);
         if (ok) return true;
         return false;
-#endif
     }
+#endif
     p36_vision_mm_ctx c = {m, weight, input, output, rows, in_dim, out_dim, add};
     p36_parallel_for_rows(out_dim, 4, e->n_threads, p36_vision_mm_worker, &c);
 #ifdef POSIX_FADV_DONTNEED
@@ -667,7 +667,7 @@ static bool p36_vision_attention_ex(p36_engine *e, const float *qkv,
                                     float *out, uint32_t rows,
                                     uint32_t n_heads, uint32_t head_dim) {
 #if !defined(P36_NO_GPU)
-    if (e->backend == P36_BACKEND_VULKAN) {
+    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
         const uint32_t embd = n_heads * head_dim;
         uint64_t qkv_bytes = (uint64_t)rows * (embd * 3u) * sizeof(float);
         uint64_t out_bytes = (uint64_t)rows * embd * sizeof(float);
@@ -883,7 +883,7 @@ static int p36_vision_encode_image_inkling2v(p36_engine *e,
 
     /* 2. ViT blocks + GPU spatial merge + projector (single batched Vulkan pass) */
 #if !defined(P36_NO_GPU)
-    if (e->backend == P36_BACKEND_VULKAN) {
+    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
         const uint64_t ink_act_bytes =
             (4u * base_values + (uint64_t)rows * (3u * D) + wide_count +
              (uint64_t)merged * (merged_dim + P36_N_EMBD)) * sizeof(float);
@@ -1245,7 +1245,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
      * existing p36_vk_vision_weight buffer — avoiding the 586 MiB GTT spike
      * while keeping every op on the GPU. Falls through to the CPU path below
      * if allocations fail. */
-    if (e->backend == P36_BACKEND_VULKAN) {
+    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
         /* 3-buffer layout (gx, gnorm, gwide): patch_embd reuses gwide, attn QKV
          * reuses gwide (3456 <= ff), attn output writes gnorm, and merger mm.2
          * writes gx. Eliminates gpatch, gqkv, and gout (-42% activation GTT). */

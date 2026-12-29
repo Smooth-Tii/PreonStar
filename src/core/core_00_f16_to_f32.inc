@@ -935,6 +935,8 @@ struct p36_session {
     p36_vision_span *vision_spans;
     size_t vision_count;
     int32_t rope_delta;
+    bool q4s_pre_valid;         /* stage worker: transient QSA pre[9] M-RoPE positions from QS_F_POS3 */
+    uint32_t q4s_pre[9];
     uint64_t reserved_context_bytes;
     float *logits;
     float *sample_probs;

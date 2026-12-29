@@ -465,7 +465,7 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
         return true;   /* not the last stage: the boundary stays in rt->q4_x */
     }
     /* Prefill Qwen4 BCQ MTP KV + QSA cache on prompt chunks (0 overhead when MTP off) */
-    if (!is_spec_verify && !embeddings && rt->mtp_enabled && q->mtp_bcq_ready) {
+    if (!is_spec_verify && !embeddings && !positions && rt->mtp_enabled && q->mtp_bcq_ready) {
         if (pending_b) {
             if (!p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, pending_b, rt->q4_inj, n_tok)) {
                 fprintf(stderr, "p36: qwen4 MTP pre-combine failed at pos=%u\n", pos0);

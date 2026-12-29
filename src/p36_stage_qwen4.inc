@@ -99,6 +99,9 @@ typedef struct {
     uint32_t logits_pos;                /* position whose logits the session holds, UINT32_MAX = none */
     int32_t vtok[QS_MAX_VERIFY];        /* the last verify of the slot */
     uint32_t v_start, v_n;
+    uint32_t v_pre[9];                  /* QS_F_POS3 QSA pre[9] for the pending/last verify */
+    int32_t v_rope_delta;
+    bool v_pre_valid;
     bool v_pending;
     bool v_fill;                        /* the pending verify ran with MTP fill: its commit fills too */
     uint32_t mtp_kv_end;                /* positions [0, mtp_kv_end) have MTP KV rows (qs_mtp_kv_*) */
@@ -279,6 +282,8 @@ typedef struct {
     uint8_t *out;          /* reply: qs_step echo + body */
     size_t out_cap;
     float *lg;             /* QS_MAX_VERIFY x n_vocab */
+    uint32_t *mpos_buf;    /* reusable aligned scratch for QS_F_POS3 mpos (cap_rows * 3 u32) */
+    uint32_t mpos_cap;
     uint64_t n_dec1;       /* pool batch counters: single-slot decode STEPs, QS_STEP_BATCH frames by rows */
     uint64_t n_batch[QS_MAX_BATCH + 1u];
     uint64_t n_batch_fill;  /* MTP by load: batch rows that carried QS_BR_MTP_FILL (or --mtp-fill always) */
@@ -383,9 +388,18 @@ static int q4w_spec_step(q4w_t *W, int fd, q4w_slot *sl, const qs_step_view *v, 
     }
     if (q4w_spec_params(sl, &v->req, &bias, &rng, &sp) != 0) { worker_err(fd, "STEP", "penalty history out of range"); return 1; }
     if (p36_qwen4_stage_mtp_fill(sl->s, 1) < 0) { worker_err(fd, "STEP", "cannot switch the MTP fill"); return 1; }
+    if (v->has_pos3) {
+        p36_qwen4_stage_set_pos3(sl->s, true, v->pos3.rope_delta, v->pos3.pre);
+        memcpy(sl->v_pre, v->pos3.pre, sizeof(sl->v_pre));
+        sl->v_rope_delta = v->pos3.rope_delta;
+        sl->v_pre_valid = true;
+    } else {
+        sl->v_pre_valid = false;
+    }
     uint32_t commit = 0;
     int rc = p36_qwen4_stage_spec_verify(W->e, sl->s, sl->spec, tk, h.n_tok, W->lo, W->hi, v->bnd, v->bnd_bytes, &sp,
                                          &commit, err, sizeof(err));
+    if (v->has_pos3) p36_qwen4_stage_set_pos3(sl->s, true, v->pos3.rope_delta, NULL);
     qs_spec_res sr;
     memset(&sr, 0, sizeof(sr));
     sr.rows = h.n_tok;
@@ -458,7 +472,8 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         worker_err(fd, "STEP refused", "QS_F_DRAFT on a worker started with --no-mtp (no MTP head)");
         return 1;
     }
-    const bool fill = W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
+    const bool has_mpos = v.has_pos3 && v.pos3.has_mpos != 0u;
+    const bool fill = !has_mpos && W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
     const bool verify = (h.flags & QS_F_VERIFY) != 0u;
     if (verify && (h.flags & QS_F_DRAFT)) {   /* a pooled MTP cycle (parse: SAMPLE set, 2..16 rows) */
         int32_t vt[QS_MAX_VERIFY];
@@ -483,6 +498,20 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
             memcpy(toks, v.toks, (size_t)h.n_tok * 4u);
             tk = toks;
         }
+        const uint32_t *mpos_ptr = NULL;
+        if (v.has_pos3) {
+            p36_qwen4_stage_set_pos3(sl->s, true, v.pos3.rope_delta, v.pos3.pre);
+            if (has_mpos) {
+                if (h.n_tok > W->mpos_cap) {
+                    worker_err(fd, "STEP", "mpos exceeds worker prefill cap");
+                    return 1;
+                }
+                memcpy(W->mpos_buf, v.mpos, (size_t)h.n_tok * 3u * sizeof(uint32_t));
+                mpos_ptr = W->mpos_buf;
+            }
+        } else if (h.pos0 == 0u) {
+            p36_qwen4_stage_set_pos3(sl->s, false, 0, NULL);
+        }
         /* LOGITS_OUT / TOP2 reply rows to the host. SAMPLE / LOGITS keep the logits on the GPU (P36_STAGE_LOGITS_DEV):
          * no 993 KB readback per step, the session sampler reads rt->logits (host row only for penalties). */
         void *lg = (h.flags & (QS_F_LOGITS_OUT | QS_F_TOP2)) ? (void *)W->lg : NULL;
@@ -491,20 +520,29 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
                              (dev ? P36_STAGE_LOGITS_DEV : 0u);
         size_t ob = 0;
         if (W->last && W->mtp_cap && p36_qwen4_stage_mtp_fill(sl->s, fill ? 1 : 0) < 0) {
+            if (v.has_pos3) p36_qwen4_stage_set_pos3(sl->s, true, v.pos3.rope_delta, NULL);
             worker_err(fd, "STEP", "cannot switch the MTP fill");
             return 1;
         }
         int rc = v.prefill
-            ? p36_qwen4_stage_prefill_f(W->e, sl->s, tk, h.n_tok, W->lo, W->hi, v.bnd, v.bnd_bytes,
-                                        W->last ? NULL : body, W->last ? 0 : body_cap, W->last ? NULL : &ob,
-                                        (float *)lg, err, sizeof(err), api)
+            ? p36_qwen4_stage_prefill_pos3_f(W->e, sl->s, tk, mpos_ptr, h.n_tok, W->lo, W->hi, v.bnd, v.bnd_bytes,
+                                             W->last ? NULL : body, W->last ? 0 : body_cap, W->last ? NULL : &ob,
+                                             (float *)lg, err, sizeof(err), api)
             : p36_qwen4_stage_run_f(W->e, &sl->s, 1u, tk, W->lo, W->hi, v.bnd, v.bnd_bytes,
                                     W->last ? NULL : body, W->last ? 0 : body_cap, W->last ? NULL : &ob,
                                     (float *)lg, err, sizeof(err), api);
+        if (v.has_pos3) p36_qwen4_stage_set_pos3(sl->s, true, v.pos3.rope_delta, NULL);
         if (rc != 0) { worker_err(fd, verify ? "stage verify failed" : "stage forward failed", err); return 1; }
         if (verify) {
             memcpy(sl->vtok, tk, (size_t)h.n_tok * 4u);
             sl->v_start = h.pos0; sl->v_n = h.n_tok; sl->v_pending = true; sl->v_fill = fill;
+            if (v.has_pos3) {
+                memcpy(sl->v_pre, v.pos3.pre, sizeof(sl->v_pre));
+                sl->v_rope_delta = v.pos3.rope_delta;
+                sl->v_pre_valid = true;
+            } else {
+                sl->v_pre_valid = false;
+            }
             sl->logits_pos = UINT32_MAX;
         } else {
             sl->v_pending = false;
@@ -876,6 +914,9 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
             /* response_format: QS_SF_JSON on a sample STEP. P36_QSTAGE_NO_JSON=1 (gate only) plays an older worker */
             const char *nj = getenv("P36_QSTAGE_NO_JSON");
             if (W->last && !(nj && nj[0] == '1')) r.pad |= QS_CAP_JSON;
+            /* vision M-RoPE: QS_F_POS3 on STEP (every stage, not just last). P36_QSTAGE_NO_POS3=1 plays an older worker */
+            const char *np = getenv("P36_QSTAGE_NO_POS3");
+            if (!(np && np[0] == '1')) r.pad |= QS_CAP_POS3;
         }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }
@@ -912,14 +953,20 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
                 snprintf(err, sizeof(err), "no pending verify at %u of %u rows", q.start, q.verify_n);
             } else {
                 if (W->last && W->mtp_cap) (void)p36_qwen4_stage_mtp_fill(sl->s, sl->v_fill ? 1 : 0);
+                if (sl->v_pre_valid) p36_qwen4_stage_set_pos3(sl->s, true, sl->v_rope_delta, sl->v_pre);
                 rc = p36_qwen4_stage_commit(W->e, sl->s, W->lo, W->hi, sl->vtok, sl->v_n, q.n, err, sizeof(err));
+                if (sl->v_pre_valid) p36_qwen4_stage_set_pos3(sl->s, true, sl->v_rope_delta, NULL);
                 sl->v_pending = false;
                 if (rc == 0 && q4w_store_toks(sl, sl->v_start, sl->vtok, q.n) != 0) rc = -ENOMEM;
                 if (rc == 0) sl->mtp_kv_end = qs_mtp_kv_advance(sl->mtp_kv_end, sl->v_start, q.n, sl->v_fill);
             }
         } else {
+            if (q.start == sl->v_start && sl->v_pre_valid)
+                p36_qwen4_stage_set_pos3(sl->s, true, sl->v_rope_delta, sl->v_pre);
             rc = q.start != sl->v_start ? -ESTALE
                                         : p36_qwen4_stage_rewind(W->e, sl->s, W->lo, W->hi, q.n, err, sizeof(err));
+            if (q.start == sl->v_start && sl->v_pre_valid)
+                p36_qwen4_stage_set_pos3(sl->s, true, sl->v_rope_delta, NULL);
             if (rc == 0) sl->mtp_kv_end = qs_mtp_kv_rewind(sl->mtp_kv_end, q.start, q.n);
         }
         if (rc != 0) fprintf(stderr, "worker: %s slot %u: %d %s\n", type == QS_SPEC_COMMIT ? "commit" : "rewind", q.slot, rc, err);
@@ -956,9 +1003,13 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     W.out_cap = qs_bstep_echo_len(QS_MAX_BATCH) + (lg_bytes > q4_bnd_bytes(cap_rows) ? lg_bytes : q4_bnd_bytes(cap_rows));
     W.out = malloc(W.out_cap);
     W.lg = malloc(lg_bytes);
+    W.mpos_cap = cap_rows;
+    W.mpos_buf = (uint32_t *)malloc((size_t)cap_rows * 3u * sizeof(uint32_t));
     q4w_ra R;
     memset(&R, 0, sizeof(R));
-    R.cap = sizeof(qs_step) + sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u + (size_t)cap_rows * 4u + q4_bnd_bytes(cap_rows);
+    R.cap = sizeof(qs_step) + sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u + sizeof(qs_json_wire) +
+            sizeof(qs_spec_req) + (size_t)cap_rows * 4u + sizeof(qs_pos3_hdr) + (size_t)cap_rows * 12u +
+            q4_bnd_bytes(cap_rows);
     {   /* pool batch: the largest QS_STEP_BATCH (4 rows, each with a full bias set) */
         const size_t bcap = qs_bstep_echo_len(QS_MAX_BATCH) +
                             (size_t)QS_MAX_BATCH * (sizeof(qs_sample_req) + (size_t)QS_MAX_BIAS * 8u + 4u) +
@@ -966,7 +1017,7 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
         if (R.cap < bcap) R.cap = bcap;
     }
     for (int i = 0; i < Q4W_RA; i++) R.buf[i] = malloc(R.cap);
-    if (!W.out || !W.lg || !R.buf[0] || !R.buf[1] || !R.buf[2]) { fprintf(stderr, "worker: out of memory\n"); return 1; }
+    if (!W.out || !W.lg || !W.mpos_buf || !R.buf[0] || !R.buf[1] || !R.buf[2]) { fprintf(stderr, "worker: out of memory\n"); return 1; }
 
     int lfd = p36_rpc_listen(ip, port, 4, NULL);
     if (lfd < 0) { fprintf(stderr, "worker: listen %s:%d failed: %s\n", ip, port, p36_rpc_strerror(lfd)); return 1; }
@@ -1057,7 +1108,7 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     close(fd);
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) q4w_free_slot(&W.slot[i]);
     for (int i = 0; i < Q4W_RA; i++) free(R.buf[i]);
-    free(W.out); free(W.lg);
+    free(W.out); free(W.lg); free(W.mpos_buf);
     p36_engine_close(e);
     return result;
 }

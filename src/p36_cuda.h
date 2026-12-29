@@ -101,9 +101,17 @@ int p36_cu_recur_norm_gate(float *state, const float *gate, const float *weight,
                            uint32_t width, uint32_t rows, float eps, int use_sigmoid);
 
 /* Full attention & QSA sparse attention */
+int p36_cu_copy_rows_f32(float *dst, const float *src, uint32_t src_stride,
+                         uint32_t dst_stride, uint32_t src_offset, uint32_t n, uint32_t rows);
+int p36_cu_rope_qwen(float *x, uint32_t n_head, uint32_t head_dim, uint32_t pos0, uint32_t n_tok);
+int p36_cu_rope_qwen_mrope(float *x, uint32_t n_head, uint32_t head_dim,
+                           const uint32_t *host_mpos, uint32_t n_tok);
 int p36_cu_rms_norm_rope_qwen(float *dst, const float *src, const float *w,
                               uint32_t src_stride, uint32_t n_head, uint32_t pos0,
                               uint32_t n_tok, float eps);
+int p36_cu_rms_norm_mrope_qwen(float *dst, const float *src, const float *w,
+                               uint32_t src_stride, uint32_t n_head,
+                               const uint32_t *host_mpos, uint32_t n_tok, float eps);
 int p36_cu_rms_norm_rope_kv_f16(void *kc, void *vc, const float *k, const float *v, const float *w,
                                 uint32_t src_stride, uint32_t n_head, uint32_t pos0,
                                 uint32_t rope_pos0, uint32_t n_tok, float eps);

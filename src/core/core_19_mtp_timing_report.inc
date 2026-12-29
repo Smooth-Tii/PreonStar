@@ -1545,6 +1545,13 @@ void p36_session_rewind(p36_session *s, int pos) {
     if (pos > s->checkpoint.len) pos = s->checkpoint.len;
     if (pos == s->checkpoint.len) return;
     if (s->vision_state) {
+#ifndef P36_NO_GPU
+        if (s->engine && s->engine->qpool) {
+            if (q4pool_rewind_tail(s, pos)) return;
+            p36_session_invalidate(s);
+            return;
+        }
+#endif
         /* The token-only resync below cannot replay image rows.  A cut inside
          * the last speculative tail (rows after every image) rewinds in place;
          * otherwise roll back to the session mark (taken after the last image)

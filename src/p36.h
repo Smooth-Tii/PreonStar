@@ -548,6 +548,14 @@ int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, 
                               const void *in_boundary, size_t in_bytes,
                               void *out_boundary, size_t out_cap, size_t *out_bytes,
                               float *logits_out, char *err, size_t errlen, uint32_t flags);
+int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tokens,
+                                   const uint32_t *positions, uint32_t n_tok,
+                                   uint32_t il_start, uint32_t il_end,
+                                   const void *in_boundary, size_t in_bytes,
+                                   void *out_boundary, size_t out_cap, size_t *out_bytes,
+                                   float *logits_out, char *err, size_t errlen, uint32_t flags);
+/* Worker vision M-RoPE hook: update session vision_state, rope_delta, and optional transient QSA pre[9] positions. */
+void p36_qwen4_stage_set_pos3(p36_session *s, bool vision_on, int32_t rope_delta, const uint32_t pre[9]);
 /* Decode step of 1 to 4 sessions, one token each.  2-4 rows run as ONE forward of the range through the Qwen4 rows
  * driver (p36_qwen4_batch_rows) when every row allows it (no MTP fill, BCQ, ...), else
  * each row as its own single-session forward.  flags: 0, P36_STAGE_TOP2 or P36_STAGE_LOGITS_DEV. */

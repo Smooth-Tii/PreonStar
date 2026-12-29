@@ -58,12 +58,25 @@ static int q4s_check_vis(p36_engine *e, p36_session *s, uint32_t il_start, uint3
 
 static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
                      p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
-    return q4s_check_vis(e, s, il_start, il_end, rt_out, err, errlen, false);
+    return q4s_check_vis(e, s, il_start, il_end, rt_out, err, errlen, true);
+}
+
+void p36_qwen4_stage_set_pos3(p36_session *s, bool vision_on, int32_t rope_delta, const uint32_t pre[9]) {
+    if (!s) return;
+    s->vision_state = vision_on;
+    s->rope_delta = vision_on ? rope_delta : 0;
+    if (vision_on && pre) {
+        memcpy(s->q4s_pre, pre, sizeof(s->q4s_pre));
+        s->q4s_pre_valid = true;
+    } else {
+        s->q4s_pre_valid = false;
+    }
 }
 
 /* One stage forward of n_tok rows of one session at pos0.  in_x (il_start > 0) and out_x
  * (il_end < P36_N_LAYER) are host rows of the boundary.  logits_dev: last stage only. */
-static bool q4s_forward_run(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
+static bool q4s_forward_run(p36_session *s, p36_vulkan_runtime *rt, const int *tokens,
+                        const float *embeddings, const uint32_t *positions, uint32_t n_tok,
                         uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
                         int mode, p36_gpu_tensor *logits_dev) {
     const uint64_t bytes = (uint64_t)n_tok * P36_QWEN4_BOUNDARY_DIM * sizeof(float);
@@ -85,7 +98,7 @@ static bool q4s_forward_run(p36_session *s, p36_vulkan_runtime *rt, const int *t
         p36_gpu_set_micro_batch(true);
     }
     const bool all_rows = mode != Q4S_MODE_NORMAL;
-    bool ok = p36_forward_tokens_vulkan_into_range(s, tokens, NULL, NULL, n_tok, pos0,
+    bool ok = p36_forward_tokens_vulkan_into_range(s, tokens, embeddings, positions, n_tok, pos0,
                                                    hi == P36_N_LAYER ? logits_dev : NULL, all_rows, lo, hi);
     if (mode == Q4S_MODE_VERIFY) {
         rt->qsa_split_verify = false;
@@ -104,17 +117,24 @@ static bool q4s_forward_run(p36_session *s, p36_vulkan_runtime *rt, const int *t
 }
 
 /* P36_STAGE_TIMING=1 (diagnostic) prints the time of each stage forward. It waits for the GPU after every one. */
-static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
-                        uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
-                        int mode, p36_gpu_tensor *logits_dev) {
+static bool q4s_forward_ex(p36_session *s, p36_vulkan_runtime *rt, const int *tokens,
+                           const float *embeddings, const uint32_t *positions, uint32_t n_tok,
+                           uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
+                           int mode, p36_gpu_tensor *logits_dev) {
     static int timing = -1;
     if (timing < 0) { const char *v = getenv("P36_STAGE_TIMING"); timing = v && v[0] && v[0] != '0'; }
-    if (!timing) return q4s_forward_run(s, rt, tokens, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
+    if (!timing) return q4s_forward_run(s, rt, tokens, embeddings, positions, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
     const double t0 = p36_stage_now_ms();
-    const bool ok = q4s_forward_run(s, rt, tokens, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
+    const bool ok = q4s_forward_run(s, rt, tokens, embeddings, positions, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
     p36_gpu_synchronize();
     fprintf(stderr, "p36 stage timing: [%u,%u) rows %u pos %u %.2f ms\n", lo, hi, n_tok, pos0, p36_stage_now_ms() - t0);
     return ok;
+}
+
+static bool q4s_forward(p36_session *s, p36_vulkan_runtime *rt, const int *tokens, uint32_t n_tok,
+                        uint32_t pos0, uint32_t lo, uint32_t hi, const float *in_x, float *out_x,
+                        int mode, p36_gpu_tensor *logits_dev) {
+    return q4s_forward_ex(s, rt, tokens, NULL, NULL, n_tok, pos0, lo, hi, in_x, out_x, mode, logits_dev);
 }
 
 /* Pool batch: one decode token for each of n sessions over layers [lo, hi) in ONE
@@ -201,11 +221,12 @@ static uint32_t q4s_mode_of(uint32_t flags) {
     return Q4S_MODE_NORMAL;
 }
 
-int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
-                              uint32_t il_start, uint32_t il_end,
-                              const void *in_boundary, size_t in_bytes,
-                              void *out_boundary, size_t out_cap, size_t *out_bytes,
-                              float *logits_out, char *err, size_t errlen, uint32_t flags) {
+int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tokens,
+                                   const uint32_t *positions, uint32_t n_tok,
+                                   uint32_t il_start, uint32_t il_end,
+                                   const void *in_boundary, size_t in_bytes,
+                                   void *out_boundary, size_t out_cap, size_t *out_bytes,
+                                   float *logits_out, char *err, size_t errlen, uint32_t flags) {
     int ret = 0;
     bool fwd_started = false;
     float *rows_h = NULL;
@@ -274,7 +295,7 @@ int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, 
     fwd_started = true;
     p36_gpu_tensor *ldev = !last ? NULL : (mode != Q4S_MODE_NORMAL ? rt->spec_logits
                                                        : ((logits_out || (flags & P36_STAGE_LOGITS_DEV)) ? rt->logits : NULL));
-    if (!q4s_forward(s, rt, tokens, n_tok, pos0, il_start, il_end, first ? NULL : rows_h, rows_h, mode, ldev))
+    if (!q4s_forward_ex(s, rt, tokens, NULL, positions, n_tok, pos0, il_start, il_end, first ? NULL : rows_h, rows_h, mode, ldev))
         Q4S_FAIL(-EIO, "qwen4 stage_prefill: forward failed for layers [%u,%u) at %u", il_start, il_end, pos0);
     if (!last) {
         p36_rpc_boundary_hdr hdr;
@@ -315,6 +336,16 @@ done:
     }
     free(rows_h);
     return ret;
+}
+
+int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
+                              uint32_t il_start, uint32_t il_end,
+                              const void *in_boundary, size_t in_bytes,
+                              void *out_boundary, size_t out_cap, size_t *out_bytes,
+                              float *logits_out, char *err, size_t errlen, uint32_t flags) {
+    return p36_qwen4_stage_prefill_pos3_f(e, s, tokens, NULL, n_tok, il_start, il_end,
+                                          in_boundary, in_bytes, out_boundary, out_cap, out_bytes,
+                                          logits_out, err, errlen, flags);
 }
 
 int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows, const int *tokens,
@@ -826,12 +857,13 @@ int p36_test_bcq_tensor_hashes(p36_engine *e, p36_tensor_hash_fn fn, void *ud) {
     return -ENOSYS;
 }
 
-int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
-                              uint32_t il_start, uint32_t il_end,
-                              const void *in_boundary, size_t in_bytes,
-                              void *out_boundary, size_t out_cap, size_t *out_bytes,
-                              float *logits_out, char *err, size_t errlen, uint32_t flags) {
-    (void)e; (void)s; (void)tokens; (void)n_tok; (void)il_start; (void)il_end; (void)in_boundary;
+int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tokens,
+                                   const uint32_t *positions, uint32_t n_tok,
+                                   uint32_t il_start, uint32_t il_end,
+                                   const void *in_boundary, size_t in_bytes,
+                                   void *out_boundary, size_t out_cap, size_t *out_bytes,
+                                   float *logits_out, char *err, size_t errlen, uint32_t flags) {
+    (void)e; (void)s; (void)tokens; (void)positions; (void)n_tok; (void)il_start; (void)il_end; (void)in_boundary;
     (void)in_bytes; (void)out_boundary; (void)out_cap; (void)out_bytes; (void)logits_out; (void)flags;
     if (err && errlen) snprintf(err, errlen, "qwen4 stage needs the Vulkan backend");
     return -ENOSYS;

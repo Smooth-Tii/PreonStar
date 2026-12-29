@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Distributed vision (`--qpool` + `--vision` / `--vision-dir`): Qwen4 BCQ pool coordinators now encode images locally and forward M-RoPE `rope_delta`, QSA `pre[9]`, and per-token `(t,h,w)` positions over `QS_STEP` (`QS_F_POS3` / `QS_CAP_POS3`), with fused CUDA M-RoPE kernels and zero overhead on text-only sessions.
 - Strict `json_schema` with MTP or prompt lookup: a control token in a draft, for example `<|im_start|>`, could get into a JSON
   string as text. The server now refuses it there, as it does for every other token.
 - Images with Qwen3.8-27B on Vulkan: a work buffer of the encoder was too small for the last step (4608 floats for each image token,

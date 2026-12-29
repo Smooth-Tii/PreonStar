@@ -424,7 +424,8 @@ variables in launchers).
 | `P36_QSTAGE_BATCH_MTP` | on | `=0` disables `QS_CAP_BATCH_MTP` capability on Qwen4 stage worker | `p36_stage_qwen4.inc:871` |
 | `P36_QSTAGE_BATCH_STATS_EVERY` | `64` | Period (batches) for worker batch stats logging | `p36_stage_qwen4.inc:644` |
 | `P36_QSTAGE_DUMP_DIR` | unset | Directory for Qwen4 stage worker boundary/state dumps | `p36_stage_qwen4.inc:116` |
-| `P36_QSTAGE_NO_JSON` | off | `=1` omits `QS_CAP_JSON` capability (simulates older worker in gate tests) | `p36_stage_qwen4.inc:874` |
+| `P36_QSTAGE_NO_JSON` | off | `=1` omits `QS_CAP_JSON` capability (simulates older worker in gate tests) | `p36_stage_qwen4.inc:916` |
+| `P36_QSTAGE_NO_POS3` | off | `=1` omits `QS_CAP_POS3` capability (simulates older worker without vision M-RoPE in tests) | `p36_stage_qwen4.inc:919` |
 | `P36_SNAP_PROF` | off | `=1`/`=2` prints snapshot/rollback quiesce and latency breakdown | `core_qwen4_pool:447,1233,1426,1481`, `core_qwen4_stage_snap:202,229` |
 | `P36_STAGE_TIMING` | off | `=1` synchronizes and prints per-stage forward wall time (`ms`) on each `q4s_forward` call | `core_qwen4_stage.inc:111` |
 | `P36_TEST_FAIL_PARTIAL` | off | `=1` forces partial-accept replay path on every pooled MTP verify | `core_qwen4_stage:437` |
