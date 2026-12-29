@@ -714,7 +714,7 @@ typedef struct {
 
 static void append_model_json_profile(buf *b, int ctx, int default_tokens,
                                       const char *id, const char *name,
-                                      bool vision) {
+                                      bool vision, const char *status) {
     const int max_completion = default_tokens < ctx ? default_tokens : ctx;
     buf_puts(b, "{\"id\":");
     json_escape(b, id);
@@ -748,7 +748,7 @@ static void append_model_json_profile(buf *b, int ctx, int default_tokens,
             "\"seed\","
             "\"stream\","
             "\"chat_template_kwargs\","
-            "\"reasoning_effort\"]}",
+            "\"reasoning_effort\"]",
         ctx,
         ctx,
         ctx,
@@ -756,12 +756,18 @@ static void append_model_json_profile(buf *b, int ctx, int default_tokens,
         vision ? "\"text\",\"image\"" : "\"text\"",
         ctx,
         max_completion);
+    if (status && status[0]) {
+        buf_puts(b, ",\"status\":{\"value\":");
+        json_escape(b, status);
+        buf_putc(b, '}');
+    }
+    buf_putc(b, '}');
 }
 
 #ifdef P36_SERVER_TEST
 static void append_model_json_values(buf *b, int ctx, int default_tokens) {
     append_model_json_profile(b, ctx, default_tokens,
-                              "qwen3.6-35b-a3b", "Qwen 3.6 35B A3B", false);
+                              "qwen3.6-35b-a3b", "Qwen 3.6 35B A3B", false, "loaded");
 }
 #endif
 
@@ -770,16 +776,23 @@ static void append_model_json(buf *b, const server *s) {
     append_model_json_profile(b, p36_session_ctx(s->session), s->default_tokens,
                               server_model_id(s->engine),
                               kat ? "KAT-Coder V2.5 Dev" : "Qwen 3.6 35B A3B",
-                              p36_engine_has_vision(s->engine));
+                              p36_engine_has_vision(s->engine), "loaded");
 }
 
 /* llama-server compatible /props: clients such as little-coder/pi probe it
  * for the context window and the vision modality. */
 static bool send_props(server *s, int fd) {
-    const int ctx = p36_session_ctx(s->session);
-    const bool vision = p36_engine_has_vision(s->engine);
-    const char *id = s->model_count > 0 ? s->models[s->model_current].id
-                                        : server_model_id(s->engine);
+    const bool loaded = s->engine != NULL && s->session != NULL;
+    const int ctx = loaded ? p36_session_ctx(s->session)
+                           : (s->base_ctx_size > 0 ? s->base_ctx_size : s->ctx_size);
+    const bool vision = loaded && p36_engine_has_vision(s->engine);
+    const char *id = "";
+    if (s->model_count > 0) {
+        if (s->model_current >= 0 && s->model_current < s->model_count)
+            id = s->models[s->model_current].id;
+    } else if (loaded) {
+        id = server_model_id(s->engine);
+    }
     buf b = {0};
     buf_printf(&b,
         "{\"default_generation_settings\":{\"n_ctx\":%d,\"params\":{\"n_predict\":%d}},"
@@ -811,18 +824,29 @@ static bool send_models(server *s, int fd) {
     if (s->model_count == 0) {
         append_model_json(&b, s);
     } else {
-        /* The resident model first, then the rest of the catalog. */
-        const int ctx = p36_session_ctx(s->session);
-        append_model_json_profile(&b, ctx, s->default_tokens,
-                                  s->models[s->model_current].id,
-                                  s->models[s->model_current].id,
-                                  p36_engine_has_vision(s->engine));
+        pthread_mutex_lock(&s->mu);
+        const int cur = s->model_current;
+        const int loading = s->model_loading;
+        const int active_ctx = s->active_ctx_size > 0 ? s->active_ctx_size : s->ctx_size;
+        const int base_ctx = s->base_ctx_size > 0 ? s->base_ctx_size : s->ctx_size;
+        const bool cur_vis = s->active_has_vision;
+        pthread_mutex_unlock(&s->mu);
+
+        bool first = true;
+        if (cur >= 0 && cur < s->model_count) {
+            append_model_json_profile(&b, active_ctx, s->default_tokens,
+                                      s->models[cur].id, s->models[cur].id,
+                                      cur_vis, "loaded");
+            first = false;
+        }
         for (int i = 0; i < s->model_count; i++) {
-            if (i == s->model_current) continue;
-            buf_putc(&b, ',');
-            append_model_json_profile(&b, ctx, s->default_tokens,
+            if (i == cur) continue;
+            if (!first) buf_putc(&b, ',');
+            first = false;
+            const char *st = (i == loading) ? "loading" : "unloaded";
+            append_model_json_profile(&b, base_ctx, s->default_tokens,
                                       s->models[i].id, s->models[i].id,
-                                      s->models[i].vision != NULL);
+                                      s->models[i].vision != NULL, st);
         }
     }
     buf_puts(&b, "]}\n");
@@ -836,6 +860,27 @@ static int server_model_find(const server *s, const char *id) {
     for (int i = 0; i < s->model_count; i++)
         if (!strcmp(s->models[i].id, id)) return i;
     return -1;
+}
+
+static bool send_catalog_model(server *s, int fd, const char *id) {
+    int idx = server_model_find(s, id);
+    if (idx < 0) return http_error(fd, 404, "unknown model");
+    pthread_mutex_lock(&s->mu);
+    const int cur = s->model_current;
+    const int loading = s->model_loading;
+    const int active_ctx = s->active_ctx_size > 0 ? s->active_ctx_size : s->ctx_size;
+    const int base_ctx = s->base_ctx_size > 0 ? s->base_ctx_size : s->ctx_size;
+    const bool cur_vis = s->active_has_vision;
+    pthread_mutex_unlock(&s->mu);
+    const char *st = (idx == cur) ? "loaded" : (idx == loading ? "loading" : "unloaded");
+    buf b = {0};
+    append_model_json_profile(&b, idx == cur ? active_ctx : base_ctx, s->default_tokens,
+                              s->models[idx].id, s->models[idx].id,
+                              idx == cur ? cur_vis : (s->models[idx].vision != NULL), st);
+    buf_putc(&b, '\n');
+    bool ok = http_response(fd, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
 }
 
 /* The top-level "model" string of a request body, or NULL.  A real scan, not
@@ -979,6 +1024,125 @@ static bool gguf_read_ident(const char *path, gguf_ident *id) {
     return ok && id->arch[0];
 }
 
+static bool server_is_dir(const char *path) {
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool server_is_bcq_dir(const char *path) {
+    if (!server_is_dir(path)) return false;
+    buf mb = {0};
+    buf_printf(&mb, "%s/bcq.json", path);
+    struct stat st;
+    bool ok = stat(mb.ptr, &st) == 0 && S_ISREG(st.st_mode);
+    buf_free(&mb);
+    return ok;
+}
+
+/* Read architecture and embedding width from a BCQ directory's bcq.json so
+ * --vision-dir can pair clip sidecars with BCQ models too. */
+static bool bcq_read_ident(const char *dir, gguf_ident *id) {
+    memset(id, 0, sizeof(*id));
+    if (!server_is_bcq_dir(dir)) return false;
+    buf mb = {0};
+    buf_printf(&mb, "%s/bcq.json", dir);
+    FILE *f = fopen(mb.ptr, "rb");
+    buf_free(&mb);
+    if (!f) return false;
+    char head[8192];
+    size_t n = fread(head, 1, sizeof(head) - 1, f);
+    fclose(f);
+    head[n] = '\0';
+
+    const char *p = strstr(head, "\"arch\"");
+    if (p) {
+        p = strchr(p + 6, ':');
+        if (p) {
+            p++;
+            json_ws(&p);
+            char *arch = NULL;
+            if (json_string(&p, &arch)) {
+                snprintf(id->arch, sizeof(id->arch), "%s", arch);
+                free(arch);
+            }
+        }
+    }
+    p = strstr(head, "\"hidden_size\"");
+    if (!p) p = strstr(head, "\"n_embd\"");
+    if (p) {
+        p = strchr(p, ':');
+        if (p) {
+            p++;
+            int w = 0;
+            if (json_int(&p, &w) && w > 0) id->width = (uint64_t)w;
+        }
+    }
+    const char *end = dir + strlen(dir);
+    while (end > dir && end[-1] == '/') end--;
+    const char *base = end;
+    while (base > dir && base[-1] != '/') base--;
+    gguf_norm(id->key, sizeof(id->key), base, (size_t)(end - base));
+    return id->arch[0] != '\0' && id->width > 0;
+}
+
+/* Read identity from a BCQ-native mmproj .safetensors sidecar header. */
+static bool st_vision_read_ident(const char *path, gguf_ident *id) {
+    memset(id, 0, sizeof(*id));
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint64_t hlen = 0;
+    if (fread(&hlen, 8, 1, f) != 1 || hlen < 2 || hlen > (4u << 20)) {
+        fclose(f);
+        return false;
+    }
+    char *hdr = malloc((size_t)hlen + 1);
+    if (!hdr) { fclose(f); return false; }
+    bool ok = fread(hdr, 1, (size_t)hlen, f) == (size_t)hlen;
+    fclose(f);
+    if (!ok) { free(hdr); return false; }
+    hdr[hlen] = '\0';
+    if (!strstr(hdr, "\"bcq_vision_format\"")) { free(hdr); return false; }
+
+    const char *p = strstr(hdr, "\"general.architecture\"");
+    if (p) {
+        p = strchr(p + 22, ':');
+        if (p) {
+            p++;
+            json_ws(&p);
+            char *arch = NULL;
+            if (json_string(&p, &arch)) {
+                snprintf(id->arch, sizeof(id->arch), "%s", arch);
+                free(arch);
+            }
+        }
+    }
+    p = strstr(hdr, "\"clip.vision.projection_dim\"");
+    if (p) {
+        p = strchr(p + 28, ':');
+        if (p) {
+            p++;
+            json_ws(&p);
+            char *val = NULL;
+            if (json_string(&p, &val)) {
+                id->width = strtoull(val, NULL, 10);
+                free(val);
+            } else {
+                int w = 0;
+                if (json_int(&p, &w) && w > 0) id->width = (uint64_t)w;
+            }
+        }
+    }
+    free(hdr);
+
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!strncmp(base, "mmproj-", 7) || !strncmp(base, "mmproj_", 7)) base += 7;
+    size_t blen = strlen(base);
+    if (blen > 12 && !strcmp(base + blen - 12, ".safetensors")) blen -= 12;
+    gguf_norm(id->key, sizeof(id->key), base, blen);
+    return !strcmp(id->arch, "clip") && id->width > 0;
+}
+
 /* One prefix of the other, so "qwen36" pairs with "qwen3635ba3b". */
 static bool gguf_keys_match(const char *a, const char *b) {
     size_t na = strlen(a), nb = strlen(b);
@@ -1006,11 +1170,14 @@ static void server_models_pair_vision(server *s, const char *const *dirs, int n_
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             size_t n = strlen(de->d_name);
-            if (n <= 5 || strcmp(de->d_name + n - 5, ".gguf") != 0) continue;
+            bool is_gguf = n > 5 && strcmp(de->d_name + n - 5, ".gguf") == 0;
+            bool is_st = n > 12 && strcmp(de->d_name + n - 12, ".safetensors") == 0;
+            if (!is_gguf && !is_st) continue;
             buf pb = {0};
             buf_printf(&pb, "%s/%s", dirs[di], de->d_name);
             gguf_ident id;
-            if (!gguf_read_ident(pb.ptr, &id) || strcmp(id.arch, "clip") || !id.width) {
+            bool ok = is_gguf ? gguf_read_ident(pb.ptr, &id) : st_vision_read_ident(pb.ptr, &id);
+            if (!ok || strcmp(id.arch, "clip") || !id.width) {
                 buf_free(&pb);
                 continue;
             }
@@ -1031,13 +1198,16 @@ static void server_models_pair_vision(server *s, const char *const *dirs, int n_
                 why = "--vision-for";
             }
         }
-        if (!m->vision && i == s->model_initial && startup_vision) {
+        if (!m->vision && s->model_initial >= 0 && i == s->model_initial && startup_vision) {
             m->vision = xstrdup(startup_vision);
             why = "--vision";
         }
         if (!m->vision && nv) {
             gguf_ident mid;
-            if (gguf_read_ident(m->path, &mid) && mid.width) {
+            bool got_id = server_is_bcq_dir(m->path)
+                              ? bcq_read_ident(m->path, &mid)
+                              : gguf_read_ident(m->path, &mid);
+            if (got_id && mid.width) {
                 int named = -1, fits = -1, n_fits = 0;
                 for (int j = 0; j < nv; j++) {
                     if (v[j].id.width != mid.width) continue;
@@ -1070,54 +1240,70 @@ static int server_model_cmp(const void *a, const void *b) {
     return strcmp(((const server_model *)a)->id, ((const server_model *)b)->id);
 }
 
-/* Build the catalog from dir plus the startup model; returns the startup
- * model's index, or -1.  Files that resolve to the same inode appear once. */
-static int server_models_scan(server *s, const char *const *dirs, int n_dirs,
-                              const char *initial_path) {
+/* Build the catalog from dirs (scanning both *.gguf files and BCQ model
+ * directories containing bcq.json) plus an optional startup model.  When
+ * initial_path is NULL, no startup model is loaded (*initial_out = -1) and
+ * false is returned only if no loadable models were found.  Files or dirs that
+ * resolve to the same canonical path appear once. */
+static bool server_models_scan(server *s, const char *const *dirs, int n_dirs,
+                               const char *initial_path, int *initial_out) {
+    if (initial_out) *initial_out = -1;
     char initial_real[PATH_MAX];
-    if (!realpath(initial_path, initial_real)) return -1;
+    if (initial_path && !realpath(initial_path, initial_real)) return false;
     int cap = 0;
     for (int di = 0; di < n_dirs; di++) {
-    const char *dir = dirs[di];
-    DIR *d = opendir(dir);
-    if (!d) {
-        /* e.g. external drive not mounted: serve the rest. */
-        server_log(P36_LOG_DEFAULT, "p36-server: models: skipping directory %s: %s",
-                   dir, strerror(errno));
-        continue;
-    }
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        size_t n = strlen(de->d_name);
-        if (n <= 5 || strcmp(de->d_name + n - 5, ".gguf") != 0) continue;
-        /* Same file name in an earlier directory: that one keeps the id. */
-        bool taken = false;
-        for (int j = 0; j < s->model_count && !taken; j++)
-            taken = strlen(s->models[j].id) == n - 5 &&
-                    !strncmp(s->models[j].id, de->d_name, n - 5);
-        if (taken) {
-            server_log(P36_LOG_DEFAULT, "p36-server: models: %s/%s shadowed by an earlier directory",
-                       dir, de->d_name);
+        const char *dir = dirs[di];
+        DIR *d = opendir(dir);
+        if (!d) {
+            /* e.g. external drive not mounted: serve the rest. */
+            server_log(P36_LOG_DEFAULT, "p36-server: models: skipping directory %s: %s",
+                       dir, strerror(errno));
             continue;
         }
-        buf pb = {0};
-        buf_printf(&pb, "%s/%s", dir, de->d_name);
-        if (s->model_count == cap) {
-            cap = cap ? cap * 2 : 16;
-            s->models = realloc(s->models, (size_t)cap * sizeof(*s->models));
-            if (!s->models) die("out of memory");
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            size_t n = strlen(de->d_name);
+            buf pb = {0};
+            buf_printf(&pb, "%s/%s", dir, de->d_name);
+            size_t id_len = 0;
+            struct stat st;
+            if (n > 5 && strcmp(de->d_name + n - 5, ".gguf") == 0 &&
+                stat(pb.ptr, &st) == 0 && S_ISREG(st.st_mode)) {
+                id_len = n - 5;
+            } else if (server_is_bcq_dir(pb.ptr)) {
+                id_len = n;
+            } else {
+                buf_free(&pb);
+                continue;
+            }
+            /* Same id in an earlier directory: that one keeps the id. */
+            bool taken = false;
+            for (int j = 0; j < s->model_count && !taken; j++)
+                taken = strlen(s->models[j].id) == id_len &&
+                        !strncmp(s->models[j].id, de->d_name, id_len);
+            if (taken) {
+                server_log(P36_LOG_DEFAULT, "p36-server: models: %s/%s shadowed by an earlier directory",
+                           dir, de->d_name);
+                buf_free(&pb);
+                continue;
+            }
+            if (s->model_count == cap) {
+                cap = cap ? cap * 2 : 16;
+                s->models = realloc(s->models, (size_t)cap * sizeof(*s->models));
+                if (!s->models) die("out of memory");
+            }
+            memset(&s->models[s->model_count], 0, sizeof(s->models[0]));
+            s->models[s->model_count].path = buf_take(&pb);
+            s->models[s->model_count].id = xstrndup(de->d_name, id_len);
+            s->model_count++;
         }
-        memset(&s->models[s->model_count], 0, sizeof(s->models[0]));
-        s->models[s->model_count].path = buf_take(&pb);
-        s->models[s->model_count].id = xstrndup(de->d_name, n - 5);
-        s->model_count++;
-    }
-    closedir(d);
+        closedir(d);
     }
     qsort(s->models, (size_t)s->model_count, sizeof(*s->models), server_model_cmp);
 
-    /* Several names for one file (symlinks): list it once, under the name of
-     * the regular file when there is one. */
+    /* Several names for one file or directory (symlinks): list it once, under
+     * the non-symlink name when there is one. */
     int uniq = 0;
     for (int i = 0; i < s->model_count; i++) {
         char real[PATH_MAX];
@@ -1149,13 +1335,16 @@ static int server_models_scan(server *s, const char *const *dirs, int n_dirs,
         free(s->models[i].path);
     }
     s->model_count = uniq;
+    if (s->model_count > 1)
+        qsort(s->models, (size_t)s->model_count, sizeof(*s->models), server_model_cmp);
 
     /* Probe everything except the startup model, which the real open checks. */
     int initial = -1;
     int kept = 0;
     for (int i = 0; i < s->model_count; i++) {
         char real[PATH_MAX];
-        bool is_initial = realpath(s->models[i].path, real) && !strcmp(real, initial_real);
+        bool is_initial = initial_path && realpath(s->models[i].path, real) &&
+                          !strcmp(real, initial_real);
         if (!is_initial && !server_model_probe(s->models[i].path)) {
             server_log(P36_LOG_DEFAULT, "p36-server: models: skipping %s (not loadable)",
                        s->models[i].id);
@@ -1167,12 +1356,14 @@ static int server_models_scan(server *s, const char *const *dirs, int n_dirs,
         s->models[kept++] = s->models[i];
     }
     s->model_count = kept;
-    if (initial < 0) {
-        /* -m lives outside the directory: add it under its own file name. */
-        const char *base = strrchr(initial_path, '/');
-        base = base ? base + 1 : initial_path;
-        size_t n = strlen(base);
-        if (n > 5 && !strcmp(base + n - 5, ".gguf")) n -= 5;
+    if (initial_path && initial < 0) {
+        /* -m lives outside the directory: add it under its own file or dir name. */
+        size_t plen = strlen(initial_path);
+        while (plen > 1 && initial_path[plen - 1] == '/') plen--;
+        const char *base = initial_path + plen;
+        while (base > initial_path && base[-1] != '/') base--;
+        size_t n = (size_t)((initial_path + plen) - base);
+        if (n > 5 && !strncmp(base + n - 5, ".gguf", 5)) n -= 5;
         s->models = realloc(s->models, (size_t)(s->model_count + 1) * sizeof(*s->models));
         if (!s->models) die("out of memory");
         memset(&s->models[s->model_count], 0, sizeof(s->models[0]));
@@ -1183,7 +1374,8 @@ static int server_models_scan(server *s, const char *const *dirs, int n_dirs,
     for (int i = 0; i < s->model_count; i++)
         server_log(P36_LOG_DEFAULT, "p36-server: models: %s%s", s->models[i].id,
                    i == initial ? " (loaded)" : "");
-    return initial;
+    if (initial_out) *initial_out = initial;
+    return initial_path ? (initial >= 0) : (s->model_count > 0);
 }
 
 static void server_models_free(server *s) {
@@ -1298,48 +1490,41 @@ static void server_scan_bans(server *s) {
     }
 }
 
-static bool server_model_open_engine(server *s, int idx) {
-    p36_engine_options opt = s->engine_opt;
-    opt.model_path = s->models[idx].path;
-    if (idx != s->model_initial) {
-        /* Sidecars are built for one model; only the startup model gets them. */
-        opt.mtp_path = NULL;
-        opt.directional_steering_file = NULL;
+/* Unload the currently resident model, freeing engine, session, and GPU memory.
+ * Caller holds swap_lock for writing. */
+static void server_model_unload(server *s) {
+    if (!s->engine) {
+        pthread_mutex_lock(&s->mu);
+        s->model_current = -1;
+        s->active_has_vision = false;
+        s->active_ctx_size = s->base_ctx_size > 0 ? s->base_ctx_size : s->ctx_size;
+        pthread_mutex_unlock(&s->mu);
+        return;
     }
-    opt.vision_path = s->models[idx].vision;
-    p36_engine *engine = NULL;
-    if (p36_engine_open(&engine, &opt) != 0) return false;
-    p36_session *session = NULL;
-    if (p36_session_create(&session, engine, s->ctx_size) != 0) {
-        p36_engine_close(engine);
-        return false;
-    }
-    s->engine = engine;
-    server_scan_bans(s);
-    s->slots[0].session = session;
-    s->session = session;
-    s->model_current = idx;
-    return true;
-}
-
-/* Swap the resident model.  Caller holds swap_lock for writing, so no request
- * is parsing, queued or generating and the worker is idle. */
-static bool server_model_swap(server *s, int idx) {
-    if (idx == s->model_current) return true;
-    const int prev = s->model_current;
     const double t0 = now_sec();
-    server_log(P36_LOG_DEFAULT, "p36-server: models: switching %s -> %s",
-               s->models[prev].id, s->models[idx].id);
+    const char *prev_id = (s->model_current >= 0 && s->model_current < s->model_count)
+                              ? s->models[s->model_current].id
+                              : "(model)";
+    server_log(P36_LOG_DEFAULT, "p36-server: models: unloading %s", prev_id);
 
     server_slot *slot = &s->slots[0];
-    const p36_tokens *live = p36_session_tokens(slot->session);
-    if (s->kv.enabled && live && live->len >= s->kv.opt.min_tokens)
-        server_kv_store_current(s, slot, "evict");
+    if (slot->session) {
+        const p36_tokens *live = p36_session_tokens(slot->session);
+        if (s->kv.enabled && live && live->len >= s->kv.opt.min_tokens)
+            server_kv_store_current(s, slot, "evict");
+    }
     kv_cache_close(&s->kv);
+    if (s->ramkv.budget_bytes > 0) {
+        p36_ramkv_pool_clear(&s->ramkv);
+        s->ramkv_ident[0] = '\0';
+    }
     const int tool_max = s->tool_mem.max_entries;
     tool_memory_free(&s->tool_mem);
     s->tool_mem.max_entries = tool_max;
     server_image_cache_clear(&s->image_cache);
+    free(s->ban_ids);
+    s->ban_ids = NULL;
+    s->n_ban_ids = 0;
     slot_pending_clear(slot);
     slot->continued_last_store_tokens = 0;
     p36_session_free(slot->session);
@@ -1347,28 +1532,152 @@ static bool server_model_swap(server *s, int idx) {
     s->session = NULL;
     p36_engine_close(s->engine);
     s->engine = NULL;
+    s->ctx_size = s->base_ctx_size > 0 ? s->base_ctx_size : s->ctx_size;
+    pthread_mutex_lock(&s->mu);
+    s->model_current = -1;
+    s->active_has_vision = false;
+    s->active_ctx_size = s->ctx_size;
+    pthread_mutex_unlock(&s->mu);
+    telemetry_set_engine_speculative(s);
+    server_log(P36_LOG_DEFAULT, "p36-server: models: unloaded %s in %.1f s",
+               prev_id, now_sec() - t0);
+}
+
+static bool server_model_open_engine(server *s, int idx) {
+    p36_engine_options opt = s->engine_opt;
+    int ctx_size = s->base_ctx_size > 0 ? s->base_ctx_size : s->ctx_size;
+    opt.model_path = s->models[idx].path;
+    if (idx != s->model_initial) {
+        /* Sidecars are built for one model; only the startup model gets them. */
+        opt.mtp_path = NULL;
+        opt.directional_steering_file = NULL;
+    }
+    opt.vision_path = s->models[idx].vision;
+    if (s->plan_model_fn &&
+        !s->plan_model_fn(s, opt.model_path, opt.vision_path, &opt, &ctx_size)) {
+        return false;
+    }
+    opt.context_size = ctx_size;
+    p36_engine *engine = NULL;
+    if (p36_engine_open(&engine, &opt) != 0) return false;
+    p36_session *session = NULL;
+    if (p36_session_create(&session, engine, ctx_size) != 0) {
+        p36_engine_close(engine);
+        return false;
+    }
+    s->engine = engine;
+    s->ctx_size = ctx_size;
+    server_scan_bans(s);
+    s->slots[0].session = session;
+    s->session = session;
+    pthread_mutex_lock(&s->mu);
+    s->model_current = idx;
+    s->active_ctx_size = ctx_size;
+    s->active_has_vision = p36_engine_has_vision(engine);
+    pthread_mutex_unlock(&s->mu);
+    telemetry_set_engine_speculative(s);
+    return true;
+}
+
+/* Load or swap the resident model.  Caller holds swap_lock for writing, so no
+ * request is parsing, queued or generating and the worker is idle. */
+static bool server_model_swap(server *s, int idx) {
+    if (idx < 0 || idx >= s->model_count) return false;
+    if (idx == s->model_current && s->engine) return true;
+    const int prev = s->engine ? s->model_current : -1;
+    const double t0 = now_sec();
+    if (prev >= 0) {
+        server_log(P36_LOG_DEFAULT, "p36-server: models: switching %s -> %s",
+                   s->models[prev].id, s->models[idx].id);
+    } else {
+        server_log(P36_LOG_DEFAULT, "p36-server: models: loading %s", s->models[idx].id);
+    }
+
+    pthread_mutex_lock(&s->mu);
+    s->model_loading = idx;
+    pthread_mutex_unlock(&s->mu);
+
+    if (s->engine) server_model_unload(s);
 
     bool ok = server_model_open_engine(s, idx);
     if (!ok) {
-        server_log(P36_LOG_DEFAULT, "p36-server: models: failed to load %s; restoring %s",
-                   s->models[idx].id, s->models[prev].id);
-        if (!server_model_open_engine(s, prev)) {
-            server_log(P36_LOG_DEFAULT,
-                       "p36-server: could not restore previous model %s; requesting shutdown",
-                       s->models[prev].id);
-            g_stop_requested = 1;
-            int fd = (int)g_stop_pipe_wr;
-            if (fd >= 0) { char b = 1; ssize_t r = write(fd, &b, 1); (void)r; }
-            return false;
+        if (prev >= 0) {
+            server_log(P36_LOG_DEFAULT, "p36-server: models: failed to load %s; restoring %s",
+                       s->models[idx].id, s->models[prev].id);
+            if (!server_model_open_engine(s, prev)) {
+                server_log(P36_LOG_DEFAULT,
+                           "p36-server: could not restore previous model %s; staying unloaded",
+                           s->models[prev].id);
+            }
+        } else {
+            server_log(P36_LOG_DEFAULT, "p36-server: models: failed to load %s",
+                       s->models[idx].id);
         }
     }
-    server_kv_open_for_model(s, s->model_current);
-    server_ramkv_set_identity(s, s->models[s->model_current].path,
-                              s->model_current == s->model_initial
-                                  ? s->engine_opt.directional_steering_file : NULL);
-    server_log(P36_LOG_DEFAULT, "p36-server: models: %s resident after %.1f s",
-               s->models[s->model_current].id, now_sec() - t0);
+
+    pthread_mutex_lock(&s->mu);
+    s->model_loading = -1;
+    pthread_mutex_unlock(&s->mu);
+
+    if (s->engine && s->model_current >= 0) {
+        server_kv_open_for_model(s, s->model_current);
+        server_ramkv_set_identity(s, s->models[s->model_current].path,
+                                  s->model_current == s->model_initial
+                                      ? s->engine_opt.directional_steering_file : NULL);
+        server_log(P36_LOG_DEFAULT, "p36-server: models: %s resident after %.1f s",
+                   s->models[s->model_current].id, now_sec() - t0);
+    }
     return ok;
+}
+
+static bool handle_model_load(server *s, int fd, const http_request *hr) {
+    if (s->model_count == 0) {
+        return http_error(fd, 400, "model load requires multi-model mode (--models-dir or a folder of models)");
+    }
+    char *name = request_peek_model(hr->body);
+    if (!name || !name[0]) {
+        free(name);
+        return http_error(fd, 400, "missing \"model\" field");
+    }
+    int idx = server_model_find(s, name);
+    free(name);
+    if (idx < 0) return http_error(fd, 404, "unknown model");
+
+    pthread_rwlock_wrlock(&s->swap_lock);
+    bool ok = server_model_swap(s, idx);
+    pthread_rwlock_unlock(&s->swap_lock);
+    if (!ok) return http_error(fd, 503, "requested model failed to load");
+
+    buf b = {0};
+    buf_puts(&b, "{\"success\":true,\"model\":");
+    json_escape(&b, s->models[idx].id);
+    buf_puts(&b, ",\"status\":{\"value\":\"loaded\"}}\n");
+    bool sent = http_response(fd, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return sent;
+}
+
+static bool handle_model_unload(server *s, int fd, const http_request *hr) {
+    if (s->model_count == 0) {
+        return http_error(fd, 400, "model unload requires multi-model mode (--models-dir or a folder of models)");
+    }
+    char *name = request_peek_model(hr->body);
+    int target = -1;
+    if (name && name[0]) {
+        target = server_model_find(s, name);
+        free(name);
+        if (target < 0) return http_error(fd, 404, "unknown model");
+    } else {
+        free(name);
+    }
+
+    pthread_rwlock_wrlock(&s->swap_lock);
+    if (target < 0 || s->model_current == target) {
+        server_model_unload(s);
+    }
+    pthread_rwlock_unlock(&s->swap_lock);
+    return http_response(fd, 200, "application/json",
+                         "{\"success\":true,\"status\":{\"value\":\"unloaded\"}}\n");
 }
 
 static void client_done(server *s) {
@@ -1855,47 +2164,92 @@ static void *client_main(void *arg) {
             }
         }
 
-        /* With a catalog, hold the resident model (read side) from here until the
-         * job completes; a request naming another catalog model swaps it in first. */
-        if (s->model_count > 0) {
-            int want = -1;
-            if (!strcmp(hr.method, "POST")) {
-                char *name = request_peek_model(hr.body);
-                want = server_model_find(s, name);
-                free(name);
-            }
-            for (int tries = 0;; tries++) {
-                pthread_rwlock_rdlock(&s->swap_lock);
-                if (!s->engine) {
-                    pthread_rwlock_unlock(&s->swap_lock);
-                    http_error(fd, 503, "no model currently loaded");
-                    http_request_free(&hr);
-                    goto next_req;
-                }
-                if (want < 0 || want == s->model_current) break;
-                pthread_rwlock_unlock(&s->swap_lock);
-                if (tries >= 3) {
-                    http_error(fd, 503, "model swap contention; retry request");
-                    http_request_free(&hr);
-                    goto next_req;
-                }
-                pthread_rwlock_wrlock(&s->swap_lock);
-                bool swapped = server_model_swap(s, want);
-                pthread_rwlock_unlock(&s->swap_lock);
-                if (!swapped) {
-                    http_error(fd, 503, "requested model failed to load");
-                    http_request_free(&hr);
-                    goto next_req;
-                }
-            }
-            model_locked = true;
+        /* Explicit catalog management endpoints (list, inspect, load, unload)
+         * run before the inference swap lock so listing never blocks behind a
+         * load and unloading works even when memory is low or no model is loaded. */
+        if (!strcmp(hr.method, "POST") &&
+            (!strcmp(hr.path, "/models/load") || !strcmp(hr.path, "/v1/models/load"))) {
+            handle_model_load(s, fd, &hr);
+            http_request_free(&hr);
+            goto next_req;
         }
-
-        if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
+        if (!strcmp(hr.method, "POST") &&
+            (!strcmp(hr.path, "/models/unload") || !strcmp(hr.path, "/v1/models/unload"))) {
+            handle_model_unload(s, fd, &hr);
+            http_request_free(&hr);
+            goto next_req;
+        }
+        if (!strcmp(hr.method, "GET") &&
+            (!strcmp(hr.path, "/v1/models") || !strcmp(hr.path, "/models"))) {
             send_models(s, fd);
             http_request_free(&hr);
             goto next_req;
         }
+        if (s->model_count > 0 && !strcmp(hr.method, "GET") &&
+            (!strncmp(hr.path, "/v1/models/", 11) || !strncmp(hr.path, "/models/", 8))) {
+            const char *id = !strncmp(hr.path, "/v1/models/", 11) ? hr.path + 11 : hr.path + 8;
+            send_catalog_model(s, fd, id);
+            http_request_free(&hr);
+            goto next_req;
+        }
+
+        /* With a catalog, hold the resident model (read side) from here until the
+         * job completes; a request naming another catalog model loads/swaps it in first. */
+        if (s->model_count > 0) {
+            const bool meta_route = !strcmp(hr.method, "GET") &&
+                (!strcmp(hr.path, "/props") || !strcmp(hr.path, "/v1/props") ||
+                 !strcmp(hr.path, "/metrics") || !strcmp(hr.path, "/expert-profile") ||
+                 !strcmp(hr.path, "/slots"));
+            char *req_model = NULL;
+            int want = -1;
+            if (!strcmp(hr.method, "POST")) {
+                req_model = request_peek_model(hr.body);
+                want = server_model_find(s, req_model);
+                if (want < 0 && (!req_model || !req_model[0]) && s->model_count == 1) {
+                    /* Single-model catalog with omitted "model": auto-load it if unloaded. */
+                    want = 0;
+                }
+            }
+            for (int tries = 0;; tries++) {
+                pthread_rwlock_rdlock(&s->swap_lock);
+                if (meta_route) break;
+                if (want >= 0 && (!s->engine || want != s->model_current)) {
+                    pthread_rwlock_unlock(&s->swap_lock);
+                    if (tries >= 3) {
+                        free(req_model);
+                        http_error(fd, 503, "model swap contention; retry request");
+                        http_request_free(&hr);
+                        goto next_req;
+                    }
+                    pthread_rwlock_wrlock(&s->swap_lock);
+                    bool swapped = server_model_swap(s, want);
+                    pthread_rwlock_unlock(&s->swap_lock);
+                    if (!swapped) {
+                        free(req_model);
+                        http_error(fd, 503, "requested model failed to load");
+                        http_request_free(&hr);
+                        goto next_req;
+                    }
+                    continue;
+                }
+                if (!s->engine) {
+                    pthread_rwlock_unlock(&s->swap_lock);
+                    if (req_model && req_model[0]) {
+                        free(req_model);
+                        http_error(fd, 404, "unknown model");
+                    } else {
+                        free(req_model);
+                        http_error(fd, 400, "no model currently loaded; specify \"model\" or POST /models/load");
+                    }
+                    http_request_free(&hr);
+                    goto next_req;
+                }
+                break;
+            }
+            free(req_model);
+            model_locked = true;
+        }
+
         if (!strcmp(hr.method, "GET") &&
             (!strcmp(hr.path, "/props") || !strcmp(hr.path, "/v1/props"))) {
             send_props(s, fd);
@@ -1917,32 +2271,18 @@ static void *client_main(void *arg) {
             http_request_free(&hr);
             goto next_req;
         }
-        if (!strcmp(hr.method, "GET") && !strncmp(hr.path, "/v1/models/", 11) &&
-            s->model_count > 0) {
-            int idx = server_model_find(s, hr.path + 11);
-            if (idx < 0) {
-                http_error(fd, 404, "unknown model");
-            } else {
-                buf b = {0};
-                append_model_json_profile(&b, p36_session_ctx(s->session), s->default_tokens,
-                                          s->models[idx].id, s->models[idx].id,
-                                          idx == s->model_current
-                                              ? p36_engine_has_vision(s->engine)
-                                              : s->models[idx].vision != NULL);
-                buf_putc(&b, '\n');
-                http_response(fd, 200, "application/json", b.ptr);
-                buf_free(&b);
+        if (s->model_count == 0 && s->engine) {
+            char model_path[320];
+            char short_path[320];
+            const char *mid = server_model_id(s->engine);
+            snprintf(model_path, sizeof(model_path), "/v1/models/%s", mid);
+            snprintf(short_path, sizeof(short_path), "/models/%s", mid);
+            if (!strcmp(hr.method, "GET") &&
+                (!strcmp(hr.path, model_path) || !strcmp(hr.path, short_path))) {
+                send_model(s, fd);
+                http_request_free(&hr);
+                goto next_req;
             }
-            http_request_free(&hr);
-            goto next_req;
-        }
-        char model_path[320];
-        snprintf(model_path, sizeof(model_path), "/v1/models/%s",
-                 server_model_id(s->engine));
-        if (!strcmp(hr.method, "GET") && !strcmp(hr.path, model_path)) {
-            send_model(s, fd);
-            http_request_free(&hr);
-            goto next_req;
         }
         if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/tokenize")) {
             handle_tokenize(s, fd, &hr);
@@ -2113,6 +2453,7 @@ typedef struct {
     const char *kv_disk_dir;
     const char *models_dirs[8];
     int n_models_dirs;
+    bool model_explicit;
     const char *vision_dirs[8];
     int n_vision_dirs;
     const char *vision_for[32];
@@ -2244,8 +2585,9 @@ static void usage(FILE *fp) {
         "Usage: p36-server [options]\n"
         "\n"
         "Model and runtime:\n"
-        "  -m, --model FILE\n"
-        "      GGUF model path. Default: " P36_DEFAULT_MODEL_PATH "\n"
+        "  -m, --model FILE|DIR\n"
+        "      GGUF file, BCQ model directory (containing bcq.json), or a folder of models\n"
+        "      (treated as --models-dir). Default: " P36_DEFAULT_MODEL_PATH "\n"
         "  --chat-template FILE|off\n"
         "      Load an external .jinja chat template file, or 'off' to disable auto-detected BCQ templates.\n"
         "  --mtp FILE\n"
@@ -2403,9 +2745,10 @@ static void usage(FILE *fp) {
         "  --mixed-prefill-quantum N\n"
         "      Prefill tokens per scheduling turn while generation is active. Default: 128\n"
         "  --models DIR [DIR...], --models-dir DIR [DIR...]\n"
-        "      Expose every loadable *.gguf in the DIRs on /v1/models (missing DIRs are skipped). A request whose \"model\" names\n"
-        "      one of them swaps it in (one model resident at a time; -m is loaded first).\n"
-        "      Unknown model names use the resident model. Not with --batched-session.\n"
+        "      Expose every loadable *.gguf and BCQ model directory in the DIRs on /v1/models and /models\n"
+        "      (missing DIRs are skipped). Clients can load/unload via POST /models/load and POST /models/unload,\n"
+        "      or request any catalog \"model\" to auto-load/swap it (one model resident at a time; starts unloaded\n"
+        "      unless -m is also given). Not with --batched-session.\n"
         "  --vision-dir DIR [DIR...]\n"
         "      With --models: pair each model with a clip sidecar in DIR whose width matches and whose\n"
         "      name matches (or the only one of that width). Ambiguous models get no vision.\n"

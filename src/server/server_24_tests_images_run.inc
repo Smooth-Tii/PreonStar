@@ -1153,6 +1153,7 @@ static void p36_server_unit_tests_run(void) {
     test_qpool_options();
     test_qpool_slicing_and_globals();
     test_qpool_slots_mtp_json();
+    test_bcq_catalog_list_and_unload();
     test_batched_slot_scoring();
     test_batched_wait_for_finishing_slot();
     test_batched_decode_cancellation();

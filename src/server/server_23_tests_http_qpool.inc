@@ -2625,3 +2625,185 @@ static void test_decode_rewind_exclusion(void) {
     d = server_decode_elapsed_excluding_rewind(10.0, 9.0, 0.0);
     TEST_ASSERT(d == 0.0);
 }
+
+static char *read_sock_all(int fd) {
+    buf b = {0};
+    char tmp[1024];
+    ssize_t n;
+    while ((n = read(fd, tmp, sizeof(tmp))) > 0) buf_append(&b, tmp, (size_t)n);
+    return buf_take(&b);
+}
+
+static void test_bcq_catalog_list_and_unload(void) {
+    char root[] = "/tmp/p36-bcq-cat-XXXXXX";
+    TEST_ASSERT(mkdtemp(root) != NULL);
+
+    char bcq1[256], bcq2[256], ple[256], shared[256], linkp[256], jpath[512];
+    snprintf(bcq1, sizeof(bcq1), "%s/deckard20-bcq-m", root);
+    snprintf(bcq2, sizeof(bcq2), "%s/muse-glimmer-1.5-30b-bcq", root);
+    snprintf(ple, sizeof(ple), "%s/ple", root);
+    snprintf(shared, sizeof(shared), "%s/shared", root);
+    snprintf(linkp, sizeof(linkp), "%s/ft-deckard20-bcq-m", root);
+    TEST_ASSERT(mkdir(bcq1, 0700) == 0);
+    TEST_ASSERT(mkdir(bcq2, 0700) == 0);
+    TEST_ASSERT(mkdir(ple, 0700) == 0);
+    TEST_ASSERT(mkdir(shared, 0700) == 0);
+    TEST_ASSERT(symlink(bcq1, linkp) == 0);
+
+    snprintf(jpath, sizeof(jpath), "%s/bcq.json", bcq1);
+    FILE *f = fopen(jpath, "wb");
+    TEST_ASSERT(f != NULL);
+    fputs("{\"format_version\":1,\"arch\":\"qwen4_moe\",\"model_config\":{\"hidden_size\":2048}}", f);
+    fclose(f);
+
+    snprintf(jpath, sizeof(jpath), "%s/bcq.json", bcq2);
+    f = fopen(jpath, "wb");
+    TEST_ASSERT(f != NULL);
+    fputs("{\"format_version\":1,\"arch\":\"muse_glimmer\",\"model_config\":{\"hidden_size\":6656}}", f);
+    fclose(f);
+
+    TEST_ASSERT(server_is_dir(root) && !server_is_bcq_dir(root));
+    TEST_ASSERT(server_is_bcq_dir(bcq1) && server_is_bcq_dir(bcq2) && server_is_bcq_dir(linkp));
+    TEST_ASSERT(!server_is_bcq_dir(ple) && !server_is_bcq_dir(shared));
+
+    gguf_ident bid;
+    TEST_ASSERT(bcq_read_ident(bcq1, &bid) && !strcmp(bid.arch, "qwen4_moe") && bid.width == 2048);
+    TEST_ASSERT(bcq_read_ident(bcq2, &bid) && !strcmp(bid.arch, "muse_glimmer") && bid.width == 6656);
+
+    /* CLI option handling: -m <folder-of-BCQ-models> converts to --models-dir (unloaded start);
+     * -m <single-BCQ-dir> stays a single model; --models-dir without -m starts unloaded. */
+    {
+        char *a1[] = {"p36-server", "-m", root};
+        server_config c1 = parse_options(3, a1);
+        TEST_ASSERT(c1.n_models_dirs == 1 && !strcmp(c1.models_dirs[0], root));
+        TEST_ASSERT(c1.engine.model_path == NULL);
+
+        char *a2[] = {"p36-server", "-m", bcq1};
+        server_config c2 = parse_options(3, a2);
+        TEST_ASSERT(c2.n_models_dirs == 0 && c2.engine.model_path && !strcmp(c2.engine.model_path, bcq1));
+
+        char *a3[] = {"p36-server", "--models-dir", root};
+        server_config c3 = parse_options(3, a3);
+        TEST_ASSERT(c3.n_models_dirs == 1 && !strcmp(c3.models_dirs[0], root));
+        TEST_ASSERT(c3.engine.model_path == NULL);
+
+        char *a4[] = {"p36-server", "--models-dir", root, "-m", bcq1};
+        server_config c4 = parse_options(5, a4);
+        TEST_ASSERT(c4.n_models_dirs == 1 && c4.engine.model_path && !strcmp(c4.engine.model_path, bcq1));
+    }
+
+    /* Catalog HTTP responses: unloaded /v1/models, loading status, single-model GET,
+     * unloaded /props, /models/unload (idempotent, unknown -> 404), /models/load errors. */
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_rwlock_init(&s.swap_lock, NULL);
+    s.base_ctx_size = 32768;
+    s.ctx_size = 32768;
+    s.active_ctx_size = 32768;
+    s.default_tokens = 32768;
+    s.slot_count = 1;
+    s.model_initial = -1;
+    s.model_current = -1;
+    s.model_loading = -1;
+    s.model_count = 2;
+    s.models = xmalloc(2 * sizeof(*s.models));
+    memset(s.models, 0, 2 * sizeof(*s.models));
+    s.models[0].id = xstrdup("deckard20-bcq-m");
+    s.models[0].path = xstrdup(bcq1);
+    s.models[1].id = xstrdup("muse-glimmer-1.5-30b-bcq");
+    s.models[1].path = xstrdup(bcq2);
+
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(send_models(&s, sv[0]));
+    close(sv[0]);
+    char *resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "200 OK") != NULL);
+    TEST_ASSERT(strstr(resp, "\"id\":\"deckard20-bcq-m\"") != NULL);
+    TEST_ASSERT(strstr(resp, "\"id\":\"muse-glimmer-1.5-30b-bcq\"") != NULL);
+    TEST_ASSERT(strstr(resp, "\"status\":{\"value\":\"unloaded\"}") != NULL);
+    free(resp);
+
+    /* Loading state reported on the model being loaded. */
+    s.model_loading = 1;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(send_catalog_model(&s, sv[0], "muse-glimmer-1.5-30b-bcq"));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "200 OK") != NULL);
+    TEST_ASSERT(strstr(resp, "\"status\":{\"value\":\"loading\"}") != NULL);
+    free(resp);
+    s.model_loading = -1;
+
+    /* Unloaded /props succeeds without dereferencing s->engine. */
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(send_props(&s, sv[0]));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "200 OK") != NULL);
+    TEST_ASSERT(strstr(resp, "\"n_ctx\":32768") != NULL);
+    TEST_ASSERT(strstr(resp, "\"model_alias\":\"\"") != NULL);
+    free(resp);
+
+    /* POST /models/unload: empty body or matching unloaded id -> 200 success; unknown -> 404. */
+    http_request hr;
+    memset(&hr, 0, sizeof(hr));
+    hr.body = "{}";
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(handle_model_unload(&s, sv[0], &hr));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "200 OK") != NULL && strstr(resp, "\"success\":true") != NULL);
+    free(resp);
+
+    hr.body = "{\"model\":\"deckard20-bcq-m\"}";
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(handle_model_unload(&s, sv[0], &hr));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "200 OK") != NULL && strstr(resp, "\"unloaded\"") != NULL);
+    free(resp);
+
+    hr.body = "{\"model\":\"does-not-exist\"}";
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(handle_model_unload(&s, sv[0], &hr));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "404") != NULL);
+    free(resp);
+
+    /* POST /models/load: missing model -> 400; unknown model -> 404. */
+    hr.body = "{}";
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(handle_model_load(&s, sv[0], &hr));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "400") != NULL);
+    free(resp);
+
+    hr.body = "{\"model\":\"does-not-exist\"}";
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    TEST_ASSERT(handle_model_load(&s, sv[0], &hr));
+    close(sv[0]);
+    resp = read_sock_all(sv[1]);
+    close(sv[1]);
+    TEST_ASSERT(strstr(resp, "404") != NULL);
+    free(resp);
+
+    server_models_free(&s);
+    pthread_rwlock_destroy(&s.swap_lock);
+    pthread_mutex_destroy(&s.mu);
+
+    unlink(linkp);
+    snprintf(jpath, sizeof(jpath), "%s/bcq.json", bcq1); unlink(jpath);
+    snprintf(jpath, sizeof(jpath), "%s/bcq.json", bcq2); unlink(jpath);
+    rmdir(bcq1); rmdir(bcq2); rmdir(ple); rmdir(shared); rmdir(root);
+}

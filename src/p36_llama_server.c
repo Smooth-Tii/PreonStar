@@ -35,7 +35,7 @@ static int in(const char *s, const char *const *list) {
 
 /* Flags p36-server takes with the same spelling and meaning (value-taking). */
 static const char *const pass_val[] = {
-    "-m", "--model", "--host", "--port", "--api-key", "--api-key-file", "--temp", "--top-k", "--top-p",
+    "-m", "--model", "--models-dir", "--models", "--host", "--port", "--api-key", "--api-key-file", "--temp", "--top-k", "--top-p",
     "--min-p", "--repeat-penalty", "--presence-penalty", "--frequency-penalty",
     "-s", "--seed", "-a", "--alias", "-np", "--parallel", "--chat-template-kwargs",
     "--reasoning-budget", 0};
@@ -102,6 +102,8 @@ static int translate(int argc, char **argv, const char **out, int verbose) {
                     if (verbose) fprintf(stderr, "llama-server (p36): %s -> BCQ %s\n", v, dir);
                     v = dir; /* lives until exec */
                 }
+            } else if (!strcmp(a, "--models-dir") || !strcmp(a, "--models")) {
+                have_model = 1;
             }
             out[n++] = a; out[n++] = v; i++;
         } else if (in(a, pass_positive) && v) {
@@ -177,6 +179,10 @@ int main(void) {
     if (!same(out, w6)) { fprintf(stderr, "FAIL BCQ pointer not resolved\n"); return 1; }
     char *a4[] = {"--list-devices"};
     if (translate(1, a4, out, 0) != -1) { fprintf(stderr, "FAIL no-model probe not refused\n"); return 1; }
+    char *a7[] = {"--models-dir", "/m/bcq-models"};
+    translate(2, a7, out, 0);
+    const char *w7[] = {"--models-dir", "/m/bcq-models", "--port", "8080", 0};
+    if (!same(out, w7)) { fprintf(stderr, "FAIL models-dir not passed\n"); return 1; }
     puts("llama-server shim: ok");
     return 0;
 }

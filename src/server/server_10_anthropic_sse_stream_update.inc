@@ -536,8 +536,16 @@ struct server {
     server_model *models;
     int model_count;
     int model_current;
+    int model_loading;           /* catalog index currently loading, or -1 (under s->mu) */
     uint64_t default_seed;
     int model_initial;
+    int base_ctx_size;           /* configured --ctx before per-model auto resolution */
+    int active_ctx_size;         /* resident session ctx (under s->mu) */
+    bool active_has_vision;      /* resident engine vision flag (under s->mu) */
+    bool (*plan_model_fn)(const server *s, const char *model_path,
+                          const char *vision_path, p36_engine_options *opt,
+                          int *ctx_size_io);
+    void *plan_model_ud;
     pthread_rwlock_t swap_lock;
     p36_engine_options engine_opt;
     int ctx_size;

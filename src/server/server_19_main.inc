@@ -220,6 +220,47 @@ static int server_resolve_auto(server_config *cfg, FILE *readout_fp) {
     return 0;
 }
 
+/* Per-model planner callback used when --auto or --ctx auto is active in
+ * catalog (--models-dir) mode: resolves KV types / prefill chunk / MTP draft /
+ * context size for the model being loaded. */
+static bool server_catalog_plan_model(const server *s, const char *model_path,
+                                      const char *vision_path,
+                                      p36_engine_options *opt,
+                                      int *ctx_size_io) {
+    const server_config *base = (const server_config *)s->plan_model_ud;
+    if (!base) return true;
+    server_config local = *base;
+    local.engine = *opt;
+    local.engine.model_path = model_path;
+    local.engine.vision_path = vision_path;
+    local.ctx_size = *ctx_size_io;
+    if (local.auto_plan) {
+        if (server_resolve_auto(&local, stderr) != 0) return false;
+    } else if (local.ctx_auto) {
+        server_plan_ctx_ud cud;
+        p36_mem_plan_input pin = server_make_plan_input(&local, &cud);
+        p36_mem_plan plan;
+        char perr[256];
+        if (!p36_mem_build_plan(&pin, NULL, &plan, perr, sizeof(perr))) {
+            server_log(P36_LOG_ERROR, "p36-server: --ctx auto: %s", perr);
+            return false;
+        }
+        if (!plan.has_mem || plan.ctx_auto_failed || plan.resolved_ctx < P36_MEM_CTX_AUTO_MIN) {
+            server_log(P36_LOG_ERROR,
+                       "p36-server: --ctx auto: cannot fit minimum %u tokens for %s",
+                       (unsigned)P36_MEM_CTX_AUTO_MIN, model_path);
+            return false;
+        }
+        local.ctx_size = (int)plan.resolved_ctx;
+        server_log(P36_LOG_DEFAULT,
+                   "p36-server: resolved --ctx auto -> %d tokens for %s",
+                   local.ctx_size, model_path);
+    }
+    *opt = local.engine;
+    *ctx_size_io = local.ctx_size;
+    return true;
+}
+
 int main(int argc, char **argv) {
     uint64_t lp_main_t0 = p36_load_prof_enabled() ? p36_load_prof_now_ns() : 0;
     g_process_start_unix = (int64_t)time(NULL);
@@ -246,6 +287,10 @@ int main(int argc, char **argv) {
     }
     g_mem_guard_cli_mib = cfg.mem_guard_mib;
     if (cfg.plan_only) {
+        if (!cfg.engine.model_path) {
+            server_log(P36_LOG_ERROR, "p36-server: --plan requires a single model (-m FILE|BCQ_DIR)");
+            return 1;
+        }
         if (cfg.auto_plan && server_resolve_auto(&cfg, stdout) != 0)
             return 1;
         server_plan_ctx_ud cud;
@@ -268,20 +313,35 @@ int main(int argc, char **argv) {
     /* Probe the catalog before any GPU state exists: probes fork. */
     server s;
     memset(&s, 0, sizeof(s));
+    s.model_initial = -1;
+    s.model_current = -1;
+    s.model_loading = -1;
+    server_config plan_base_cfg = cfg;
     if (cfg.n_models_dirs) {
-        s.model_initial = server_models_scan(&s, cfg.models_dirs, cfg.n_models_dirs,
-                                             cfg.engine.model_path);
-        if (s.model_initial < 0) {
-            server_log(P36_LOG_DEFAULT, "p36-server: cannot resolve startup model %s",
-                       cfg.engine.model_path);
+        if (!server_models_scan(&s, cfg.models_dirs, cfg.n_models_dirs,
+                                cfg.engine.model_path, &s.model_initial)) {
+            if (cfg.engine.model_path) {
+                server_log(P36_LOG_DEFAULT, "p36-server: cannot resolve startup model %s",
+                           cfg.engine.model_path);
+            } else {
+                server_log(P36_LOG_DEFAULT, "p36-server: no loadable models found in --models-dir");
+            }
             server_models_free(&s);
             return 1;
         }
         s.model_current = s.model_initial;
         server_models_pair_vision(&s, cfg.vision_dirs, cfg.n_vision_dirs, cfg.vision_for,
                                   cfg.n_vision_for, cfg.engine.vision_path);
-        cfg.engine.vision_path = s.models[s.model_initial].vision;
+        if (s.model_initial >= 0) {
+            cfg.engine.model_path = s.models[s.model_initial].path;
+            cfg.engine.vision_path = s.models[s.model_initial].vision;
+        }
+        if (cfg.auto_plan || cfg.ctx_auto) {
+            s.plan_model_fn = server_catalog_plan_model;
+            s.plan_model_ud = &plan_base_cfg;
+        }
     }
+    const bool start_loaded = (cfg.engine.model_path != NULL);
     bool mtp_requested = cfg.engine.mtp_path != NULL || cfg.engine.mtp_draft_tokens > 1;
     if (cfg.engine.qpool_addr) {
         /* The engine open below would ignore a pool it cannot build and serve on S1 alone: refuse first. */
@@ -297,7 +357,9 @@ int main(int argc, char **argv) {
         cfg.engine.mtp_draft_tokens = 1;
     }
 
-    if (cfg.auto_plan) {
+    if (!start_loaded) {
+        /* Catalog-only startup: defer planning and engine open until load/request. */
+    } else if (cfg.auto_plan) {
         if (server_resolve_auto(&cfg, stderr) != 0) {
             server_models_free(&s);
             return 1;
@@ -361,9 +423,12 @@ int main(int argc, char **argv) {
     if (cfg.expert_profile_path) {
         p36_expertprof_set_dump_path(cfg.expert_profile_path);
     }
-    {
+    if (start_loaded) {
         uint64_t lp_t0 = p36_load_prof_enabled() ? p36_load_prof_now_ns() : 0;
-        if (p36_engine_open(&engine, &cfg.engine) != 0) return 1;
+        if (p36_engine_open(&engine, &cfg.engine) != 0) {
+            server_models_free(&s);
+            return 1;
+        }
         if (lp_t0) p36_load_prof_log("server_engine_open", p36_load_prof_elapsed_ms(lp_t0), 0);
     }
     if (cfg.engine.qpool_addr && !(p36_pool_decode_supported(engine) && p36_pool_head_remote(engine))) {
@@ -373,9 +438,15 @@ int main(int argc, char **argv) {
     }
 
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
-    log_context_memory(cfg.engine.backend, cfg.ctx_size,
-                       cfg.engine.prefill_chunk, slot_count,
-                       cfg.engine.cache_type_k, cfg.engine.cache_type_v);
+    if (start_loaded) {
+        log_context_memory(cfg.engine.backend, cfg.ctx_size,
+                           cfg.engine.prefill_chunk, slot_count,
+                           cfg.engine.cache_type_k, cfg.engine.cache_type_v);
+    } else {
+        server_log(P36_LOG_DEFAULT,
+                   "p36-server: catalog ready (%d model(s), none loaded; use POST /models/load or request \"model\")",
+                   s.model_count);
+    }
     {
         const uint64_t g_mib = p36_mem_guard_resolve_mib(cfg.mem_guard_mib);
         if (g_mib > 0) {
@@ -388,8 +459,12 @@ int main(int argc, char **argv) {
     }
 
     s.engine = engine;
-    s.engine_opt = cfg.engine;
+    s.engine_opt = plan_base_cfg.engine;
+    s.engine_opt.session_count = slot_count;
+    s.base_ctx_size = plan_base_cfg.ctx_size;
     s.ctx_size = cfg.ctx_size;
+    s.active_ctx_size = cfg.ctx_size;
+    s.active_has_vision = engine != NULL && p36_engine_has_vision(engine);
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
@@ -431,7 +506,7 @@ int main(int argc, char **argv) {
     s.default_seed = cfg.default_seed;
     memcpy(s.ban_text, cfg.ban_text, sizeof(s.ban_text));
     s.n_ban_text = cfg.n_ban_text;
-    server_scan_bans(&s);
+    if (s.engine) server_scan_bans(&s);
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     if (cfg.kv_disk_dir) {
@@ -442,7 +517,7 @@ int main(int argc, char **argv) {
             s.kv_budget_mb = cfg.kv_disk_space_mb;
             s.kv_reject_different_quant = cfg.kv_cache_reject_different_quant;
             s.kv_opt = cfg.kv_cache;
-            server_kv_open_for_model(&s, s.model_current);
+            if (s.model_current >= 0) server_kv_open_for_model(&s, s.model_current);
         } else {
             kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                           cfg.kv_cache_reject_different_quant, cfg.kv_cache);
@@ -452,8 +527,10 @@ int main(int argc, char **argv) {
     }
     if (cfg.ram_kv_pool_mib > 0) {
         p36_ramkv_pool_init(&s.ramkv, cfg.ram_kv_pool_mib * 1048576ULL);
-        server_ramkv_set_identity(&s, cfg.engine.model_path,
-                                  cfg.engine.directional_steering_file);
+        if (cfg.engine.model_path) {
+            server_ramkv_set_identity(&s, cfg.engine.model_path,
+                                      cfg.engine.directional_steering_file);
+        }
     }
     if (s.disable_exact_tool_replay) {
         server_log(P36_LOG_DEFAULT,
@@ -488,7 +565,7 @@ int main(int argc, char **argv) {
             server_slot *slot = &s.slots[i];
             slot->srv = &s;
             slot->id = i;
-            if (p36_session_create(&slot->session, engine, cfg.ctx_size) != 0) {
+            if (engine && p36_session_create(&slot->session, engine, cfg.ctx_size) != 0) {
                 server_log(P36_LOG_DEFAULT,
                            "p36-server: failed to create %s session %d/%d",
                            p36_backend_name(cfg.engine.backend), i + 1, slot_count);
@@ -496,7 +573,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
-        if (lp_t0) p36_load_prof_log("server_session_create", p36_load_prof_elapsed_ms(lp_t0), 0);
+        if (lp_t0 && engine) p36_load_prof_log("server_session_create", p36_load_prof_elapsed_ms(lp_t0), 0);
     }
     s.session = s.slots[0].session;
     s.telemetry = telemetry_create(slot_count);
@@ -691,6 +768,7 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; !skip_kv_save && s.kv.enabled && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
+        if (!slot->session) continue;
         const p36_tokens *tokens = p36_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
         server_log(P36_LOG_KVCACHE,

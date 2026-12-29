@@ -9,9 +9,12 @@ Start a local OpenAI/Anthropic-compatible server:
 ./p36-server --vulkan --ctx 32768 \
   --kv-disk-dir /tmp/p36-kv --kv-disk-space-mb 8192
 
-# several models, one resident at a time, swapped by the request's "model" field;
-# each model gets its own vision sidecar (matched by width/name)
-./p36-server --models ~/models/llm ~/models/other --vision-dir ~/models/vision
+# several models (GGUF files and/or BCQ directories), one resident at a time;
+# starts unloaded unless -m is also given, swaps on request "model" or /models/load
+./p36-server --models ~/bcq-models ~/models/llm --vision-dir ~/models/vision
+
+# passing a folder of BCQ models directly to -m also enables multi-model mode
+./p36-server --vulkan -m ~/bcq-models --auto
 ```
 
 For a model larger than memory, stream experts from SSD:
@@ -137,8 +140,10 @@ ordered).
 Supported endpoints:
 
 - `GET /health` (also `/v1/health`, ready probe, no API key needed; returns HTTP `503` once `VK_ERROR_DEVICE_LOST` has latched)
-- `GET /v1/models`
-- `GET /v1/models/<loaded-model-id>`
+- `GET /v1/models` (and `GET /models`; includes `status.value`: `"loaded"`, `"loading"`, or `"unloaded"`)
+- `GET /v1/models/<model-id>` (and `GET /models/<model-id>`)
+- `POST /models/load` (and `POST /v1/models/load`, `{"model": "<id>"}` -> `{"success": true, ...}`; loads a catalog model, unloading any different resident model first)
+- `POST /models/unload` (and `POST /v1/models/unload`, `{"model": "<id>"}` or `{}` -> `{"success": true, ...}`; unloads the resident catalog model and frees GPU/RAM memory)
 - `GET /metrics` (requires `--metrics`)
 - `GET /expert-profile` (requires `--expert-profile FILE` or `P36_EXPERT_PROFILE`; see [expert-profiling.md](expert-profiling.md))
 - `GET /slots` (enabled by default)

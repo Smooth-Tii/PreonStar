@@ -226,7 +226,10 @@ static void server_apply_toml_config(server_config *c, const p36_config_data *t,
                                      const p36_config_data *cli,
                                      bool *cache_type_k_set, bool *cache_type_v_set) {
     const bool is_cpu = c->engine.backend == P36_BACKEND_CPU;
-    if (!cli->has_model && t->has_model) c->engine.model_path = xstrdup(t->model);
+    if (!cli->has_model && t->has_model) {
+        c->engine.model_path = xstrdup(t->model);
+        c->model_explicit = true;
+    }
     if (!cli->has_host && t->has_host) c->host = xstrdup(t->host);
     if (!cli->has_port && t->has_port) c->port = t->port;
     if (!cli->has_ctx && t->has_ctx) {
@@ -375,6 +378,7 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.engine.model_path = need_arg(&i, argc, argv, arg);
             cli_set.has_model = true;
+            c.model_explicit = true;
         } else if (!strcmp(arg, "--pool-connect")) {
             c.engine.pool_connect = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--pool-spare")) {
@@ -784,6 +788,21 @@ static server_config parse_options(int argc, char **argv) {
             }
             server_apply_toml_config(&c, &toml, &cli_set, &cache_type_k_set, &cache_type_v_set);
             p36_config_free(&toml);
+        }
+        /* Passing a folder without bcq.json to -m/--model treats it as a
+         * multi-model catalog directory (equivalent to --models-dir DIR). */
+        if (c.model_explicit && c.engine.model_path &&
+            server_is_dir(c.engine.model_path) && !server_is_bcq_dir(c.engine.model_path)) {
+            if (c.n_models_dirs == 8) die("--models: at most 8 directories");
+            server_log(P36_LOG_DEFAULT,
+                       "p36-server: %s is a directory without bcq.json; serving its models (--models-dir)",
+                       c.engine.model_path);
+            c.models_dirs[c.n_models_dirs++] = c.engine.model_path;
+            c.engine.model_path = NULL;
+            c.model_explicit = false;
+        } else if (c.n_models_dirs > 0 && !c.model_explicit) {
+            /* --models-dir without -m starts unloaded (lazy load on client request). */
+            c.engine.model_path = NULL;
         }
     }
     if (c.engine.pool_connect && !show_help) {
