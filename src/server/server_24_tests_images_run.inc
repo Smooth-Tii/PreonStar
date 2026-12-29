@@ -106,6 +106,17 @@ static void test_tool_only_continuation_binding(void) {
     slot.pending_tools = "different tools";
     TEST_ASSERT(!slot_pending_matches(&slot, &r));
     slot.pending_tools = "tools";
+    const char *lang = "\"ko\"";
+    TEST_ASSERT(parse_response_language(&lang, &r) && !slot_pending_matches(&slot, &r));
+    slot.pending_language = r.response_language;
+    TEST_ASSERT(slot_pending_matches(&slot, &r));
+    lang = "\"fr\"";
+    TEST_ASSERT(parse_response_language(&lang, &r) && !slot_pending_matches(&slot, &r));
+    r.json_mode = 1;
+    TEST_ASSERT(slot_pending_matches(&slot, &r));
+    r.json_mode = 0;
+    r.response_language = NULL;   /* no field: the live context goes on in its language */
+    TEST_ASSERT(slot_pending_matches(&slot, &r));
     ids[0] = "other-call";
     TEST_ASSERT(!slot_pending_matches(&slot, &r));
     request_free(&r);
@@ -1039,6 +1050,99 @@ static void test_response_language(void) {
     TEST_ASSERT(!parse_response_language(&p, &r));
 }
 
+/* response_language on /v1/messages and /v1/responses: the same instruction, reminder and sampler setting
+ * as on /v1/chat/completions. */
+static void test_response_language_apis(void) {
+    typedef bool (*parser)(p36_engine *, server *, const char *, int, int, request *, char *, size_t);
+    static const struct { parser parse; const char *user, *tool, *mixed[2]; } api[] = {
+        {parse_chat_request,
+         "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}]",
+         "\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"copy `x`\"}]", {NULL, NULL}},
+        {parse_anthropic_request,
+         "\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]",
+         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+         "\"content\":\"copy `x`\"}]}]",
+         {"\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+          "\"content\":\"copy `x`\"},{\"type\":\"text\",\"text\":\"Go on\"}]}]",
+          "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\","
+          "\"content\":\"copy `x`\"},\"Go on\"]}]"}},
+        {parse_responses_request,
+         "\"instructions\":\"Be brief.\",\"input\":\"Hello\"",
+         "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":\"copy `x`\"}]", {NULL, NULL}},
+    };
+    for (size_t i = 0; i < sizeof(api) / sizeof(api[0]); i++) {
+        char err[160], body[512];
+        request r;
+#define LANG_PARSE(fields, lang) \
+        (snprintf(body, sizeof(body), "{%s,\"response_language\":%s}", fields, lang), \
+         api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)))
+        /* The field can also come before the messages. */
+        snprintf(body, sizeof(body), "{\"response_language\":\"ko\",%s}", api[i].user);
+        TEST_ASSERT(api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.response_language && !strcmp(r.response_language->code, "ko"));
+        TEST_ASSERT(r.context_language == r.response_language);
+        TEST_ASSERT(strstr(r.prompt_text, "Be brief.\n\n") && strstr(r.prompt_text, "자연스러운 한국어"));
+        request_free(&r);
+        TEST_ASSERT(LANG_PARSE(api[i].user, "\"fr\""));
+        TEST_ASSERT(strstr(r.prompt_text, "français naturel") && strstr(r.prompt_text, "Omit them silently"));
+        request_free(&r);
+        /* A tool result gets the tool reminder, and a tool-only request keeps its call IDs. */
+        TEST_ASSERT(LANG_PARSE(api[i].tool, "\"fr\""));
+        TEST_ASSERT(strstr(r.prompt_text, "Traduis") && !strstr(r.prompt_text, "Omit them silently"));
+        TEST_ASSERT(!strstr(r.prompt_text, "Conserve le code"));
+        TEST_ASSERT(r.continuation_count == 1 && !strcmp(r.continuation_ids[0], "call-1"));
+        request_free(&r);
+        /* Text next to a tool result is from the user; the code span is not. */
+        for (int k = 0; k < 2 && api[i].mixed[k]; k++) {
+            TEST_ASSERT(LANG_PARSE(api[i].mixed[k], "\"fr\""));
+            TEST_ASSERT(strstr(r.prompt_text, "Omit them silently") && !strstr(r.prompt_text, "Traduis"));
+            TEST_ASSERT(!strstr(r.prompt_text, "Conserve le code") && r.continuation_count == 0);
+            request_free(&r);
+        }
+        /* "auto" and null are the same as no field. */
+        snprintf(body, sizeof(body), "{%s}", api[i].user);
+        TEST_ASSERT(api[i].parse(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)) && !r.response_language);
+        char *plain = xstrdup(r.prompt_text);
+        request_free(&r);
+        static const char *const off[] = {"\"auto\"", "null"};
+        for (size_t k = 0; k < sizeof(off) / sizeof(off[0]); k++) {
+            TEST_ASSERT(LANG_PARSE(api[i].user, off[k]));
+            TEST_ASSERT(!r.response_language && !strcmp(r.prompt_text, plain));
+            request_free(&r);
+        }
+        free(plain);
+        TEST_ASSERT(!LANG_PARSE(api[i].user, "\"unknown\"") && strstr(err, "unsupported response_language"));
+        TEST_ASSERT(!LANG_PARSE(api[i].user, "123") && strstr(err, "unsupported response_language"));
+#undef LANG_PARSE
+    }
+}
+
+/* The renderers that split tool results from the user's text keep a plain string, once, and skip blanks. */
+static void test_tool_result_with_string(void) {
+    for (int blank = 0; blank < 2; blank++) {
+        char body[256];
+        snprintf(body, sizeof(body), "[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c\","
+                 "\"content\":\"done\"},\"%s\"]}]", blank ? " " : "Go on");
+        const char *p = body;
+        chat_msgs msgs = {0};
+        TEST_ASSERT(parse_anthropic_messages(&p, &msgs));
+        char *text[] = {
+            render_qwen4_chat_prompt_text(&msgs, NULL, NULL, P36_THINK_NONE, false, true),
+            render_inkling2_chat_prompt_text(&msgs, NULL, P36_THINK_NONE, false),
+            render_mg_chat_prompt_text(&msgs, NULL, P36_THINK_NONE, false, true),
+        };
+        static const char *const user[] = {"<|im_start|>user\n", "<|message_user|>", NULL};
+        for (size_t i = 0; i < sizeof(text) / sizeof(text[0]); i++) {
+            const char *at = strstr(text[i], "Go on");
+            TEST_ASSERT(strstr(text[i], "done") && (at != NULL) == !blank);
+            TEST_ASSERT(!at || !strstr(at + 1, "Go on"));
+            if (user[i]) TEST_ASSERT((strstr(text[i], user[i]) != NULL) == !blank);
+            free(text[i]);
+        }
+        chat_msgs_free(&msgs);
+    }
+}
+
 static void test_request_disk_cache(void) {
     char err[160];
     request r;
@@ -1131,6 +1235,8 @@ static void test_muse_glimmer_prompt_and_output(void) {
 static void p36_server_unit_tests_run(void) {
     test_request_disk_cache();
     test_response_language();
+    test_response_language_apis();
+    test_tool_result_with_string();
     test_response_format_parse();
     test_qwen4_official_prompt();
     test_inkling2_prompt_and_tool_round();

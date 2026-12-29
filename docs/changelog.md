@@ -5,6 +5,13 @@
 - `null` in `thinking_budget`, `thinking_budget_tokens`, `reasoning_budget_tokens` or
   `thinking.budget_tokens` is now the same as leaving that key out. The server refused the
   request with HTTP 400.
+- `/v1/messages` and `/v1/responses` accept `response_language`, with the same effect as in
+  `/v1/chat/completions`. They ignored it without an error.
+- With `response_language`, a request that has only tool results can continue the live image
+  context again, on the Qwen formats before Qwen4, unless it asks for prose in another language. The
+  added language message made it look like a new conversation.
+- `/v1/messages`: a plain string next to a `tool_result` block is the user's text. The Qwen4,
+  Inkling-2 and Muse-Glimmer prompts dropped it.
 
 ## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
 

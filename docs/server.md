@@ -663,13 +663,16 @@ schemas; GBNF grammar constraints; constraint-aware drafting.
 
 All fields are optional and ignored unless sent:
 
-- `response_language` (string) requests a language for the final answer. For
+- `response_language` (string) requests a language for the final answer.
+  `/v1/messages` and `/v1/responses` accept it too, with the same effect. For
   example, send
   `{"messages":[{"role":"user","content":"Why is the sky blue?"}],"response_language":"ja"}`.
   Supported codes are `ar`, `de`, `el`, `en`, `es`, `fr`, `hi`, `it`, `ja`,
   `ko`, `pt`, `ru`, `uk`, `vi`, and `zh` (case-insensitive). Omit the field, or
   send `"auto"` or `null`, to keep the original prompt and sampler. Other
-  values return HTTP 400. JSON output gets no system instruction and no
+  values return HTTP 400. Exception: a request with only tool results that
+  continues a live image context keeps the language of that context when it asks
+  for no other. JSON output gets no system instruction and no
   reminder, but its strings are checked too. Strict mode skips keys of objects with
   `"additionalProperties": false` and string values set by `enum` or `const`.
   For prose, the server adds a fixed system instruction. Except for Korean, it

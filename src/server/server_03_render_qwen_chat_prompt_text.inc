@@ -531,7 +531,7 @@ static char *render_inkling2_chat_prompt_text(const chat_msgs *msgs,
                     append_inkling2_multimodal_msg(&out, pfx.ptr, raw, &m->images, failures);
                     buf_free(&pfx);
                 }
-                if (m->other_text && m->other_text[0]) {
+                if (text_has_trimmed_content(m->other_text)) {
                     char *content = chat_content_text(m->other_text, true, &thinking);
                     failures = 0;
                     append_inkling2_multimodal_msg(&out, "<|message_user|>", content,

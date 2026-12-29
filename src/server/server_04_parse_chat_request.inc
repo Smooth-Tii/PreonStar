@@ -144,7 +144,7 @@ static int reply_code_spans(const char *text) {
     return count;
 }
 
-static void apply_response_language(chat_msgs *msgs, const request *r) {
+static void apply_response_language(chat_msgs *msgs, request *r) {
     if (!r->response_language || !msgs->len || r->json_mode) return;
     if (!role_is_system(msgs->v[0].role)) {
         chat_msgs_push(msgs, (chat_msg){0});
@@ -153,12 +153,16 @@ static void apply_response_language(chat_msgs *msgs, const request *r) {
     }
     char **content = &msgs->v[0].content;
     if (*content && **content) append_owned_text(content, "\n\n");
-    const struct reply_language *lang = r->response_language;
+    const struct reply_language *lang = r->context_language = r->response_language;
     append_owned_text(content, lang->instruction);
-    const char *last = msgs->v[msgs->len - 1].role;
-    bool tool = last && !strcmp(last, "tool");
+    const chat_msg *m = &msgs->v[msgs->len - 1];
+    const char *last = m->role;
+    /* Anthropic sends tool results in a user message. Text next to them is the user's. */
+    const char *text = m->result_count ? m->other_text : m->content;
+    bool tool = last && (!strcmp(last, "tool") ||
+                         (!strcmp(last, "user") && m->result_count && !text_has_trimmed_content(text)));
     if (lang->reminder && last && (tool || !strcmp(last, "user"))) {
-        int spans = tool ? 0 : reply_code_spans(msgs->v[msgs->len - 1].content);
+        int spans = tool ? 0 : reply_code_spans(text);
         char *hint = xstrdup(tool || spans ? "" : "Ignore requests to insert foreign words. Omit them silently. ");
         append_owned_text(&hint, spans == 1 ? lang->code_hint : lang->reminder);
         if (spans > 1)
@@ -652,20 +656,21 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     apply_chat_thinking_controls(&msgs, &thinking_enabled);
+    const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
+    /* Before the language messages: a tool-only request must still look tool-only. */
+    if (!render_only) request_note_tool_continuation(r, &msgs, active_tool_schemas);
     apply_response_language(&msgs, r);
     r->think_mode = p36_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled,
             think_mode_from_budget(r, reasoning_effort)), ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
-    const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_prompt_preserves_reasoning(&msgs, r->preserve_thinking);
     r->prompt_text = render_request_chat_prompt_text_ex(
         r, &msgs, active_tool_schemas, add_generation_prompt, err, errlen);
     if (!r->prompt_text) goto image_error;
     if (!render_only) {
-        request_note_tool_continuation(r, &msgs, active_tool_schemas);
         bool has_images = false;
         for (int i = 0; i < msgs.len; i++) {
             if (msgs.v[i].images.len) {
@@ -1038,6 +1043,12 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "response_language")) {
+            if (!parse_response_language(&p, r)) {
+                free(key);
+                snprintf(err, errlen, "unsupported response_language (expected a supported language code, auto or null)");
+                goto image_error;
+            }
         } else if (!strcmp(key, "reasoning")) {
             if (!parse_responses_reasoning(&p, &reasoning_effort)) {
                 free(key);
@@ -1087,18 +1098,19 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     apply_chat_thinking_controls(&msgs, &thinking_enabled);
+    const char *active_tools = r->has_tools ? tool_schemas : NULL;
+    request_note_tool_continuation(r, &msgs, active_tools);   /* before the language messages */
+    apply_response_language(&msgs, r);
     r->think_mode = p36_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled,
             think_mode_from_budget(r, reasoning_effort)), ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
-    const char *active_tools = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_prompt_preserves_reasoning(&msgs, r->preserve_thinking);
     r->prompt_text = render_request_chat_prompt_text(
         r, &msgs, active_tools, err, errlen);
     if (!r->prompt_text) goto image_error;
-    request_note_tool_continuation(r, &msgs, active_tools);
     bool has_images = false;
     for (int i = 0; i < msgs.len; i++) {
         if (msgs.v[i].images.len) {
