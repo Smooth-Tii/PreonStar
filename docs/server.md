@@ -608,16 +608,47 @@ ignored or downgraded:
 
 - `type`: `"object"`, `"array"`, `"string"`, `"number"`, `"integer"`,
   `"boolean"`, `"null"`, or an array of those strings. The top-level schema
-  must allow `"object"` (the answer is a JSON object).
+  must allow `"object"` or `"array"`. The answer is always one
+  of these two. When the top level has no `type`, `properties` or `items`, it is
+  an object; send `"type": "array"` for an array.
 - `properties`, `required`, `additionalProperties` (`true`/`false` only),
   `items` (single schema; without `type` it implies an array node).
+- `minItems`, `maxItems`: a comma is refused when there is no room for another
+  element, and `]` is refused before `minItems`.
+- `minLength`, `maxLength`: Unicode code points of the decoded string. At
+  `maxLength` the string can only close, so a long text is cut there. Next to
+  `enum`/`const`, the strings outside the limits are dropped.
+- `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numbers): every
+  digit is checked, so `3` is refused for a range of 10 to 25 and `1` is not.
+  The bounds are compared as exact decimals. A bound with more than 18 decimals
+  is refused, and so are bounds that do not fit in 64 bits (without the sign)
+  when they are written with the same number of decimals. A number with a bound
+  is written without an exponent, and as `0`, not `-0`, when the minimum is 0.
+  An `integer` is never written as `1.0`. After an excluded bound, as in `0.000`
+  for an `exclusiveMinimum` of 0, the zeros past the decimals of the bounds are
+  limited to 18 after 0 and 6 after another bound, so that the number ends. A
+  client that reads numbers as doubles can still round a long one onto a bound.
+- A limit alone does not imply a type: without `type`, `{"minimum": 1}` still
+  allows a string.
+- Stricter than JSON Schema: a limit on a type that the node does not allow is
+  refused, not ignored. Limits that no value can meet remove that type. When no
+  type is left, the schema is refused, also for an optional property.
+- Limits steer the text and do not correct the value. The answer can meet the
+  schema, end with `finish_reason: "stop"`, and still be wrong, and the response
+  does not report this. With a maximum of 100, `150` can end at `15`; with a
+  minimum of 0, `1e-5` can end at `1`. `minItems` and `minLength` can make the
+  model invent content, and `maxLength` can cut a sentence. When a wrong value
+  matters, leave the limit out and check it in the client. A large minimum can
+  end with `finish_reason: "length"`.
+- With `response_language`, a token that replaces one over a limit is not checked
+  for the language.
 - `enum` / `const` for **string, boolean and null** values only (number
   enum/const is refused; `const` compiles to a one-entry `enum`). The node
   must have exactly one scalar type. Enum strings are byte-matched, so they
   must be emitted without JSON escapes.
 - Annotations are accepted and ignored: `title`, `description`, `$schema`,
   `$id`, `id`, `$comment`, `default`, `examples`, `name`, `strict`.
-- Limits: schema nesting ≤ 16, ≤ 64 properties or enum values per node,
+- Limits: ≤ 8192 subschemas with the top level, schema nesting ≤ 16, ≤ 64 properties or enum values per node,
   property names and enum strings ≤ 63 bytes and free of characters that need
   JSON escaping in the output (`"`, `\`, control bytes). Output nesting deeper
   than 16 open containers is rejected.
@@ -628,9 +659,7 @@ ignored or downgraded:
   and are not stored in the fixed-size rollback snapshots.
 
 Refused (HTTP 400 with the reason): `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`/
-`not`, `if`/`then`/`else`, `pattern`, `format`, numeric bounds
-(`minimum`/`maximum`/`multipleOf`), `minLength`/`maxLength`,
-`minItems`/`maxItems`/`uniqueItems`, `propertyNames`, `patternProperties`,
+`not`, `if`/`then`/`else`, `pattern`, `format`, `multipleOf`, `uniqueItems`, `propertyNames`, `patternProperties`,
 `dependencies`, tuple-form `items`, schema-form `additionalProperties`, and
 any other unknown keyword.
 
@@ -652,7 +681,7 @@ costs one rewind + re-pick; greedy decoding without penalties is exact, while
 sampled decoding after a cut can deviate slightly from an uninterrupted decode
 (the restored logits row may carry the cycle's penalty finalization).
 
-A drafted EOS before the outer object closes goes back to the constrained pick without another draw.
+A drafted EOS before the outer object or array closes goes back to the constrained pick without another draw.
 
 Deferred (not in this slice): pooled `--qpool` heads refuse strict schemas
 (the remote worker only serves the generic JSON pick); generic

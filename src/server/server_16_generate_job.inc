@@ -1125,7 +1125,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             }
             if (how == 3 && !p36_js_complete(&js_st)) {
                 finish = "error";
-                snprintf(err, sizeof(err), "json schema: no token continues the object");
+                snprintf(err, sizeof(err), "json schema: no token continues the answer");
                 break;
             }
             if (how != 0)

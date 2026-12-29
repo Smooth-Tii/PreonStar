@@ -12,6 +12,12 @@
   added language message made it look like a new conversation.
 - `/v1/messages`: a plain string next to a `tool_result` block is the user's text. The Qwen4,
   Inkling-2 and Muse-Glimmer prompts dropped it.
+- Strict `json_schema` supports `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`,
+  `exclusiveMinimum` and `exclusiveMaximum`. The top level can also be an array. Before, a schema with
+  one of these was refused with HTTP 400. A top level that allows both an object and an array gave
+  an object only; it can now give an array.
+- A request with `response_format` twice no longer leaks the first strict schema. A strict schema can
+  have at most 8192 subschemas.
 
 ## v2026.12.27 — Standalone CUDA, distributed Qwen4, vision layer streaming, and server fixes (#49-#72)
 

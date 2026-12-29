@@ -103,8 +103,7 @@ static void test_compile_accept(void) {
 
 static void test_compile_reject(void) {
     const char *bad[] = {
-        "{\"type\":\"array\"}",                                     /* top level not object */
-        "{\"type\":\"string\"}",
+        "{\"type\":\"string\"}",                                    /* top level not object or array */
         "{\"type\":\"object\",\"pattern\":\"^x\"}",                 /* unsupported keyword */
         "{\"type\":\"object\",\"format\":\"email\"}",
         "{\"type\":\"object\",\"minimum\":1}",
@@ -113,7 +112,6 @@ static void test_compile_reject(void) {
         "{\"type\":\"object\",\"properties\":{\"a\":{\"anyOf\":[{}]}}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"allOf\":[{}]}}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"not\":{}}}}",
-        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":1}}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}", /* tuple items */
         "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}",  /* schema form */
         "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"b\"]}", /* unknown required */
@@ -582,6 +580,295 @@ static void test_try_consistency(void) {
     p36_js_schema_free(&sch);
 }
 
+static void test_item_counts(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[]", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1,2,3]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1,2,3,", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":3}}}", "{\"a\":[1,2,", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":0}}}", "{\"a\":[]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":0}}}", "{\"a\":[1", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2}}}}", "{\"a\":[[1,2]]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2}}}}", "{\"a\":[[1]", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2}}}}", "{\"a\":[[1,2],", 0},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"string\"],\"minItems\":2}}}", "{\"a\":\"x\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"string\"],\"minItems\":2}}}", "{\"a\":[\"x\"]", 0},
+        {"{\"properties\":{\"a\":{\"minItems\":2}}}", "{\"a\":1}", 2},
+        {"{\"properties\":{\"a\":{\"minItems\":2}}}", "{\"a\":[1]", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":9999999999}}}", "{\"a\":[1,2]}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"array\",\"maxItems\":1.0}}}", "{\"a\":[1,", 0},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"null\"],\"minItems\":3,\"maxItems\":2}}}", "{\"a\":null}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"null\"],\"minItems\":3,\"maxItems\":2}}}", "{\"a\":[", 0},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    CHECK(!compiles("{\"type\":\"object\",\"minItems\":1}"), "minItems on an object");
+    CHECK(!compiles("{\"minItems\":-1}") && !compiles("{\"minItems\":1.5}") && !compiles("{\"minItems\":01}"), "bad count");
+    CHECK(!compiles("{\"minItems\":\"1\"}") && !compiles("{\"minItems\":}"), "count of another type");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":2}}}"), "empty count range");
+    CHECK(!compiles("{\"minItems\":99999999999999999999}") && !compiles("{\"minItems\":1e}") &&
+          !compiles("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"minItems\":4294967295}}}"), "count out of range");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"minItems\":1,\"minItems\":1}}}"), "duplicate minItems");
+}
+
+static void test_string_length(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"x\"", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"xy\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"xyz\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"xyzw", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한국어\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한국어요", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한\"", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"\\n\\u0041\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"\\n\"", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"abc\\", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ude00\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\n", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\u0", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ud8", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\uDC", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ude00x", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"😀\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"😀\\", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":2}}}", "{\"a\":\"\\ud83d\\ude00\"", 0},
+        {"{\"properties\":{\"a\":{\"enum\":[\"a\",\"한국\",\"abcd\"],\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"한국\"}", 2},
+        {"{\"properties\":{\"a\":{\"enum\":[\"a\",\"한국\",\"abcd\"],\"minLength\":2,\"maxLength\":3}}}", "{\"a\":\"a", 0},
+        {"{\"properties\":{\"a\":{\"type\":[\"string\",\"null\"],\"minLength\":1}}}", "{\"a\":null}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":0}}}", "{\"a\":\"\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ude00\\", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud800\\udc00\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":2}}}", "{\"a\":\"\\ud83dx\\", 0},
+        {"{\"properties\":{\"a\":{\"enum\":[\"abc\"],\"maxLength\":3}}}", "{\"a\":\"abc\"}", 2},
+        {"{\"properties\":{\"a\":{\"enum\":[\"abc\",\"abcd\"],\"maxLength\":3}}}", "{\"a\":\"abcd", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ude00\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":1}}}", "{\"a\":\"\\ud83d\\ud83d", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":2}}}", "{\"a\":\"\\ud83d\\ud83d\\ude00\"}", 2},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    CHECK(!run(t[0].schema, "{\"a\":\"\x80", NULL) && !run(t[0].schema, "{\"a\":\"\xed\x95\"", NULL),
+          "a counted string must be UTF-8");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"type\":\"integer\",\"minLength\":1}}}"), "minLength on an integer");
+    CHECK(!compiles("{\"properties\":{\"a\":{\"enum\":[\"a\"],\"minLength\":2}}}"), "no enum value left");
+}
+
+static void test_number_bounds(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":1", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":1}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":3", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":25}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":26", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":100", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":-", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":10.", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":25}}}", "{\"a\":1e", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.4", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.5}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.50}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":0.51}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":1.999}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":2", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":0.5,\"exclusiveMaximum\":2}}}", "{\"a\":1e", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":1", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1.4999}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1.5}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-1.51", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":-1.5,\"maximum\":-1}}}", "{\"a\":-0", 0},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":3}", 2},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":2}", 0},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":25}", 2},
+        {"{\"properties\":{\"a\":{\"minimum\":3}}}", "{\"a\":\"x\"}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":1.2,\"exclusiveMaximum\":3}}}", "{\"a\":2}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":1.2,\"exclusiveMaximum\":3}}}", "{\"a\":3", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0}}}", "{\"a\":-", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0}}}", "{\"a\":99999999999999999999999}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":9223372036854775807}}}", "{\"a\":9223372036854775807}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":9223372036854775807}}}", "{\"a\":9223372036854775808", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5e2,\"maximum\":1E+2}}}", "{\"a\":-150}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5e2,\"maximum\":1E+2}}}", "{\"a\":101", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":1,\"exclusiveMinimum\":1}}}", "{\"a\":1}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"maximum\":1e-18}}}", "{\"a\":0.000000000000000001}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-9223372036854775808}}}", "{\"a\":-9223372036854775808}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-9223372036854775808}}}", "{\"a\":-9223372036854775809", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":18446744073709551615}}}", "{\"a\":18446744073709551615}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":18446744073709551615}}}", "{\"a\":18446744073709551616", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":9223372036854775807}}}", "{\"a\":9223372036854775807}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":9223372036854775807}}}", "{\"a\":9223372036854775808}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0.1,\"maximum\":1000000000000000000}}}", "{\"a\":0", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0.1,\"maximum\":1000000000000000000}}}", "{\"a\":1000000000000000000}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"integer\",\"null\"],\"minimum\":2,\"maximum\":1}}}", "{\"a\":null}", 2},
+        {"{\"properties\":{\"a\":{\"type\":[\"integer\",\"null\"],\"minimum\":2,\"maximum\":1}}}", "{\"a\":1", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}", "{\"a\":0.000000000000000000", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}", "{\"a\":0.0000000000000000000", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}", "{\"a\":0.000000000000000001}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":1}}}", "{\"a\":1.0000001}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":1}}}", "{\"a\":1.0000000", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":1}}}", "{\"a\":1.00000000000000000000000}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":-0.5}}}", "{\"a\":-0.5000000", 1},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":-0.5}}}", "{\"a\":-0.50000000", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMaximum\":0}}}", "{\"a\":0", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMaximum\":0}}}", "{\"a\":-1}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":5,\"exclusiveMinimum\":3}}}", "{\"a\":4}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMinimum\":3,\"minimum\":2}}}", "{\"a\":3}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"maximum\":1}}}", "{\"a\":1.01", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":1.5}}}", "{\"a\":1.4", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5}}}", "{\"a\":-2}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":-1.5}}}", "{\"a\":-1}", 2},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":0}}}", "{\"a\":-0}", 0},
+        {"{\"properties\":{\"a\":{\"type\":\"number\",\"exclusiveMaximum\":0}}}", "{\"a\":-0.1}", 2},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    /* A prefix is accepted when a number in the range starts with it, and only then. */
+    for (int lo = -12; lo <= 105; lo += lo < 12 ? 1 : 31) {
+        for (int hi = lo; hi <= lo + 115; hi += 5) {
+            char schema[160];
+            snprintf(schema, sizeof(schema),
+                     "{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":%d,\"maximum\":%d}}}", lo, hi);
+            for (int n = -30; n <= 230; n++) {
+                char prefix[16], text[40], number[16];
+                snprintf(prefix, sizeof(prefix), "%d", n);
+                bool want = false;
+                for (int k = lo; k <= hi && !want; k++) {
+                    snprintf(number, sizeof(number), "%d", k);
+                    want = !strncmp(number, prefix, strlen(prefix));
+                }
+                snprintf(text, sizeof(text), "{\"a\":%s", prefix);
+                CHECK(run(schema, text, NULL) == want, text);
+                strcat(text, "}");
+                CHECK(run_done(schema, text) == (n >= lo && n <= hi), text);
+            }
+        }
+    }
+    /* Zeros that only the exponent takes back: the bound is 10, then 1.5. */
+    static char zeros[10002], longer[10200];
+    memset(zeros, '0', sizeof(zeros) - 1);
+    snprintf(longer, sizeof(longer), "{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1%se-10000}}}", zeros);
+    CHECK(!run_done(longer, "{\"a\":9}") && run_done(longer, "{\"a\":10}"), "long mantissa and exponent");
+    snprintf(longer, sizeof(longer), "{\"properties\":{\"a\":{\"type\":\"integer\",\"maximum\":1.5%s}}}", zeros);
+    CHECK(!run_done(longer, "{\"a\":14}") && run_done(longer, "{\"a\":1}"), "long fraction");
+    static const char *const bad[] = {
+        "\"type\":\"integer\",\"minimum\":1.2,\"maximum\":1.8", "\"type\":\"number\",\"minimum\":2,\"maximum\":1",
+        "\"type\":\"number\",\"minimum\":1,\"exclusiveMaximum\":1", "\"minimum\":18446744073709551616", "\"minimum\":1e-19",
+        "\"minimum\":0.1,\"maximum\":9223372036854775807", "\"minimum\":1e99999999999", "\"minimum\":true",
+        "\"exclusiveMinimum\":true", "\"minimum\":\"1\"", "\"minimum\":1,\"minimum\":1", "\"minimum\":-",
+        "\"type\":\"string\",\"minimum\":1", "\"multipleOf\":2",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char schema[160];
+        snprintf(schema, sizeof(schema), "{\"properties\":{\"a\":{%s}}}", bad[i]);
+        CHECK(!compiles(schema), bad[i]);
+    }
+}
+
+static void test_root_array(void) {
+    /* want: 0 refused, 1 accepted prefix, 2 complete */
+    static const struct { const char *schema, *text; int want; } t[] = {
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", " [ \"a\", \"b\" ] ", 2},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "[\"a\",\"b\",", 0},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "[]", 0},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "{", 0},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}", "[1", 0},
+        {"{\"items\":{\"type\":\"object\",\"properties\":{\"a\":{}},\"required\":[\"a\"]}}", "[{\"a\":[1]},{\"a\":2}]", 2},
+        {"{\"items\":{\"type\":\"object\",\"properties\":{\"a\":{}},\"required\":[\"a\"]}}", "[{}", 0},
+        {"{\"type\":[\"array\",\"object\"]}", "{\"a\":1}", 2},
+        {"{\"type\":[\"array\",\"object\"]}", "[1]", 2},
+        {"{\"type\":[\"object\",\"null\"]}", "[", 0},
+        {"{\"type\":[\"array\",\"object\",\"string\",\"number\",\"integer\",\"boolean\",\"null\"]}", "[1]", 2},
+        {"{\"properties\":{\"a\":{}},\"items\":{}}", "[1]", 2},
+        {"{}", "[", 0},
+        {"{\"type\":\"array\"}", "[1][", 0},
+        {"{\"type\":\"array\"}", "\"a\"", 0},
+        {"{\"type\":\"array\"}", "    [            1]", 2},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        bool done = false;
+        const bool ok = run(t[i].schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+    /* A snapshot before the bracket restores the start of the answer. */
+    p36_js_schema sch;
+    CHECK(p36_js_compile("{\"type\":\"array\"}", 16, &sch), "array schema");
+    p36_js_state st;
+    p36_js_snapshot snap;
+    p36_js_init(&st, &sch);
+    p36_js_snapshot_take(&snap, &st, 7);
+    CHECK(p36_js_try(&st, "[true", 5, &st) && p36_js_snapshot_restore(&st, &snap), "restore a root array");
+    bool done = p36_js_try(&st, "[1]", 3, &st) && p36_js_complete(&st);
+    CHECK(done, "the start state is back");
+    p36_js_schema_free(&sch);
+}
+
+/* n subschemas below the root, 64 properties for each of up to 64 objects in each of three branches. */
+static bool compiles_nodes(int n) {
+    static char big[400000];
+    size_t at = (size_t)snprintf(big, sizeof(big), "{\"properties\":{");
+    for (int b = 0; n > 0; b++) {
+        n--;
+        at += (size_t)snprintf(big + at, sizeof(big) - at, "%s\"b%d\":{\"properties\":{", b ? "," : "", b);
+        for (int o = 0; o < 64 && n > 0; o++) {
+            n--;
+            at += (size_t)snprintf(big + at, sizeof(big) - at, "%s\"o%d\":{\"properties\":{", o ? "," : "", o);
+            for (int k = 0; k < 64 && n > 0; k++, n--)
+                at += (size_t)snprintf(big + at, sizeof(big) - at, "%s\"p%d\":{}", k ? "," : "", k);
+            at += (size_t)snprintf(big + at, sizeof(big) - at, "}}");
+        }
+        at += (size_t)snprintf(big + at, sizeof(big) - at, "}}");
+    }
+    snprintf(big + at, sizeof(big) - at, "}}");
+    return compiles(big);
+}
+
+static void test_schema_size(void) {
+    CHECK(compiles_nodes(P36_JS_MAX_NODES - 1), "the largest schema");
+    CHECK(!compiles_nodes(P36_JS_MAX_NODES), "one subschema too many");
+    const char *name = "{\"properties\":{\"a\":{}},\"required\":[\"0123456789012345678901234567890123456789012345678901234567890123\"]}";
+    p36_js_schema sch;
+    CHECK(!p36_js_compile(name, strlen(name), &sch) && strstr(sch.err, "too long"), "a long name in required");
+    p36_js_schema_free(&sch);
+}
+
+/* Values of different kinds one after the other: nothing of the last one may count for the next. */
+static void test_value_sequence(void) {
+    static const struct { const char *items, *text; int want; } t[] = {
+        {"\"type\":[\"boolean\",\"string\"],\"maxLength\":3", "[true,\"abc\",false,\"\"]", 2},
+        {"\"type\":\"string\",\"maxLength\":1", "[\"\\ud83d\",\"\\ude00x", 0},
+        {"\"type\":\"integer\",\"minimum\":-1,\"maximum\":5", "[-1,5]", 2},
+        {"\"type\":\"number\",\"minimum\":0,\"maximum\":20", "[0.5,30", 0},
+        {"\"type\":\"integer\",\"minimum\":10", "[99999999999999999999999,5]", 0},
+        {"\"type\":\"number\",\"exclusiveMinimum\":0", "[0.5,0]", 0},
+        {"\"type\":[\"number\",\"string\",\"array\",\"boolean\"],\"minimum\":-2,\"maximum\":2,\"maxLength\":1",
+         "[\"\\u0041\",-1.21,\"\",false,\"한\",[0,1],[2],\"\",2]", 2},
+        {"\"type\":[\"number\",\"array\"],\"minimum\":1,\"maxItems\":1", "[[7],[7,", 0},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char schema[256];
+        bool done = false;
+        snprintf(schema, sizeof(schema), "{\"type\":\"array\",\"items\":{%s}}", t[i].items);
+        const bool ok = run(schema, t[i].text, &done);
+        CHECK((ok ? done ? 2 : 1 : 0) == t[i].want, t[i].text);
+    }
+}
+
 int main(void) {
     test_compile_accept();
     test_compile_reject();
@@ -593,6 +880,12 @@ int main(void) {
     test_pick();
     test_snapshot_rewind_pairing();
     test_try_consistency();
+    test_item_counts();
+    test_string_length();
+    test_number_bounds();
+    test_root_array();
+    test_schema_size();
+    test_value_sequence();
     printf("test_json_schema: %d checks, %d failures\n", total, fails);
     return fails ? 1 : 0;
 }
