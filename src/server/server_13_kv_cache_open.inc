@@ -418,7 +418,7 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
     if (!ok) {
         server_log(P36_LOG_KVCACHE, "p36-server: kv cache store failed (%s): %s save=%.1f ms",
                    reason,
-                   saved_errno ? strerror(saved_errno) : (err[0] ? err : "unknown error"),
+                   err[0] ? err : (saved_errno ? strerror(saved_errno) : "unknown error"),
                    save_ms);
         unlink(tmp);
     } else {

@@ -1602,6 +1602,14 @@ uint32_t p36_engine_prefill_chunk(p36_engine *e) {
     return e->cpu_prefill_cap;
 }
 
+p36_kv_cache_type p36_engine_cache_type_k(const p36_engine *e) {
+    return e ? e->cache_type_k : P36_KV_CACHE_F16;
+}
+
+p36_kv_cache_type p36_engine_cache_type_v(const p36_engine *e) {
+    return e ? e->cache_type_v : P36_KV_CACHE_F16;
+}
+
 bool p36_engine_is_qwen38(p36_engine *e) {
     return e && e->variant == P36_VARIANT_27B;
 }

@@ -216,6 +216,8 @@ int p36_engine_model_id(p36_engine *e);
 /* Effective prefill chunk (tokens per forward pass): chunk boundaries decide the
  * floating-point schedule, so cache checkpoints must land on multiples of it. */
 uint32_t p36_engine_prefill_chunk(p36_engine *e);
+p36_kv_cache_type p36_engine_cache_type_k(const p36_engine *e);
+p36_kv_cache_type p36_engine_cache_type_v(const p36_engine *e);
 typedef struct {
     const char *name;
     const char *arguments_json;

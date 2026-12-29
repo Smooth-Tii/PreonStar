@@ -60,8 +60,8 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
     p36_ramkv_match why = P36_RAMKV_NO_ENTRY;
     const int idx = p36_ramkv_pool_find(&s->ramkv, s->ramkv_ident,
                                         (uint32_t)quant_bits,
-                                        (uint32_t)s->engine_opt.cache_type_k,
-                                        (uint32_t)s->engine_opt.cache_type_v,
+                                        (uint32_t)p36_engine_cache_type_k(s->engine),
+                                        (uint32_t)p36_engine_cache_type_v(s->engine),
                                         p36_engine_prefill_chunk(s->engine),
                                         req->prompt.v, (uint32_t)req->prompt.len,
                                         &why);
@@ -203,8 +203,8 @@ static void server_ramkv_capture(server *s, server_slot *slot,
     } else {
         p36_ramkv_key key;
         p36_ramkv_key_init(&key, s->ramkv_ident, (uint32_t)quant_bits,
-                           (uint32_t)s->engine_opt.cache_type_k,
-                           (uint32_t)s->engine_opt.cache_type_v,
+                           (uint32_t)p36_engine_cache_type_k(s->engine),
+                           (uint32_t)p36_engine_cache_type_v(s->engine),
                            p36_engine_prefill_chunk(s->engine),
                            prompt->v, (uint32_t)n);
         char *buf = NULL;

@@ -11,6 +11,8 @@ static const int *g_script;     /* what the model says, one token per position a
 static int g_script_len, g_prompt_len;
 static int g_pos, g_sync_calls, g_spec_calls;
 static bool g_head_remote;
+static p36_kv_cache_type g_cache_k = P36_KV_CACHE_F16, g_cache_v = P36_KV_CACHE_F16;
+static uint32_t g_prefill_chunk = 1024u;
 
 static int script_at(int pos) {
     const int i = pos - g_prompt_len;
@@ -53,7 +55,9 @@ static bool fake_false_engine(p36_engine *e) { (void)e; return false; }
 static bool fake_true_engine(p36_engine *e) { (void)e; return true; }
 static bool fake_head_remote(p36_engine *e) { (void)e; return g_head_remote; }
 static int fake_drafts(p36_engine *e) { (void)e; return 4; }
-static uint32_t fake_chunk(p36_engine *e) { (void)e; return 1024; }
+static uint32_t fake_chunk(p36_engine *e) { (void)e; return g_prefill_chunk; }
+static p36_kv_cache_type fake_cache_k(const p36_engine *e) { (void)e; return g_cache_k; }
+static p36_kv_cache_type fake_cache_v(const p36_engine *e) { (void)e; return g_cache_v; }
 static int fake_same_token(p36_session *s, int token) { (void)s; return token; }
 
 static int fake_sample(p36_session *s, float t, int k, float p, float m, const int *v, int n, float pp, float fp,
@@ -117,6 +121,9 @@ static int fake_speculative(p36_session *s, int t0, int max, int eos, const p36_
 #define p36_engine_spec_enabled fake_true_engine
 #define p36_engine_mtp_draft_tokens fake_drafts
 #define p36_engine_prefill_chunk fake_chunk
+#define p36_engine_cache_type_k fake_cache_k
+#define p36_engine_cache_type_v fake_cache_v
+#define p36_engine_is_qwen4 fake_true_engine
 #define p36_pool_head_remote fake_head_remote
 #define p36_pool_json_supported fake_true_engine
 #define p36_pool_spec_supported fake_false_engine
@@ -196,9 +203,56 @@ static void test_schema_refused_before_prefill(void) {
     CHECK(g_sync_calls == 0, "no prefill");
 }
 
+/* Issue #77: --auto can pick SealKV after s.engine_opt was copied. server_kv_set_identity must key on
+ * the live engine's resolved cache types and prefill chunk so old non-SealKV checkpoints are not collided with. */
+static void test_kv_identity_uses_live_engine_sealkv(void) {
+    char tmp[] = "/tmp/p36-kv-id-XXXXXX";
+    int fd = mkstemp(tmp);
+    CHECK(fd >= 0, "create temp model file");
+    if (fd < 0) return;
+    const char body[] = "fake-model-bytes-for-kv-identity-test";
+    CHECK(write(fd, body, sizeof(body)) == (ssize_t)sizeof(body), "write temp model file");
+    close(fd);
+
+    int dummy_engine = 1;
+    server s;
+    memset(&s, 0, sizeof(s));
+    s.kv.enabled = true;
+    s.engine = (p36_engine *)&dummy_engine;
+    s.engine_opt.cache_type_k = P36_KV_CACHE_F16;
+    s.engine_opt.cache_type_v = P36_KV_CACHE_F16;
+    s.engine_opt.prefill_chunk = 0u;
+
+    g_cache_k = P36_KV_CACHE_F16;
+    g_cache_v = P36_KV_CACHE_F16;
+    g_prefill_chunk = 1024u;
+    server_kv_set_identity(&s, tmp);
+    char id_f16[64];
+    snprintf(id_f16, sizeof(id_f16), "%s", s.kv.ident);
+
+    g_cache_k = P36_KV_CACHE_SEALKV4;
+    g_cache_v = P36_KV_CACHE_SEALKV4;
+    g_prefill_chunk = 1024u;
+    server_kv_set_identity(&s, tmp);
+    char id_seal_1024[64];
+    snprintf(id_seal_1024, sizeof(id_seal_1024), "%s", s.kv.ident);
+
+    g_prefill_chunk = 512u;
+    server_kv_set_identity(&s, tmp);
+    char id_seal_512[64];
+    snprintf(id_seal_512, sizeof(id_seal_512), "%s", s.kv.ident);
+
+    CHECK(strcmp(id_f16, id_seal_1024) != 0, "auto SealKV gets a distinct KV disk key from F16");
+    CHECK(strcmp(id_seal_1024, id_seal_512) != 0, "SealKV KV disk key reflects live engine prefill chunk");
+    unlink(tmp);
+    g_cache_k = g_cache_v = P36_KV_CACHE_F16;
+    g_prefill_chunk = 1024u;
+}
+
 int main(void) {
     test_control_token_in_draft();
     test_schema_refused_before_prefill();
+    test_kv_identity_uses_live_engine_sealkv();
     if (fails) return 1;
     puts("test_server_decode: ok");
     return 0;

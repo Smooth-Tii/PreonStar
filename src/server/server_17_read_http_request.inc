@@ -1414,7 +1414,10 @@ static void server_kv_set_identity(server *s, const char *model_path) {
         sha1_final(&c, digest);
         hex20(digest, s->kv.ident);
     }
-    if (s->engine_opt.cache_type_k >= P36_KV_CACHE_SEALKV4) {
+    const p36_kv_cache_type cache_k = s->engine ? p36_engine_cache_type_k(s->engine) : s->engine_opt.cache_type_k;
+    const p36_kv_cache_type cache_v = s->engine ? p36_engine_cache_type_v(s->engine) : s->engine_opt.cache_type_v;
+    const uint32_t prefill_chunk = s->engine ? p36_engine_prefill_chunk(s->engine) : s->engine_opt.prefill_chunk;
+    if (cache_k >= P36_KV_CACHE_SEALKV4) {
         /* SealKV payloads load only into the same cache types and ring (prefill chunk).  The
          * store keeps a file whose text matches, even one that cannot load, so key them apart.
          * Other cache types keep their keys. */
@@ -1422,8 +1425,8 @@ static void server_kv_set_identity(server *s, const char *model_path) {
         sha1_ctx c;
         uint8_t digest[20];
         const int n = snprintf(tag, sizeof(tag), "sealkv-v1 %s %s chunk %u",
-                               p36_kv_cache_type_name(s->engine_opt.cache_type_k),
-                               p36_kv_cache_type_name(s->engine_opt.cache_type_v), s->engine_opt.prefill_chunk);
+                               p36_kv_cache_type_name(cache_k),
+                               p36_kv_cache_type_name(cache_v), prefill_chunk);
         sha1_init(&c);
         sha1_update(&c, s->kv.ident, 40);
         sha1_update(&c, tag, (size_t)n);
