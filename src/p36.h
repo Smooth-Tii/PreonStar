@@ -733,6 +733,7 @@ bool p36_pool_batch_mtp(p36_engine *e);
 /* Live Qwen4 pool status snapshot for telemetry, /qpool, /props, and startup/shutdown summaries. */
 typedef struct {
     int nw;
+    uint32_t n_layers;
     uint32_t cuts[2];
     char addr[2][128];
     uint32_t w_caps[2];

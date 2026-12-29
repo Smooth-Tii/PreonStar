@@ -1605,6 +1605,7 @@ static void test_qpool_telemetry_and_routes(void) {
     p36_pool_status ps;
     memset(&ps, 0, sizeof(ps));
     ps.nw = 1;
+    ps.n_layers = 48u;
     ps.cuts[0] = 20u;
     snprintf(ps.addr[0], sizeof(ps.addr[0]), "192.168.3.50:9921");
     ps.w_caps[0] = 1u | (5u << 8) | 2u | 4u | 8u | 16u;
@@ -1630,6 +1631,7 @@ static void test_qpool_telemetry_and_routes(void) {
     TEST_ASSERT(jb.ptr && strstr(jb.ptr, "\"enabled\":true") != NULL);
     TEST_ASSERT(strstr(jb.ptr, "\"mtp_load\":\"1:d,2:0\"") != NULL);
     TEST_ASSERT(strstr(jb.ptr, "\"addr\":\"192.168.3.50:9921\"") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"layers\":[20,48]") != NULL);
     TEST_ASSERT(strstr(jb.ptr, "\"mtp_draft\":5") != NULL);
     TEST_ASSERT(strstr(jb.ptr, "\"batch_mtp\":true") != NULL);
     buf_free(&jb);

@@ -593,16 +593,17 @@ int main(int argc, char **argv) {
         char lt[160];
         p36_mtp_load_format(&s.qpool_mtp_load, lt, sizeof(lt));
         if (p36_pool_get_status(engine, &ps)) {
+            const uint32_t nl = ps.n_layers ? ps.n_layers : 40u;
             if (ps.nw == 1) {
                 server_log(P36_LOG_DEFAULT,
-                           "p36-server: qpool topology: S0(local,%s) [0,%u) -> W0(%s) [%u,40)+head | sessions=%d ctx=%d chunk=%u",
-                           p36_backend_name(cfg.engine.backend), ps.cuts[0], ps.addr[0], ps.cuts[0],
+                           "p36-server: qpool topology: S0(local,%s) [0,%u) -> W0(%s) [%u,%u)+head | sessions=%d ctx=%d chunk=%u",
+                           p36_backend_name(cfg.engine.backend), ps.cuts[0], ps.addr[0], ps.cuts[0], nl,
                            slot_count, cfg.ctx_size, p36_engine_prefill_chunk(engine));
             } else {
                 server_log(P36_LOG_DEFAULT,
-                           "p36-server: qpool topology: S0(local,%s) [0,%u) -> W0(%s) [%u,%u) -> W1(%s) [%u,40)+head | sessions=%d ctx=%d chunk=%u",
+                           "p36-server: qpool topology: S0(local,%s) [0,%u) -> W0(%s) [%u,%u) -> W1(%s) [%u,%u)+head | sessions=%d ctx=%d chunk=%u",
                            p36_backend_name(cfg.engine.backend), ps.cuts[0], ps.addr[0], ps.cuts[0], ps.cuts[1],
-                           ps.addr[1], ps.cuts[1], slot_count, cfg.ctx_size, p36_engine_prefill_chunk(engine));
+                           ps.addr[1], ps.cuts[1], nl, slot_count, cfg.ctx_size, p36_engine_prefill_chunk(engine));
             }
             const uint32_t lc = ps.w_caps[ps.nw - 1];
             server_log(P36_LOG_DEFAULT,

@@ -1298,14 +1298,15 @@ static bool send_slots(server *s, int fd, bool fail_on_no_slot) {
 }
 
 static void append_qpool_stages_json(buf *b, const server *s, const p36_pool_status *ps) {
-    const uint32_t c0 = ps->nw >= 1 ? ps->cuts[0] : 40u;
+    const uint32_t nl = ps->n_layers ? ps->n_layers : 40u;
+    const uint32_t c0 = ps->nw >= 1 ? ps->cuts[0] : nl;
     const char *be = p36_backend_name(s->engine_opt.backend);
     buf_puts(b, "[{\"id\":0,\"role\":\"coordinator\",\"addr\":\"local\",\"backend\":");
     json_escape(b, be);
     buf_printf(b, ",\"layers\":[0,%u],\"head\":false}", c0);
     for (int k = 0; k < ps->nw && k < 2; k++) {
         const uint32_t lo = ps->cuts[k];
-        const uint32_t hi = (k == ps->nw - 1) ? 40u : ps->cuts[k + 1];
+        const uint32_t hi = (k == ps->nw - 1) ? nl : ps->cuts[k + 1];
         const uint32_t wc = ps->w_caps[k];
         const bool head = (k == ps->nw - 1);
         const bool cap_mtp = (wc & 1u) != 0u && ((wc >> 8) & 0xffu) > 1u;

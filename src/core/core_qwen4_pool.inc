@@ -2887,6 +2887,7 @@ bool p36_pool_get_status(p36_engine *e, p36_pool_status *out) {
     if (!Q || !out) return false;
     memset(out, 0, sizeof(*out));
     out->nw = Q->nw;
+    out->n_layers = P36_N_LAYER ? P36_N_LAYER : QS_N_LAYER;
     out->cuts[0] = Q->cut[0];
     out->cuts[1] = Q->cut[1];
     snprintf(out->addr[0], sizeof(out->addr[0]), "%s", Q->addr[0]);
