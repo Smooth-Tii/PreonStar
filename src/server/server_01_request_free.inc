@@ -125,12 +125,14 @@ static bool parse_thinking_control_value(const char **p, bool *thinking_enabled,
             free(type);
         } else if (!strcmp(key, "budget_tokens")) {
             double value;
-            if (!json_number(p, &value) || value < 0 || value > INT_MAX ||
-                value != (int)value) {
-                free(key);
-                return false;
+            json_ws(p);
+            if (!json_lit(p, "null")) {   /* null is the same as leaving the key out */
+                if (!json_number(p, &value) || value < 0 || value > INT_MAX || value != (int)value) {
+                    free(key);
+                    return false;
+                }
+                *thinking_budget = (int)value;
             }
-            *thinking_budget = (int)value;
         } else if (!json_skip_value(p)) {
             free(key);
             return false;

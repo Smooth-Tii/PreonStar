@@ -50,6 +50,60 @@ static void test_request_thinking_budget_names(void) {
         TEST_ASSERT(r.thinking_budget == pairs[i].want && r.thinking_budget_hard);
         request_free(&r);
     }
+    /* null is "not set" under any name: alone it leaves the default, and next to a number,
+     * in either order, the number stays, even when the null name has the higher rank. */
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char err[160], body[256];
+        request r;
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\": null}", names[i]);
+        TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 0 && !r.thinking_budget_hard);
+        request_free(&r);
+        for (size_t j = 0; j < sizeof(names) / sizeof(names[0]); j++) {
+            for (int null_first = 0; null_first < 2; null_first++) {
+                snprintf(body, sizeof(body), null_first
+                         ? "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\":null,\"%s\":7}"
+                         : "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"%s\":7,\"%s\":null}",
+                         names[null_first ? i : j], names[null_first ? j : i]);
+                TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+                TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
+                request_free(&r);
+            }
+        }
+    }
+    /* A server default stays, and the thinking object takes null too. */
+    {
+        static const char *const none[] = {
+            "\"thinking_budget\":null", "\"reasoning_budget_tokens\":null",
+            "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\": null}",
+        };
+        const int saved = g_default_thinking_budget;
+        g_default_thinking_budget = 512;
+        for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+            char err[160], body[256];
+            request r;
+            snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s}", none[i]);
+            TEST_ASSERT(parse_chat_request(NULL, NULL, body, 64, 4096, &r, err, sizeof(err)));
+            TEST_ASSERT(r.thinking_budget == 512 && r.thinking_budget_hard);
+            request_free(&r);
+        }
+        g_default_thinking_budget = saved;
+    }
+    /* Keys after a null are still read, and a null between two names does not reset the rank. */
+    {
+        const char *p = "{\"budget_tokens\":null,\"type\":\"disabled\"}";
+        bool enabled = true, got = false;
+        int budget = 5;
+        TEST_ASSERT(parse_thinking_control_value(&p, &enabled, &got, &budget));
+        TEST_ASSERT(got && !enabled && budget == 5);
+        char err[160];
+        request r;
+        TEST_ASSERT(parse_chat_request(NULL, NULL,
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_budget\":7,"
+            "\"thinking\":{\"budget_tokens\":null},\"reasoning_budget_tokens\":70}", 64, 4096, &r, err, sizeof(err)));
+        TEST_ASSERT(r.thinking_budget == 7 && r.thinking_budget_hard);
+        request_free(&r);
+    }
     /* A string is an invalid budget under any name: the request is refused. */
     {
         char err[160];

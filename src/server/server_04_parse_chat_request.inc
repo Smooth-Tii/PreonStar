@@ -460,12 +460,15 @@ static bool parse_chat_request_ex(p36_engine *e, server *s, const char *body, in
              * priority), then thinking_budget_tokens. A later key of equal rank still wins. */
             const int rank = !strcmp(key, "thinking_budget") ? 3 :
                              !strcmp(key, "reasoning_budget_tokens") ? 2 : 1;
+            /* null is the same as leaving the key out: an earlier value or the server default stays. */
             int budget = 0;
-            if (!json_int(&p, &budget)) {
+            json_ws(&p);
+            const bool unset = json_lit(&p, "null");
+            if (!unset && !json_int(&p, &budget)) {
                 free(key);
                 goto bad;
             }
-            if (rank >= budget_rank) {
+            if (!unset && rank >= budget_rank) {
                 r->thinking_budget = budget;
                 r->thinking_budget_hard = budget > 0;
                 budget_rank = rank;
