@@ -310,6 +310,12 @@ static void p36_vk_bcq_trim_scratch_unlocked(void) {
 void p36_gpu_bcq_trim_x16(void) {
     if (!p36_vk.ready) return;
     pthread_mutex_lock(&p36_vk_mu);
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        p36_cu_state.x.root = NULL;
+        p36_cu_trim_scratch();
+    }
+#endif
     if (p36_vk_bcq.x16_buf) {
         if (p36_vk_bcq.x16_buf->last_use_seq > p36_vk_completed_seq) {
             if (!p36_vk_flush_reason_unlocked("bcq_trim_x16")) {
@@ -2279,7 +2285,7 @@ static int p36_gpu_vision_matmul_q8r_dispatch(p36_gpu_tensor *out,
             .sc_off_w = sc_off_w, .lpr = 32u, .rotate = 0u, .signs_off = 0u,
             .ldy = N, .n_act = N, .x_cached = 0,
         };
-        int ok = p36_cu_bcq_dense(&a);
+        int ok = p36_cu_bcq_dense(&a) && p36_cu_mark_used(weights);
         if (ok) p36_cu_mark_written(out);
         pthread_mutex_unlock(&p36_vk_mu);
         return ok;
@@ -2378,7 +2384,7 @@ static int p36_gpu_vision_matmul_q6r_dispatch(p36_gpu_tensor *out,
             .sc_off_w = sc_off_w, .lpr = lpr, .rotate = 0u, .signs_off = 0u,
             .ldy = N, .n_act = N, .x_cached = 0,
         };
-        int ok = p36_cu_bcq_dense(&a);
+        int ok = p36_cu_bcq_dense(&a) && p36_cu_mark_used(weights);
         if (ok) p36_cu_mark_written(out);
         pthread_mutex_unlock(&p36_vk_mu);
         return ok;

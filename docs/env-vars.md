@@ -65,7 +65,7 @@ variables in launchers).
 | `P36_VK_PIPELINE_CACHE` | off | `=1` loads and saves persistent Vulkan `VkPipelineCache` (`pipeline_cache.bin`) | `vk_05_*:304`, `vk_06_*:90` |
 | `P36_VK_ACE` | on (if compute queue) | `=0` forces graphics queue instead of async compute engine (ACE) queue on BC-250 | `vk_05_*:745` |
 | `P36_BCQ_ALLOW_MISSING_PLE` | off | `=1` allows loading a BCQ directory with missing/undersized `ple_ngram.bin` (warns; severe quality loss) | `p36_bcq_ple_check.h:33` |
-| `P36_VISION_RESIDENT` | `auto` | Vision weight placement: `auto`, `0` (force GPU-streamed staged), `1` (force GPU-resident with fallback) | `core_08_*:304` |
+| `P36_VISION_RESIDENT` | `auto` | Vision weight placement: `auto`, `0` (force GPU-streamed staged), `1` (force GPU-resident with fallback). With `--cuda`, `auto` is always staged (faster there) | `core_08_*:304` |
 | `P36_MEM_GUARD_MIB` | `256` | Host `MemAvailable` floor in MiB below which `p36-server` rejects inference `POST` routes with HTTP `503` (`0` disables; `--mem-guard-mib` overrides) | `p36_memguard.h:158`, `p36_config.h:1203` |
 | `P36_NVME_KV_RAM_MIB` | `0` (off) | Shared RAM SLRU pool budget in MiB for MFlashKV paged NVMe KV cache (Qwen4 Vulkan; `--nvme-kv-ram-mib` overrides) | `core_04_*:133`, `core_17_*:997`, `server_19_*:45` |
 | `P36_NVME_KV_PATH` | auto temp file | Backing file path for spilled MFlashKV 4-token blocks (`--nvme-kv-path` overrides) | `core_17_*:1007` |

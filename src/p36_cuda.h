@@ -15,6 +15,9 @@ extern "C" {
 int  p36_cu_init(void);
 void p36_cu_close(void);
 int  p36_cu_sync(void);
+#define P36_CU_FENCES 16
+int  p36_cu_fence_record(uint32_t i);
+int  p36_cu_fence_wait(uint32_t i);
 int  p36_cu_memory_info(uint64_t *free_bytes, uint64_t *total_bytes);
 void *p36_cu_alloc_vram(uint64_t bytes, int zero);
 int  p36_cu_alloc_mapped(uint64_t bytes, int zero, void **host_ptr, void **dev_ptr);
@@ -62,6 +65,14 @@ int p36_cu_matmul_f32(float *out, const float *w_f32, const float *x,
                       uint32_t M, uint32_t N, uint32_t K, float scale);
 int p36_cu_matmul_bf16(float *out, const void *w_bf16, const float *x,
                        uint32_t M, uint32_t N, uint32_t K, float scale);
+/* Vision tower: weights F16 or GGUF Q8_0, VRAM or mapped host memory */
+int p36_cu_vision_matmul(float *out, const void *w, const float *x,
+                         uint32_t M, uint32_t N, uint32_t K, int q8_0);
+int p36_cu_vision_op(uint32_t op, float *a, const float *b, const float *c, const float *d,
+                     uint32_t rows, uint32_t width, uint32_t p0, uint32_t p1, float eps);
+int p36_cu_vision_attention(float *out, const float *qkv, uint32_t rows,
+                            uint32_t n_heads, uint32_t head_dim);
+void p36_cu_trim_scratch(void);
 int p36_cu_rms_norm(float *out, const float *x, const float *w,
                     uint32_t n, uint32_t rows, float eps);
 int p36_cu_swiglu(float *out, const float *gate, const float *up,

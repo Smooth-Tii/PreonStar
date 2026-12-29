@@ -596,6 +596,11 @@ p36_gpu_tensor *p36_gpu_tensor_alloc_readback(uint64_t bytes) {
     return p36_gpu_tensor_alloc_persistent(bytes, true, true);
 }
 
+p36_gpu_tensor *p36_gpu_tensor_alloc_staging(uint64_t bytes) {
+    if (!p36_gpu_init()) return NULL;
+    return p36_gpu_tensor_alloc_persistent(bytes, false, p36_cu_on());
+}
+
 p36_gpu_tensor *p36_gpu_tensor_alloc_scratch(uint64_t bytes) {
     if (!p36_gpu_init()) return NULL;
     pthread_mutex_lock(&p36_vk_mu);
@@ -955,7 +960,7 @@ int p36_gpu_tensor_wait(const p36_gpu_tensor *tensor) {
 #ifdef P36_HAVE_CUDA
     if (p36_cu_on()) {
         pthread_mutex_lock(&p36_vk_mu);
-        int ok = p36_cu_sync();
+        int ok = p36_cu_wait_used(tensor);
         pthread_mutex_unlock(&p36_vk_mu);
         return ok;
     }

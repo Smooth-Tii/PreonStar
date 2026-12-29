@@ -8,6 +8,10 @@
 - Tool-turn canonicalization and mid-generation GDN snapshots: `append_qwen4_tool_calls_text()` now honors `calls->raw_tool_text` and `build_tool_checkpoint_suffix()` matches untrimmed Qwen4 history rendering (eliminating avoidable tool-turn retokenization divergence); decode now also takes one non-pinned GDN snapshot at `</think>` close (or pre-`<tool_call>` when thinking is off) on both single-board and `--qpool` (including 2-worker pools).
 - Adaptive per-request MTP draft depth (`P36_MTP_ADAPT=1`, opt-in): EMA acceptance-rate controller in [p36_mtp_load.h](../src/p36_mtp_load.h) trims wasted verify rows during sustained low-acceptance spans and ramps back up on full accepts (single-board and `--qpool`; excluded from `HELLO_EXT`, disabled in parity/quality/forced-schedule modes).
 - Distributed vision (`--qpool` + `--vision` / `--vision-dir`): Qwen4 BCQ pool coordinators now encode images locally and forward M-RoPE `rope_delta`, QSA `pre[9]`, and per-token `(t,h,w)` positions over `QS_STEP` (`QS_F_POS3` / `QS_CAP_POS3`), with fused CUDA M-RoPE kernels and zero overhead on text-only sessions.
+- Images with `--cuda`: the Qwen-VL vision encoder now runs on the GPU. Before, `--cuda` sent it to the scalar CPU path, so a
+  1716x1330 image looked like a freeze for minutes. New: a Tensor Core flash attention kernel (cuBLAS below SM 8.0), CUDA versions
+  of the vision operations and of the F16 / Q8_0 weights, and layer streaming through mapped host memory with one fence for each
+  buffer. An RTX 3080 encodes 2268 tokens in about 0.44 s and 4000 tokens in about 0.88 s, and frees all vision VRAM afterwards.
 - Strict `json_schema` with MTP or prompt lookup: a control token in a draft, for example `<|im_start|>`, could get into a JSON
   string as text. The server now refuses it there, as it does for every other token.
 - Images with Qwen3.8-27B on Vulkan: a work buffer of the encoder was too small for the last step (4608 floats for each image token,

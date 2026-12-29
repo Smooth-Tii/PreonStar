@@ -302,6 +302,8 @@ static bool p36_vision_try_resident_gpu(p36_engine *e, uint64_t act_bytes,
                                         const char *label) {
     if (e->vision_gpu_buf && e->vision_gpu_offsets) return true;
     const int mode = p36_vision_resident_mode_parse(getenv("P36_VISION_RESIDENT"));
+    /* The upload is for one image only, and on CUDA it takes longer than the layer stream that overlaps the compute. */
+    if (mode < 0 && p36_gpu_cuda_selected()) return false;
     uint64_t sidecar_bytes = p36_vision_resident_bytes(&e->vision_model);
     uint64_t avail_bytes = 0, need_bytes = 0;
     int have_avail = p36_vision_read_avail_bytes(&avail_bytes);
@@ -509,7 +511,7 @@ static bool p36_vision_mm(p36_engine *e, const p36_tensor *weight,
          (weight->dim[0] != in_dim || weight->dim[1] != out_dim)))
         return false;
 #if !defined(P36_NO_GPU)
-    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
+    if (e->backend == P36_BACKEND_VULKAN) {
         uint64_t in_bytes = (uint64_t)rows * in_dim * sizeof(float);
         uint64_t out_bytes = (uint64_t)rows * out_dim * sizeof(float);
         p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(in_bytes);
@@ -667,7 +669,7 @@ static bool p36_vision_attention_ex(p36_engine *e, const float *qkv,
                                     float *out, uint32_t rows,
                                     uint32_t n_heads, uint32_t head_dim) {
 #if !defined(P36_NO_GPU)
-    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
+    if (e->backend == P36_BACKEND_VULKAN) {
         const uint32_t embd = n_heads * head_dim;
         uint64_t qkv_bytes = (uint64_t)rows * (embd * 3u) * sizeof(float);
         uint64_t out_bytes = (uint64_t)rows * embd * sizeof(float);
@@ -910,7 +912,7 @@ static int p36_vision_encode_image_inkling2v(p36_engine *e,
         if (gpu_ok && !resident) {
             uint64_t total_1d_bytes = 2u * d_stride + (uint64_t)n_layer * layer_1d_stride;
             host_1d = calloc(1, (size_t)total_1d_bytes);
-            g1d = p36_gpu_tensor_alloc_uninitialized(total_1d_bytes);
+            g1d = p36_gpu_tensor_alloc_staging(total_1d_bytes);
             const float *pre_ln_w = p36_vision_f32(m, model_find_tensor(m, "v.pre_ln.weight"), D);
             const float *pre_ln_b = p36_vision_f32(m, model_find_tensor(m, "v.pre_ln.bias"), D);
             if (!host_1d || !g1d || !pre_ln_w || !pre_ln_b) {
@@ -1245,7 +1247,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
      * existing p36_vk_vision_weight buffer — avoiding the 586 MiB GTT spike
      * while keeping every op on the GPU. Falls through to the CPU path below
      * if allocations fail. */
-    if (e->backend == P36_BACKEND_VULKAN && !p36_gpu_cuda_selected()) {
+    if (e->backend == P36_BACKEND_VULKAN) {
         /* 3-buffer layout (gx, gnorm, gwide): patch_embd reuses gwide, attn QKV
          * reuses gwide (3456 <= ff), attn output writes gnorm, and merger mm.2
          * writes gx. Eliminates gpatch, gqkv, and gout (-42% activation GTT). */
@@ -1369,8 +1371,8 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
             /* Start async double-buffered layer prefetcher before populating
              * g1d so stages 0 & 1 read from disk/cache while g1d copies. */
             if (layer_stream) {
-                vslot[0] = p36_gpu_tensor_alloc_uninitialized(vslot_bytes);
-                vslot[1] = vslot[0] ? p36_gpu_tensor_alloc_uninitialized(vslot_bytes) : NULL;
+                vslot[0] = p36_gpu_tensor_alloc_staging(vslot_bytes);
+                vslot[1] = vslot[0] ? p36_gpu_tensor_alloc_staging(vslot_bytes) : NULL;
                 uint8_t *sp0 = vslot[0] ? (uint8_t *)p36_gpu_tensor_contents(vslot[0]) : NULL;
                 uint8_t *sp1 = vslot[1] ? (uint8_t *)p36_gpu_tensor_contents(vslot[1]) : NULL;
                 if (!sp0 || !sp1 ||
@@ -1383,7 +1385,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                     layer_stream = false;
                 }
             }
-            g1d = p36_gpu_tensor_alloc_uninitialized(total_1d_bytes);
+            g1d = p36_gpu_tensor_alloc_staging(total_1d_bytes);
             uint8_t *dst_1d = g1d ? (uint8_t *)p36_gpu_tensor_contents(g1d) : NULL;
             const float *pbias_p = p36_vision_f32(m, model_find_tensor(m, "v.patch_embd.bias"), 1152u);
             const float *postw_p = p36_vision_f32(m, model_find_tensor(m, "v.post_ln.weight"), 1152u);
@@ -1633,6 +1635,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         p36_vision_release_resident_gpu(e);
         if (ok) goto done;
         /* fall through: the CPU/staged host path below is the fallback */
+        fprintf(stderr, "p36: GPU vision encoder failed, slow per-operation path (can take minutes)\n");
     }
 #endif
 

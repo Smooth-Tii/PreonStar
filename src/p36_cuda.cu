@@ -54,6 +54,7 @@ static struct {
     uint64_t h2d_stage_bytes[2];
     cudaEvent_t h2d_ev[2];
     uint32_t h2d_slot;
+    cudaEvent_t fence[P36_CU_FENCES];
     uint32_t *mpos_dev;
     uint64_t mpos_bytes;
     p36_cu_step_args *d_step;
@@ -67,7 +68,7 @@ static struct {
 /* P36_CUDA_PROF=1: GPU time per op family, printed on close. Synchronizes per op when enabled. */
 enum {
     P_DENSE_DEC, P_DENSE_PF, P_HC_FUSED, P_MOE_DEC, P_MOE_PF,
-    P_GDN, P_ATTN, P_QSA, P_Q4_MISC, P_MEM, P_N
+    P_GDN, P_ATTN, P_QSA, P_Q4_MISC, P_MEM, P_VIS_ATTN, P_VIS_OP, P_N
 };
 static struct { int on; double t0, ms[P_N]; uint64_t n[P_N]; } prof = { -1, 0.0, {}, {} };
 
@@ -111,6 +112,7 @@ static inline int ensure_dev(void) {
 static inline int ensure_half(half **p, uint64_t *cap, uint64_t need) {
     if (*cap >= need) return 1;
     if (g.capturing) return 0;
+    if (*p) CHK(cudaStreamSynchronize(g.stream)); /* cudaFree only "may" synchronize */
     cudaFree(*p);
     *p = NULL; *cap = 0;
     CHK(cudaMalloc(p, need * sizeof(half)));
@@ -121,6 +123,7 @@ static inline int ensure_half(half **p, uint64_t *cap, uint64_t need) {
 static inline int ensure_bytes(void **p, uint64_t *cap, uint64_t need) {
     if (*cap >= need) return 1;
     if (g.capturing) return 0;
+    if (*p) CHK(cudaStreamSynchronize(g.stream));
     cudaFree(*p);
     *p = NULL; *cap = 0;
     CHK(cudaMalloc(p, need));
@@ -2203,6 +2206,12 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *smem_ptr) {
+    const uint32_t addr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
 __device__ __forceinline__ void mma_m16n8k16_f32(float &d0, float &d1, float &d2, float &d3,
                                                  uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                  uint32_t b0, uint32_t b1) {
@@ -2677,6 +2686,226 @@ __global__ void k_moe_reduce(const float * __restrict__ d, const float * __restr
 }
 
 /* =========================================================================
+ * 6b. Vision Tower (Qwen-VL ViT): op numbers and math of vulkan/vision_ops.comp
+ * ========================================================================= */
+__device__ __forceinline__ float block_reduce_256(float v, float *sh, bool take_max) {
+    v = take_max ? warp_max_f(v) : warp_sum_f(v);
+    if ((threadIdx.x & 31u) == 0u) sh[threadIdx.x >> 5u] = v;
+    __syncthreads();
+    float t = sh[0];
+    for (uint32_t i = 1u; i < 8u; i++) t = take_max ? fmaxf(t, sh[i]) : t + sh[i];
+    __syncthreads();
+    return t;
+}
+
+__global__ void k_vis_layer_norm(float *out, const float *x, const float *w, const float *b,
+                                 uint32_t n, float eps) {
+    __shared__ float sh[8];
+    const float *xr = x + (uint64_t)blockIdx.x * n;
+    float *yr = out + (uint64_t)blockIdx.x * n;
+    float acc = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) acc += xr[i];
+    const float mean = block_reduce_256(acc, sh, false) / (float)n;
+    acc = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) acc += (xr[i] - mean) * (xr[i] - mean);
+    const float inv = rsqrtf(block_reduce_256(acc, sh, false) / (float)n + eps);
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
+}
+
+__global__ void k_vis_softmax_rows(float *s, uint32_t n) {
+    __shared__ float sh[8];
+    float *sr = s + (uint64_t)blockIdx.x * n;
+    float acc = -INFINITY;
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) acc = fmaxf(acc, sr[i]);
+    const float mx = block_reduce_256(acc, sh, true);
+    acc = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) { sr[i] = expf(sr[i] - mx); acc += sr[i]; }
+    const float inv = 1.0f / block_reduce_256(acc, sh, false);
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) sr[i] *= inv;
+}
+
+/* qkv f32 [rows, 3, 16, 72] -> f16 [3, 16, rows, 72], so one head is contiguous. */
+__global__ void k_vis_pack_qkv(const float *qkv, half *out, uint32_t rows) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= rows * 3456u) return;
+    const uint32_t r = i / 3456u, col = i % 3456u;
+    out[((uint64_t)(col / 72u) * rows + r) * 72u + col % 72u] = __float2half_rn(qkv[i]);
+}
+
+#define VIS_BQ  128u /* query rows per block: 16 per warp */
+#define VIS_BK  64u  /* key rows per step */
+#define VIS_STR 80u  /* head_dim 72 + 8 zeros = 5 x k16 */
+
+/* Tensor Core flash attention, head_dim 72: scores and the running softmax stay in registers. */
+__global__ void __launch_bounds__(256, 2)
+k_vis_attn_tc(const half * __restrict__ qkv, float * __restrict__ out, uint32_t rows, float scale) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    const uint32_t tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, head = blockIdx.y;
+    const uint32_t q0 = blockIdx.x * VIS_BQ;
+    /* Q tile first, then K rows [0, 64) and V rows [64, 128) of each step */
+    __shared__ __align__(16) half sm[VIS_BQ * VIS_STR];
+    uint4 *sm4 = reinterpret_cast<uint4 *>(sm);
+    const uint4 *src = reinterpret_cast<const uint4 *>(qkv);
+    const uint64_t kb = (uint64_t)(16u + head) * rows, vb = (uint64_t)(32u + head) * rows;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (uint32_t i = tid; i < VIS_BQ * 10u; i += 256u) {
+        const uint32_t row = q0 + i / 10u, c = i % 10u;
+        sm4[i] = (c < 9u && row < rows) ? __ldg(src + ((uint64_t)head * rows + row) * 9u + c) : z4;
+    }
+    __syncthreads();
+    uint32_t qf[5][4];
+    #pragma unroll
+    for (uint32_t ks = 0u; ks < 5u; ks++)
+        ldmatrix_x4(qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3],
+                    &sm[(warp * 16u + (lane & 15u)) * VIS_STR + ks * 16u + (lane >> 4u) * 8u]);
+    __syncthreads();
+
+    /* Each lane holds columns 2 * (lane & 3) + {0, 1} of rows lane / 4 ([0], [1]) and lane / 4 + 8 ([2], [3]). */
+    float o[9][4] = {}, m0 = -1.0e30f, m1 = -1.0e30f, l0 = 0.0f, l1 = 0.0f;
+    const uint32_t kn = (lane >> 4u) * 8u + (lane & 7u), kc = ((lane >> 3u) & 1u) * 8u;
+    const uint32_t c_in = (lane & 3u) * 2u;
+
+    for (uint32_t k0 = 0u; k0 < rows; k0 += VIS_BK) {
+        for (uint32_t i = tid; i < VIS_BK * 10u; i += 256u) {
+            const uint32_t row = k0 + i / 10u, c = i % 10u;
+            const bool ok = c < 9u && row < rows;
+            sm4[i] = ok ? __ldg(src + (kb + row) * 9u + c) : z4;
+            sm4[VIS_BK * 10u + i] = ok ? __ldg(src + (vb + row) * 9u + c) : z4;
+        }
+        __syncthreads();
+
+        float s[8][4] = {};
+        #pragma unroll
+        for (uint32_t nt = 0u; nt < 4u; nt++) {
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 5u; ks++) {
+                uint32_t b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, &sm[(nt * 16u + kn) * VIS_STR + ks * 16u + kc]);
+                mma_m16n8k16_f32(s[2u * nt][0], s[2u * nt][1], s[2u * nt][2], s[2u * nt][3],
+                                 qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
+                mma_m16n8k16_f32(s[2u * nt + 1u][0], s[2u * nt + 1u][1], s[2u * nt + 1u][2], s[2u * nt + 1u][3],
+                                 qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b2, b3);
+            }
+        }
+
+        float n0 = m0, n1 = m1;
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; t++) {
+            const uint32_t key = k0 + t * 8u + c_in;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; j++) s[t][j] = key + (j & 1u) < rows ? s[t][j] * scale : -1.0e30f;
+            n0 = fmaxf(n0, fmaxf(s[t][0], s[t][1]));
+            n1 = fmaxf(n1, fmaxf(s[t][2], s[t][3]));
+        }
+        #pragma unroll
+        for (uint32_t x = 1u; x < 4u; x <<= 1u) {
+            n0 = fmaxf(n0, __shfl_xor_sync(0xffffffffu, n0, x));
+            n1 = fmaxf(n1, __shfl_xor_sync(0xffffffffu, n1, x));
+        }
+        const float f0 = expf(m0 - n0), f1 = expf(m1 - n1);
+        m0 = n0; m1 = n1;
+        #pragma unroll
+        for (uint32_t t = 0u; t < 9u; t++) { o[t][0] *= f0; o[t][1] *= f0; o[t][2] *= f1; o[t][3] *= f1; }
+
+        uint32_t p[8][2];
+        float a0 = 0.0f, a1 = 0.0f;
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; t++) {
+            const float e0 = expf(s[t][0] - n0), e1 = expf(s[t][1] - n0);
+            const float e2 = expf(s[t][2] - n1), e3 = expf(s[t][3] - n1);
+            a0 += e0 + e1; a1 += e2 + e3;
+            const half2 h0 = __floats2half2_rn(e0, e1), h1 = __floats2half2_rn(e2, e3);
+            p[t][0] = *reinterpret_cast<const uint32_t *>(&h0);
+            p[t][1] = *reinterpret_cast<const uint32_t *>(&h1);
+        }
+        #pragma unroll
+        for (uint32_t x = 1u; x < 4u; x <<= 1u) {
+            a0 += __shfl_xor_sync(0xffffffffu, a0, x);
+            a1 += __shfl_xor_sync(0xffffffffu, a1, x);
+        }
+        l0 = l0 * f0 + a0; l1 = l1 * f1 + a1;
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 4u; ks++) {
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < 5u; nt++) {
+                uint32_t b0, b1, b2, b3;
+                ldmatrix_x4_trans(b0, b1, b2, b3,
+                                  &sm[(VIS_BK + ks * 16u + (lane & 15u)) * VIS_STR + nt * 16u + (lane >> 4u) * 8u]);
+                mma_m16n8k16_f32(o[2u * nt][0], o[2u * nt][1], o[2u * nt][2], o[2u * nt][3],
+                                 p[2u * ks][0], p[2u * ks][1], p[2u * ks + 1u][0], p[2u * ks + 1u][1], b0, b1);
+                if (nt < 4u)
+                    mma_m16n8k16_f32(o[2u * nt + 1u][0], o[2u * nt + 1u][1], o[2u * nt + 1u][2], o[2u * nt + 1u][3],
+                                     p[2u * ks][0], p[2u * ks][1], p[2u * ks + 1u][0], p[2u * ks + 1u][1], b2, b3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t r0 = q0 + warp * 16u + (lane >> 2u), r1 = r0 + 8u;
+    const float i0 = 1.0f / l0, i1 = 1.0f / l1;
+    for (uint32_t t = 0u; t < 9u; t++) {
+        const uint32_t col = head * 72u + t * 8u + c_in;
+        if (r0 < rows) { out[(uint64_t)r0 * 1152u + col] = o[t][0] * i0; out[(uint64_t)r0 * 1152u + col + 1u] = o[t][1] * i0; }
+        if (r1 < rows) { out[(uint64_t)r1 * 1152u + col] = o[t][2] * i1; out[(uint64_t)r1 * 1152u + col + 1u] = o[t][3] * i1; }
+    }
+#endif
+}
+
+/* Rows are in 2x2 merge order: row r -> patch (gy, gx). */
+__device__ __forceinline__ void vis_patch_yx(uint32_t r, uint32_t grid_w, uint32_t *gy, uint32_t *gx) {
+    const uint32_t group = r >> 2u, within = r & 3u, half_grid = grid_w >> 1u;
+    *gy = (group / half_grid) * 2u + (within >> 1u);
+    *gx = (group % half_grid) * 2u + (within & 1u);
+}
+
+__global__ void k_vis_op(uint32_t op, float *a, const float *b, const float *c, const float *d,
+                         uint32_t rows, uint32_t width, uint32_t p0, uint32_t p1, uint32_t n) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    if (op == 3u || op == 10u) { /* GELU (erf / tanh) + optional bias */
+        const float v = a[i] + (p0 ? c[i % width] : 0.0f);
+        a[i] = 0.5f * v * (1.0f + (op == 3u ? erff(v * 0.7071067811865475f)
+                                            : tanhf(0.7978845608028654f * v * (1.0f + 0.044715f * v * v))));
+    } else if (op == 7u) { /* bias / residual add */
+        a[i] = b[i] + ((p0 & 2u) ? c[i % width] : 0.0f) + ((p0 & 1u) ? d[i] : 0.0f);
+    } else if (op == 6u) { /* qkv bias + split-half M-RoPE on q and k, head_dim 72, in place */
+        const uint32_t col = i % (width * 3u), in_head = col % width % 72u;
+        if (col >= 2u * width) { a[i] = b[i] + c[col]; return; }
+        if (in_head >= 36u) return; /* the lower-half thread writes both */
+        uint32_t gy, gx;
+        vis_patch_yx(i / (width * 3u), p1, &gy, &gx);
+        const float angle = (float)(in_head < 18u ? gy : gx) * powf(10000.0f, -(float)(in_head % 18u) / 18.0f);
+        const float cs = cosf(angle), sn = sinf(angle);
+        const float v0 = b[i] + c[col], v1 = b[i + 36u] + c[col + 36u];
+        a[i] = v0 * cs - v1 * sn;
+        a[i + 36u] = v1 * cs + v0 * sn;
+    } else { /* op 9: align-corners bilinear position table [p0, p0, width] + patch bias */
+        const uint32_t col = i % width, gh = rows / p1;
+        uint32_t gy, gx;
+        vis_patch_yx(i / width, p1, &gy, &gx);
+        const float sy = gh <= 1u ? 0.0f : (float)gy * (float)(p0 - 1u) / (float)(gh - 1u);
+        const float sx = p1 <= 1u ? 0.0f : (float)gx * (float)(p0 - 1u) / (float)(p1 - 1u);
+        const uint32_t y0 = min((uint32_t)sy, p0 - 1u), x0 = min((uint32_t)sx, p0 - 1u);
+        const uint32_t y1 = min(y0 + 1u, p0 - 1u), x1 = min(x0 + 1u, p0 - 1u);
+        const float fy = sy - (float)y0, fx = sx - (float)x0;
+        const float p00 = c[(y0 * p0 + x0) * width + col], p01 = c[(y0 * p0 + x1) * width + col];
+        const float p10 = c[(y1 * p0 + x0) * width + col], p11 = c[(y1 * p0 + x1) * width + col];
+        const float top = p00 + (p01 - p00) * fx, bot = p10 + (p11 - p10) * fx;
+        a[i] = b[i] + top + (bot - top) * fy + d[col];
+    }
+}
+
+/* GGUF Q8_0: 34-byte blocks {f16 scale, 32 x int8}. */
+__global__ void k_dequant_q8_0_to_f16(const uint8_t *w, half *dst, uint32_t n) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t *blk = w + (uint64_t)(i >> 5u) * 34u;
+    dst[i] = __float2half_rn(__half2float(*(const half *)blk) * (float)(int8_t)blk[2u + (i & 31u)]);
+}
+
+/* =========================================================================
  * 7. C API Entry Points
  * ========================================================================= */
 extern "C" int p36_cu_init(void) {
@@ -2705,6 +2934,7 @@ extern "C" int p36_cu_init(void) {
     CHK(cudaStreamCreateWithFlags(&g.stream, cudaStreamNonBlocking));
     CHK(cudaEventCreateWithFlags(&g.h2d_ev[0], cudaEventDisableTiming));
     CHK(cudaEventCreateWithFlags(&g.h2d_ev[1], cudaEventDisableTiming));
+    for (int i = 0; i < P36_CU_FENCES; i++) CHK(cudaEventCreateWithFlags(&g.fence[i], cudaEventDisableTiming));
     if (cublasCreate(&g.blas) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(g.blas, g.stream) != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "p36-cuda: cublasCreate failed\n");
@@ -2742,7 +2972,7 @@ extern "C" void p36_cu_close(void) {
     cu_graph_clear_all();
     static const char *const names[P_N] = {
         "dense_dec", "dense_pf", "hc_fused", "moe_dec", "moe_pf",
-        "gdn", "attn", "qsa", "q4_misc", "mem"
+        "gdn", "attn", "qsa", "q4_misc", "mem", "vis_attn", "vis_op"
     };
     if (prof.on > 0) {
         double tot = 0.0;
@@ -2764,6 +2994,7 @@ extern "C" void p36_cu_close(void) {
         if (g.h2d_stage[i]) cudaFreeHost(g.h2d_stage[i]);
         if (g.h2d_ev[i]) cudaEventDestroy(g.h2d_ev[i]);
     }
+    for (int i = 0; i < P36_CU_FENCES; i++) if (g.fence[i]) cudaEventDestroy(g.fence[i]);
     if (g.blas) cublasDestroy(g.blas);
     if (g.stream) cudaStreamDestroy(g.stream);
     memset(&g, 0, sizeof(g));
@@ -2774,6 +3005,18 @@ extern "C" int p36_cu_sync(void) {
     if (!g.ready) return 0;
     SET_DEV();
     CHK(cudaStreamSynchronize(g.stream));
+    return 1;
+}
+
+extern "C" int p36_cu_fence_record(uint32_t i) {
+    SET_DEV();
+    CHK(cudaEventRecord(g.fence[i], g.stream));
+    return 1;
+}
+
+extern "C" int p36_cu_fence_wait(uint32_t i) {
+    SET_DEV();
+    CHK(cudaEventSynchronize(g.fence[i]));
     return 1;
 }
 
@@ -3161,6 +3404,78 @@ extern "C" int p36_cu_matmul_f16(float *out, const void *w_f16, const float *x,
     }
     prof_end(M >= 16u ? P_DENSE_PF : P_DENSE_DEC);
     return 1;
+}
+
+/* Vision weights can be in mapped host memory: stage them as FP16 in VRAM once, then multiply. */
+extern "C" int p36_cu_vision_matmul(float *out, const void *w, const float *x,
+                                    uint32_t M, uint32_t N, uint32_t K, int q8_0) {
+    SET_DEV();
+    const uint64_t n = (uint64_t)N * K;
+    if (!ensure_half(&g.w16, &g.w16_n, n)) return 0;
+    if (q8_0) k_dequant_q8_0_to_f16<<<(uint32_t)((n + 255u) / 256u), 256u, 0, g.stream>>>((const uint8_t *)w, g.w16, (uint32_t)n);
+    else CHK(cudaMemcpyAsync(g.w16, w, n * sizeof(half), cudaMemcpyDefault, g.stream));
+    CHK(cudaGetLastError());
+    return p36_cu_matmul_f16(out, g.w16, x, M, N, K, 1.0f);
+}
+
+extern "C" int p36_cu_vision_op(uint32_t op, float *a, const float *b, const float *c, const float *d,
+                                uint32_t rows, uint32_t width, uint32_t p0, uint32_t p1, float eps) {
+    SET_DEV();
+    const uint32_t n = rows * width * (op == 6u ? 3u : 1u);
+    prof_begin();
+    if (op == 0u) k_vis_layer_norm<<<rows, 256u, 0, g.stream>>>(a, b, c, d, width, eps);
+    else if (op == 3u || op == 6u || op == 7u || op == 9u || op == 10u)
+        k_vis_op<<<(n + 255u) / 256u, 256u, 0, g.stream>>>(op, a, b, c, d, rows, width, p0, p1, n);
+    else return 0; /* the Inkling-2 ops (1, 2, 4, 5, 8) have no CUDA version */
+    CHK(cudaGetLastError());
+    prof_end(P_VIS_OP);
+    return 1;
+}
+
+/* Full bidirectional ViT attention, qkv [rows, 3, n_heads, head_dim]. Tensor Core kernel for the 16 x 72 heads of
+ * Qwen-VL; else cuBLAS, with query rows in strips so the score matrix stays at strip x rows. */
+extern "C" int p36_cu_vision_attention(float *out, const float *qkv, uint32_t rows,
+                                       uint32_t n_heads, uint32_t head_dim) {
+    SET_DEV();
+    prof_begin();
+    if (g.sm_major >= 8 && n_heads == 16u && head_dim == 72u) {
+        const uint64_t n = (uint64_t)rows * 3456u;
+        if (!ensure_half(&g.x16, &g.x16_n, n)) return 0;
+        k_vis_pack_qkv<<<(uint32_t)((n + 255u) / 256u), 256u, 0, g.stream>>>(qkv, g.x16, rows);
+        k_vis_attn_tc<<<dim3((rows + VIS_BQ - 1u) / VIS_BQ, 16u), 256u, 0, g.stream>>>(g.x16, out, rows, 1.0f / sqrtf(72.0f));
+        CHK(cudaGetLastError());
+        prof_end(P_VIS_ATTN);
+        return 1;
+    }
+    const uint32_t embd = n_heads * head_dim, stride = 3u * embd, strip = rows < 512u ? rows : 512u;
+    if (!ensure_bytes((void **)&g.attn_part, &g.attn_part_bytes, (uint64_t)strip * rows * sizeof(float))) return 0;
+    const float scale = 1.0f / sqrtf((float)head_dim), one = 1.0f, zero = 0.0f;
+    for (uint32_t r0 = 0u; r0 < rows; r0 += strip) {
+        const uint32_t n = rows - r0 < strip ? rows - r0 : strip;
+        for (uint32_t h = 0u; h < n_heads; h++) {
+            const float *q = qkv + (uint64_t)r0 * stride + h * head_dim;
+            const float *k = qkv + embd + h * head_dim, *v = k + embd;
+            if (cublasSgemm(g.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int)rows, (int)n, (int)head_dim, &scale,
+                            k, (int)stride, q, (int)stride, &zero, g.attn_part, (int)rows) != CUBLAS_STATUS_SUCCESS)
+                return 0;
+            k_vis_softmax_rows<<<n, 256u, 0, g.stream>>>(g.attn_part, rows);
+            CHK(cudaGetLastError());
+            if (cublasSgemm(g.blas, CUBLAS_OP_N, CUBLAS_OP_N, (int)head_dim, (int)n, (int)rows, &one,
+                            v, (int)stride, g.attn_part, (int)rows, &zero,
+                            out + (uint64_t)r0 * embd + h * head_dim, (int)embd) != CUBLAS_STATUS_SUCCESS)
+                return 0;
+        }
+    }
+    prof_end(P_VIS_ATTN);
+    return 1;
+}
+
+/* Free the scratch that a vision encode grew (one row per patch). The LLM allocates it again at its own size. */
+extern "C" void p36_cu_trim_scratch(void) {
+    if (!g.ready) return;
+    p36_cu_free_vram(g.x16);       g.x16 = NULL;       g.x16_n = 0;
+    p36_cu_free_vram(g.w16);       g.w16 = NULL;       g.w16_n = 0;
+    p36_cu_free_vram(g.attn_part); g.attn_part = NULL; g.attn_part_bytes = 0;
 }
 
 extern "C" int p36_cu_matmul_f32(float *out, const float *w_f32, const float *x,

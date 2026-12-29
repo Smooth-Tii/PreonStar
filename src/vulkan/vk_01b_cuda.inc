@@ -44,6 +44,27 @@ static inline void p36_cu_mark_written(const p36_gpu_tensor *t) {
     if (p36_cu_state.x.root == root) p36_cu_state.x.root = NULL;
 }
 
+/* The last uses of host-written weight buffers, so p36_gpu_tensor_wait() can wait for one buffer, not for the stream. */
+static struct {
+    const p36_gpu_tensor *root[P36_CU_FENCES];
+    uint32_t n;
+} p36_cu_uses;
+
+static int p36_cu_mark_used(const p36_gpu_tensor *t) {
+    const uint32_t i = p36_cu_uses.n++ % P36_CU_FENCES;
+    p36_cu_uses.root[i] = p36_gpu_tensor_root(t, NULL);
+    return p36_cu_fence_record(i);
+}
+
+static int p36_cu_wait_used(const p36_gpu_tensor *t) {
+    const p36_gpu_tensor *root = p36_gpu_tensor_root(t, NULL);
+    for (uint32_t k = 1; k <= P36_CU_FENCES; k++) { /* newest first */
+        const uint32_t i = (p36_cu_uses.n - k) % P36_CU_FENCES;
+        if (root && p36_cu_uses.root[i] == root) return p36_cu_fence_wait(i);
+    }
+    return p36_cu_sync(); /* the use is older than the ring */
+}
+
 static p36_gpu_tensor *p36_cu_tensor_alloc_unlocked(uint64_t bytes, bool clear, bool host_read) {
     p36_gpu_tensor *tensor = calloc(1, sizeof(*tensor));
     if (!tensor) return NULL;
