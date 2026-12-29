@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
+
+### 2026-12-28 — BCQ multi-model folders
+
+- Passing a folder of BCQ models to `-m` / `--model` now serves it as a multi-model catalog, the
+  same as `--models-dir DIR`. The folder itself has no `bcq.json`; each subdirectory that has one is
+  a model. GGUF files in a catalog folder are listed too.
+- The catalog starts unloaded unless `-m` also names a model. `GET /models` and `GET /v1/models`
+  list every model with `status.value` `loaded`, `loading` or `unloaded`; `GET /models/<id>` and
+  `GET /v1/models/<id>` return one entry.
+- `POST /models/load` and `POST /models/unload` (also under `/v1/models`) load one catalog model,
+  swapping out the resident model first, or unload it and free the engine, session, KV cache and
+  memory. A request whose `"model"` names a catalog model still loads or swaps it automatically.
+- BCQ models pair with vision sidecars, and `--auto` / `--ctx auto` resolves per model when it is
+  loaded. Verified on the BC-250 with `/home/server/bcq-models`: all 6 BCQ models were listed as
+  unloaded, and Inkling-2-Mini, Deckard20-BCQ-M and Muse-Glimmer-1.5-30B loaded, answered a chat
+  request, swapped and unloaded.
+
+The items below are pull requests #73-#75. **Thank you to
+[@renovys](https://github.com/renovys)**, who found, fixed, tested and documented this work.
+
 - `null` in `thinking_budget`, `thinking_budget_tokens`, `reasoning_budget_tokens` or
   `thinking.budget_tokens` is now the same as leaving that key out. The server refused the
   request with HTTP 400.
