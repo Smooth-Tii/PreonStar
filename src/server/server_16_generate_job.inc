@@ -377,10 +377,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * but a remote last stage only serves the generic JSON pick (QS_CAP_JSON), so pooled MTP
          * stays off under any json_mode (deferred: worker-side schema pick). */
         if (req_mtp && j->req.json_mode) req_mtp = false;
-        if (j->req.json_mode && p36_pool_head_remote(s->engine) && !p36_pool_json_supported(s->engine)) {
-            /* the last stage did not report QS_CAP_JSON (an older worker): refuse before any prefill or stream header,
-             * with the reason in the response body (HTTP 400), instead of answering unconstrained */
-            const char *msg = "response_format with --qpool needs a last-stage worker that serves JSON mode (QS_CAP_JSON)";
+        const bool strict_remote = j->req.json_mode == P36_JSON_MODE_STRICT_SCHEMA && p36_pool_head_remote(s->engine);
+        if (strict_remote || (j->req.json_mode && p36_pool_head_remote(s->engine) && !p36_pool_json_supported(s->engine))) {
+            /* the last stage did not report QS_CAP_JSON (an older worker), or the schema is strict, which only a local head
+             * can enforce: refuse before any prefill or stream header, with the reason in the response body (HTTP 400),
+             * instead of answering unconstrained */
+            const char *msg = strict_remote ?
+                "response_format strict json_schema needs a local head (not --qpool remote)" :
+                "response_format with --qpool needs a last-stage worker that serves JSON mode (QS_CAP_JSON)";
             server_log(P36_LOG_GENERATION, "p36-server: %s", msg);
             http_error(j->fd, 400, msg);
             p36_tokens_free(&effective_prompt);

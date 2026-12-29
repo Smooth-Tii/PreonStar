@@ -187,8 +187,18 @@ static void test_control_token_in_draft(void) {
     CHECK(strstr(r, "im_start") == NULL, "no control token in the string");
 }
 
+/* A last stage that runs the head on another node cannot enforce a schema: refuse before the prefill, not after it. */
+static void test_schema_refused_before_prefill(void) {
+    static const int script[] = {T_OPEN, T_X, T_CLOSE};
+    const char *r = run(script, 3, true);
+    CHECK(strstr(r, "400 Bad Request") != NULL, "status 400");
+    CHECK(strstr(r, "needs a local head") != NULL, "the reason is in the answer");
+    CHECK(g_sync_calls == 0, "no prefill");
+}
+
 int main(void) {
     test_control_token_in_draft();
+    test_schema_refused_before_prefill();
     if (fails) return 1;
     puts("test_server_decode: ok");
     return 0;

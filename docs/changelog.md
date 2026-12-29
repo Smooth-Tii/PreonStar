@@ -6,6 +6,7 @@
   string as text. The server now refuses it there, as it does for every other token.
 - Images with Qwen3.8-27B on Vulkan: a work buffer of the encoder was too small for the last step (4608 floats for each image token,
   5120 needed). The read of the result failed, and the image was encoded a second time on the CPU.
+- `--qpool`: a request with a strict `json_schema` gets HTTP 400 at once. Before, it failed only after the whole prefill.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 
