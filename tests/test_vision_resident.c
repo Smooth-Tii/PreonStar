@@ -71,6 +71,10 @@ int main(void) {
     CHECK(p36_vision_staged_fits(UINT64_MAX, g1d, 1, 1024ull * mib, &need) == 0 && need == UINT64_MAX,
           "staged: overflow need -> refuse");
 
+    /* First work buffer: 1024 patches, 256 merged rows. The 27B text model is 5120 wide, more than 4 * 1152. */
+    CHECK(p36_vision_qwen_gx_floats(1024u, 5120u) >= 256u * 5120u, "work buffer holds the merged rows of the 27B");
+    CHECK(p36_vision_qwen_gx_floats(1024u, 2048u) == 1024u * 1152u, "work buffer holds the patch rows");
+
     /* /proc/meminfo parser */
     uint64_t avail = 0;
     const char *sample =
