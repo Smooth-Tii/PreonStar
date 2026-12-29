@@ -1249,8 +1249,9 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
         /* 3-buffer layout (gx, gnorm, gwide): patch_embd reuses gwide, attn QKV
          * reuses gwide (3456 <= ff), attn output writes gnorm, and merger mm.2
          * writes gx. Eliminates gpatch, gqkv, and gout (-42% activation GTT). */
+        const uint64_t gx_values = p36_vision_qwen_gx_floats(rows, P36_N_EMBD);
         const uint64_t qwen_act_bytes =
-            (uint64_t)rows * (1152u + 1152u + ff) * sizeof(float);
+            (gx_values + (uint64_t)rows * (1152u + ff)) * sizeof(float);
         const uint64_t d_stride = (((uint64_t)1152u * sizeof(float)) + 255u) & ~255ull;
         const uint64_t qkv_stride = (((uint64_t)3456u * sizeof(float)) + 255u) & ~255ull;
         const uint64_t ff_stride = (((uint64_t)ff * sizeof(float)) + 255u) & ~255ull;
@@ -1341,7 +1342,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                 goto done;
             }
         }
-        p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
+        p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(gx_values * sizeof(float));
         p36_gpu_tensor *gnorm = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
         p36_gpu_tensor *gwide = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * ff * sizeof(float));
         p36_gpu_tensor *g1d = NULL;

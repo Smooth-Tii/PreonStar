@@ -54,6 +54,13 @@ static inline int p36_vision_resident_decide(int mode,
     return avail_bytes >= need ? 1 : 0;
 }
 
+/* Floats of the first work buffer of the Qwen3-VL encoder. It holds the patch rows (1152 wide) and at the end the merged
+ * rows in the width of the text model: one for four patches, so more than the patches need when that is over 4608. */
+static inline uint64_t p36_vision_qwen_gx_floats(uint64_t rows, uint64_t text_embd) {
+    const uint64_t patches = rows * 1152u, merged = rows / 4u * text_embd;
+    return merged > patches ? merged : patches;
+}
+
 /* Pre-flight guard before allocating staged GPU vision buffers. Returns 1 if
  * the allocation fits (or availability is unknown), 0 to refuse cleanly. */
 static inline int p36_vision_staged_fits(uint64_t act_bytes,
