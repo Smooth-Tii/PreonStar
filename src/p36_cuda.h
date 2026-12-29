@@ -143,6 +143,27 @@ int p36_cu_attn_dense(float *attn_out, const float *attn_q, const float *attn_qg
                       uint32_t head_dim, uint32_t k_type, uint32_t v_type,
                       uint32_t k_row_bytes, uint32_t v_row_bytes, int bidir);
 
+/* CUDA Graph capture & zero-patching replay for decode / MTP-verify (P36_CUDA_GRAPHS=0 disables). */
+typedef struct {
+    uint64_t key_hi;
+    uint64_t key_lo;
+} p36_cu_graph_key;
+
+typedef struct {
+    uint32_t pos0;
+    uint32_t rope_pos0;
+    uint32_t kv_max;          /* pos0 + n_tok */
+    uint32_t qsa_n_sel_tok;   /* ((min((pos0+n_tok)>>2, 512)) << 2) + ((pos0+n_tok) & 3) */
+    uint32_t dense_span_keys; /* (((kv_max + n_spans - 1) / n_spans) + 3) & ~3 */
+    uint32_t pad[3];
+} p36_cu_step_args;
+
+int  p36_cu_graphs_enabled(void);
+void p36_cu_graph_invalidate(void);
+int  p36_cu_graph_try_launch(const p36_cu_graph_key *key, const p36_cu_step_args *step);
+int  p36_cu_graph_begin_capture(const p36_cu_step_args *step, uint32_t n_tok);
+int  p36_cu_graph_end_capture(const p36_cu_graph_key *key, int abort_capture);
+
 #ifdef __cplusplus
 }
 #endif

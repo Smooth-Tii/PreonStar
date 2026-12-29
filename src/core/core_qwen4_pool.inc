@@ -111,6 +111,7 @@ typedef struct {
     uint8_t secret[256];
     size_t secret_len;
     bool parity;                        /* --parity: head steps return the logits rows (QS_F_LOGITS_OUT) */
+    bool fp16_wire;                     /* P36_QPOOL_HOP_F16 != 0 and !parity: send FP16 boundaries when workers support QS_CAP_HIDDEN_F16 */
     int mtp_fill;                       /* --qpool-mtp-fill (QS_F_MTP_FILL) */
     int dl_decode, dl_prefill, dl_ctrl; /* reply deadlines, ms */
     int dec_warm;                       /* a decode step has come back (atomic): until then decode gets the prefill deadline */
@@ -207,6 +208,13 @@ static bool q4p_pos3_ok(const q4p_pool *Q) {
     if (!Q || Q->nw <= 0) return false;
     for (int k = 0; k < Q->nw; k++) {
         if (!qs_caps_pos3(__atomic_load_n(&Q->w_caps[k], __ATOMIC_ACQUIRE))) return false;
+    }
+    return true;
+}
+static bool q4p_fp16_ok(const q4p_pool *Q) {
+    if (!Q || !Q->fp16_wire || Q->parity || Q->nw <= 0) return false;
+    for (int k = 0; k < Q->nw; k++) {
+        if (!qs_caps_hidden_f16(__atomic_load_n(&Q->w_caps[k], __ATOMIC_ACQUIRE))) return false;
     }
     return true;
 }
@@ -360,8 +368,9 @@ static void *q4p_relay_main(void *arg) {
             p36_rpc_boundary_hdr bh;
             memcpy(&bh, rep + sizeof(h), sizeof(bh));
             bl = len - sizeof(h);
-            if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.il != Q->cut[1] ||
-                p36_rpc_boundary_bytes_v2(&bh, QS_EMBD) != bl)
+            const uint8_t want_dtype = (h.flags & QS_F_HIDDEN_F16) ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
+            if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.dtype != want_dtype ||
+                bh.il != Q->cut[1] || p36_rpc_boundary_bytes_v2(&bh, QS_EMBD) != bl)
                 snprintf(why, sizeof(why), "worker A returned a bad boundary at slot %u position %u", h.slot, h.pos0);
         }
         if (!why[0]) {
@@ -370,6 +379,10 @@ static void *q4p_relay_main(void *arg) {
             for (uint32_t i = Q->head; i != Q->tail; i++) {
                 q4p_ent *x = &Q->ring[i % Q4P_RING];
                 if (x->st == Q4P_ST_A && x->slot == h.slot && x->pos0 == h.pos0 && x->n_tok == h.n_tok) { en = x; break; }
+            }
+            if (en && (((en->lflags & QS_F_HIDDEN_F16) != 0u) != ((h.flags & QS_F_HIDDEN_F16) != 0u))) {
+                snprintf(why, sizeof(why), "worker A dtype mismatch at slot %u position %u", h.slot, h.pos0);
+                en = NULL;
             }
             if (en) {
                 const size_t p3b = (en->lflags & QS_F_POS3) ? qs_pos3_bytes(en->pos3.has_mpos, en->n_tok) : 0u;
@@ -594,6 +607,10 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     Q->prefill_cap = p36_engine_prefill_chunk(e);
     Q->n_vocab = (uint32_t)p36_engine_vocab_size(e);
     Q->parity = opt->qpool_parity;
+    {
+        const char *hf = getenv("P36_QPOOL_HOP_F16");
+        Q->fp16_wire = !Q->parity && !(hf && hf[0] == '0');
+    }
     Q->mtp_fill = opt->qpool_mtp_fill;
     const int all = q4p_env_ms("P36_QPOOL_REPLY_TIMEOUT_MS", 0);
     Q->dl_decode = all ? all : q4p_env_ms("P36_QPOOL_DECODE_MS", Q4P_DL_DECODE_MS);
@@ -943,6 +960,7 @@ static size_t q4p_local_frame(q4p_pool *Q, p36_session *s, const int *tokens, co
             off += mb;
         }
     }
+    const bool f16 = (flags & QS_F_HIDDEN_F16) != 0u;
     p36_rpc_boundary_hdr bh;
     memset(&bh, 0, sizeof(bh));
     bh.magic = P36_RPC_MAGIC;
@@ -950,13 +968,13 @@ static size_t q4p_local_frame(q4p_pool *Q, p36_session *s, const int *tokens, co
     bh.pass = -1;
     bh.n_rows = 1u;
     bh.n_tok = (uint16_t)n_tok;
-    bh.dtype = P36_RPC_DTYPE_FP32;
+    bh.dtype = f16 ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
     bh.flags = ((n_tok > 1u || positions != NULL) ? P36_RPC_F_PREFILL : 0u) | (mode == Q4S_MODE_VERIFY ? P36_RPC_F_VERIFY : 0u);
     const p36_rpc_row_desc rd = { 0u, pos0 };
     memcpy(Q->m1 + off, &bh, sizeof(bh)); off += sizeof(bh);
     memcpy(Q->m1 + off, &rd, sizeof(rd)); off += sizeof(rd);
-    const size_t rb = (size_t)n_tok * QS_EMBD * sizeof(float);
-    if (off + rb > Q->m1_cap) { fprintf(stderr, "p36 qpool: frame of %u rows does not fit\n", n_tok); return 0; }
+    const size_t rb_f32 = (size_t)n_tok * QS_EMBD * sizeof(float);
+    if (off + rb_f32 > Q->m1_cap) { fprintf(stderr, "p36 qpool: frame of %u rows does not fit\n", n_tok); return 0; }
     s->mtp_draft_valid = false;
     s->spec_bonus_valid = false;
     if (!q4s_forward_ex(s, rt, tokens, embeddings, positions, n_tok, pos0, 0u, Q->cut[0], NULL,
@@ -965,6 +983,8 @@ static size_t q4p_local_frame(q4p_pool *Q, p36_session *s, const int *tokens, co
         if (mode == Q4S_MODE_VERIFY) (void)p36_vulkan_spec_frontier_restore_range(rt, 0u, Q->cut[0]);
         return 0;
     }
+    if (f16) p36_rpc_f32_to_f16_clamped_buf(Q->m1 + off, (const float *)(const void *)(Q->m1 + off), (size_t)n_tok * QS_EMBD);
+    const size_t rb = f16 ? (size_t)n_tok * QS_EMBD * sizeof(uint16_t) : rb_f32;
     if (mode == Q4S_MODE_VERIFY) {   /* as p36_qwen4_stage_prefill_f VERIFY: p36_qwen4_stage_commit pushes the accepted rows */
         s->spec_tail_valid = true;
         s->spec_tail_start = pos0;
@@ -1042,10 +1062,11 @@ static bool q4p_step_ex(q4p_pool *Q, p36_session *s, const int *tokens, const fl
         fprintf(stderr, "p36 qpool: vision with --qpool requires worker(s) reporting QS_CAP_POS3 (rebuild p36-stage)\n");
         return false;
     }
+    const bool f16 = q4p_fp16_ok(Q);
     q4p_ent t;
     memset(&t, 0, sizeof(t));
     t.slot = slot; t.pos0 = pos0; t.n_tok = n_tok;
-    t.lflags = (prio ? QS_F_PRIO : 0u) | (pos3 ? QS_F_POS3 : 0u);
+    t.lflags = (prio ? QS_F_PRIO : 0u) | (pos3 ? QS_F_POS3 : 0u) | (f16 ? QS_F_HIDDEN_F16 : 0u);
     t.rk = Q4P_R_ACK;
     t.sess = cont ? s : NULL;
     bool armed = false;
@@ -1066,7 +1087,7 @@ static bool q4p_step_ex(q4p_pool *Q, p36_session *s, const int *tokens, const fl
      * image chunks (positions != NULL) skip MTP KV fill just like single-node does. */
     const bool fill = !positions && (s->q4p_mtp || Q->mtp_fill == 2);
     if (fill) t.lflags |= QS_F_MTP_FILL;
-    const uint32_t first = Q->nw == 1 ? t.lflags : (QS_F_NEED_HIDDEN | (prio ? QS_F_PRIO : 0u) | (pos3 ? QS_F_POS3 : 0u));
+    const uint32_t first = Q->nw == 1 ? t.lflags : (QS_F_NEED_HIDDEN | (prio ? QS_F_PRIO : 0u) | (pos3 ? QS_F_POS3 : 0u) | (f16 ? QS_F_HIDDEN_F16 : 0u));
     qs_pos3_hdr p3;
     memset(&p3, 0, sizeof(p3));
     const size_t fl = q4p_local_frame(Q, s, tokens, embeddings, positions, n_tok, pos0, first,
@@ -1547,17 +1568,18 @@ static bool q4p_slot_has_snap(q4p_pool *Q, uint32_t slot, uint32_t pos, uint32_t
     return found;
 }
 
-static bool q4p_slot_has_snap_le(q4p_pool *Q, uint32_t slot, uint32_t pos) {
+static bool q4p_slot_has_snap_near(q4p_pool *Q, uint32_t slot, uint32_t pos, uint32_t min_delta) {
     bool found = false;
     pthread_mutex_lock(&Q->mu);
     for (uint32_t k = 0; k < Q->snap_slots; k++) {
-        if (Q->snap_pos[slot][k] != UINT32_MAX && Q->snap_pos[slot][k] <= pos) { found = true; break; }
+        const uint32_t p = Q->snap_pos[slot][k];
+        if (p != UINT32_MAX && p <= pos && pos - p < min_delta) { found = true; break; }
     }
     if (!found) {
         for (uint32_t i = Q->head; i != Q->tail; i++) {
             const q4p_ent *en = &Q->ring[i % Q4P_RING];
             if (en->st == Q4P_ST_LAST && en->rk == Q4P_R_SNAP && en->slot == slot &&
-                en->pos0 <= pos && en->snap_ep == Q->snap_ep[slot][en->snap_id]) {
+                en->pos0 <= pos && pos - en->pos0 < min_delta && en->snap_ep == Q->snap_ep[slot][en->snap_id]) {
                 found = true;
                 break;
             }
@@ -1622,12 +1644,14 @@ static void q4p_maybe_snapshot(q4p_pool *Q, p36_session *s, uint32_t n_tok, uint
     (void)q4pool_snapshot(Q, s, k);
 }
 
-/* SAVE: every worker writes its record under `key`, S1 writes its own into fp (pool payload, see q4pool_payload_save). */
-static int q4pool_save_disk(q4p_pool *Q, p36_session *s, uint64_t key, FILE *fp, char *err, size_t errlen) {
+/* SAVE: every worker writes its record under `key`, S1 writes its own into fp (pool payload, see q4pool_payload_save).
+ * When ram_only is true, sends QS_SAVE_STAGE_RAM so workers store in their in-RAM LRU pool without touching disk. */
+static int q4pool_save_disk_ex(q4p_pool *Q, p36_session *s, uint64_t key, FILE *fp, bool ram_only, char *err, size_t errlen) {
     const uint32_t slot = (uint32_t)s->q4p_slot, rows = (uint32_t)s->checkpoint.len;
     const qs_save q = { slot, rows, key };
+    const uint32_t msg_type = ram_only ? QS_SAVE_STAGE_RAM : QS_SAVE_STAGE;
     for (int k = 0; k < Q->nw; k++) {   /* the workers write while S1 writes its record */
-        int r = q4p_send(Q, Q->fd[k], QS_SAVE_STAGE, &q, sizeof(q), Q->dl_ckpt, false);
+        int r = q4p_send(Q, Q->fd[k], msg_type, &q, sizeof(q), Q->dl_ckpt, false);
         if (r != 0) {
             char why[200];
             snprintf(why, sizeof(why), "%s SAVE_STAGE send: %s", q4p_who(Q, k), p36_rpc_strerror(r));
@@ -1652,8 +1676,9 @@ static int q4pool_save_disk(q4p_pool *Q, p36_session *s, uint64_t key, FILE *fp,
         }
         if (t == P36_RPC_MSG_ERROR) {
             q4p_err_frame(why, sizeof(why), q4p_who(Q, k), buf, len);
-            Q->snap_off = true;
-            if (err && errlen) snprintf(err, errlen, "%s (that worker has no snapshot frames)", why);
+            if (!ram_only) Q->snap_off = true;
+            if (err && errlen) snprintf(err, errlen, "%s (that worker has no %s)", why,
+                                        ram_only ? "in-RAM checkpoint store" : "snapshot frames");
             rc = -ENOTSUP;
             continue;
         }
@@ -1662,7 +1687,9 @@ static int q4pool_save_disk(q4p_pool *Q, p36_session *s, uint64_t key, FILE *fp,
         if (sr.status != 0 && rc == 0) {
             rc = sr.status;
             if (err && errlen) snprintf(err, errlen, "%s could not save its stage record: %d%s", q4p_who(Q, k), (int)sr.status,
-                                        sr.status == -ENOTSUP ? " (start it with --ckpt-dir)" : "");
+                                        sr.status == -ENOTSUP
+                                            ? (ram_only ? " (start it with --ram-kv-pool-mib)" : " (start it with --ckpt-dir)")
+                                            : "");
         }
     }
     if (lrc != 0 && rc == 0) rc = lrc;
@@ -1752,7 +1779,7 @@ static uint64_t q4pool_payload_bytes(p36_session *s) {
     return (uint64_t)Q4P_PL_WORDS * 4u + (uint64_t)s->checkpoint.len * 4u + 8u + rec;
 }
 
-static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen) {
+static int q4pool_payload_save_ex(p36_session *s, FILE *fp, bool ram_only, char *err, size_t errlen) {
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
     if (!Q || !fp) { if (err && errlen) snprintf(err, errlen, "no pool"); return -EINVAL; }
     int rc = -ESTALE;
@@ -1760,6 +1787,11 @@ static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errle
     const int sl = s->q4p_slot;
     const uint32_t rows = (uint32_t)s->checkpoint.len;
     if (Q->snap_off) { rc = -ENOTSUP; if (err && errlen) snprintf(err, errlen, "a pool worker has no stage save/load"); goto out; }
+    if (ram_only && !p36_pool_ramkv_supported(s->engine)) {
+        rc = -ENOTSUP;
+        if (err && errlen) snprintf(err, errlen, "pool workers do not advertise QS_CAP_RAM_CKPT (--ram-kv-pool-mib)");
+        goto out;
+    }
     if (q4p_is_broken(Q) || sl < 0 || !Q->used[sl] || Q->cont_sess[sl] || !s->checkpoint_valid || rows == 0u ||
         Q->remote_len[sl] != rows) {
         if (err && errlen) snprintf(err, errlen, "pool slot %d is not in a state to save (session at %u, workers at %u)", sl, rows,
@@ -1783,13 +1815,21 @@ static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errle
         if (err && errlen) snprintf(err, errlen, "pool payload header write failed");
         goto out;
     }
-    rc = q4pool_save_disk(Q, s, key, fp, err, errlen);
+    rc = q4pool_save_disk_ex(Q, s, key, fp, ram_only, err, errlen);
     if (rc == 0 && getenv("P36_SNAP_PROF"))
-        fprintf(stderr, "p36 qpool: slot %d saved at %u rows, key %016llx, S1 record %llu bytes\n", sl, rows,
-                (unsigned long long)key, (unsigned long long)rec);
+        fprintf(stderr, "p36 qpool: slot %d saved (%s) at %u rows, key %016llx, S1 record %llu bytes\n", sl,
+                ram_only ? "ram" : "disk", rows, (unsigned long long)key, (unsigned long long)rec);
 out:
     pthread_mutex_unlock(&Q->op_mu);
     return rc;
+}
+
+static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen) {
+    return q4pool_payload_save_ex(s, fp, false, err, errlen);
+}
+
+static int q4pool_payload_save_ram(p36_session *s, FILE *fp, char *err, size_t errlen) {
+    return q4pool_payload_save_ex(s, fp, true, err, errlen);
 }
 
 static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
@@ -1899,7 +1939,9 @@ int p36_pool_mark_prompt(p36_session *s, bool pinned) {
         goto out;
     }
     const bool ordered = Q->nw == 1 && Q->snap_ok && !Q->snap_legacy;
-    if (!ordered && !pinned && q4p_slot_has_snap_le(Q, slot, pos)) goto out;
+    /* On 2-worker (!ordered) pools, avoid draining if an existing snapshot is already within 128 tokens,
+     * but allow mid-generation </think> and periodic marks once >=128 tokens of progress exist. */
+    if (!ordered && !pinned && q4p_slot_has_snap_near(Q, slot, pos, 128u)) goto out;
     uint32_t id = pinned ? 0u : q4p_pick_ring_snap_slot(Q, slot, pos);
     rc = q4pool_snapshot_ex(Q, s, id, pinned);
     if (rc == -EINVAL && !pinned && id >= 2u && Q->snap_slots <= 2u) {
@@ -2094,9 +2136,10 @@ static bool q4p_push_send_batch(q4p_pool *Q, const q4p_ent *tmpl, size_t frame_l
 static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, uint32_t n, bool sample) {
     p36_engine *e = ss[0]->engine;
     if (n < 2u || n > QS_MAX_BATCH || !p36_qwen4_batch_rows_supported(ss, (int)n, e, 0u, Q->cut[0])) return 1;
+    const bool f16 = q4p_fp16_ok(Q);
     q4p_ent t;
     memset(&t, 0, offsetof(q4p_ent, toks));
-    t.lflags = QS_F_PRIO | (sample ? QS_F_SAMPLE : QS_F_LOGITS);
+    t.lflags = QS_F_PRIO | (sample ? QS_F_SAMPLE : QS_F_LOGITS) | (f16 ? QS_F_HIDDEN_F16 : 0u);
     t.nb = (uint8_t)n;
     t.bseq = ++Q->bseq;
     qs_bstep bh = { QS_BSTEP_MAGIC, n, t.lflags, t.bseq };
@@ -2126,9 +2169,9 @@ static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, ui
     bd.pass = -1;
     bd.n_rows = (uint8_t)n;
     bd.n_tok = (uint16_t)n;
-    bd.dtype = P36_RPC_DTYPE_FP32;
-    const size_t rb = (size_t)n * QS_EMBD * sizeof(float);
-    if (off + sizeof(bd) + (size_t)n * sizeof(p36_rpc_row_desc) + rb > Q->m1_cap) return 1;
+    bd.dtype = f16 ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
+    const size_t rb_f32 = (size_t)n * QS_EMBD * sizeof(float);
+    if (off + sizeof(bd) + (size_t)n * sizeof(p36_rpc_row_desc) + rb_f32 > Q->m1_cap) return 1;
     memcpy(Q->m1 + off, &bd, sizeof(bd)); off += sizeof(bd);
     for (uint32_t r = 0; r < n; r++) {
         const p36_rpc_row_desc rd = { r, t.bpos[r] };
@@ -2143,6 +2186,8 @@ static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, ui
         fprintf(stderr, "p36 qpool: batched local layers [0,%u) failed for %u rows\n", Q->cut[0], n);
         return -1;
     }
+    if (f16) p36_rpc_f32_to_f16_clamped_buf(Q->m1 + off, (const float *)(const void *)(Q->m1 + off), (size_t)n * QS_EMBD);
+    const size_t rb = f16 ? (size_t)n * QS_EMBD * sizeof(uint16_t) : rb_f32;
     pthread_mutex_lock(&Q->mu);
     for (uint32_t r = 0; r < n; r++) {   /* as q4p_step for each row (pos0 > 0: a decode never restarts a slot) */
         p36_session *s = ss[r];
@@ -2331,10 +2376,12 @@ static bool q4p_spec_send(q4p_pool *Q, p36_session *s, const int *tokens, uint32
         fprintf(stderr, "p36 qpool: vision with --qpool requires worker(s) reporting QS_CAP_POS3 (rebuild p36-stage)\n");
         return false;
     }
+    const bool f16 = q4p_fp16_ok(Q);
     q4p_ent t;
     memset(&t, 0, sizeof(t));
     t.slot = slot; t.pos0 = pos; t.n_tok = n;
-    t.lflags = QS_F_SAMPLE | QS_F_DRAFT | QS_F_PRIO | QS_F_MTP_FILL | (verify ? QS_F_VERIFY : 0u) | (pos3 ? QS_F_POS3 : 0u);
+    t.lflags = QS_F_SAMPLE | QS_F_DRAFT | QS_F_PRIO | QS_F_MTP_FILL | (verify ? QS_F_VERIFY : 0u) |
+               (pos3 ? QS_F_POS3 : 0u) | (f16 ? QS_F_HIDDEN_F16 : 0u);
     t.rk = Q4P_R_SPEC; t.rsess = s; t.sess = cont ? s : NULL; t.extra = s->q4p_extra; t.extra_len = s->q4p_extra_len;
     qs_pos3_hdr p3;
     memset(&p3, 0, sizeof(p3));
@@ -2671,6 +2718,15 @@ bool p36_pool_spec_supported(p36_engine *e) {
     return Q && Q->nw == 1 && qs_caps_mtp(__atomic_load_n(&Q->caps, __ATOMIC_ACQUIRE));
 }
 
+bool p36_pool_ramkv_supported(p36_engine *e) {
+    q4p_pool *Q = q4p_of(e);
+    if (!Q || Q->snap_off || Q->nw <= 0) return false;
+    for (int k = 0; k < Q->nw; k++) {
+        if (!qs_caps_ram_ckpt(__atomic_load_n(&Q->w_caps[k], __ATOMIC_ACQUIRE))) return false;
+    }
+    return true;
+}
+
 static int q4p_spec_refusal(q4p_pool *Q, char *err, size_t errlen) {
     if (!err || !errlen) return -1;
     if (!Q) snprintf(err, errlen, "pooled MTP needs --qpool");
@@ -2951,6 +3007,9 @@ static uint64_t q4pool_payload_bytes(p36_session *s) { (void)s; return 0; }
 static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen) {
     (void)s; (void)fp; if (err && errlen) snprintf(err, errlen, "no GPU"); return -ENOTSUP;
 }
+static int q4pool_payload_save_ram(p36_session *s, FILE *fp, char *err, size_t errlen) {
+    (void)s; (void)fp; if (err && errlen) snprintf(err, errlen, "no GPU"); return -ENOTSUP;
+}
 static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
     (void)s; (void)fp; (void)bytes; if (err && errlen) snprintf(err, errlen, "no GPU"); return -ENOTSUP;
 }
@@ -2989,6 +3048,7 @@ bool p36_pool_spec_supported(p36_engine *e) { (void)e; return false; }
 void p36_pool_session_set_draft_cap(p36_session *s, uint32_t verify_rows) { (void)s; (void)verify_rows; }
 int p36_pool_mtp_draft_tokens(p36_engine *e) { (void)e; return 0; }
 bool p36_pool_batch_mtp(p36_engine *e) { (void)e; return false; }
+bool p36_pool_ramkv_supported(p36_engine *e) { (void)e; return false; }
 int p36_pool_spec_start(p36_session *s, const p36_remote_sample *rq, uint32_t draft_cap, p36_pool_spec_result *out,
                         char *err, size_t errlen) {
     (void)s; (void)rq; (void)draft_cap; (void)out; if (err && errlen) snprintf(err, errlen, "no GPU"); return -1;

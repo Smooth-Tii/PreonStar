@@ -508,6 +508,7 @@ struct server {
     kv_disk_cache kv;
     p36_ramkv_pool ramkv;      /* --ram-kv-pool-mib: pinned prefix-KV snapshots shared across slots */
     char ramkv_ident[41];      /* model fingerprint keying every ramkv snapshot (empty = pool off) */
+    uint64_t ramkv_qpool_reconnects; /* clears s->ramkv if a --qpool worker restarts */
     tool_memory tool_mem;
     bool disable_exact_tool_replay;
     pthread_mutex_t tool_mu;

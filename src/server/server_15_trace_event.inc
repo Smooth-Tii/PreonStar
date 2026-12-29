@@ -1357,12 +1357,13 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
         return buf_take(&suffix);
     }
     if (r && r->qwen4 && !r->chat_template) {
-        /* render_qwen4_chat_prompt_text() history form after the "<think>" (or "<think></think>") prompt tail. */
+        /* render_qwen4_chat_prompt_text() history form after the "<think>" (or "<think></think>") prompt tail.
+         * Use untrimmed buf_puts for reasoning and content to match render_qwen4_chat_prompt_text() verbatim. */
         if (p36_think_mode_enabled(r->think_mode)) {
-            buf_puts_trimmed(&suffix, reasoning);
+            buf_puts(&suffix, reasoning ? reasoning : "");
             buf_puts(&suffix, "</think>");
         }
-        buf_puts_trimmed(&suffix, content);
+        buf_puts(&suffix, content ? content : "");
         append_qwen4_tool_calls_text(&suffix, calls);
         buf_puts(&suffix, "<|im_end|>\n");
         return buf_take(&suffix);

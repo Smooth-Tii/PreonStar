@@ -1924,4 +1924,13 @@ int p36_gpu_bcq_flashhead_topk(const p36_gpu_tensor *h, uint32_t top_p,
 int p36_gpu_qwen4_mtp_add_tensor(p36_gpu_tensor *res_hc, const p36_gpu_tensor *e_proj,
                                  uint32_t n_tok);
 
+/* CUDA Graph decode/verify helpers (no-op on Vulkan / CPU builds). */
+bool p36_gpu_cuda_graphs_active(void);
+int  p36_gpu_cuda_graph_try_launch(uint64_t key_hi, uint64_t key_lo,
+                                   uint32_t pos0, uint32_t rope_pos0, uint32_t n_tok,
+                                   p36_gpu_tensor *out_a, p36_gpu_tensor *out_b, p36_gpu_tensor *out_c);
+int  p36_gpu_cuda_graph_begin_capture(uint32_t pos0, uint32_t rope_pos0, uint32_t n_tok);
+int  p36_gpu_cuda_graph_end_capture(uint64_t key_hi, uint64_t key_lo, int abort_capture,
+                                    p36_gpu_tensor *out_a, p36_gpu_tensor *out_b, p36_gpu_tensor *out_c);
+
 #endif

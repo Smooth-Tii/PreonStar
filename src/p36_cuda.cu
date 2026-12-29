@@ -26,6 +26,15 @@
     } \
 } while (0)
 
+#define CU_GRAPH_CACHE_CAP 16
+
+typedef struct {
+    p36_cu_graph_key key;
+    cudaGraphExec_t exec;
+    uint64_t lru;
+    int used;
+} cu_graph_entry;
+
 static struct {
     int ready;
     int dev;
@@ -47,6 +56,12 @@ static struct {
     uint32_t h2d_slot;
     uint32_t *mpos_dev;
     uint64_t mpos_bytes;
+    p36_cu_step_args *d_step;
+    p36_cu_step_args *h_step;
+    int graphs_en;
+    int capturing;
+    uint64_t graph_clock;
+    cu_graph_entry graphs[CU_GRAPH_CACHE_CAP];
 } g;
 
 /* P36_CUDA_PROF=1: GPU time per op family, printed on close. Synchronizes per op when enabled. */
@@ -95,6 +110,7 @@ static inline int ensure_dev(void) {
 
 static inline int ensure_half(half **p, uint64_t *cap, uint64_t need) {
     if (*cap >= need) return 1;
+    if (g.capturing) return 0;
     cudaFree(*p);
     *p = NULL; *cap = 0;
     CHK(cudaMalloc(p, need * sizeof(half)));
@@ -104,6 +120,7 @@ static inline int ensure_half(half **p, uint64_t *cap, uint64_t need) {
 
 static inline int ensure_bytes(void **p, uint64_t *cap, uint64_t need) {
     if (*cap >= need) return 1;
+    if (g.capturing) return 0;
     cudaFree(*p);
     *p = NULL; *cap = 0;
     CHK(cudaMalloc(p, need));
@@ -880,7 +897,9 @@ __global__ void k_copy_rows_f32(float * __restrict__ dst, const float * __restri
     }
 }
 
-__global__ void k_rope_qwen_1d(float *x, uint32_t n_head, uint32_t head_dim, uint32_t pos0, uint32_t n_tok) {
+__global__ void k_rope_qwen_1d(float *x, uint32_t n_head, uint32_t head_dim, uint32_t pos0, uint32_t n_tok,
+                               const p36_cu_step_args * __restrict__ step) {
+    if (step) pos0 = step->rope_pos0;
     uint32_t lid = threadIdx.x, head = blockIdx.x, tok = blockIdx.y;
     if (lid >= 32u || head >= n_head || tok >= n_tok) return;
     uint64_t base = ((uint64_t)tok * n_head + head) * head_dim;
@@ -942,7 +961,9 @@ __global__ void k_rms_norm_mrope_qwen(float *y, const float *x,
 
 __global__ void k_rms_norm_rope_qwen(float * __restrict__ y, const float * __restrict__ x,
                                      const float * __restrict__ w, uint32_t src_stride,
-                                     uint32_t n_head, uint32_t pos0, uint32_t n_tok, float eps) {
+                                     uint32_t n_head, uint32_t pos0, uint32_t n_tok, float eps,
+                                     const p36_cu_step_args * __restrict__ step) {
+    if (step) pos0 = step->rope_pos0;
     uint32_t lid = threadIdx.x, head = blockIdx.x, tok = blockIdx.y;
     if (tok >= n_tok) return;
     uint32_t row = tok * n_head + head;
@@ -973,7 +994,9 @@ __global__ void k_rms_norm_rope_kv_f16(half * __restrict__ kc, half * __restrict
                                        const float * __restrict__ k, const float * __restrict__ v,
                                        const float * __restrict__ w, uint32_t src_stride,
                                        uint32_t n_head, uint32_t pos0, uint32_t rope_pos0,
-                                       uint32_t n_tok, float eps) {
+                                       uint32_t n_tok, float eps,
+                                       const p36_cu_step_args * __restrict__ step) {
+    if (step) { pos0 = step->pos0; rope_pos0 = step->rope_pos0; }
     uint32_t lid = threadIdx.x, head = blockIdx.x, tok = blockIdx.y;
     if (tok >= n_tok) return;
     uint32_t row = tok * n_head + head;
@@ -1006,7 +1029,9 @@ __global__ void k_rms_norm_rope_kv_quant(uint32_t * __restrict__ kc, uint32_t * 
                                          const float * __restrict__ k, const float * __restrict__ v,
                                          const float * __restrict__ w, uint32_t src_stride,
                                          uint32_t n_head, uint32_t pos0, uint32_t rope_pos0,
-                                         uint32_t n_tok, float eps, uint32_t k_row_bytes, uint32_t v_row_bytes) {
+                                         uint32_t n_tok, float eps, uint32_t k_row_bytes, uint32_t v_row_bytes,
+                                         const p36_cu_step_args * __restrict__ step) {
+    if (step) { pos0 = step->pos0; rope_pos0 = step->rope_pos0; }
     uint32_t lid = threadIdx.x, head = blockIdx.x, tok = blockIdx.y;
     if (tok >= n_tok) return;
     uint32_t row = tok * n_head + head;
@@ -1140,7 +1165,9 @@ __global__ void k_rms_norm_rope_kv_quant(uint32_t * __restrict__ kc, uint32_t * 
 
 __global__ void k_kv_store_f16(half * __restrict__ kc, half * __restrict__ vc,
                                const float * __restrict__ k, const float * __restrict__ v,
-                               uint32_t k_row, uint32_t v_row, uint32_t pos0, uint32_t n_tok) {
+                               uint32_t k_row, uint32_t v_row, uint32_t pos0, uint32_t n_tok,
+                               const p36_cu_step_args * __restrict__ step) {
+    if (step) pos0 = step->pos0;
     uint32_t tok = blockIdx.y;
     uint32_t i = blockIdx.x * 256u + threadIdx.x;
     if (tok >= n_tok) return;
@@ -1151,7 +1178,9 @@ __global__ void k_kv_store_f16(half * __restrict__ kc, half * __restrict__ vc,
 
 __global__ void k_kv_store_quant(uint8_t * __restrict__ cache, const float * __restrict__ src,
                                  uint32_t row_elems, uint32_t cache_row_bytes,
-                                 uint32_t pos0, uint32_t n_tok, uint32_t qtype) {
+                                 uint32_t pos0, uint32_t n_tok, uint32_t qtype,
+                                 const p36_cu_step_args * __restrict__ step) {
+    if (step) pos0 = step->pos0;
     uint32_t tok = blockIdx.y;
     uint32_t blk = blockIdx.x;
     uint32_t lane = threadIdx.x; /* 0..31 */
@@ -1209,12 +1238,15 @@ __global__ void k_qsa_pool_qrope(float * __restrict__ q_out, float * __restrict_
                                  const uint32_t * __restrict__ mpos,
                                  uint32_t pos0, uint32_t n_tok, uint32_t q_stride, uint32_t k_stride,
                                  uint32_t k_off, uint32_t do_q, float eps, uint32_t mode,
-                                 uint32_t rope_pos0, QsaPoolPre pre_s) {
+                                 uint32_t rope_pos0, QsaPoolPre pre_s,
+                                 uint32_t n_pool_wgs_launch,
+                                 const p36_cu_step_args * __restrict__ step) {
+    if (step) { pos0 = step->pos0; rope_pos0 = step->rope_pos0; }
     uint32_t d = threadIdx.x, wg = blockIdx.x;
     uint32_t pos_end = pos0 + n_tok;
     uint32_t b0 = pos0 >> 2u, b_end = pos_end >> 2u;
     uint32_t n_new = b_end - b0;
-    uint32_t n_pool_wgs = (n_new > 0u) ? n_new : 1u;
+    uint32_t n_pool_wgs = n_pool_wgs_launch;
 
     __shared__ float sh_v[128], sh_red[4];
     __shared__ uint8_t sh_q8[128];
@@ -1295,7 +1327,9 @@ __global__ void k_qsa_pool_qrope(float * __restrict__ q_out, float * __restrict_
 template <uint32_t BM>
 __global__ void k_qsa_score(const float4 * __restrict__ q4, const uint32_t * __restrict__ kpool_q8,
                             const float * __restrict__ kpool_sc, float * __restrict__ scores,
-                            uint32_t pos0, uint32_t t0, uint32_t batch_m, uint32_t n_blocks, uint32_t score_stride) {
+                            uint32_t pos0, uint32_t t0, uint32_t batch_m, uint32_t n_blocks, uint32_t score_stride,
+                            const p36_cu_step_args * __restrict__ step) {
+    if (step) { pos0 = step->pos0; n_blocks = (pos0 + t0 + batch_m) >> 2u; }
     uint32_t lane = threadIdx.x & 31u;
     uint32_t b = blockIdx.x * 4u + (threadIdx.x >> 5u);
     uint32_t tm0 = blockIdx.y * BM;
@@ -1334,7 +1368,9 @@ __global__ void k_qsa_score(const float4 * __restrict__ q4, const uint32_t * __r
 }
 
 __global__ void k_qsa_topk(const float * __restrict__ scores, uint32_t * __restrict__ sel_blk,
-                           uint32_t pos0, uint32_t t0, uint32_t batch_m, uint32_t score_stride) {
+                           uint32_t pos0, uint32_t t0, uint32_t batch_m, uint32_t score_stride,
+                           const p36_cu_step_args * __restrict__ step) {
+    if (step) pos0 = step->pos0;
     uint32_t lid = threadIdx.x, rel_t = blockIdx.x;
     if (rel_t >= batch_m) return;
     uint32_t t = t0 + rel_t;
@@ -1470,7 +1506,11 @@ k_attn_gqa8(float * __restrict__ y, const float * __restrict__ q,
             uint32_t pos0, uint32_t n_tok, uint32_t n_head, uint32_t n_head_kv,
             uint32_t qg_stride, uint32_t n_spans, uint32_t span_keys,
             uint32_t k_type, uint32_t v_type, uint32_t k_row_bytes, uint32_t v_row_bytes,
-            int bidir) {
+            int bidir, const p36_cu_step_args * __restrict__ step) {
+    if (step) {
+        pos0 = step->pos0;
+        if (!SPARSE && SPLIT_K) span_keys = step->dense_span_keys;
+    }
     const uint32_t BK = 16u, HD = 256u;
     const float NEG_BIG = -3.402823466e38f;
 
@@ -1648,7 +1688,13 @@ k_attn_gqa8(float * __restrict__ y, const float * __restrict__ q,
 __global__ void k_attn_combine(const float * __restrict__ part, const float * __restrict__ qg,
                                const float * __restrict__ sinks, float * __restrict__ y,
                                uint32_t pos0, uint32_t n_head, uint32_t head_dim, uint32_t n_spans,
-                               uint32_t qg_stride, uint32_t has_sinks, uint32_t span_keys) {
+                               uint32_t qg_stride, uint32_t has_sinks, uint32_t span_keys,
+                               const p36_cu_step_args * __restrict__ step) {
+    if (step) {
+        pos0 = step->pos0;
+        if (has_sinks == 0xFFFFFFFEu) has_sinks = step->qsa_n_sel_tok << 1u;
+        else span_keys = step->dense_span_keys;
+    }
     uint32_t j = threadIdx.x, h = blockIdx.x, tok = blockIdx.y;
     if (j >= head_dim) return;
     uint32_t bidir_n_kv = has_sinks >> 1u;
@@ -2664,18 +2710,36 @@ extern "C" int p36_cu_init(void) {
         fprintf(stderr, "p36-cuda: cublasCreate failed\n");
         return 0;
     }
+    CHK(cudaMalloc(&g.d_step, sizeof(p36_cu_step_args)));
+    CHK(cudaHostAlloc(&g.h_step, sizeof(p36_cu_step_args), cudaHostAllocDefault));
+    {
+        const char *ge = getenv("P36_CUDA_GRAPHS");
+        g.graphs_en = !(ge && ge[0] == '0') ? 1 : 0;
+    }
     g.ready = 1;
-    fprintf(stderr, "p36: standalone CUDA backend: %s (SM %d.%d, %d SMs, %.2f GiB VRAM, MoE-TC: %s)\n",
+    fprintf(stderr, "p36: standalone CUDA backend: %s (SM %d.%d, %d SMs, %.2f GiB VRAM, MoE-TC: %s, Graphs: %s)\n",
             prop.name, prop.major, prop.minor, prop.multiProcessorCount,
             (double)prop.totalGlobalMem / 1073741824.0,
-            prop.major >= 8 ? "Ampere+ mma.sync" : "portable fallback");
+            prop.major >= 8 ? "Ampere+ mma.sync" : "portable fallback",
+            g.graphs_en ? "on" : "off");
     return 1;
+}
+
+static void cu_graph_clear_all(void) {
+    for (int i = 0; i < CU_GRAPH_CACHE_CAP; i++) {
+        if (g.graphs[i].used && g.graphs[i].exec) {
+            cudaGraphExecDestroy(g.graphs[i].exec);
+        }
+        g.graphs[i].used = 0;
+        g.graphs[i].exec = NULL;
+    }
 }
 
 extern "C" void p36_cu_close(void) {
     if (!g.ready) return;
     cudaSetDevice(g.dev);
     if (g.stream) cudaStreamSynchronize(g.stream);
+    cu_graph_clear_all();
     static const char *const names[P_N] = {
         "dense_dec", "dense_pf", "hc_fused", "moe_dec", "moe_pf",
         "gdn", "attn", "qsa", "q4_misc", "mem"
@@ -2694,6 +2758,8 @@ extern "C" void p36_cu_close(void) {
     cudaFree(g.x16); cudaFree(g.w16); cudaFree(g.moe);
     cudaFree(g.attn_part); cudaFree(g.top2_part);
     if (g.mpos_dev) cudaFree(g.mpos_dev);
+    if (g.d_step) cudaFree(g.d_step);
+    if (g.h_step) cudaFreeHost(g.h_step);
     for (int i = 0; i < 2; i++) {
         if (g.h2d_stage[i]) cudaFreeHost(g.h2d_stage[i]);
         if (g.h2d_ev[i]) cudaEventDestroy(g.h2d_ev[i]);
@@ -2748,6 +2814,7 @@ extern "C" void p36_cu_free_vram(void *dev_ptr) {
     if (!dev_ptr || !g.ready) return;
     cudaSetDevice(g.dev);
     cudaStreamSynchronize(g.stream);
+    cu_graph_clear_all();
     cudaFree(dev_ptr);
 }
 
@@ -2755,6 +2822,7 @@ extern "C" void p36_cu_free_mapped(void *host_ptr) {
     if (!host_ptr || !g.ready) return;
     cudaSetDevice(g.dev);
     cudaStreamSynchronize(g.stream);
+    cu_graph_clear_all();
     cudaFreeHost(host_ptr);
 }
 
@@ -3378,7 +3446,8 @@ extern "C" int p36_cu_copy_rows_f32(float *dst, const float *src, uint32_t src_s
 extern "C" int p36_cu_rope_qwen(float *x, uint32_t n_head, uint32_t head_dim, uint32_t pos0, uint32_t n_tok) {
     SET_DEV();
     prof_begin();
-    k_rope_qwen_1d<<<dim3(n_head, n_tok), 32u, 0, g.stream>>>(x, n_head, head_dim, pos0, n_tok);
+    k_rope_qwen_1d<<<dim3(n_head, n_tok), 32u, 0, g.stream>>>(
+        x, n_head, head_dim, pos0, n_tok, g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
     return 1;
@@ -3415,7 +3484,8 @@ extern "C" int p36_cu_rms_norm_rope_qwen(float *dst, const float *src, const flo
                                          uint32_t n_tok, float eps) {
     SET_DEV();
     prof_begin();
-    k_rms_norm_rope_qwen<<<dim3(n_head, n_tok), 256u, 0, g.stream>>>(dst, src, w, src_stride, n_head, pos0, n_tok, eps);
+    k_rms_norm_rope_qwen<<<dim3(n_head, n_tok), 256u, 0, g.stream>>>(
+        dst, src, w, src_stride, n_head, pos0, n_tok, eps, g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
     return 1;
@@ -3427,7 +3497,8 @@ extern "C" int p36_cu_rms_norm_rope_kv_f16(void *kc, void *vc, const float *k, c
     SET_DEV();
     prof_begin();
     k_rms_norm_rope_kv_f16<<<dim3(n_head, n_tok), 256u, 0, g.stream>>>(
-        (half *)kc, (half *)vc, k, v, w, src_stride, n_head, pos0, rope_pos0, n_tok, eps);
+        (half *)kc, (half *)vc, k, v, w, src_stride, n_head, pos0, rope_pos0, n_tok, eps,
+        g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
     return 1;
@@ -3440,7 +3511,8 @@ extern "C" int p36_cu_rms_norm_rope_kv_quant(void *kc, void *vc, const float *k,
     SET_DEV();
     prof_begin();
     k_rms_norm_rope_kv_quant<<<dim3(n_head, n_tok), 256u, 0, g.stream>>>(
-        (uint32_t *)kc, (uint32_t *)vc, k, v, w, src_stride, n_head, pos0, rope_pos0, n_tok, eps, k_row_bytes, v_row_bytes);
+        (uint32_t *)kc, (uint32_t *)vc, k, v, w, src_stride, n_head, pos0, rope_pos0, n_tok, eps,
+        k_row_bytes, v_row_bytes, g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
     return 1;
@@ -3452,7 +3524,7 @@ extern "C" int p36_cu_kv_store_f16(void *kc, void *vc, const float *k, const flo
     prof_begin();
     uint32_t mrow = k_row > v_row ? k_row : v_row;
     k_kv_store_f16<<<dim3((mrow + 255u) / 256u, n_tok), 256u, 0, g.stream>>>(
-        (half *)kc, (half *)vc, k, v, k_row, v_row, pos0, n_tok);
+        (half *)kc, (half *)vc, k, v, k_row, v_row, pos0, n_tok, g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
     return 1;
@@ -3463,7 +3535,7 @@ extern "C" int p36_cu_kv_store_quant(void *cache, const float *src, uint32_t row
     SET_DEV();
     prof_begin();
     k_kv_store_quant<<<dim3(row_elems >> 5u, n_tok), 32u, 0, g.stream>>>(
-        (uint8_t *)cache, src, row_elems, cache_row_bytes, pos0, n_tok, qtype);
+        (uint8_t *)cache, src, row_elems, cache_row_bytes, pos0, n_tok, qtype, g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
     return 1;
@@ -3483,13 +3555,15 @@ extern "C" int p36_cu_qsa_pool_qrope(float *q_out, float *kraw_tail, uint32_t *k
     }
     prof_begin();
     uint32_t b0 = pos0 >> 2u, b_end = (pos0 + n_tok) >> 2u, n_new = b_end - b0;
-    uint32_t n_pool_wgs = n_new > 0u ? n_new : 1u;
+    uint32_t n_pool_wgs = g.capturing ? ((n_tok + 3u) >> 2u) : (n_new > 0u ? n_new : 1u);
+    if (n_pool_wgs == 0u) n_pool_wgs = 1u;
     uint32_t n_q_wgs = do_q ? (n_tok * 4u) : 0u;
     QsaPoolPre pre_s = {};
     if (pre) memcpy(pre_s.pre, pre, sizeof(pre_s.pre));
     k_qsa_pool_qrope<<<n_pool_wgs + n_q_wgs, 128u, 0, g.stream>>>(
         q_out, kraw_tail, kpool_q8, kpool_sc, q_in, k_in, q_norm, k_norm, mpos_d,
-        pos0, n_tok, q_stride, k_stride, k_off, do_q, eps, mode, rope_pos0, pre_s);
+        pos0, n_tok, q_stride, k_stride, k_off, do_q, eps, mode, rope_pos0, pre_s,
+        n_pool_wgs, g.capturing ? g.d_step : NULL);
     CHK(cudaGetLastError());
     prof_end(P_QSA);
     return 1;
@@ -3501,20 +3575,22 @@ extern "C" int p36_cu_qsa_select_blocks(float *scores_buf, uint32_t *sel_blk, co
     SET_DEV();
     prof_begin();
     const uint32_t batch_cap = 64u;
+    const p36_cu_step_args *st = g.capturing ? g.d_step : NULL;
     for (uint32_t t0 = 0u; t0 < n_tok; t0 += batch_cap) {
         uint32_t bm_tot = (n_tok - t0 < batch_cap) ? (n_tok - t0) : batch_cap;
         uint32_t n_blk = (pos0 + t0 + bm_tot) >> 2u;
         if (n_blk > 512u) {
+            uint32_t n_blk_grid = st ? ((n_blk + 255u) & ~255u) : n_blk;
             if (bm_tot >= 4u) {
-                k_qsa_score<8><<<dim3((n_blk + 3u) >> 2u, (bm_tot + 7u) >> 3u), 128u, 0, g.stream>>>(
-                    (const float4 *)idx_q, kpool_q8, kpool_sc, scores_buf, pos0, t0, bm_tot, n_blk, max_blocks);
+                k_qsa_score<8><<<dim3((n_blk_grid + 3u) >> 2u, (bm_tot + 7u) >> 3u), 128u, 0, g.stream>>>(
+                    (const float4 *)idx_q, kpool_q8, kpool_sc, scores_buf, pos0, t0, bm_tot, n_blk, max_blocks, st);
             } else {
-                k_qsa_score<1><<<dim3((n_blk + 3u) >> 2u, bm_tot), 128u, 0, g.stream>>>(
-                    (const float4 *)idx_q, kpool_q8, kpool_sc, scores_buf, pos0, t0, bm_tot, n_blk, max_blocks);
+                k_qsa_score<1><<<dim3((n_blk_grid + 3u) >> 2u, bm_tot), 128u, 0, g.stream>>>(
+                    (const float4 *)idx_q, kpool_q8, kpool_sc, scores_buf, pos0, t0, bm_tot, n_blk, max_blocks, st);
             }
             CHK(cudaGetLastError());
         }
-        k_qsa_topk<<<bm_tot, 256u, 0, g.stream>>>(scores_buf, sel_blk, pos0, t0, bm_tot, max_blocks);
+        k_qsa_topk<<<bm_tot, 256u, 0, g.stream>>>(scores_buf, sel_blk, pos0, t0, bm_tot, max_blocks, st);
         CHK(cudaGetLastError());
     }
     prof_end(P_QSA);
@@ -3529,6 +3605,7 @@ extern "C" int p36_cu_qsa_attn(float *attn_out, const float *attn_q, const float
     if (head_dim != 256u || n_head != n_head_kv * 8u) return 0;
     SET_DEV();
     prof_begin();
+    const p36_cu_step_args *st = g.capturing ? g.d_step : NULL;
     const uint32_t qg_stride = n_head * head_dim * 2u;
     const uint32_t split_tok_cap = 16u;
     if (n_tok == 1u || (split_k && n_tok <= split_tok_cap)) {
@@ -3540,30 +3617,30 @@ extern "C" int p36_cu_qsa_attn(float *attn_out, const float *attn_q, const float
             k_attn_gqa8<true, true, true><<<dim3(n_head_kv, n_tok, n_spans), 256u, 0, g.stream>>>(
                 g.attn_part, attn_q, attn_qg, (const uint32_t *)k_cache, (const uint32_t *)v_cache,
                 sel_blk, NULL, pos0, n_tok, n_head, n_head_kv, qg_stride, n_spans, span_keys,
-                k_type, v_type, k_row_bytes, v_row_bytes, 0);
+                k_type, v_type, k_row_bytes, v_row_bytes, 0, st);
         else
             k_attn_gqa8<true, true, false><<<dim3(n_head_kv, n_tok, n_spans), 256u, 0, g.stream>>>(
                 g.attn_part, attn_q, attn_qg, (const uint32_t *)k_cache, (const uint32_t *)v_cache,
                 sel_blk, NULL, pos0, n_tok, n_head, n_head_kv, qg_stride, n_spans, span_keys,
-                k_type, v_type, k_row_bytes, v_row_bytes, 0);
+                k_type, v_type, k_row_bytes, v_row_bytes, 0, st);
         uint32_t p_last = pos0 + n_tok - 1u;
         uint32_t n_full = (p_last + 1u) >> 2u;
         uint32_t n_sel = n_full < 512u ? n_full : 512u;
         uint32_t n_sel_tok = (n_sel << 2u) + ((p_last + 1u) & 3u);
         k_attn_combine<<<dim3(n_head, n_tok), 256u, 0, g.stream>>>(
             g.attn_part, attn_qg, NULL, attn_out, pos0, n_head, head_dim, n_spans,
-            qg_stride, n_sel_tok << 1u, span_keys);
+            qg_stride, st ? 0xFFFFFFFEu : (n_sel_tok << 1u), span_keys, st);
     } else {
         if (paged)
             k_attn_gqa8<true, false, true><<<dim3(n_head_kv, n_tok), 256u, 0, g.stream>>>(
                 attn_out, attn_q, attn_qg, (const uint32_t *)k_cache, (const uint32_t *)v_cache,
                 sel_blk, NULL, pos0, n_tok, n_head, n_head_kv, qg_stride, 1u, 0u,
-                k_type, v_type, k_row_bytes, v_row_bytes, 0);
+                k_type, v_type, k_row_bytes, v_row_bytes, 0, st);
         else
             k_attn_gqa8<true, false, false><<<dim3(n_head_kv, n_tok), 256u, 0, g.stream>>>(
                 attn_out, attn_q, attn_qg, (const uint32_t *)k_cache, (const uint32_t *)v_cache,
                 sel_blk, NULL, pos0, n_tok, n_head, n_head_kv, qg_stride, 1u, 0u,
-                k_type, v_type, k_row_bytes, v_row_bytes, 0);
+                k_type, v_type, k_row_bytes, v_row_bytes, 0, st);
     }
     CHK(cudaGetLastError());
     prof_end(P_QSA);
@@ -3578,6 +3655,7 @@ extern "C" int p36_cu_attn_dense(float *attn_out, const float *attn_q, const flo
     if (head_dim != 256u || n_head != n_head_kv * 8u) return 0;
     SET_DEV();
     prof_begin();
+    const p36_cu_step_args *st = g.capturing ? g.d_step : NULL;
     const uint32_t qg_stride = n_head * head_dim * 2u;
     const uint32_t kv_max = pos0 + n_tok;
     if (n_tok <= 16u && kv_max >= 64u) {
@@ -3588,18 +3666,106 @@ extern "C" int p36_cu_attn_dense(float *attn_out, const float *attn_q, const flo
         k_attn_gqa8<false, true, false><<<dim3(n_head_kv, n_tok, n_spans), 256u, 0, g.stream>>>(
             g.attn_part, attn_q, attn_qg, (const uint32_t *)k_cache, (const uint32_t *)v_cache,
             NULL, sinks, pos0, n_tok, n_head, n_head_kv, qg_stride, n_spans, span_keys,
-            k_type, v_type, k_row_bytes, v_row_bytes, bidir);
+            k_type, v_type, k_row_bytes, v_row_bytes, bidir, st);
         uint32_t has_sinks = (sinks ? 1u : 0u) | (bidir ? (kv_max << 1u) : 0u);
         k_attn_combine<<<dim3(n_head, n_tok), 256u, 0, g.stream>>>(
             g.attn_part, attn_qg, sinks, attn_out, pos0, n_head, head_dim, n_spans,
-            qg_stride, has_sinks, span_keys);
+            qg_stride, has_sinks, span_keys, st);
     } else {
         k_attn_gqa8<false, false, false><<<dim3(n_head_kv, n_tok), 256u, 0, g.stream>>>(
             attn_out, attn_q, attn_qg, (const uint32_t *)k_cache, (const uint32_t *)v_cache,
             NULL, sinks, pos0, n_tok, n_head, n_head_kv, qg_stride, 1u, 0u,
-            k_type, v_type, k_row_bytes, v_row_bytes, bidir);
+            k_type, v_type, k_row_bytes, v_row_bytes, bidir, st);
     }
     CHK(cudaGetLastError());
     prof_end(P_ATTN);
+    return 1;
+}
+
+extern "C" int p36_cu_graphs_enabled(void) {
+    if (!g.ready || !g.graphs_en) return 0;
+    if (prof.on < 0) {
+        const char *e = getenv("P36_CUDA_PROF");
+        prof.on = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return prof.on == 0 ? 1 : 0;
+}
+
+extern "C" void p36_cu_graph_invalidate(void) {
+    if (!g.ready) return;
+    cudaSetDevice(g.dev);
+    cudaStreamSynchronize(g.stream);
+    cu_graph_clear_all();
+}
+
+extern "C" int p36_cu_graph_try_launch(const p36_cu_graph_key *key, const p36_cu_step_args *step) {
+    if (!p36_cu_graphs_enabled() || !key || !step || g.capturing) return 0;
+    SET_DEV();
+    for (int i = 0; i < CU_GRAPH_CACHE_CAP; i++) {
+        if (g.graphs[i].used && g.graphs[i].key.key_hi == key->key_hi &&
+            g.graphs[i].key.key_lo == key->key_lo) {
+            memcpy(g.h_step, step, sizeof(*step));
+            CHK(cudaMemcpyAsync(g.d_step, g.h_step, sizeof(*step), cudaMemcpyHostToDevice, g.stream));
+            CHK(cudaGraphLaunch(g.graphs[i].exec, g.stream));
+            g.graphs[i].lru = ++g.graph_clock;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+extern "C" int p36_cu_graph_begin_capture(const p36_cu_step_args *step, uint32_t n_tok) {
+    if (!p36_cu_graphs_enabled() || !step || g.capturing || n_tok == 0u || n_tok > 15u) return 0;
+    SET_DEV();
+    /* Pre-allocate scratch buffers so no cudaMalloc/cudaFree ever triggers inside stream capture. */
+    if (!ensure_half(&g.x16, &g.x16_n, 16ull * 16384ull)) return 0;
+    if (!ensure_bytes((void **)&g.moe, &g.moe_bytes, 4ull << 20)) return 0;
+    if (!ensure_bytes((void **)&g.attn_part, &g.attn_part_bytes, 16ull * 16ull * 16ull * 258ull * sizeof(float))) return 0;
+    memcpy(g.h_step, step, sizeof(*step));
+    CHK(cudaMemcpyAsync(g.d_step, g.h_step, sizeof(*step), cudaMemcpyHostToDevice, g.stream));
+    cudaError_t err = cudaStreamBeginCapture(g.stream, cudaStreamCaptureModeThreadLocal);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "p36-cuda: cudaStreamBeginCapture failed: %s\n", cudaGetErrorString(err));
+        return 0;
+    }
+    g.capturing = 1;
+    return 1;
+}
+
+extern "C" int p36_cu_graph_end_capture(const p36_cu_graph_key *key, int abort_capture) {
+    if (!g.capturing) return 0;
+    SET_DEV();
+    g.capturing = 0;
+    cudaGraph_t graph = NULL;
+    cudaError_t err = cudaStreamEndCapture(g.stream, &graph);
+    if (err != cudaSuccess || !graph || abort_capture || !key) {
+        if (graph) cudaGraphDestroy(graph);
+        return 0;
+    }
+    cudaGraphExec_t exec = NULL;
+    err = cudaGraphInstantiate(&exec, graph, NULL, NULL, 0);
+    cudaGraphDestroy(graph);
+    if (err != cudaSuccess || !exec) {
+        fprintf(stderr, "p36-cuda: cudaGraphInstantiate failed: %s\n", cudaGetErrorString(err));
+        return 0;
+    }
+    /* Evict LRU slot if full */
+    int dst = -1;
+    for (int i = 0; i < CU_GRAPH_CACHE_CAP; i++) {
+        if (!g.graphs[i].used) { dst = i; break; }
+    }
+    if (dst < 0) {
+        dst = 0;
+        for (int i = 1; i < CU_GRAPH_CACHE_CAP; i++) {
+            if (g.graphs[i].lru < g.graphs[dst].lru) dst = i;
+        }
+        if (g.graphs[dst].exec) cudaGraphExecDestroy(g.graphs[dst].exec);
+    }
+    g.graphs[dst].key = *key;
+    g.graphs[dst].exec = exec;
+    g.graphs[dst].lru = ++g.graph_clock;
+    g.graphs[dst].used = 1;
+    /* Execute the newly captured graph for this step */
+    CHK(cudaGraphLaunch(exec, g.stream));
     return 1;
 }

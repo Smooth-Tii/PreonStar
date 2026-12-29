@@ -56,6 +56,17 @@ static bool server_ramkv_active(const server *s) {
     return s && s->ramkv.budget_bytes > 0 && s->ramkv_ident[0] != '\0';
 }
 
+/* Under --qpool, worker RAM checkpoints vanish if a worker reconnects; clear coordinator RAMKV keys when reconnects bump. */
+static void server_ramkv_sync_qpool_epoch(server *s) {
+    if (!s || !s->qpool) return;
+    p36_pool_status ps;
+    if (p36_pool_get_status(s->engine, &ps) && ps.reconnects != s->ramkv_qpool_reconnects) {
+        p36_ramkv_pool_clear(&s->ramkv);
+        s->ramkv_qpool_reconnects = ps.reconnects;
+        server_log(P36_LOG_KVCACHE, "p36-server: cleared ram kv pool after qpool worker reconnect");
+    }
+}
+
 /* Load a pinned snapshot into the slot when its exact prefix token IDs start
  * this request's prompt.  Returns the reused token count (0 = miss). */
 static int server_ramkv_try_load(server *s, server_slot *slot,
@@ -65,8 +76,10 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
     if (!req->prompt_text || req->prompt.len <= 0) return 0;
     const int quant_bits = p36_engine_routed_quant_bits(s->engine);
     if (!kv_quant_bits_valid(quant_bits)) return 0;
+    server_prefill_enter(s, slot);
     pthread_mutex_lock(&s->inference_mu);
     pthread_mutex_lock(&s->kv_mu);
+    server_ramkv_sync_qpool_epoch(s);
     int loaded = 0;
     p36_ramkv_match why = P36_RAMKV_NO_ENTRY;
     const int idx = p36_ramkv_pool_find(&s->ramkv, s->ramkv_ident,
@@ -84,11 +97,12 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
             server_log(P36_LOG_KVCACHE, "p36-server: ram kv pool load failed: cannot open the pinned payload");
         } else if (p36_session_load_payload(slot->session, fp, e->payload_bytes,
                                             err, sizeof(err)) != 0) {
-            /* load_payload already rolled back a half-applied load; an early
-             * refusal left the live checkpoint untouched, so keep it (the
-             * normal sync below can still reuse its common prefix). */
+            /* load_payload already rolled back a half-applied load; under --qpool,
+             * if the worker evicted its paired RAM record (-ENOENT), drop the stale
+             * coordinator entry so subsequent requests can re-capture it cleanly. */
             server_log(P36_LOG_KVCACHE, "p36-server: ram kv pool load failed: %s",
                        err[0] ? err : "payload rejected");
+            if (s->qpool) p36_ramkv_pool_remove(&s->ramkv, idx);
         } else {
             const p36_tokens *toks = p36_session_tokens(slot->session);
             if (!toks || toks->len != (int)e->key.n_tokens || !e->tokens ||
@@ -131,6 +145,7 @@ static int server_ramkv_try_load(server *s, server_slot *slot,
     }
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    server_prefill_leave(s);
     return loaded;
 }
 
@@ -203,8 +218,10 @@ static void server_ramkv_capture(server *s, server_slot *slot,
     if (!server_ramkv_active(s) || !slot || !prompt || n <= 0 || prompt->len < n) return;
     const int quant_bits = p36_engine_routed_quant_bits(s->engine);
     if (!kv_quant_bits_valid(quant_bits)) return;
+    server_prefill_enter(s, slot);
     pthread_mutex_lock(&s->inference_mu);
     pthread_mutex_lock(&s->kv_mu);
+    server_ramkv_sync_qpool_epoch(s);
     const p36_tokens *live = p36_session_tokens(slot->session);
     if (!live || live->len != n ||
         memcmp(live->v, prompt->v, (size_t)n * sizeof(int)) != 0) {
@@ -222,7 +239,7 @@ static void server_ramkv_capture(server *s, server_slot *slot,
         size_t buf_len = 0;
         char err[160] = {0};
         FILE *fp = open_memstream(&buf, &buf_len);
-        int rc = fp ? p36_session_save_payload(slot->session, fp, err, sizeof(err)) : 1;
+        int rc = fp ? p36_session_save_payload_ram(slot->session, fp, err, sizeof(err)) : 1;
         if (fp && fclose(fp) != 0) rc = 1;
         if (rc != 0 || buf_len == 0) {
             server_log(P36_LOG_KVCACHE, "p36-server: ram kv pool capture failed tokens=%d: %s",
@@ -248,6 +265,7 @@ static void server_ramkv_capture(server *s, server_slot *slot,
     }
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    server_prefill_leave(s);
 }
 
 /* Bytes of the reply that may be streamed now.  Text before a stop string is
@@ -350,8 +368,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     j->req.sys_ckpt.tokens = j->req.sys_ckpt.enabled ? sys_len : 0;
     /* RAM KV pool: a pinned system+tools prefix snapshot shared across slots
      * beats a disk load.  Keyed on exact token IDs, so it is safe on every
-     * architecture (unlike rendered-text prefix reuse). */
-    if (!multimodal && cached == 0 && !j->req.cache_prompt_off && !s->qpool &&
+     * architecture (unlike rendered-text prefix reuse).  Under --qpool it
+     * activates automatically when every worker advertises QS_CAP_RAM_CKPT. */
+    if (!multimodal && cached == 0 && !j->req.cache_prompt_off &&
+        (!s->qpool || p36_pool_ramkv_supported(s->engine)) &&
         server_ramkv_active(s)) {
         const int ram_cached = server_ramkv_try_load(s, slot, &j->req, &effective_prompt);
         if (ram_cached > 0) {
@@ -499,7 +519,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * checkpoint ran, prefill to the boundary for the pool alone (same
      * forward-only pattern) and continue to the real prompt afterwards. */
     int ram_built_len = 0;
-    if (cached == 0 && !multimodal && !j->req.cache_prompt_off && !s->qpool &&
+    if (cached == 0 && !multimodal && !j->req.cache_prompt_off &&
+        (!s->qpool || p36_pool_ramkv_supported(s->engine)) &&
         server_ramkv_active(s) && j->req.kind == REQ_CHAT &&
         prompt_for_sync == &j->req.prompt) {
         const int ram_sys = request_system_boundary(s, &j->req);
@@ -511,10 +532,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             } else if (sys_built_len == 0) {
                 p36_tokens prefix = {0};
                 tokens_copy_prefix(&prefix, prompt_for_sync, ram_sys);
+                /* Under --qpool, fill MTP KV while capturing the shared system+tools prefix
+                 * whenever the pool supports MTP so any later MTP request loading it has no hole. */
+                const bool temp_mtp = s->qpool && !req_mtp && s->qpool_mtp_default &&
+                                      p36_pool_spec_supported(s->engine);
+                if (temp_mtp) p36_pool_session_set_mtp(slot->session, true);
                 if (server_session_sync(s, slot, &prefix, err, sizeof(err)) == 0) {
                     server_ramkv_capture(s, slot, prompt_for_sync, ram_sys);
                     ram_built_len = ram_sys;
                 }
+                if (temp_mtp) p36_pool_session_set_mtp(slot->session, req_mtp);
                 p36_tokens_free(&prefix);
                 /* A sync failure here is reported by the full sync below. */
             }
@@ -763,6 +790,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int retry_token = -1;   /* first discarded local draft, already sampled */
     int pend = -1;
     bool session_dropped = false;
+    bool mid_gen_marked = false;   /* one mid-gen GDN snapshot at </think> or pre-<tool_call> for fast tool canonicalization */
     /* Pooled MTP: a cycle verifies [t0, d1..dk] in one pool step and returns the committed tokens, the
      * next t0 and its drafts. pool_spec is false unless this request runs MTP on a pool that can. In this mode `pend`
      * stays -1 (everything before t0 is evaluated) and spec_have says t0 and the drafts below are already chosen. */
@@ -780,6 +808,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (ml_on) server_mtp_load_force_for_request(s, &mlf);
     else memset(&mlf, 0, sizeof(mlf));
     if (ml_on) pool_spec = false;   /* the first decision starts spec mode when k > 0 */
+    p36_mtp_adapt_state mta;
+    {
+        const char *ae = getenv("P36_MTP_ADAPT");
+        const int adapt_on = head_remote && req_mtp && !multimodal && p36_pool_spec_supported(s->engine) &&
+                             !s->qpool_parity && !getenv("P36_VK_STRICT_PARITY") && mlf.n == 0 &&
+                             (ae && ae[0] && ae[0] != '0');
+        const int w_draft = p36_pool_mtp_draft_tokens(s->engine);
+        p36_mtp_adapt_init(&mta, adapt_on, w_draft > 1 ? w_draft - 1 : 0);
+    }
     uint32_t spec_cycles = 0, spec_drafted = 0, spec_accepted = 0;
     bool spec_hole = false;
     bool spec_have = false;
@@ -902,8 +939,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             const int was_spec = mls.spec, prev_k = mls.k;
             const int act = p36_mtp_load_decide(&mls, k, pend >= 0, spec_have, !hard_think_close && remote_close_limit == 0);
             ml_k = k;
-            if (k != 0)
-                p36_pool_session_set_draft_cap(slot->session, p36_mtp_load_draft_cap(k, p36_pool_mtp_draft_tokens(s->engine)));
+            if (k != 0) {
+                const int w_draft = p36_pool_mtp_draft_tokens(s->engine);
+                const int k_eff = p36_mtp_adapt_effective_k(&mta, k);
+                p36_pool_session_set_draft_cap(slot->session, p36_mtp_load_draft_cap(k_eff, w_draft));
+            }
             if (act == P36_ML_TO_PLAIN || (act == P36_ML_PLAIN && was_spec)) {
                 pool_spec = false;
                 telemetry_set_mtp(s, slot, MTP_STATE_OFF);
@@ -956,6 +996,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     server_log(P36_LOG_DEFAULT, "p36-server: mtp-load prompt=%d pos=%u streams=%d k=%d action=%d", prompt_tokens,
                                lpos, streams, k, act);
             }
+        } else if (head_remote && pool_spec && mta.on) {
+            const int w_draft = p36_pool_mtp_draft_tokens(s->engine);
+            p36_pool_session_set_draft_cap(slot->session, p36_mtp_load_draft_cap(mta.cur_k, w_draft));
         }
         int token;
         int blk_n_draft = 0;   /* drafts that go with `token` into this iteration's spec cycle, in spec_drafts */
@@ -1256,7 +1299,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             const int room_ctx = p36_session_ctx(slot->session) - block_start - 1;
             if (nd > room_tokens) nd = room_tokens;
             if (nd > room_ctx) nd = room_ctx;
-            if (ml_on && ml_k > 0 && nd > ml_k) nd = ml_k;   /* MTP by load: drafts held from a deeper k */
+            const int k_cap = p36_mtp_adapt_effective_k(&mta, ml_on ? ml_k : P36_MTP_LOAD_D);
+            if (k_cap > 0 && nd > k_cap) nd = k_cap;   /* MTP by load / adaptive cap: trim held drafts from a deeper k */
             if (nd < 0) nd = 0;
             int verify[P36_POOL_SPEC_MAX_VERIFY];
             verify[0] = token;
@@ -1284,6 +1328,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 spec_cycles++;
                 spec_drafted += (uint32_t)nd;
                 spec_accepted += (uint32_t)(sr.commit_n - 1);
+                if (mta.on && nd > 0) (void)p36_mtp_adapt_update(&mta, nd, sr.commit_n - 1);
                 ntok = sr.commit_n;
                 for (int ci = 0; ci < ntok; ci++) toks[ci] = sr.accepted[ci];
                 rng = sr.rng_after;
@@ -1359,6 +1404,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             break;
         }
         bool stop_decode = false, text_stop = false;
+        bool need_midgen_mark = false;
         int kept = 0;
         for (int ti = 0; ti < ntok && completion < max_tokens; ti++) {
             /* Restart before looking at the candidate if the distribution
@@ -1520,6 +1566,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             bool was_thinking = thinking.inside;
             if (!qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
+            if (was_thinking && !thinking.inside && !mid_gen_marked &&
+                j->req.kind == REQ_CHAT && j->req.qwen4 && !multimodal &&
+                !j->req.cache_prompt_off && j->req.has_tools && thinking_tokens >= 64) {
+                need_midgen_mark = true;
+            }
             if (was_thinking) {
                 thinking_tokens++;
                 if (!think_loop_close) {
@@ -1663,6 +1714,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     }
                     if (saw_tool_start && !old_start) {
                         trace_event(s, trace_id, "entered tool-call block after %d generated tokens", completion);
+                        if (!mid_gen_marked && !need_midgen_mark &&
+                            j->req.kind == REQ_CHAT && j->req.qwen4 && !multimodal &&
+                            !j->req.cache_prompt_off && j->req.has_tools && completion >= 64) {
+                            need_midgen_mark = true;
+                        }
                     }
                     if (saw_tool_end && !old_end) {
                         trace_event(s, trace_id, "closed tool-call block after %d generated tokens", completion);
@@ -1708,6 +1764,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              * entire context (the recurrent state cannot be truncated): ~4 s at 3k
              * tokens, 0.3 s/token of tool-call decode in practice. */
             if (js_spec_ran && js_done) break;   /* the object closed inside this block: cut the remaining drafts */
+            /* When </think> closed (or <tool_call> started) mid-block in an MTP verify batch, stop here so the
+             * cheap spec-tail rewind lands cleanly before any subsequent tool-call tokens for the mid-gen snapshot. */
+            if (need_midgen_mark && ntok > 1 && ti + 1 < ntok) break;
         }
         if (head_remote && kept == 0 && !spec_cycle_ran) pend = -1;   /* the token was not kept: nothing to evaluate */
         if ((json_done || js_done) && kept > 0 && strcmp(finish, "error")) {   /* the top-level object closed: end the answer */
@@ -1748,6 +1807,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 snprintf(err, sizeof(err), "failed to restore speculative boundary");
                 stop_decode = true;
             }
+        }
+        if (need_midgen_mark && !mid_gen_marked && !stop_decode && !text_stop &&
+            !session_dropped && strcmp(finish, "error") != 0) {
+            server_mark_session(s, slot, false, "midgen");
+            mid_gen_marked = true;
+            trace_event(s, trace_id, "mid-generation GDN snapshot at pos=%d (gen=%d, think=%d)",
+                        p36_session_pos(slot->session), completion, thinking_tokens);
         }
         if (completion >= next_decode_log) {
             log_decode_progress(ctx_span, completion, thinking.inside, saw_tool_start,

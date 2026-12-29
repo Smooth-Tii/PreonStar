@@ -227,6 +227,27 @@ static void test_pool_put_find(void) {
     p36_ramkv_pool_free(&small);
     CHECK(small.budget_bytes == 0 && small.len == 0 && small.used_bytes == 0, "free resets pool");
 
+    /* Longest matching prefix wins when multiple prefix depths coexist, and remove() drops stale entries. */
+    {
+        p36_ramkv_pool lp;
+        p36_ramkv_pool_init(&lp, 16 * MIB);
+        const int32_t long_prompt[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        p36_ramkv_key k3, k6;
+        p36_ramkv_key_init(&k3, IDENT_A, 4, 2, 3, 1024, long_prompt, 3);
+        p36_ramkv_key_init(&k6, IDENT_A, 4, 2, 3, 1024, long_prompt, 6);
+        uint8_t *p3 = (uint8_t *)malloc(128);
+        uint8_t *p6 = (uint8_t *)malloc(256);
+        CHECK(p36_ramkv_pool_put(&lp, &k3, long_prompt, p3, 128) == P36_RAMKV_STORE_OK, "put short prefix");
+        CHECK(p36_ramkv_pool_put(&lp, &k6, long_prompt, p6, 256) == P36_RAMKV_STORE_OK, "put longer prefix");
+        int best = p36_ramkv_pool_find(&lp, IDENT_A, 4, 2, 3, 1024, long_prompt, 8, &why);
+        CHECK(best >= 0 && lp.entry[best].key.n_tokens == 6, "longest matching prefix wins");
+        p36_ramkv_pool_remove(&lp, best);
+        CHECK(lp.len == 1 && lp.used_bytes == 128 + 3 * sizeof(int32_t), "remove updates len and used_bytes");
+        int next = p36_ramkv_pool_find(&lp, IDENT_A, 4, 2, 3, 1024, long_prompt, 8, &why);
+        CHECK(next >= 0 && lp.entry[next].key.n_tokens == 3, "fallback to remaining shorter prefix after remove");
+        p36_ramkv_pool_free(&lp);
+    }
+
     /* Clear keeps the budget but drops the snapshots (model swap). */
     p36_ramkv_pool_clear(&pool);
     CHECK(pool.budget_bytes == 16 * MIB && pool.len == 0 && pool.used_bytes == 0, "clear keeps budget");

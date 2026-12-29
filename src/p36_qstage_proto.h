@@ -50,11 +50,15 @@
  * qs_bstep + n_rows x qs_brow + per-row extras + n_rows tokens + an n_rows decode boundary -> RESULT qs_bstep echo +
  * the rows + body (qs_breply_body_len). Sent only to a worker whose CREATE reply carried QS_CAP_BATCH. */
 #define QS_STEP_BATCH 46u
+/* In-RAM worker checkpoint save (same qs_save / qs_save_res layout as QS_SAVE_STAGE, but stored in the worker's
+ * bounded in-RAM LRU pool without touching disk; QS_LOAD_STAGE checks RAM first then --ckpt-dir). Sent only when
+ * every worker's CREATE reply carried QS_CAP_RAM_CKPT. */
+#define QS_SAVE_STAGE_RAM 47u
 
 /* ---- STEP flags ---- */
 #define QS_F_NEED_HIDDEN 1u      /* non-last worker: reply body = the outgoing boundary message */
 #define QS_F_VERIFY 2u           /* the rows are a speculative verify (P36_STAGE_VERIFY); == P36_RPC_F_VERIFY in the boundary */
-#define QS_F_HIDDEN_F16 4u       /* RESERVED (fp16 hidden state). FP32 only in v5: refused */
+#define QS_F_HIDDEN_F16 4u       /* boundary hidden state travels as IEEE FP16 (2x smaller wire; negotiated via QS_CAP_HIDDEN_F16) */
 #define QS_F_PRIO 8u             /* may overtake older queued STEPs of other slots (p36_qstage_pick.h) */
 #define QS_F_SAMPLE 16u          /* last stage: compute logits, sample (qs_sample_req follows the header), reply qs_sample_res */
 #define QS_F_LOGITS 32u          /* last stage: compute the logits and keep them in the slot's session, reply the ack */
@@ -63,7 +67,7 @@
 #define QS_F_MTP_FILL 256u       /* last stage only: fill the MTP KV for these rows; the slot keeps mtp_kv_end */
 #define QS_F_LOGITS_OUT 512u     /* last stage, parity: reply rows x n_vocab f32 (VERIFY: all rows). Worker needs --parity */
 #define QS_F_TOP2 1024u          /* last stage: reply rows x 2 int32 (argmax, second), found on the GPU */
-#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 | QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
+#define QS_F_KNOWN_V5 (QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_HIDDEN_F16 | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 | QS_F_DRAFT | QS_F_MTP_FILL | QS_F_LOGITS_OUT | QS_F_TOP2)
 #define QS_F_HEAD_MASK (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
 
 /* HELLO_EXT reply: status 0 = the env lists agree. Else -EINVAL, n_diff = number of differing names, and the text after
@@ -96,10 +100,17 @@ static inline uint32_t qs_caps_batch_bit(int mtp_sessions, int disabled) {
 /* JSON mode: bit 3 = this last stage serves QS_SF_JSON on a QS_F_SAMPLE STEP (p36_qstage_sample.h). An older worker sends
  * 0 and refuses the flag; the coordinator then keeps refusing response_format with --qpool.
  * Vision M-RoPE: bit 4 = this worker serves QS_F_POS3 on QS_STEP (vision embeddings run on coordinator, worker receives
- * rope_delta + QSA pre[9] + optional per-token (t,h,w) positions). Bits 5..7 stay reserved: 0. */
+ * rope_delta + QSA pre[9] + optional per-token (t,h,w) positions).
+ * FP16 wire: bit 5 = this worker serves QS_F_HIDDEN_F16 on QS_STEP and QS_STEP_BATCH (P36_RPC_DTYPE_FP16 boundaries).
+ * RAM checkpoint store: bit 6 = this worker serves QS_SAVE_STAGE_RAM and checks its in-RAM LRU store in QS_LOAD_STAGE.
+ * Bit 7 stays reserved: 0. */
 #define QS_CAP_JSON 8u
 #define QS_CAP_POS3 16u
+#define QS_CAP_HIDDEN_F16 32u
+#define QS_CAP_RAM_CKPT 64u
 #define QS_CAP_MTP_DRAFT_MASK 0xff00u   /* bits 8..15: mtp_draft_tokens (qs_caps_make) */
+static inline int qs_caps_hidden_f16(uint32_t caps) { return (caps & QS_CAP_HIDDEN_F16) != 0u; }
+static inline int qs_caps_ram_ckpt(uint32_t caps) { return (caps & QS_CAP_RAM_CKPT) != 0u; }
 /* MTP by load (rebase/mtp_by_load/DESIGN.md, PROPOSED, needs Enki's sign-off): bit 2 QS_CAP_BATCH_MTP = this last stage
  * holds an MTP head AND runs a QS_STEP_BATCH whose rows carry QS_BR_MTP_FILL as one forward plus a per-row MTP fill
  * (the single-session fill call of a 1-row STEP). Such a worker also sets QS_CAP_BATCH: the bit means "batches run as
@@ -114,10 +125,14 @@ static inline uint32_t qs_caps_batch_bits(int mtp_sessions, int disabled, int ba
 /* May a plain continuous row go into a QS_STEP_BATCH? fill = the row fills the MTP KV on the last stage. */
 static inline int qs_batch_row_ok(uint32_t caps, int fill) { return fill ? qs_caps_batch_mtp(caps) : qs_caps_batch(caps); }
 /* every capability bit is its own: OR == sum means no two share a bit (as the STEP flag check) */
-_Static_assert((QS_CAP_MTP | QS_CAP_BATCH | QS_CAP_BATCH_MTP | QS_CAP_JSON | QS_CAP_POS3 | QS_CAP_MTP_DRAFT_MASK) ==
-               (QS_CAP_MTP + QS_CAP_BATCH + QS_CAP_BATCH_MTP + QS_CAP_JSON + QS_CAP_POS3 + QS_CAP_MTP_DRAFT_MASK),
+_Static_assert((QS_CAP_MTP | QS_CAP_BATCH | QS_CAP_BATCH_MTP | QS_CAP_JSON | QS_CAP_POS3 | QS_CAP_HIDDEN_F16 |
+                QS_CAP_RAM_CKPT | QS_CAP_MTP_DRAFT_MASK) ==
+               (QS_CAP_MTP + QS_CAP_BATCH + QS_CAP_BATCH_MTP + QS_CAP_JSON + QS_CAP_POS3 + QS_CAP_HIDDEN_F16 +
+                QS_CAP_RAM_CKPT + QS_CAP_MTP_DRAFT_MASK),
                "QS_CAP_* bits are disjoint");
-_Static_assert(QS_CAP_BATCH_MTP == 4u && QS_CAP_JSON == 8u && QS_CAP_POS3 == 16u, "caps bit 2 = BATCH_MTP, bit 3 = JSON, bit 4 = POS3");
+_Static_assert(QS_CAP_BATCH_MTP == 4u && QS_CAP_JSON == 8u && QS_CAP_POS3 == 16u && QS_CAP_HIDDEN_F16 == 32u &&
+               QS_CAP_RAM_CKPT == 64u,
+               "caps bit 2 = BATCH_MTP, bit 3 = JSON, bit 4 = POS3, bit 5 = HIDDEN_F16, bit 6 = RAM_CKPT");
 static inline int qs_caps_json(uint32_t caps) { return (caps & QS_CAP_JSON) != 0u; }
 static inline int qs_caps_pos3(uint32_t caps) { return (caps & QS_CAP_POS3) != 0u; }
 typedef struct { uint32_t slot, pos0, n_tok, flags; } qs_step;
@@ -175,7 +190,7 @@ static inline int qs_msg_id_known(uint32_t id) {
     switch (id) {
     case QS_HELLO_EXT: case QS_CREATE: case QS_STEP: case QS_FREE: case QS_SNAPSHOT: case QS_ROLLBACK:
     case QS_SAVE_STAGE: case QS_LOAD_STAGE: case QS_VENC: case QS_VENC_CAP: case QS_SPEC_COMMIT: case QS_SPEC_REWIND:
-    case QS_SPEC_ABORT: case QS_STEP_BATCH:
+    case QS_SPEC_ABORT: case QS_STEP_BATCH: case QS_SAVE_STAGE_RAM:
         return 1;
     default:
         return 0;
@@ -184,7 +199,7 @@ static inline int qs_msg_id_known(uint32_t id) {
 /* 1 for an id this worker serves, 0 for a reserved or unknown one (refused with an ERROR frame). */
 static inline int qs_msg_id_served(uint32_t id) {
     return id == QS_HELLO_EXT || id == QS_CREATE || id == QS_STEP || id == QS_FREE || id == QS_SPEC_COMMIT || id == QS_SPEC_REWIND ||
-           id == QS_SPEC_ABORT || id == QS_STEP_BATCH ||
+           id == QS_SPEC_ABORT || id == QS_STEP_BATCH || id == QS_SAVE_STAGE_RAM ||
            id == QS_SNAPSHOT || id == QS_ROLLBACK || id == QS_SAVE_STAGE || id == QS_LOAD_STAGE;
 }
 _Static_assert((QS_F_NEED_HIDDEN | QS_F_VERIFY | QS_F_HIDDEN_F16 | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_POS3 |
@@ -285,6 +300,7 @@ static inline int qs_env_name_ok(const char *name, size_t nlen) {
     }
     static const char *const has[] = { "LOG", "DEBUG", "TRACE", "VERBOSE" };
     for (size_t i = 0; i < sizeof(has) / sizeof(has[0]); i++) if (strstr(tmp, has[i])) return 0;
+    if (nlen == 13u && !memcmp(tmp, "P36_MTP_ADAPT", 13)) return 0;   /* coordinator-side draft_cap policy */
     return 1;
 }
 static inline int qs_env_cmp(const void *a, const void *b) {

@@ -47,14 +47,14 @@ static void p36_qwen4_ple_fetch_worker(void *vctx, uint64_t t0, uint64_t t1) {
     }
 }
 
-static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
-                                 const int *tokens, uint32_t n_tok, uint32_t pos0) {
+static bool p36_qwen4_ple_upload_cpu(p36_session *s, p36_vulkan_runtime *rt,
+                                     const int *tokens, uint32_t n_tok, uint32_t pos0,
+                                     p36_gpu_tensor *stage) {
     p36_engine *e = s->engine;
     const p36_qwen4_weights *q = &g_p36_qwen4;
+    (void)rt;
     if (!q->ple_table) return true;
     const uint32_t e_dim = P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM;
-    p36_gpu_tensor *stage = rt->q4_e_stage[rt->q4_e_flip & 1u];
-    rt->q4_e_flip ^= 1u;
     float *emb = xmalloc((size_t)n_tok * e_dim * sizeof(float));
     uint64_t *rows = xmalloc((size_t)n_tok * P36_Q4_PLE_HEADS * sizeof(uint64_t));
     /* Each row is a random page of the 10.7 GiB mmap that memory pressure
@@ -78,22 +78,40 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
     free(rows);
     bool ok = p36_gpu_tensor_write(stage, 0, emb, (uint64_t)n_tok * e_dim * sizeof(float));
     free(emb);
+    return ok;
+}
+
+static bool p36_qwen4_ple_gpu(p36_session *s, p36_vulkan_runtime *rt,
+                              const p36_gpu_tensor *stage, uint32_t n_tok) {
+    p36_engine *e = s->engine;
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    if (!q->ple_table) return true;
+    const uint32_t e_dim = P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM;
     /* key -> q4_gate and gated -> q4_xn: both are free until the next mix. */
-    ok = ok &&
-         p36_gpu_tensor_matmul_scaled(&e->model, q->ple_key, stage, rt->q4_gate,
-                                      e_dim, P36_Q4_HC * P36_N_EMBD, n_tok, 1.0f) &&
-         p36_gpu_tensor_matmul_scaled(&e->model, q->ple_value, stage, rt->q4_v,
-                                      e_dim, P36_N_EMBD, n_tok, 1.0f) &&
-         p36_gpu_qwen4_ple_tensor(rt->q4_x, rt->q4_gate, rt->q4_v, rt->q4_xn, rt->q4_seq,
-                                  rt->q4_ple_state, e->model.map, e->model.size,
-                                  q->ple_norm_key->abs_offset, q->ple_norm_query->abs_offset,
-                                  q->ple_norm_conv->abs_offset, q->ple_conv1d->abs_offset,
-                                  n_tok, P36_RMS_EPS);
+    bool ok = p36_gpu_tensor_matmul_scaled(&e->model, q->ple_key, stage, rt->q4_gate,
+                                           e_dim, P36_Q4_HC * P36_N_EMBD, n_tok, 1.0f) &&
+              p36_gpu_tensor_matmul_scaled(&e->model, q->ple_value, stage, rt->q4_v,
+                                           e_dim, P36_N_EMBD, n_tok, 1.0f) &&
+              p36_gpu_qwen4_ple_tensor(rt->q4_x, rt->q4_gate, rt->q4_v, rt->q4_xn, rt->q4_seq,
+                                       rt->q4_ple_state, e->model.map, e->model.size,
+                                       q->ple_norm_key->abs_offset, q->ple_norm_query->abs_offset,
+                                       q->ple_norm_conv->abs_offset, q->ple_conv1d->abs_offset,
+                                       n_tok, P36_RMS_EPS);
     if (ok && n_tok > 1u && n_tok <= P36_MTP_MAX_DRAFT && rt->q4_ple_spec_seq) {
         ok = p36_gpu_copy_f32_tensor(rt->q4_ple_spec_seq, rt->q4_seq,
                                      (9u + n_tok) * P36_Q4_HC * P36_N_EMBD) != 0;
     }
     return ok;
+}
+
+static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
+                                 const int *tokens, uint32_t n_tok, uint32_t pos0) {
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    if (!q->ple_table) return true;
+    p36_gpu_tensor *stage = rt->q4_e_stage[rt->q4_e_flip & 1u];
+    rt->q4_e_flip ^= 1u;
+    return p36_qwen4_ple_upload_cpu(s, rt, tokens, n_tok, pos0, stage) &&
+           p36_qwen4_ple_gpu(s, rt, stage, n_tok);
 }
 
 static void p36_qwen4_note_draft_tokens(p36_engine *e, p36_vulkan_runtime *rt,
@@ -405,6 +423,110 @@ static bool p36_qwen4_stage_rows(p36_session *s, const int *tokens,
         fprintf(stderr, "p36: qwen4 layers [%u,%u) are outside this runtime [%u,%u)\n",
                 lo, hi, rt->layer_lo, rt->layer_hi);
         return false;
+    }
+    /* CUDA Graph fast path for standalone --cuda decode (n_tok==1) and MTP verify (n_tok==2..15):
+     * hoists CPU token embedding + PLE gather into fixed mapped stage[0] buffers before launch,
+     * then replays all ~350-700 layer kernels via a single cudaGraphLaunch with dynamic d_step. */
+    const bool cu_graph_ok = p36_gpu_cuda_graphs_active() &&
+                             n_tok >= 1u && n_tok <= 15u &&
+                             !embeddings && !positions && !s->vision_state &&
+                             !e->quality && !rt->clover_preview && !rt->attn_kv_only &&
+                             !rt->mflashkv && !p36_kv_is_sealkv(e->cache_type_k) &&
+                             !getenv("P36_VK_DUMP_LAYER") && !getenv("P36_VK_SWEEP_LAYERS");
+    if (cu_graph_ok) {
+        const bool need_mtp_post = (hi == P36_N_LAYER) && !is_spec_verify && rt->mtp_enabled && q->mtp_bcq_ready;
+        const bool include_head = (hi == P36_N_LAYER) && !need_mtp_post;
+        const uint32_t kv_max = pos0 + n_tok;
+        const uint32_t rope_pos0 = (uint32_t)((int64_t)pos0 + (int64_t)s->rope_delta);
+        uint32_t regime = 0u;
+        if (kv_max <= 2048u) {
+            regime = (kv_max < 64u) ? 0u : (kv_max < 512u) ? 1u : 2u;
+        } else {
+            const uint32_t n_blk = kv_max >> 2u;
+            regime = (n_blk <= 512u) ? 3u : (4u + ((n_blk + 255u) >> 8u));
+        }
+        const uint64_t key_hi = (uint64_t)(uintptr_t)rt;
+        const uint64_t key_lo = ((uint64_t)lo) | ((uint64_t)hi << 8) | ((uint64_t)n_tok << 16) |
+                                ((uint64_t)(include_head ? 1u : 0u) << 24) |
+                                ((uint64_t)(rt->qsa_split_verify ? 1u : 0u) << 25) |
+                                ((uint64_t)regime << 32);
+        p36_gpu_tensor *emb_stage = rt->embed_stage[0];
+        p36_gpu_tensor *ple_stage = rt->q4_e_stage[0];
+        if (lo == 0 && !p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, emb_stage)) {
+            fprintf(stderr, "p36: qwen4 embed failed at pos=%u\n", pos0);
+            return false;
+        }
+        if (lo <= P36_Q4_PLE_LAYER && P36_Q4_PLE_LAYER < hi &&
+            !p36_qwen4_ple_upload_cpu(s, rt, tokens, n_tok, pos0, ple_stage)) {
+            fprintf(stderr, "p36: qwen4 ple upload failed at pos=%u\n", pos0);
+            return false;
+        }
+        p36_gpu_tensor *out_a = include_head ? rt->norm : rt->q4_x;
+        p36_gpu_tensor *out_b = include_head ? rt->q4_x : rt->hidden;
+        p36_gpu_tensor *out_c = include_head ? rt->hidden : NULL;
+        int lrc = p36_gpu_cuda_graph_try_launch(key_hi, key_lo, pos0, rope_pos0, n_tok, out_a, out_b, out_c);
+        if (lrc < 0) return false;
+        if (lrc == 0) {
+            const bool cap = p36_gpu_cuda_graph_begin_capture(pos0, rope_pos0, n_tok) != 0;
+            bool ok = true;
+            if (lo == 0) {
+                ok = p36_gpu_copy_f32_tensor(rt->hidden, emb_stage, n_tok * P36_N_EMBD) &&
+                     p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, rt->hidden, NULL, n_tok);
+            }
+            const p36_gpu_tensor *pending_b = NULL;
+            for (uint32_t il = lo; ok && il < hi; il++) {
+                const p36_layer_weights *l = &e->weights.layer[il];
+                const p36_qwen4_layer *ql = &q->layer[il];
+                if (il == P36_Q4_PLE_LAYER && pending_b) {
+                    ok = p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, pending_b, rt->q4_inj, n_tok);
+                    pending_b = NULL;
+                }
+                ok = ok &&
+                     (il != P36_Q4_PLE_LAYER || p36_qwen4_ple_gpu(s, rt, ple_stage, n_tok)) &&
+                     p36_qwen4_mix_vulkan_cbn(e, rt, rt->q4_x, pending_b, rt->norm,
+                                              ql->hc_attn_norm, ql->hc_attn_down_inject,
+                                              ql->hc_attn_up, n_tok) &&
+                     (l->kind == P36_LAYER_FULL_ATTN
+                          ? p36_forward_full_attn_vulkan(s, l, il, pos0, NULL, n_tok,
+                                                         rt->norm, rt->next_hidden)
+                          : p36_forward_recurrent_vulkan(s, l, il, n_tok, rt->norm, rt->next_hidden)) &&
+                     p36_qwen4_mix_vulkan_cbn(e, rt, rt->q4_x, rt->next_hidden, rt->norm,
+                                              ql->hc_ffn_norm, ql->hc_ffn_down_inject,
+                                              ql->hc_ffn_up, n_tok) &&
+                     p36_forward_ffn_vulkan(s, l, il, n_tok, rt->norm, rt->hidden, NULL);
+                pending_b = rt->hidden;
+            }
+            if (ok && include_head) {
+                ok = p36_qwen4_mix_vulkan_cbn(e, rt, rt->q4_x, pending_b, rt->norm,
+                                              q->output_hc_norm, q->output_hc_down,
+                                              q->output_hc_up, n_tok);
+            } else if (ok && pending_b) {
+                ok = p36_gpu_qwen4_hc_combine_tensor(rt->q4_x, pending_b, rt->q4_inj, n_tok);
+            }
+            if (cap) {
+                if (!p36_gpu_cuda_graph_end_capture(key_hi, key_lo, ok ? 0 : 1, out_a, out_b, out_c)) {
+                    fprintf(stderr, "p36: qwen4 CUDA graph capture/launch failed at pos=%u\n", pos0);
+                    return false;
+                }
+            }
+            if (!ok) {
+                fprintf(stderr, "p36: qwen4 graphed forward failed at pos=%u\n", pos0);
+                return false;
+            }
+        }
+        if (hi < P36_N_LAYER || include_head) return true;
+        /* Single-board / last-stage post-trunk MTP KV fill + output head mixer */
+        if (lo > 0 && !p36_gpu_embed_tokens(&e->model, e->weights.token_embd, tokens, n_tok, emb_stage)) {
+            fprintf(stderr, "p36: qwen4 MTP embed failed at pos=%u\n", pos0);
+            return false;
+        }
+        if (!p36_qwen4_mtp_prefill_kv(s, tokens, rt->q4_last_h, rt->q4_x, emb_stage, pos0, n_tok)) {
+            fprintf(stderr, "p36: qwen4 MTP KV prefill failed at pos=%u\n", pos0);
+            return false;
+        }
+        return p36_qwen4_mix_vulkan_cbn(e, rt, rt->q4_x, NULL, rt->norm,
+                                        q->output_hc_norm, q->output_hc_down,
+                                        q->output_hc_up, n_tok);
     }
     p36_gpu_tensor *stage = rt->embed_stage[rt->embed_flip & 1u];
     rt->embed_flip ^= 1u;

@@ -208,6 +208,8 @@ static inline int p36_ramkv_pool_find(p36_ramkv_pool *p, const char *model_ident
      * differed (that is the interesting case for the log). */
     p36_ramkv_match best = P36_RAMKV_NO_ENTRY;
     bool saw_prefix_mismatch = false;
+    int best_idx = -1;
+    uint32_t best_toks = 0u;
     for (int i = 0; i < p->len; i++) {
         p36_ramkv_entry *e = &p->entry[i];
         p36_ramkv_match cm = P36_RAMKV_MATCH;
@@ -234,14 +236,34 @@ static inline int p36_ramkv_pool_find(p36_ramkv_pool *p, const char *model_ident
             saw_prefix_mismatch = true;
             continue;
         }
+        if (best_idx < 0 || e->key.n_tokens > best_toks) {
+            best_idx = i;
+            best_toks = e->key.n_tokens;
+        }
+    }
+    if (best_idx >= 0) {
+        p36_ramkv_entry *e = &p->entry[best_idx];
         p->hits++;
         e->hits++;
         e->last_used = ++p->lru_clock;
         if (mismatch_out) *mismatch_out = P36_RAMKV_MATCH;
-        return i;
+        return best_idx;
     }
     if (mismatch_out) *mismatch_out = saw_prefix_mismatch ? P36_RAMKV_MISMATCH_PREFIX : best;
     return -1;
+}
+
+/* Remove entry `idx` from the pool (e.g. when a distributed worker evicted its paired RAM record). */
+static inline void p36_ramkv_pool_remove(p36_ramkv_pool *p, int idx) {
+    if (!p || idx < 0 || idx >= p->len) return;
+    p36_ramkv_entry *e = &p->entry[idx];
+    if (p->used_bytes >= e->total_bytes) p->used_bytes -= e->total_bytes;
+    else p->used_bytes = 0;
+    free(e->tokens);
+    free(e->payload);
+    for (int i = idx + 1; i < p->len; i++) p->entry[i - 1] = p->entry[i];
+    p->len--;
+    memset(&p->entry[p->len], 0, sizeof(p->entry[p->len]));
 }
 
 /* Store a snapshot.  On P36_RAMKV_STORE_OK the pool takes ownership of

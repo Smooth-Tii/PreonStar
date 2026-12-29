@@ -549,6 +549,7 @@ int p36_inkling2_stage_prefill_f(p36_engine *e, p36_session *s, const int *token
  * the verify acceptance then read the GPU tensor (the host row is fetched lazily only for penalties or bias).  Without it
  * a NULL logits_out computes no logits and a buffer forces a 993 KB readback per step. */
 #define P36_STAGE_LOGITS_DEV 32u
+#define P36_STAGE_BOUNDARY_F16 64u   /* pack outgoing boundary in IEEE FP16 (clamped to +-65504) */
 int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
                               uint32_t il_start, uint32_t il_end,
                               const void *in_boundary, size_t in_bytes,
@@ -730,6 +731,8 @@ void p36_pool_session_set_draft_cap(p36_session *s, uint32_t verify_rows);
 int p36_pool_mtp_draft_tokens(p36_engine *e);
 /* Plain steps of MTP-fill sessions run batched (the last stage reported QS_CAP_BATCH_MTP). For the startup log. */
 bool p36_pool_batch_mtp(p36_engine *e);
+/* True when every worker in the pool advertised QS_CAP_RAM_CKPT (in-RAM checkpoint LRU store). */
+bool p36_pool_ramkv_supported(p36_engine *e);
 /* Live Qwen4 pool status snapshot for telemetry, /qpool, /props, and startup/shutdown summaries. */
 typedef struct {
     int nw;
@@ -897,6 +900,7 @@ int p36_session_write_staged_payload(const p36_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);
 void p36_session_payload_file_free(p36_session_payload_file *payload);
 int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen);
+int p36_session_save_payload_ram(p36_session *s, FILE *fp, char *err, size_t errlen);
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 /* Per-stage checkpoint of the layers [il_start, il_end) of an Inkling session (docs/distributed-inference.md).  kv_from > 0 writes a delta: full-attention KV rows from kv_from (rounded
  * down to 32) on, SWA rings and conv state whole.  Restore applies a base (kv_from 0) then the deltas in order, then restore_finish sets the token list. */

@@ -166,7 +166,8 @@ variables in launchers).
 | `P36_VK_COOPMAT` | on (when supported) | `=0` disables `VK_KHR_cooperative_matrix` (`16x16x16` F16→F32) BCQ prefill GEMM/MoE shaders | `vk_05_*:955` |
 | `P36_CUDA_BACKEND` | off | `=1` selects the standalone native CUDA backend (same as `--cuda`, requires `WITH_CUDA=1`; skips Vulkan init completely) | `vk_01b_cuda.inc:25` |
 | `P36_CUDA_DEVICE` | `0` | CUDA device index for the standalone `--cuda` backend on multi-GPU systems | `p36_cuda.cu:2421` |
-| `P36_CUDA_PROF` | off | `=1` synchronizes and prints per-op-family standalone CUDA GPU timings at shutdown | `p36_cuda.cu:62` |
+| `P36_CUDA_PROF` | off | `=1` synchronizes and prints per-op-family standalone CUDA GPU timings at shutdown (disables CUDA Graphs) | `p36_cuda.cu:62` |
+| `P36_CUDA_GRAPHS` | on | `=0` disables CUDA Graph capture/replay for decode and MTP-verify on standalone `--cuda` | `p36_cuda.cu` |
 | `P36_VK_DELTA_DECODE` | on | `=0` disables `delta_net_decode*` | `vk_02_*:45` |
 | `P36_VK_DELTA_REG` | on | `=0` disables register-tiled `delta_net_decode_reg` | `vk_02_*:50` |
 | `P36_VK_DELTA_COLS` | `32` | Column count (`8`, `16`, `32`) matching compiled `delta_net_decode_reg*.spv` | `vk_11_*:377` |
@@ -414,10 +415,11 @@ variables in launchers).
 | `P36_QPOOL_DECODE_MS` | `Q4P_DL_DECODE_MS` | Deadline in ms for Qwen4 pool decode RPCs | `core_qwen4_pool:438` |
 | `P36_QPOOL_PREFILL_MS` | `Q4P_DL_PREFILL_MS` | Deadline in ms for Qwen4 pool prefill RPCs | `core_qwen4_pool:439` |
 | `P36_QPOOL_REPLY_TIMEOUT_MS` | `0` (per-op) | Global override deadline in ms for decode, prefill, and control RPCs | `core_qwen4_pool:437` |
-| `P36_QPOOL_HOP_F16` | unset | Controls `f16` vs `f32` hop boundary transport check on `--qpool` server startup | `server_18_*:582` |
+| `P36_QPOOL_HOP_F16` | on (`!parity`) | `=0` forces FP32 boundary frames on `--qpool`; default auto-uses FP16 (`QS_F_HIDDEN_F16`) when workers report `QS_CAP_HIDDEN_F16` (refused with `--parity`) | `core_qwen4_pool.inc`, `server_18_*.inc` |
 | `P36_QPOOL_MTP_LOAD_FORCE` | unset | Process-wide forced `POS:K[,...]` MTP-by-load schedule | `server_19_*:82` |
 | `P36_QPOOL_MTP_LOAD_FORCE_FILE` | unset | Path to file re-read per request for forced MTP-by-load schedule | `server_15_*:654` |
 | `P36_QPOOL_MTP_LOAD_LOG` | off | `=1` enables per-transition `mtp-load` console lines at default server verbosity | `server_16_*:924` |
+| `P36_MTP_ADAPT` | off | `=1` enables adaptive per-request EMA MTP draft depth (single-board and `--qpool`); automatically off under `--parity`, `--quality`, `P36_VK_STRICT_PARITY`, or forced load schedules | `p36_mtp_load.h`, `server_16_*.inc`, `core_19_*.inc` |
 | `P36_QPOOL_SECRET_FILE` | unset | Shared RPC auth secret file matching workers' `--auth-secret-file` | `core_qwen4_pool:467` |
 | `P36_QPOOL_SNAP` | on | `=0` disables stage snapshots/rollbacks; `=legacy` selects legacy snapshot mode | `core_qwen4_pool:444` |
 | `P36_QPOOL_WINDOW` | `2` | Qwen4 pool in-flight pipeline window (`0..8`) | `core_qwen4_pool:441` |
@@ -427,6 +429,8 @@ variables in launchers).
 | `P36_QSTAGE_DUMP_DIR` | unset | Directory for Qwen4 stage worker boundary/state dumps | `p36_stage_qwen4.inc:116` |
 | `P36_QSTAGE_NO_JSON` | off | `=1` omits `QS_CAP_JSON` capability (simulates older worker in gate tests) | `p36_stage_qwen4.inc:916` |
 | `P36_QSTAGE_NO_POS3` | off | `=1` omits `QS_CAP_POS3` capability (simulates older worker without vision M-RoPE in tests) | `p36_stage_qwen4.inc:919` |
+| `P36_QSTAGE_NO_HIDDEN_F16` | off | `=1` omits `QS_CAP_HIDDEN_F16` capability (forces coordinator to stay FP32; simulates older worker) | `p36_stage_qwen4.inc` |
+| `P36_QSTAGE_RAM_KV_MIB` | `0` | Fallback MiB budget for worker in-RAM LRU checkpoint store (`--ram-kv-pool-mib` takes precedence) | `p36_stage_qwen4.inc` |
 | `P36_QSTAGE_STATUS_EVERY_S` | `5` | Interval in seconds for periodic live activity summaries on Qwen4 stage worker (`0` disables) | `p36_stage_qwen4.inc` |
 | `P36_SNAP_PROF` | off | `=1`/`=2` prints snapshot/rollback quiesce and latency breakdown | `core_qwen4_pool:447,1233,1426,1481`, `core_qwen4_stage_snap:202,229` |
 | `P36_STAGE_TIMING` | off | `=1` synchronizes and prints per-stage forward wall time (`ms`) on each `q4s_forward` call | `core_qwen4_stage.inc:111` |

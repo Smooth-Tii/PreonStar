@@ -126,12 +126,44 @@ int main(void) {
     }
     /* reserved and conflicting flags */
     {
-        const uint32_t reserved[3] = { QS_F_HIDDEN_F16, QS_F_DRAFT, 1u << 20 };
-        for (int i = 0; i < 3; i++) {
+        const uint32_t reserved[2] = { QS_F_DRAFT, 1u << 20 };
+        for (int i = 0; i < 2; i++) {
             qs_step h = { 0u, 0u, 1u, reserved[i] };
             size_t len = frame(&h, NULL, NULL, NULL, toks, P36_RPC_F_PREFILL, 0u);
             qs_step_view v;
             CHECK(qs_step_parse(buf, len, 1, 0, &v) == QS_PE_FLAGS, "a reserved STEP flag is refused");
+        }
+        /* QS_F_HIDDEN_F16: cap bit, FP16 boundary round-trip, and strict dtype agreement */
+        CHECK(qs_caps_hidden_f16(QS_CAP_HIDDEN_F16) && !qs_caps_hidden_f16(0u), "QS_CAP_HIDDEN_F16 bit");
+        {
+            qs_step h = { 0u, 12u, 2u, QS_F_HIDDEN_F16 | QS_F_LOGITS };
+            qs_step_view v;
+            size_t off = qs_step_build(buf, &h, NULL, NULL, NULL, toks);
+            p36_rpc_boundary_hdr bh;
+            memset(&bh, 0, sizeof(bh));
+            bh.magic = P36_RPC_MAGIC; bh.il = 20u; bh.pass = -1; bh.n_rows = 1u; bh.n_tok = 2u;
+            bh.dtype = P36_RPC_DTYPE_FP16; bh.flags = P36_RPC_F_PREFILL;
+            p36_rpc_row_desc rd = { 0u, 12u };
+            memcpy(buf + off, &bh, sizeof(bh));
+            memcpy(buf + off + sizeof(bh), &rd, sizeof(rd));
+            const size_t f16_bnd = p36_rpc_boundary_bytes_v2(&bh, QS_EMBD);
+            memset(buf + off + sizeof(bh) + sizeof(rd), 0, (size_t)2u * QS_EMBD * sizeof(uint16_t));
+            CHECK(qs_step_parse(buf, off + f16_bnd, 1, 0, &v) == 0 && v.bnd_bytes == f16_bnd,
+                  "QS_F_HIDDEN_F16 with FP16 boundary parses");
+            /* flag without FP16 dtype or FP16 dtype without flag must be refused */
+            h.flags = QS_F_LOGITS;
+            memcpy(buf, &h, sizeof(h));
+            CHECK(qs_step_parse(buf, off + f16_bnd, 1, 0, &v) == QS_PE_BOUNDARY,
+                  "FP16 boundary without QS_F_HIDDEN_F16 is refused");
+            h.flags = QS_F_HIDDEN_F16 | QS_F_LOGITS;
+            size_t f32_len = frame(&h, NULL, NULL, NULL, toks, P36_RPC_F_PREFILL, 0u);
+            CHECK(qs_step_parse(buf, f32_len, 1, 0, &v) == QS_PE_BOUNDARY,
+                  "QS_F_HIDDEN_F16 with FP32 boundary is refused");
+            /* sample-only step with QS_F_HIDDEN_F16 refused */
+            qs_step h0 = { 0u, 12u, 0u, QS_F_SAMPLE | QS_F_HIDDEN_F16 };
+            qs_sample_req r0 = req(0u, 0u);
+            size_t l0 = frame(&h0, &r0, NULL, NULL, NULL, 0u, 0u);
+            CHECK(qs_step_parse(buf, l0, 1, 0, &v) == QS_PE_NTOK, "sample-only with QS_F_HIDDEN_F16 is refused");
         }
         qs_step h = { 0u, 0u, 1u, QS_F_LOGITS | QS_F_TOP2 };
         size_t len = frame(&h, NULL, NULL, NULL, toks, P36_RPC_F_PREFILL, 0u);
@@ -157,6 +189,8 @@ int main(void) {
     CHECK(qs_reply_body_len(QS_F_TOP2, 1u, 1000u) == 8u, "top2 reply");
     CHECK(qs_reply_body_len(QS_F_LOGITS, 1u, 1000u) == 4u && qs_reply_body_len(0u, 4u, 1000u) == 4u, "ack replies");
     CHECK(qs_msg_id_known(QS_SPEC_ABORT) && qs_msg_id_served(QS_SPEC_ABORT) &&
+          qs_msg_id_known(QS_SAVE_STAGE_RAM) && qs_msg_id_served(QS_SAVE_STAGE_RAM) &&
+          qs_caps_ram_ckpt(QS_CAP_RAM_CKPT) && !qs_caps_ram_ckpt(0u) &&
           !qs_msg_id_served(QS_VENC) && qs_msg_id_served(QS_HELLO_EXT) && qs_msg_id_served(QS_SPEC_COMMIT), "served ids");
     /* pooled MTP frames (QS_F_DRAFT, qs_spec_req / qs_spec_res, capability bits in qs_create_res.pad) */
     {

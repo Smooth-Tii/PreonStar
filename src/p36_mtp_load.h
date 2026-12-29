@@ -211,4 +211,66 @@ static inline int p36_mtp_load_force_k(const p36_mtp_load_force *f, uint32_t pos
     return k;
 }
 
+/* ---- Adaptive per-request MTP draft depth (EMA of acceptance ratio) ----
+ * Tracks an exponential moving average of per-cycle acceptance (accepted / drafted) and adapts cur_k within
+ * [min_k, max_k]: full max_k on predictable code/tool output (fast ramp-up on full accepts), stepping down
+ * toward min_k on high-entropy thinking/prose to avoid wasted verify rows. Pure policy, disabled in parity/forced modes. */
+typedef struct {
+    int on;
+    int min_k;
+    int max_k;
+    int cur_k;
+    uint32_t cycles;
+    float ema;
+    float alpha;
+} p36_mtp_adapt_state;
+
+static inline void p36_mtp_adapt_init(p36_mtp_adapt_state *a, int on, int max_k) {
+    memset(a, 0, sizeof(*a));
+    if (!on || max_k <= 2) return;
+    a->on = 1;
+    a->max_k = max_k > P36_MTP_LOAD_MAX_K ? P36_MTP_LOAD_MAX_K : max_k;
+    a->min_k = a->max_k >= 3 ? 2 : 1;
+    a->cur_k = a->max_k;
+    a->ema = 0.85f;
+    a->alpha = 0.25f;
+}
+
+static inline int p36_mtp_adapt_update(p36_mtp_adapt_state *a, int drafted, int accepted) {
+    if (!a || !a->on || drafted <= 0) return a ? a->cur_k : 0;
+    if (accepted < 0) accepted = 0;
+    if (accepted > drafted) accepted = drafted;
+    const float rate = (float)accepted / (float)drafted;
+    a->ema = a->alpha * rate + (1.0f - a->alpha) * a->ema;
+    a->cycles++;
+    if (a->cycles < 2u) return a->cur_k;
+    /* Fast ramp-up: if every draft in the current cycle was accepted, grow depth immediately. */
+    if (accepted == drafted && a->cur_k < a->max_k) {
+        a->cur_k++;
+        return a->cur_k;
+    }
+    int target;
+    if (a->ema >= 0.35f) target = a->max_k;
+    else if (a->ema >= 0.22f) target = a->max_k - 1;
+    else if (a->ema >= 0.12f) target = a->min_k;
+    else target = 1;
+    if (target < 1) target = 1;
+    if (target > a->max_k) target = a->max_k;
+    if (target > a->cur_k) {
+        a->cur_k++;
+    } else if (target < a->cur_k) {
+        const int step = (accepted == 0 && a->ema < 0.25f && a->cur_k - target >= 2) ? 2 : 1;
+        a->cur_k -= step;
+    }
+    return a->cur_k;
+}
+
+/* Combine load-table k (P36_MTP_LOAD_D or 0..16) with adaptive k: never raises above load k, preserves k == 0. */
+static inline int p36_mtp_adapt_effective_k(const p36_mtp_adapt_state *a, int load_k) {
+    if (load_k == 0) return 0;
+    if (!a || !a->on) return load_k;
+    if (load_k < 0 || a->cur_k < load_k) return a->cur_k;
+    return load_k;
+}
+
 #endif

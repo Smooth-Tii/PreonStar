@@ -200,7 +200,7 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
     if ((f & QS_F_VERIFY) && (f & QS_F_DRAFT) && v->h.n_tok < 2u) return QS_PE_NTOK;
     if (v->h.n_tok > QS_MAX_CHUNK) return QS_PE_NTOK;
     if (v->h.n_tok == 0u && !(f & QS_F_SAMPLE)) return QS_PE_NTOK;          /* only a sample-only step carries no rows */
-    if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN | QS_F_MTP_FILL | QS_F_POS3))) return QS_PE_NTOK;
+    if (v->h.n_tok == 0u && (f & (QS_F_VERIFY | QS_F_NEED_HIDDEN | QS_F_MTP_FILL | QS_F_POS3 | QS_F_HIDDEN_F16))) return QS_PE_NTOK;
     if ((f & QS_F_VERIFY) && v->h.n_tok > QS_MAX_VERIFY) return QS_PE_NTOK;
     size_t off = sizeof(qs_step);
     if (f & QS_F_SAMPLE) {
@@ -249,11 +249,12 @@ static inline int qs_step_parse(const uint8_t *buf, size_t len, int last, int pa
         }
         v->has_pos3 = 1;
     }
-    /* the boundary: the rest of the frame, a v2 FP32 message with no blocks that agrees with the STEP header */
+    /* the boundary: the rest of the frame, a v2 FP32/FP16 message with no blocks that agrees with the STEP header */
     if (len - off < sizeof(p36_rpc_boundary_hdr)) return QS_PE_BOUNDARY;
     p36_rpc_boundary_hdr bh;
     memcpy(&bh, buf + off, sizeof(bh));
-    if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.dtype != P36_RPC_DTYPE_FP32 ||
+    const uint8_t want_dtype = (f & QS_F_HIDDEN_F16) ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
+    if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.dtype != want_dtype ||
         bh.n_blocks != 0u || (bh.flags & P36_RPC_F_CLOVER))
         return QS_PE_BOUNDARY;
     if (p36_rpc_boundary_bytes_v2(&bh, QS_EMBD) != len - off) return QS_PE_BOUNDARY;
@@ -319,7 +320,7 @@ static inline size_t qs_reply_body_len(uint32_t flags, uint32_t n_tok, uint32_t 
 /* ---- Pool batch: QS_STEP_BATCH ----
  * Layout: qs_bstep | n_rows x qs_brow | per row extra_len bytes [qs_sample_req | bias ids | bias vals] | n_rows x int32
  * tokens | boundary message (decode, n_rows rows, row r at rows[r].pos0). Flags are common to all rows. */
-#define QS_BF_ALLOWED (QS_F_NEED_HIDDEN | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
+#define QS_BF_ALLOWED (QS_F_NEED_HIDDEN | QS_F_HIDDEN_F16 | QS_F_PRIO | QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT | QS_F_TOP2)
 typedef struct {
     qs_sample_req req;             /* zero without QS_F_SAMPLE */
     const uint8_t *bias_ids;       /* n_bias int32 (memcpy out), NULL without QS_SF_BIAS_SET */
@@ -384,7 +385,8 @@ static inline int qs_bstep_parse(const uint8_t *buf, size_t len, int last, int p
     if (len - off < sizeof(p36_rpc_boundary_hdr)) return QS_PE_BOUNDARY;
     p36_rpc_boundary_hdr bh;
     memcpy(&bh, buf + off, sizeof(bh));
-    if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.dtype != P36_RPC_DTYPE_FP32 ||
+    const uint8_t want_dtype = (f & QS_F_HIDDEN_F16) ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
+    if (bh.magic != P36_RPC_MAGIC || p36_rpc_boundary_hdr_check(&bh) != 0 || bh.dtype != want_dtype ||
         bh.n_blocks != 0u || (bh.flags & (P36_RPC_F_CLOVER | P36_RPC_F_PREFILL | P36_RPC_F_VERIFY)))
         return QS_PE_BOUNDARY;
     if (p36_rpc_boundary_bytes_v2(&bh, QS_EMBD) != len - off) return QS_PE_BOUNDARY;

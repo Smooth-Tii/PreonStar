@@ -37,6 +37,7 @@
 #include "p36_gpu.h"
 #include "p36_iq_tables.h"
 #include "p36_mmq_contract.h"
+#include "p36_mtp_load.h"
 #include "p36_quant.h"
 #include "p36_ssd.h"
 
@@ -955,6 +956,7 @@ struct p36_session {
     int mtp_draft_token;
     bool mtp_draft_valid;
     float mtp_draft_margin;
+    p36_mtp_adapt_state mtp_adapt;
     int32_t clover_draft[32];
     uint32_t clover_draft_len;
     int32_t clover_last_tok;
@@ -993,8 +995,10 @@ static bool q4pool_register(p36_engine *e, p36_session *s);
 static void q4pool_unregister(p36_engine *e, p36_session *s);
 static uint64_t q4pool_payload_bytes(p36_session *s);                                          /* pool payload */
 static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen);
+static int q4pool_payload_save_ram(p36_session *s, FILE *fp, char *err, size_t errlen);
 static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
 static bool q4pool_parse_cuts(const p36_engine_options *opt, uint32_t cuts[2], int *n_workers, char *err, size_t errlen);
+static bool p36_session_is_qwen4_stage(const p36_session *s);
 
 typedef struct {
     uint32_t magic;

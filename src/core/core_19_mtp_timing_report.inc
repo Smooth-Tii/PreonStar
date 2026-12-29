@@ -1160,6 +1160,16 @@ static int p36_spec_draft_rows(p36_session *s, int first_token,
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     int lookup[P36_MTP_MAX_DRAFT];
     int mtp_cap = e->mtp_draft_tokens - 1;
+    /* Single-board adaptive MTP draft depth (EMA of acceptance ratio): skip in stage/worker mode
+     * (worker receives per-request draft_cap from coordinator via accepted_cap), quality, or strict parity. */
+    if (!p36_session_is_qwen4_stage(s) && mtp_cap > 2 && !e->quality && !getenv("P36_VK_STRICT_PARITY")) {
+        const char *ae = getenv("P36_MTP_ADAPT");
+        if (ae && ae[0] && ae[0] != '0') {
+            if (!s->mtp_adapt.on || s->mtp_adapt.max_k != mtp_cap - 1)
+                p36_mtp_adapt_init(&s->mtp_adapt, 1, mtp_cap - 1);
+            if (s->mtp_adapt.cur_k + 1 < mtp_cap) mtp_cap = s->mtp_adapt.cur_k + 1;
+        }
+    }
     /* A retry can leave just one token of budget. Combine both sources
      * before clamping so lookup cannot grow the block past that boundary. */
     int draft_cap = e->lookup_k > mtp_cap ? e->lookup_k : mtp_cap;
@@ -1387,6 +1397,11 @@ static int p36_spec_verify_phase(p36_session *s, int eos_token,
     }
     p36_spec_cycle_release(s, c);
     if (commit_n < 0) return -1;
+    if (s->mtp_adapt.on && c->n_draft > 0) {
+        int acc = commit_n - 1;
+        if (acc > c->n_draft) acc = c->n_draft;
+        (void)p36_mtp_adapt_update(&s->mtp_adapt, c->n_draft, acc);
+    }
     s->spec_tail_start = c->start_pos;
     s->spec_tail_commit = commit_n;
     if (c->mtp_timing) {
@@ -1475,6 +1490,7 @@ static void p36_session_reset_runtime(p36_session *s) {
     s->logits_stale = false;
     s->logits_host_valid = false;
     s->gpu_top2_valid = false;
+    memset(&s->mtp_adapt, 0, sizeof(s->mtp_adapt));
     if (s->engine->backend == P36_BACKEND_CUDA) {
 #ifdef P36_HAVE_CUDA
         if (s->engine->mg_weights && ((p36_mg_weights *)s->engine->mg_weights)->cuda_ctx) {
@@ -2384,6 +2400,21 @@ int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen)
         if (p36_payload_vision_write(fp, &v, err, errlen) != 0) return 1;
     }
     return 0;
+}
+
+int p36_session_save_payload_ram(p36_session *s, FILE *fp, char *err, size_t errlen) {
+    if (s && s->engine && s->engine->qpool) {
+        if (!fp || !s->checkpoint_valid) {
+            p36_payload_set_err(err, errlen, "session has no valid checkpoint to save");
+            return 1;
+        }
+        if (s->vision_state) {
+            p36_payload_set_err(err, errlen, "vision checkpoints are not supported on a qpool session");
+            return 1;
+        }
+        return q4pool_payload_save_ram(s, fp, err, errlen) == 0 ? 0 : 1;
+    }
+    return p36_session_save_payload(s, fp, err, errlen);
 }
 
 /* Validate a loaded vision state block against the restored token history

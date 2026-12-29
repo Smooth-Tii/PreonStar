@@ -43,6 +43,8 @@ extern char **environ;
 /* --sessions N: engine session count; default 2 (the live session plus one during a re-sync), a --qpool worker
  * needs one per server slot. */
 static int g_sessions = 2;
+/* --ram-kv-pool-mib N (or P36_QSTAGE_RAM_KV_MIB): bounded in-RAM LRU store for QS_SAVE_STAGE_RAM / QS_LOAD_STAGE. */
+static uint64_t g_ckpt_ram_bytes = 0;
 
 /* The spec settings of the last stage (the p36-server --mtp-draft / --mtp-margin / --lookup-k / --lookup-order,
  * same meaning and defaults except the draft count, which stays 4 as before when not given) and the KV types (-ctk/-ctv;
@@ -301,6 +303,14 @@ static int q4w_sample(p36_engine *e, q4w_slot *sl, const qs_sample_req *q, const
     return 0;
 }
 
+#define Q4W_RAM_CKPT_MAX 16
+typedef struct {
+    uint64_t key;
+    uint8_t *data;
+    uint64_t bytes;
+    uint64_t last_used;
+} q4w_ram_ckpt_entry;
+
 typedef struct {
     p36_engine *e;
     uint32_t lo, hi;
@@ -316,6 +326,11 @@ typedef struct {
     float *lg;             /* QS_MAX_VERIFY x n_vocab */
     uint32_t *mpos_buf;    /* reusable aligned scratch for QS_F_POS3 mpos (cap_rows * 3 u32) */
     uint32_t mpos_cap;
+    q4w_ram_ckpt_entry ram_ckpt[Q4W_RAM_CKPT_MAX];
+    int ram_ckpt_len;
+    uint64_t ram_ckpt_used;
+    uint64_t ram_ckpt_budget;
+    uint64_t ram_ckpt_clock;
     uint64_t n_dec1;       /* pool batch counters: single-slot decode STEPs, QS_STEP_BATCH frames by rows */
     uint64_t n_batch[QS_MAX_BATCH + 1u];
     uint64_t n_batch_fill;  /* MTP by load: batch rows that carried QS_BR_MTP_FILL (or --mtp-fill always) */
@@ -671,7 +686,8 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         void *lg = (h.flags & (QS_F_LOGITS_OUT | QS_F_TOP2)) ? (void *)W->lg : NULL;
         const bool dev = !verify && (h.flags & (QS_F_SAMPLE | QS_F_LOGITS)) != 0u;
         const uint32_t api = (verify ? P36_STAGE_VERIFY : 0u) | ((h.flags & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) |
-                             (dev ? P36_STAGE_LOGITS_DEV : 0u);
+                             (dev ? P36_STAGE_LOGITS_DEV : 0u) |
+                             ((h.flags & QS_F_HIDDEN_F16) ? P36_STAGE_BOUNDARY_F16 : 0u);
         size_t ob = 0;
         if (W->last && W->mtp_cap && p36_qwen4_stage_mtp_fill(sl->s, fill ? 1 : 0) < 0) {
             if (v.has_pos3) p36_qwen4_stage_set_pos3(sl->s, true, v.pos3.rope_delta, NULL);
@@ -833,7 +849,8 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     size_t ob = 0, blen = 0;
     void *lg = (f & (QS_F_LOGITS_OUT | QS_F_TOP2)) ? (void *)W->lg : NULL;
     const bool dev = (f & (QS_F_SAMPLE | QS_F_LOGITS)) != 0u;
-    const uint32_t api = ((f & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) | (dev ? P36_STAGE_LOGITS_DEV : 0u);
+    const uint32_t api = ((f & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) | (dev ? P36_STAGE_LOGITS_DEV : 0u) |
+                         ((f & QS_F_HIDDEN_F16) ? P36_STAGE_BOUNDARY_F16 : 0u);
     const int rc = p36_qwen4_stage_run_f(W->e, ss, n, tk, W->lo, W->hi, v.bnd, v.bnd_bytes,
                                          W->last ? NULL : body, W->last ? 0 : body_cap, W->last ? NULL : &ob,
                                          (float *)lg, err, sizeof(err), api);
@@ -955,6 +972,100 @@ static void q4w_ckpt_evict(const char *keep) {
     }
 }
 
+static void q4w_ram_ckpt_free(q4w_t *W) {
+    for (int i = 0; i < W->ram_ckpt_len; i++) free(W->ram_ckpt[i].data);
+    memset(W->ram_ckpt, 0, sizeof(W->ram_ckpt));
+    W->ram_ckpt_len = 0;
+    W->ram_ckpt_used = 0;
+}
+
+static q4w_ram_ckpt_entry *q4w_ram_ckpt_find(q4w_t *W, uint64_t key) {
+    for (int i = 0; i < W->ram_ckpt_len; i++) {
+        if (W->ram_ckpt[i].key == key) {
+            W->ram_ckpt[i].last_used = ++W->ram_ckpt_clock;
+            return &W->ram_ckpt[i];
+        }
+    }
+    return NULL;
+}
+
+static int q4w_ram_ckpt_put(q4w_t *W, uint64_t key, uint8_t *data, uint64_t bytes) {
+    if (!W->ram_ckpt_budget || bytes == 0 || bytes > W->ram_ckpt_budget) return -ENOSPC;
+    /* Replace existing key if present */
+    for (int i = 0; i < W->ram_ckpt_len; i++) {
+        if (W->ram_ckpt[i].key == key) {
+            W->ram_ckpt_used -= W->ram_ckpt[i].bytes;
+            free(W->ram_ckpt[i].data);
+            for (int j = i + 1; j < W->ram_ckpt_len; j++) W->ram_ckpt[j - 1] = W->ram_ckpt[j];
+            W->ram_ckpt_len--;
+            break;
+        }
+    }
+    while (W->ram_ckpt_len > 0 && (W->ram_ckpt_len >= Q4W_RAM_CKPT_MAX || W->ram_ckpt_used + bytes > W->ram_ckpt_budget)) {
+        int victim = 0;
+        for (int i = 1; i < W->ram_ckpt_len; i++) {
+            if (W->ram_ckpt[i].last_used < W->ram_ckpt[victim].last_used) victim = i;
+        }
+        W->ram_ckpt_used -= W->ram_ckpt[victim].bytes;
+        free(W->ram_ckpt[victim].data);
+        for (int j = victim + 1; j < W->ram_ckpt_len; j++) W->ram_ckpt[j - 1] = W->ram_ckpt[j];
+        W->ram_ckpt_len--;
+    }
+    if (W->ram_ckpt_len >= Q4W_RAM_CKPT_MAX || W->ram_ckpt_used + bytes > W->ram_ckpt_budget) return -ENOSPC;
+    q4w_ram_ckpt_entry *e = &W->ram_ckpt[W->ram_ckpt_len++];
+    e->key = key;
+    e->data = data;
+    e->bytes = bytes;
+    e->last_used = ++W->ram_ckpt_clock;
+    W->ram_ckpt_used += bytes;
+    return 0;
+}
+
+static int q4w_save_ram(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
+    char err[1024] = {0};
+    qs_save q;
+    if (len != sizeof(q)) { worker_err(fd, "SAVE_STAGE_RAM", "bad length"); return 1; }
+    memcpy(&q, buf, sizeof(q));
+    q4w_slot *sl = q4w_slot_of(W, q.slot);
+    qs_save_res r;
+    memset(&r, 0, sizeof(r));
+    if (!W->ram_ckpt_budget) { r.status = -ENOTSUP; snprintf(err, sizeof(err), "no --ram-kv-pool-mib on this worker"); }
+    else if (!sl) { r.status = -ENOENT; snprintf(err, sizeof(err), "slot does not exist"); }
+    else if (q.rows == 0u || p36_session_pos(sl->s) != (int)q.rows) {
+        r.status = -ESTALE;
+        snprintf(err, sizeof(err), "slot is at %d, the save is for %u", p36_session_pos(sl->s), q.rows);
+    } else if (sl->v_pending) { r.status = -EBUSY; snprintf(err, sizeof(err), "a verify is pending"); }
+    else {
+        char *mbuf = NULL;
+        size_t mlen = 0;
+        FILE *f = open_memstream(&mbuf, &mlen);
+        if (!f) { r.status = -ENOMEM; snprintf(err, sizeof(err), "open_memstream failed"); }
+        else {
+            p36_qwen4_stage_set_mtp_end(sl->s, sl->mtp_kv_end);
+            int rc = p36_qwen4_stage_save(sl->s, W->lo, W->hi, 0u, P36_CKPT_KV | P36_CKPT_TAIL, f, err, sizeof(err));
+            if (fclose(f) != 0 && rc == 0) { rc = -ENOMEM; snprintf(err, sizeof(err), "memstream close failed"); }
+            if (rc == 0) {
+                rc = q4w_ram_ckpt_put(W, q.key, (uint8_t *)mbuf, (uint64_t)mlen);
+                if (rc == 0) {
+                    r.bytes = (uint64_t)mlen;
+                    mbuf = NULL;
+                } else {
+                    snprintf(err, sizeof(err), "record %.1f MiB exceeds worker --ram-kv-pool-mib (%.1f MiB)",
+                             (double)mlen / 1048576.0, (double)W->ram_ckpt_budget / 1048576.0);
+                }
+            }
+            free(mbuf);
+            r.status = rc;
+        }
+    }
+    if (r.status != 0) q4w_log("ramkv save slot %u rows %u failed: %d %s", q.slot, q.rows, (int)r.status, err);
+    else q4w_log("ramkv saved slot %u rows %u (%.1f MiB, pool %.1f/%.1f MiB, mtp_end=%u)",
+                 q.slot, q.rows, (double)r.bytes / 1048576.0,
+                 (double)W->ram_ckpt_used / 1048576.0, (double)W->ram_ckpt_budget / 1048576.0,
+                 sl ? sl->mtp_kv_end : 0u);
+    return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
+}
+
 static int q4w_save(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     char err[1024] = {0};
     qs_save q;
@@ -1004,21 +1115,39 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     qs_load_res r;
     memset(&r, 0, sizeof(r));
     int32_t *toks = NULL;
-    if (!g_ckpt_dir) { r.status = -ENOTSUP; snprintf(err, sizeof(err), "no --ckpt-dir on this worker"); goto reply; }
+    if (!g_ckpt_dir && !W->ram_ckpt_budget) {
+        r.status = -ENOTSUP;
+        snprintf(err, sizeof(err), "no --ckpt-dir or --ram-kv-pool-mib on this worker");
+        goto reply;
+    }
     if (!sl) { r.status = -ENOENT; snprintf(err, sizeof(err), "slot does not exist"); goto reply; }
     if (q.n_tok == 0u || q.n_tok >= sl->ctx) { r.status = -EINVAL; snprintf(err, sizeof(err), "%u tokens for a ctx of %u", q.n_tok, sl->ctx); goto reply; }
     toks = (int32_t *)malloc((size_t)q.n_tok * 4u);
     if (!toks) { r.status = -ENOMEM; goto reply; }
     memcpy(toks, buf + sizeof(q), (size_t)q.n_tok * 4u);
     {
-        char path[640];
-        qs_ckpt_name(path, sizeof(path), g_ckpt_dir, q.key, W->lo, W->hi);
-        FILE *f = fopen(path, "rb");
-        struct stat st;
-        if (!f || fstat(fileno(f), &st) != 0) {
+        char path[640] = {0};
+        FILE *f = NULL;
+        uint64_t fsize = 0;
+        bool from_ram = false;
+        q4w_ram_ckpt_entry *re = W->ram_ckpt_budget ? q4w_ram_ckpt_find(W, q.key) : NULL;
+        if (re && re->data && re->bytes > 0) {
+            f = fmemopen(re->data, (size_t)re->bytes, "rb");
+            if (f) { fsize = re->bytes; from_ram = true; }
+        }
+        if (!f && g_ckpt_dir) {
+            qs_ckpt_name(path, sizeof(path), g_ckpt_dir, q.key, W->lo, W->hi);
+            struct stat st;
+            f = fopen(path, "rb");
+            if (f && fstat(fileno(f), &st) == 0) {
+                fsize = (uint64_t)st.st_size;
+            } else {
+                if (f) { fclose(f); f = NULL; }
+            }
+        }
+        if (!f) {
             r.status = -ENOENT;
-            snprintf(err, sizeof(err), "no record %s", path);
-            if (f) fclose(f);
+            snprintf(err, sizeof(err), "no record for key %016llx", (unsigned long long)q.key);
             goto reply;
         }
         uint32_t w[P36_Q4SC_HDR_WORDS];   /* the header first: the logits flag is not in the load's outputs */
@@ -1028,7 +1157,7 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         rewind(f);
         uint32_t rows = 0, parts = 0;
         if (sl->v_pending) { r.status = -EBUSY; snprintf(err, sizeof(err), "a verify is pending"); fclose(f); goto reply; }
-        int rc = p36_qwen4_stage_load(sl->s, W->lo, W->hi, f, (uint64_t)st.st_size, &rows, &parts, err, sizeof(err));
+        int rc = p36_qwen4_stage_load(sl->s, W->lo, W->hi, f, fsize, &rows, &parts, err, sizeof(err));
         fclose(f);
         if (rc == 0 && (rows != q.n_tok || parts != (P36_CKPT_KV | P36_CKPT_TAIL) || h.rows != rows)) {
             rc = -EBADMSG;
@@ -1039,7 +1168,7 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         if (rc != 0) {   /* the session may hold part of the record: start the slot over */
             if (q4w_slot_restart(W, sl) != 0) { worker_err(fd, "LOAD_STAGE", "session re-create failed"); free(toks); return 1; }
         } else {
-            (void)utime(path, NULL);   /* recently used: last to be evicted */
+            if (!from_ram && path[0]) (void)utime(path, NULL);   /* recently used: last to be evicted */
             sl->v_pending = false;
             if (sl->spec) p36_qwen4_stage_spec_drop(sl->s, sl->spec);   /* a held cycle is not slot state */
             sl->nd_pending = false;
@@ -1051,8 +1180,8 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
             r.logits = (W->last && (h.flags & P36_Q4SC_F_LOGITS)) ? 1u : 0u;
             r.mtp_end = sl->mtp_kv_end;   /* PROPOSED wire (was pad = 0): the coordinator's mirror */
             sl->logits_pos = r.logits ? rows : UINT32_MAX;
-            fprintf(stderr, "worker: loaded slot %u rows %u record v%u mtp_end %u%s\n", q.slot, rows, h.version, sl->mtp_kv_end,
-                    sl->mtp_kv_end == rows ? "" : " (MTP KV hole: no draft until refilled)");
+            q4w_log("loaded slot %u rows %u (%s, v%u, mtp_end=%u%s)", q.slot, rows, from_ram ? "ramkv" : "disk",
+                    h.version, sl->mtp_kv_end, sl->mtp_kv_end == rows ? "" : ", MTP hole");
         }
         r.status = rc;
     }
@@ -1114,13 +1243,20 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
             /* vision M-RoPE: QS_F_POS3 on STEP (every stage, not just last). P36_QSTAGE_NO_POS3=1 plays an older worker */
             const char *np = getenv("P36_QSTAGE_NO_POS3");
             if (!(np && np[0] == '1')) r.pad |= QS_CAP_POS3;
-            char caps_str[96];
-            snprintf(caps_str, sizeof(caps_str), "%s%s%s%s%s",
+            /* FP16 hidden-state wire: QS_F_HIDDEN_F16 on STEP/STEP_BATCH. P36_QSTAGE_NO_HIDDEN_F16=1 plays an older worker */
+            const char *nf16 = getenv("P36_QSTAGE_NO_HIDDEN_F16");
+            if (!(nf16 && nf16[0] == '1')) r.pad |= QS_CAP_HIDDEN_F16;
+            /* In-RAM checkpoint store (--ram-kv-pool-mib / P36_QSTAGE_RAM_KV_MIB) */
+            if (W->ram_ckpt_budget > 0) r.pad |= QS_CAP_RAM_CKPT;
+            char caps_str[128];
+            snprintf(caps_str, sizeof(caps_str), "%s%s%s%s%s%s%s",
                      qs_caps_mtp(r.pad) ? "mtp" : "",
                      qs_caps_batch(r.pad) ? (qs_caps_mtp(r.pad) ? ",batch" : "batch") : "",
                      qs_caps_batch_mtp(r.pad) ? ",batch-mtp" : "",
                      qs_caps_json(r.pad) ? ",json" : "",
-                     qs_caps_pos3(r.pad) ? ",pos3" : "");
+                     qs_caps_pos3(r.pad) ? ",pos3" : "",
+                     qs_caps_hidden_f16(r.pad) ? ",f16" : "",
+                     qs_caps_ram_ckpt(r.pad) ? ",ramkv" : "");
             q4w_log("slot %u created (ctx=%u, caps=%s)", c.slot, W->slot[c.slot].ctx,
                     caps_str[0] ? caps_str : "none");
         }
@@ -1188,6 +1324,7 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
     }
     if (type == QS_SNAPSHOT || type == QS_ROLLBACK) return q4w_snap(W, fd, type, buf, len);
     if (type == QS_SAVE_STAGE) return q4w_save(W, fd, buf, len);
+    if (type == QS_SAVE_STAGE_RAM) return q4w_save_ram(W, fd, buf, len);
     if (type == QS_LOAD_STAGE) return q4w_load(W, fd, buf, len);
     if (type == P36_RPC_MSG_FREE) {
         q4w_log_shutdown(W, "coordinator FREE");
@@ -1215,6 +1352,14 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     W.n_vocab = p36_engine_vocab_size(e);
     W.start_ms = now_ms();
     W.last_status_ms = W.start_ms;
+    W.ram_ckpt_budget = g_ckpt_ram_bytes;
+    if (!W.ram_ckpt_budget) {
+        const char *re = getenv("P36_QSTAGE_RAM_KV_MIB");
+        if (re && re[0]) {
+            long mib = atol(re);
+            if (mib > 0) W.ram_ckpt_budget = (uint64_t)mib * 1048576ull;
+        }
+    }
     {
         const char *se = getenv("P36_QSTAGE_STATUS_EVERY_S");
         if (se && se[0]) {
@@ -1353,6 +1498,7 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     pthread_join(th, NULL);
     close(fd);
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) q4w_free_slot(&W.slot[i]);
+    q4w_ram_ckpt_free(&W);
     for (int i = 0; i < Q4W_RA; i++) free(R.buf[i]);
     free(W.out); free(W.lg); free(W.mpos_buf);
     p36_engine_close(e);
@@ -1793,6 +1939,10 @@ static int q4_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--auth-secret-file") && i + 1 < argc) auth_file = argv[++i];
         else if (!strcmp(argv[i], "--ckpt-dir") && i + 1 < argc) g_ckpt_dir = argv[++i];   /* SAVE/LOAD records */
         else if (!strcmp(argv[i], "--ckpt-max-gb") && i + 1 < argc) g_ckpt_cap_bytes = (uint64_t)(atof(argv[++i]) * 1073741824.0);
+        else if (!strcmp(argv[i], "--ram-kv-pool-mib") && i + 1 < argc) {
+            long mib = atol(argv[++i]);
+            g_ckpt_ram_bytes = mib > 0 ? (uint64_t)mib * 1048576ull : 0ull;
+        }
         else if ((!strcmp(argv[i], "-ctk") || !strcmp(argv[i], "--cache-type-k")) && i + 1 < argc) {
             if (!p36_parse_kv_cache_type(argv[++i], &g_q4_eopt.ctk)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
             g_q4_eopt.ctk_set = true;
@@ -1836,6 +1986,7 @@ static int q4_main(int argc, char **argv) {
                 "Usage: p36-stage --qwen4 --role worker --listen IP PORT -m BCQ_DIR --range LO HI [--ctx N] [--prefill-chunk N]\n"
                 "                 [--no-mtp] [--parity] [--mtp-fill request|always] [--n-stages N] [--stage-id K] [--auth-secret-file F]\n"
                 "                 [--ckpt-dir DIR [--ckpt-max-gb G]]   (SAVE/LOAD records of this stage, oldest removed over G)\n"
+                "                 [--ram-kv-pool-mib N]                (in-RAM LRU checkpoint store for cross-slot --qpool RAMKV)\n"
                 "                 [--sessions N] (default 2)\n"
                 "                 [--mtp-draft N (4)] [--mtp-margin M (3.0)] [--lookup-k K] [--lookup-order O] [-ctk T] [-ctv T] (KV cache type, as p36-server; default f16)\n"
                 "       p36-stage --qwen4 --role coordinator --connect IP PORT -m BCQ_DIR --cut C --corpus FILE [--depth 1500]\n"

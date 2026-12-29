@@ -1315,15 +1315,18 @@ static void append_qpool_stages_json(buf *b, const server *s, const p36_pool_sta
         const bool cap_batch_mtp = cap_batch && (wc & 4u) != 0u;
         const bool cap_json = (wc & 8u) != 0u;
         const bool cap_pos3 = (wc & 16u) != 0u;
+        const bool cap_f16 = (wc & 32u) != 0u;
+        const bool cap_ram = (wc & 64u) != 0u;
         buf_printf(b, ",{\"id\":%d,\"role\":\"worker\",\"addr\":", k + 1);
         json_escape(b, ps->addr[k]);
         buf_printf(b,
                    ",\"layers\":[%u,%u],\"head\":%s,"
-                   "\"caps\":{\"mtp\":%s,\"mtp_draft\":%d,\"batch\":%s,\"batch_mtp\":%s,\"json\":%s,\"pos3\":%s}}",
+                   "\"caps\":{\"mtp\":%s,\"mtp_draft\":%d,\"batch\":%s,\"batch_mtp\":%s,\"json\":%s,\"pos3\":%s,\"hidden_f16\":%s,\"ram_ckpt\":%s}}",
                    lo, hi, head ? "true" : "false",
                    cap_mtp ? "true" : "false", cap_draft,
                    cap_batch ? "true" : "false", cap_batch_mtp ? "true" : "false",
-                   cap_json ? "true" : "false", cap_pos3 ? "true" : "false");
+                   cap_json ? "true" : "false", cap_pos3 ? "true" : "false", cap_f16 ? "true" : "false",
+                   cap_ram ? "true" : "false");
     }
     buf_putc(b, ']');
 }

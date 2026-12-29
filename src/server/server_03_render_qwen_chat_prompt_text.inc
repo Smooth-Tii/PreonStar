@@ -898,6 +898,10 @@ static void append_qwen4_arguments(buf *b, const char *arguments) {
 
 static void append_qwen4_tool_calls_text(buf *b, const tool_calls *calls) {
     if (!calls) return;
+    if (calls->raw_tool_text && calls->raw_tool_text[0]) {
+        buf_puts(b, calls->raw_tool_text);
+        return;
+    }
     for (int i = 0; i < calls->len; i++) {
         const tool_call *tc = &calls->v[i];
         buf_puts(b, "<tool_call>\n<function=");
