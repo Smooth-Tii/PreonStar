@@ -9,6 +9,8 @@
   5120 needed). The read of the result failed, and the image was encoded a second time on the CPU.
 - `--qpool`: a request with a strict `json_schema` gets HTTP 400 at once. Before, it failed only after the whole prefill.
 - `--auto` with SealKV: disk and RAM KV cache keys now use the live engine's resolved KV cache types and prefill chunk instead of the pre-`--auto` options copy, and KV store failure logs now report the engine error before any leftover `errno` (#77).
+- `make P36_EXPERIMENTAL_POOL=1` (off by default) builds the first part of an experimental pool over several boards: the wire protocol and the
+  worker `p36-qstage`, with a stand-in model only. Without the flag the build is unchanged. See `docs/exp/README.md`.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 
