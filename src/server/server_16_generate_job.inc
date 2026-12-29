@@ -1360,7 +1360,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 p36_js_state js_next;
                 memset(&js_next, 0, sizeof(js_next));
                 p36_js_snapshot_take(&js_snaps[ti], &js_st, block_start + ti);
-                if (!piece || !p36_js_try(&js_st, piece, piece_len, &js_next)) {
+                size_t js_len = 0;
+                char *js_text = p36_engine_json_token_text(s->engine, token, &js_len);
+                const bool js_ok = js_text && p36_js_try(&js_st, js_text, js_len, &js_next);
+                free(js_text);
+                if (!js_ok) {
                     free(piece);
                     if (ti == 0) {
                         /* The token was replaced after the constrained pick (eos/think-close

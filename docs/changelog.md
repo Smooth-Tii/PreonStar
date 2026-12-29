@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Strict `json_schema` with MTP or prompt lookup: a control token in a draft, for example `<|im_start|>`, could get into a JSON
+  string as text. The server now refuses it there, as it does for every other token.
+
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 
 ### 2026-12-28 — BCQ multi-model folders

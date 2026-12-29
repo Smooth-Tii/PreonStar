@@ -849,7 +849,7 @@ int p36_session_sample_penalized(p36_session *s,
         repeat_penalty, bias, rng, s->sample_probs);
 }
 
-static char *p36_json_session_text(void *ctx, int token, size_t *len) {
+char *p36_engine_json_token_text(void *ctx, int token, size_t *len) {
     p36_engine *e = ctx;
     size_t n = 0;
     char *t = p36_token_text(e, token, &n);
@@ -866,7 +866,7 @@ static char *p36_json_session_text(void *ctx, int token, size_t *len) {
 int p36_session_json_pick(p36_session *s, int preferred, p36_json_state *st, int *how) {
     if (!s || !st || !p36_session_ensure_logits_host(s)) return -1;
     p36_json_state next = *st;
-    int tok = p36_json_pick(s->logits, P36_N_VOCAB, preferred, st, p36_json_session_text, s->engine,
+    int tok = p36_json_pick(s->logits, P36_N_VOCAB, preferred, st, p36_engine_json_token_text, s->engine,
                             p36_token_eos(s->engine), &next, how);
     if (tok != p36_token_eos(s->engine)) *st = next;
     return tok;
@@ -875,7 +875,7 @@ int p36_session_json_pick(p36_session *s, int preferred, p36_json_state *st, int
 int p36_session_json_schema_pick(p36_session *s, int preferred, p36_js_state *st, int *how) {
     if (!s || !st || !st->sch || !p36_session_ensure_logits_host(s)) return -1;
     p36_js_state next = *st;
-    int tok = p36_js_pick(s->logits, P36_N_VOCAB, preferred, st, p36_json_session_text, s->engine,
+    int tok = p36_js_pick(s->logits, P36_N_VOCAB, preferred, st, p36_engine_json_token_text, s->engine,
                           p36_token_eos(s->engine), &next, how);
     if (tok != p36_token_eos(s->engine)) *st = next;
     return tok;

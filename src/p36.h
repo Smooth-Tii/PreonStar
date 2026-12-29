@@ -355,6 +355,8 @@ void p36_chat_append_assistant_prefix(p36_engine *e, p36_tokens *tokens, p36_thi
 
 char *p36_token_text(p36_engine *e, int token, size_t *len);
 int p36_token_eos(p36_engine *e);
+/* p36_json_text_fn on an engine: the text of a token, NULL for a control token, whose name would pass in a JSON string. */
+char *p36_engine_json_token_text(void *engine, int token, size_t *len);
 int p36_token_think_end(p36_engine *e);
 
 int p36_session_create(p36_session **out, p36_engine *e, int ctx_size);
