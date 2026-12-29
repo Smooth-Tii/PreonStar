@@ -130,14 +130,19 @@ typedef struct {
     uint32_t mtp_end[QS_MAX_SLOTS];     /* mirror of the worker's mtp_kv_end: [0, mtp_end) has MTP KV rows */
     uint64_t bias_hash[QS_MAX_SLOTS];
     bool bias_known[QS_MAX_SLOTS];
-    /* snap_pos[slot][k]: position of snapshot slot k on EVERY stage (S1 and each worker took it), UINT32_MAX = none */
-    uint32_t snap_pos[QS_MAX_SLOTS][2];
-    uint32_t snap_mtp[QS_MAX_SLOTS][2]; /* card #280: mtp_end mirror when snapshot k was issued (= the worker's at the snapshot) */
+    /* snap_pos[slot][k]: position of snapshot slot k on EVERY stage (S1 and each worker took it), UINT32_MAX = none.
+     * Slot 0 is reserved for pinned anchors (system+tools); slots 1..snap_slots-1 form the rolling ring. */
+    uint32_t snap_pos[QS_MAX_SLOTS][P36_Q4_SNAP_SLOTS];
+    uint32_t snap_mtp[QS_MAX_SLOTS][P36_Q4_SNAP_SLOTS]; /* card #280: mtp_end mirror when snapshot k was issued */
+    bool snap_pinned[QS_MAX_SLOTS][P36_Q4_SNAP_SLOTS];
+    uint64_t snap_seq[QS_MAX_SLOTS][P36_Q4_SNAP_SLOTS];
+    uint64_t snap_seq_ctr;
+    uint32_t snap_slots;                /* effective slots (P36_Q4_SNAP_SLOTS; auto-capped to 2 if worker rejects >=2) */
     bool snap_on;                       /* P36_QPOOL_SNAP != 0: snapshot at the end of a prompt (rollback target) */
     bool snap_legacy;                   /* P36_QPOOL_SNAP=legacy: the old rule (every slice end, behind a full drain) */
     bool snap_ok;                       /* every worker answered a SNAPSHOT with 0 once: ordered snapshots are safe */
     int snap_prof;                      /* P36_SNAP_PROF: 1 = log, 2 = also time the device copies (synchronizes) */
-    uint32_t snap_ep[QS_MAX_SLOTS][2];  /* bumped whenever snap_pos[slot][k] is cleared or reissued: a late ordered reply of an older epoch is dropped */
+    uint32_t snap_ep[QS_MAX_SLOTS][P36_Q4_SNAP_SLOTS];  /* bumped whenever snap_pos[slot][k] is cleared or reissued */
     uint32_t snap_open;                 /* ordered SNAPSHOT entries in the ring (they do not count as prefill chunks in flight) */
     bool snap_off;                       /* a worker refused frames 37..40 (built without them): no snapshot, rollback, save */
     uint32_t snap_grid;                 /* snapshot positions are multiples of it (the prefill cap: the same chunk rows) */
@@ -163,6 +168,19 @@ typedef struct {
     uint32_t batch_max, batch_split;    /* P36_QPOOL_BATCH_MAX (QS_MAX_BATCH), P36_QPOOL_BATCH_SPLIT (stages = nw + 1) */
     uint32_t bseq;                      /* last batch sequence number sent */
     uint64_t n_groups[QS_MAX_BATCH + 1u], n_single;   /* groups sent by size; continuous single steps */
+    uint64_t reconnects;
+    uint64_t errors;
+    uint64_t prefill_chunks;
+    uint64_t prefill_tokens;
+    uint64_t decode_steps;
+    uint64_t spec_cycles;
+    uint64_t spec_draft_tokens;
+    uint64_t spec_accepted_tokens;
+    uint64_t spec_full_accepts;
+    uint64_t spec_replays;
+    uint64_t bytes_tx;
+    uint64_t bytes_rx;
+    char last_err[128];
     uint8_t *m1;                        /* main: active frame buffer for the first worker */
     uint8_t *m1_buf[2];                 /* ping-pong send buffers so async prefill send overlaps next chunk */
     int tx_cur;
@@ -197,15 +215,30 @@ static int q4p_cancel_cb(void *ud) { return __atomic_load_n(&((q4p_pool *)ud)->b
 static int q4p_cancel_stop_cb(void *ud) { q4p_pool *Q = (q4p_pool *)ud; return q4p_cancel_cb(ud) || __atomic_load_n(&Q->stop, __ATOMIC_ACQUIRE); }
 static bool q4p_is_broken(q4p_pool *Q) { return __atomic_load_n(&Q->broken, __ATOMIC_ACQUIRE) != 0; }
 
-static void q4p_set_broken(q4p_pool *Q, const char *why) {
+static void q4p_set_broken_ex(q4p_pool *Q, const char *why, bool silent) {
     pthread_mutex_lock(&Q->mu);
-    if (!Q->broken) fprintf(stderr, "p36 qpool: pool broken: %s\n", why);
+    if (!Q->broken) {
+        if (!silent) {
+            fprintf(stderr, "p36 qpool: pool broken: %s\n", why);
+            Q->errors++;
+        }
+        if (why && why[0]) {
+            size_t n = strlen(why);
+            if (n >= sizeof(Q->last_err)) n = sizeof(Q->last_err) - 1;
+            memcpy(Q->last_err, why, n);
+            Q->last_err[n] = '\0';
+        }
+    }
     __atomic_store_n(&Q->broken, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&Q->cv);
     pthread_mutex_unlock(&Q->mu);
     pthread_mutex_lock(&Q->tx_mu);
     pthread_cond_broadcast(&Q->tx_cv);
     pthread_mutex_unlock(&Q->tx_mu);
+}
+
+static void q4p_set_broken(q4p_pool *Q, const char *why) {
+    q4p_set_broken_ex(Q, why, false);
 }
 
 static int q4p_env_ms(const char *name, int def) {
@@ -230,7 +263,9 @@ static int q4p_recv(q4p_pool *Q, int fd, int deadline_ms, uint32_t *type, void *
         if (r < 0) { if (errno == EINTR) continue; return P36_RPC_E_IO; }
         if (r > 0) break;
     }
-    return p36_rpc_recv(fd, type, buf, cap, len, &o);
+    int rc = p36_rpc_recv(fd, type, buf, cap, len, &o);
+    if (rc == 0 && len) __atomic_fetch_add(&Q->bytes_rx, (uint64_t)(*len + P36_RPC_FRAME_BYTES), __ATOMIC_RELAXED);
+    return rc;
 }
 
 static const char *q4p_who(const q4p_pool *Q, int k);
@@ -255,7 +290,9 @@ static void *q4p_tx_main(void *arg) {
         pthread_mutex_unlock(&Q->tx_mu);
         p36_rpc_opts o = { .deadline_ms = dl, .cancel = q4p_cancel_stop_cb, .cancel_ud = Q };
         int r = p36_rpc_send(Q->fd[0], QS_STEP, ptr, len, &o);
-        if (r != 0 && r != P36_RPC_E_CANCELLED) {
+        if (r == 0) {
+            __atomic_fetch_add(&Q->bytes_tx, (uint64_t)(len + P36_RPC_FRAME_BYTES), __ATOMIC_RELAXED);
+        } else if (r != P36_RPC_E_CANCELLED) {
             char why[200];
             snprintf(why, sizeof(why), "%s send at slot %u position %u: %s", q4p_who(Q, 0), slot, pos0, p36_rpc_strerror(r));
             q4p_set_broken(Q, why);
@@ -272,7 +309,9 @@ static int q4p_send(q4p_pool *Q, int fd, uint32_t type, const void *payload, siz
     if (!relay && fd == Q->fd[0] && Q->tx_alive) q4p_tx_flush(Q);
     if (q4p_is_broken(Q)) return P36_RPC_E_CANCELLED;
     p36_rpc_opts o = { .deadline_ms = deadline_ms, .cancel = relay ? q4p_cancel_stop_cb : q4p_cancel_cb, .cancel_ud = Q };
-    return p36_rpc_send(fd, type, payload, len, &o);
+    int rc = p36_rpc_send(fd, type, payload, len, &o);
+    if (rc == 0) __atomic_fetch_add(&Q->bytes_tx, (uint64_t)(len + P36_RPC_FRAME_BYTES), __ATOMIC_RELAXED);
+    return rc;
 }
 
 /* "worker X error N: text" from a KL ERROR frame (int32 code + text). */
@@ -364,7 +403,11 @@ static void *q4p_relay_main(void *arg) {
         pthread_mutex_lock(&Q->mu);
         Q->relay_busy = false;
         if (why[0] && !Q->stop && r != P36_RPC_E_CANCELLED) {
-            if (!Q->broken) fprintf(stderr, "p36 qpool: pool broken: %s\n", why);
+            if (!Q->broken) {
+                fprintf(stderr, "p36 qpool: pool broken: %s\n", why);
+                Q->errors++;
+                snprintf(Q->last_err, sizeof(Q->last_err), "%s", why);
+            }
             __atomic_store_n(&Q->broken, 1, __ATOMIC_RELEASE);
         }
         pthread_cond_broadcast(&Q->cv);
@@ -496,6 +539,28 @@ static bool q4p_connect_all(q4p_pool *Q, bool *env_mismatch) {
     return true;
 }
 
+static void q4p_clear_slot_snaps(q4p_pool *Q, uint32_t slot) {
+    for (uint32_t k = 0; k < P36_Q4_SNAP_SLOTS; k++) {
+        Q->snap_pos[slot][k] = UINT32_MAX;
+        Q->snap_pinned[slot][k] = false;
+        Q->snap_seq[slot][k] = 0u;
+        Q->snap_ep[slot][k]++;
+    }
+}
+
+static void q4p_cap_legacy_snaps(q4p_pool *Q) {
+    if (Q->snap_slots <= 2u) return;
+    Q->snap_slots = 2u;
+    for (uint32_t s_i = 0; s_i < QS_MAX_SLOTS; s_i++) {
+        for (uint32_t k = 2u; k < P36_Q4_SNAP_SLOTS; k++) {
+            Q->snap_pos[s_i][k] = UINT32_MAX;
+            Q->snap_pinned[s_i][k] = false;
+            Q->snap_seq[s_i][k] = 0u;
+            Q->snap_ep[s_i][k]++;
+        }
+    }
+}
+
 static void q4p_free(q4p_pool *Q) {
     for (uint32_t i = 0; i < Q4P_RING; i++) { free(Q->ring[i].mpos); Q->ring[i].mpos = NULL; }
     free(Q->m1_buf[0]); free(Q->m1_buf[1]); free(Q->m2); free(Q->rl); free(Q->ms); free(Q->lg);
@@ -535,7 +600,11 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     Q->dl_prefill = all ? all : q4p_env_ms("P36_QPOOL_PREFILL_MS", Q4P_DL_PREFILL_MS);
     Q->dl_ctrl = all ? all : q4p_env_ms("P36_QPOOL_CTRL_MS", Q4P_DL_CTRL_MS);
     { const char *w = getenv("P36_QPOOL_WINDOW"); long v = w && w[0] ? strtol(w, NULL, 10) : 2L; Q->window = v >= 0 && v <= 8 ? (uint32_t)v : 2u; }
-    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) Q->logits_pos[i] = Q->snap_pos[i][0] = Q->snap_pos[i][1] = UINT32_MAX;
+    Q->snap_slots = P36_Q4_SNAP_SLOTS;
+    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) {
+        Q->logits_pos[i] = UINT32_MAX;
+        q4p_clear_slot_snaps(Q, i);
+    }
     {
         const char *sv = getenv("P36_QPOOL_SNAP");
         Q->snap_on = !(sv && sv[0] == '0');
@@ -594,27 +663,17 @@ static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
     /* the first-byte waits are ours (q4p_recv); the process-wide idle limit stays as a backstop */
     p36_rpc_set_idle_timeout_ms(Q->dl_prefill > Q->dl_ctrl ? Q->dl_prefill : Q->dl_ctrl);
     e->qpool = Q;
-    if (Q->nw == 1)
-        fprintf(stderr, "p36 qpool: this engine runs layers [0,%u), worker %s runs [%u,%u) and the head; deadlines decode %d ms, "
-                        "prefill %d ms, create/free %d ms, prefill window %u%s\n", Q->cut[0], Q->addr[0], Q->cut[0], QS_N_LAYER,
-                Q->dl_decode, Q->dl_prefill, Q->dl_ctrl, Q->window, Q->parity ? ", parity (logits rows from the last stage)" : "");
-    else
-        fprintf(stderr, "p36 qpool: this engine runs layers [0,%u), worker A %s [%u,%u), worker B %s [%u,%u) and the head; deadlines "
-                        "decode %d ms, prefill %d ms, create/free %d ms, prefill window %u%s\n", Q->cut[0], Q->addr[0], Q->cut[0],
-                Q->cut[1], Q->addr[1], Q->cut[1], QS_N_LAYER, Q->dl_decode, Q->dl_prefill, Q->dl_ctrl, Q->window,
-                Q->parity ? ", parity (logits rows from the last stage)" : "");
     if (Q->nw == 2)
         fprintf(stderr, "p36 qpool: pooled MTP is OFF with two workers (3 stages): SPEC_COMMIT/REWIND replies on worker A's "
                         "socket collide with the relay thread (not solved yet); requests decode plain\n");
-    fprintf(stderr, "p36 qpool: decode batching %s (groups of up to %u rows over %u stages; the worker must report it)\n",
-            Q->batch_on && Q->nw == 1 ? "on" : "OFF", Q->batch_max, Q->batch_split);
     return true;
 }
 
 static void q4pool_close(p36_engine *e) {
     q4p_pool *Q = q4p_of(e);
     if (!Q) return;
-    q4p_set_broken(Q, "engine closed");   /* wakes every wait */
+    __atomic_store_n(&Q->stop, true, __ATOMIC_RELEASE);
+    q4p_set_broken_ex(Q, "engine closed", true);   /* silent: wakes every wait without printing "pool broken" on clean shutdown */
     q4p_stop_relay(Q);
     for (int k = 0; k < Q->nw; k++) {
         if (Q->fd[k] < 0) continue;
@@ -665,6 +724,11 @@ static int q4p_pump(q4p_pool *Q, bool block) {
             const bool cur = en->snap_ep == Q->snap_ep[slot][id];
             const double ms = q4p_now_ms() - en->snap_t;
             if (st == 0 && cur) Q->snap_pos[slot][id] = pos;
+            else if (st == -EINVAL && id >= 2u && Q->snap_slots > 2u) {
+                q4p_cap_legacy_snaps(Q);
+                fprintf(stderr, "p36 qpool: %s rejected snap_id %u (-EINVAL), capping snap_slots to 2\n",
+                        q4p_who(Q, Q->nw - 1), id);
+            }
             en->st = Q4P_ST_DONE;
             if (Q->snap_open) Q->snap_open--;
             while (Q->head != Q->tail && Q->ring[Q->head % Q4P_RING].st == Q4P_ST_DONE) Q->head++;
@@ -1013,8 +1077,7 @@ static bool q4p_step_ex(q4p_pool *Q, p36_session *s, const int *tokens, const fl
     if (pos0 == 0u) {   /* a slot restart at position 0 drops these on the worker (a new session: no snapshot slots either) */
         Q->bias_known[slot] = false;
         Q->mtp_end[slot] = 0u;
-        Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
-        Q->snap_ep[slot][0]++; Q->snap_ep[slot][1]++;
+        q4p_clear_slot_snaps(Q, slot);
     }
     Q->mtp_end[slot] = qs_mtp_kv_advance(Q->mtp_end[slot], pos0, n_tok, fill);
     if (armed) {
@@ -1026,7 +1089,16 @@ static bool q4p_step_ex(q4p_pool *Q, p36_session *s, const int *tokens, const fl
     }
     Q->logits_pos[slot] = need_head ? pos0 + n_tok : UINT32_MAX;
     pthread_mutex_unlock(&Q->mu);
-    return q4p_push_send(Q, &t, tokens, pos3 ? &p3 : NULL, positions, fl);
+    const bool pushed = q4p_push_send(Q, &t, tokens, pos3 ? &p3 : NULL, positions, fl);
+    if (pushed) {
+        if (n_tok > 1u || positions != NULL) {
+            __atomic_fetch_add(&Q->prefill_chunks, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&Q->prefill_tokens, n_tok, __ATOMIC_RELAXED);
+        } else if (n_tok == 1u) {
+            __atomic_fetch_add(&Q->decode_steps, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return pushed;
 }
 
 static bool q4p_step(q4p_pool *Q, p36_session *s, const int *tokens, uint32_t n_tok, uint32_t pos0, bool need_head,
@@ -1132,8 +1204,7 @@ static int q4p_create_slot(q4p_pool *Q, uint32_t slot) {
     Q->logits_pos[slot] = UINT32_MAX;
     Q->remote_len[slot] = 0u;
     Q->mtp_end[slot] = 0u;
-    Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
-    Q->snap_ep[slot][0]++; Q->snap_ep[slot][1]++;
+    q4p_clear_slot_snaps(Q, slot);
     int rc = q4p_ctrl_all(Q, QS_CREATE, &c, sizeof(c), Q->slot_hash[slot]);
     if (rc == -2 && q4p_ctrl_all(Q, QS_FREE, &slot, sizeof(slot), 0) == -1) return -1;   /* free it where it worked */
     return rc;
@@ -1153,12 +1224,17 @@ static bool q4p_try_reconnect(q4p_pool *Q) {
     Q->w_caps[0] = Q->w_caps[1] = 0u;
     Q->snap_open = 0u;
     Q->snap_ok = false;   /* a new worker process: the first snapshot proves snapshot support on it again (synchronous) */
+    Q->snap_slots = P36_Q4_SNAP_SLOTS;
     Q->relay_busy = false;
     Q->cont_n = Q->park_n = Q->park_head = 0u;
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) Q->cont_sess[i] = NULL;
     pthread_mutex_unlock(&Q->mu);
     if (!q4p_connect_all(Q, NULL)) return false;
     __atomic_store_n(&Q->broken, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&Q->mu);
+    Q->last_err[0] = '\0';
+    Q->reconnects++;
+    pthread_mutex_unlock(&Q->mu);
     if (!q4p_start_relay(Q)) { q4p_set_broken(Q, "relay thread"); return false; }
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) {
         if (!Q->used[i]) continue;
@@ -1204,8 +1280,7 @@ static void q4pool_unregister(p36_engine *e, p36_session *s) {
     Q->used[slot] = false;   /* freed here in every case; a closed connection frees every worker slot */
     Q->remote_len[slot] = 0u;
     Q->logits_pos[slot] = UINT32_MAX;
-    Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
-    Q->snap_ep[slot][0]++; Q->snap_ep[slot][1]++;   /* a snapshot reply still in flight for this slot is dropped */
+    q4p_clear_slot_snaps(Q, slot);   /* a snapshot reply still in flight for this slot is dropped */
     if (Q->cont_sess[slot] == s) Q->cont_sess[slot] = NULL;
     s->q4p_slot = -1;
     pthread_mutex_unlock(&Q->op_mu);
@@ -1314,12 +1389,14 @@ static void q4p_snap_prof(const q4p_pool *Q, uint32_t slot, uint32_t id, uint32_
  * order (a non-STEP frame is a barrier in qs_pick), so it copies its layers after the chunk that ends at pos and before
  * the next one. The int32 status comes back through the pump (Q4P_R_SNAP); the mirror snap_pos is set only then.
  * Every reader of snap_pos as a rollback target (rollback, save, load) quiesces first, so it sees every status. */
-static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
+static int q4pool_snapshot_ex(q4p_pool *Q, p36_session *s, uint32_t snap_id, bool pinned) {
     if (Q->snap_off || !Q->snap_on) return -ENOTSUP;
-    if (snap_id > 1u || s->q4p_slot < 0) return -EINVAL;
+    if (snap_id >= Q->snap_slots || s->q4p_slot < 0) return -EINVAL;
     const uint32_t slot = (uint32_t)s->q4p_slot, pos = (uint32_t)s->checkpoint.len;
     char err[256];
     Q->snap_pos[slot][snap_id] = UINT32_MAX;
+    Q->snap_pinned[slot][snap_id] = pinned;
+    Q->snap_seq[slot][snap_id] = ++Q->snap_seq_ctr;
     Q->snap_ep[slot][snap_id]++;
     if (pos == 0u || pos != Q->remote_len[slot]) return -ESTALE;
     const bool ordered = Q->nw == 1 && Q->snap_ok && !Q->snap_legacy;
@@ -1337,9 +1414,10 @@ static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     if (rc != 0) { fprintf(stderr, "p36 qpool: local snapshot at %u: %s\n", pos, err); return rc; }
     const qs_snap q = { slot, snap_id, pos, 0u };
     if (ordered) {
+        /* Drain with op_mu held so we never deadlock in pthread_cond_wait on a full ring. */
+        if (!q4p_drain_ex(Q, Q4P_RING - 1u, true)) return -EIO;
         pthread_mutex_lock(&Q->mu);
-        while (Q->tail - Q->head >= Q4P_RING && !Q->broken) pthread_cond_wait(&Q->cv, &Q->mu);
-        if (Q->broken) { pthread_mutex_unlock(&Q->mu); return -EIO; }
+        if (Q->broken || Q->tail - Q->head >= Q4P_RING) { pthread_mutex_unlock(&Q->mu); return -EIO; }
         q4p_ent *en = &Q->ring[Q->tail % Q4P_RING];
         free(en->mpos);
         memset(en, 0, offsetof(q4p_ent, toks));
@@ -1364,11 +1442,24 @@ static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     if (r != 0) return r == -2 ? -ENOTSUP : -EIO;
     int who = 0;
     const int32_t st = q4p_snap_status(Q, rep, sizeof(int32_t), &who);
-    if (st != 0) { fprintf(stderr, "p36 qpool: %s snapshot at %u: %d\n", q4p_who(Q, who), pos, (int)st); return st; }
+    if (st != 0) {
+        if (st == -EINVAL && snap_id >= 2u && Q->snap_slots > 2u) {
+            q4p_cap_legacy_snaps(Q);
+            fprintf(stderr, "p36 qpool: %s rejected snap_id %u (-EINVAL), capping snap_slots to 2\n",
+                    q4p_who(Q, who), snap_id);
+        } else {
+            fprintf(stderr, "p36 qpool: %s snapshot at %u: %d\n", q4p_who(Q, who), pos, (int)st);
+        }
+        return st;
+    }
     Q->snap_pos[slot][snap_id] = pos;
     Q->snap_ok = true;
     q4p_snap_prof(Q, slot, snap_id, pos, "drain", ring_open, t1 - t0, t2 - t1, q4p_now_ms() - t2, true);
     return 0;
+}
+
+static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
+    return q4pool_snapshot_ex(Q, s, snap_id, false);
 }
 
 /* ROLLBACK every stage to snapshot snap_id. 0 = the session and every worker stand at that position. -ESTALE etc. =
@@ -1376,7 +1467,7 @@ static int q4pool_snapshot(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
  * invalidated (empty), so the next forward restarts every stage at position 0. */
 static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     if (Q->snap_off) return -ENOTSUP;
-    if (snap_id > 1u || s->q4p_slot < 0) return -EINVAL;
+    if (snap_id >= Q->snap_slots || s->q4p_slot < 0) return -EINVAL;
     const uint32_t slot = (uint32_t)s->q4p_slot, pos = Q->snap_pos[slot][snap_id];
     char err[256];
     if (pos == UINT32_MAX || pos == 0u) return -ESTALE;
@@ -1385,6 +1476,9 @@ static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     if (rc != 0) {   /* the prefix changed or the runtime was reset since: this snapshot is gone on S1 */
         fprintf(stderr, "p36 qpool: local rollback of slot %u to %u refused: %s\n", slot, pos, err);
         Q->snap_pos[slot][snap_id] = UINT32_MAX;
+        Q->snap_pinned[slot][snap_id] = false;
+        Q->snap_seq[slot][snap_id] = 0u;
+        Q->snap_ep[slot][snap_id]++;
         if (!s->checkpoint_valid) return -EIO;   /* a failed copy invalidated the session */
         return rc;
     }
@@ -1396,9 +1490,17 @@ static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     if (r != 0 || st != 0) {
         if (r == 0) fprintf(stderr, "p36 qpool: %s rollback of slot %u to %u: %d, the slot restarts at position 0\n",
                             q4p_who(Q, who), slot, pos, (int)st);
-        Q->snap_pos[slot][0] = Q->snap_pos[slot][1] = UINT32_MAX;
+        q4p_clear_slot_snaps(Q, slot);
         p36_session_invalidate(s);
         return -EIO;
+    }
+    for (uint32_t k = 0; k < P36_Q4_SNAP_SLOTS; k++) {
+        if (Q->snap_pos[slot][k] != UINT32_MAX && Q->snap_pos[slot][k] > pos) {
+            Q->snap_pos[slot][k] = UINT32_MAX;
+            Q->snap_pinned[slot][k] = false;
+            Q->snap_seq[slot][k] = 0u;
+            Q->snap_ep[slot][k]++;
+        }
     }
     Q->remote_len[slot] = pos;
     Q->logits_pos[slot] = UINT32_MAX;
@@ -1410,9 +1512,96 @@ static int q4pool_rollback(q4p_pool *Q, p36_session *s, uint32_t snap_id) {
     return 0;
 }
 
-/* Before a prefill chunk at pos0: snapshot when it computes logits and starts on the grid (see the block comment). The
- * slot to overwrite: one at pos0 already, else one past pos0 (another branch), else the older one. Best effort: a
- * failed snapshot only means a later request may re-prefill from 0. */
+static bool q4p_slot_snap_inflight(q4p_pool *Q, uint32_t slot, uint32_t snap_id) {
+    for (uint32_t i = Q->head; i != Q->tail; i++) {
+        const q4p_ent *en = &Q->ring[i % Q4P_RING];
+        if (en->st == Q4P_ST_LAST && en->rk == Q4P_R_SNAP && en->slot == slot &&
+            en->snap_id == snap_id && en->snap_ep == Q->snap_ep[slot][snap_id])
+            return true;
+    }
+    return false;
+}
+
+static bool q4p_slot_has_snap(q4p_pool *Q, uint32_t slot, uint32_t pos, uint32_t *slot_out) {
+    bool found = false;
+    pthread_mutex_lock(&Q->mu);
+    for (uint32_t k = 0; k < Q->snap_slots; k++) {
+        if (Q->snap_pos[slot][k] == pos) {
+            if (slot_out) *slot_out = k;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (uint32_t i = Q->head; i != Q->tail; i++) {
+            const q4p_ent *en = &Q->ring[i % Q4P_RING];
+            if (en->st == Q4P_ST_LAST && en->rk == Q4P_R_SNAP && en->slot == slot &&
+                en->pos0 == pos && en->snap_ep == Q->snap_ep[slot][en->snap_id]) {
+                if (slot_out) *slot_out = en->snap_id;
+                found = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&Q->mu);
+    return found;
+}
+
+static bool q4p_slot_has_snap_le(q4p_pool *Q, uint32_t slot, uint32_t pos) {
+    bool found = false;
+    pthread_mutex_lock(&Q->mu);
+    for (uint32_t k = 0; k < Q->snap_slots; k++) {
+        if (Q->snap_pos[slot][k] != UINT32_MAX && Q->snap_pos[slot][k] <= pos) { found = true; break; }
+    }
+    if (!found) {
+        for (uint32_t i = Q->head; i != Q->tail; i++) {
+            const q4p_ent *en = &Q->ring[i % Q4P_RING];
+            if (en->st == Q4P_ST_LAST && en->rk == Q4P_R_SNAP && en->slot == slot &&
+                en->pos0 <= pos && en->snap_ep == Q->snap_ep[slot][en->snap_id]) {
+                found = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&Q->mu);
+    return found;
+}
+
+/* Pick the best non-pinned slot in 1..Q->snap_slots-1 (never overwriting pinned slot 0). */
+static uint32_t q4p_pick_ring_snap_slot(q4p_pool *Q, uint32_t slot, uint32_t pos) {
+    const uint32_t n = Q->snap_slots > 1u ? Q->snap_slots : 1u;
+    if (n <= 1u) return 0u;
+    pthread_mutex_lock(&Q->mu);
+    uint32_t pick = 1u;
+    bool have = false;
+    for (uint32_t k = 1u; k < n; k++) {
+        if (Q->snap_pinned[slot][k]) continue;
+        if (Q->snap_pos[slot][k] == UINT32_MAX && !q4p_slot_snap_inflight(Q, slot, k)) {
+            pick = k;
+            have = true;
+            break;
+        }
+    }
+    if (!have) {
+        for (uint32_t k = 1u; k < n; k++) {
+            if (Q->snap_pinned[slot][k]) continue;
+            if (Q->snap_pos[slot][k] != UINT32_MAX && Q->snap_pos[slot][k] > pos) {
+                if (!have || Q->snap_seq[slot][k] < Q->snap_seq[slot][pick]) { pick = k; have = true; }
+            }
+        }
+    }
+    if (!have) {
+        for (uint32_t k = 1u; k < n; k++) {
+            if (Q->snap_pinned[slot][k]) continue;
+            if (!have || Q->snap_seq[slot][k] < Q->snap_seq[slot][pick]) { pick = k; have = true; }
+        }
+    }
+    pthread_mutex_unlock(&Q->mu);
+    return pick;
+}
+
+/* Before a prefill chunk at pos0: snapshot when it computes logits and starts on the grid (see the block comment).
+ * Never evicts pinned slot 0 or duplicates an existing snapshot at pos0. */
 static void q4p_maybe_snapshot(q4p_pool *Q, p36_session *s, uint32_t n_tok, uint32_t pos0, bool compute_logits) {
     if (pos0 == 0u || s->vision_state || Q->snap_off || !Q->snap_on || pos0 % Q->snap_grid != 0u) return;
     if (Q->snap_legacy) {   /* the old rule: every call that computes logits, i.e. every server slice end */
@@ -1428,12 +1617,8 @@ static void q4p_maybe_snapshot(q4p_pool *Q, p36_session *s, uint32_t n_tok, uint
         if (end <= pos0 || ((end - 1u) / Q->snap_grid) * Q->snap_grid != pos0) return;
     }
     const uint32_t slot = (uint32_t)s->q4p_slot;
-    const uint32_t *sp = Q->snap_pos[slot];
-    uint32_t k;
-    if (sp[0] == pos0 || sp[1] == pos0) k = sp[0] == pos0 ? 0u : 1u;
-    else if (sp[0] == UINT32_MAX || (sp[0] > pos0 && sp[1] != UINT32_MAX && sp[1] <= pos0)) k = 0u;
-    else if (sp[1] == UINT32_MAX || sp[1] > pos0) k = 1u;
-    else k = sp[0] < sp[1] ? 0u : 1u;
+    if (q4p_slot_has_snap(Q, slot, pos0, NULL)) return;
+    const uint32_t k = q4p_pick_ring_snap_slot(Q, slot, pos0);
     (void)q4pool_snapshot(Q, s, k);
 }
 
@@ -1640,7 +1825,7 @@ static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *e
     if (sl < 0 || !Q->used[sl] || Q->cont_sess[sl]) { rc = -EBUSY; if (err && errlen) snprintf(err, errlen, "pool slot %d is busy or gone", sl); goto out; }
     if (q4p_is_broken(Q) && !q4p_try_reconnect(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
     if (!q4p_quiesce(Q)) { rc = -EIO; if (err && errlen) snprintf(err, errlen, "pool broken"); goto out; }
-    Q->snap_pos[sl][0] = Q->snap_pos[sl][1] = UINT32_MAX;   /* a load moves every stage off its snapshots */
+    q4p_clear_slot_snaps(Q, (uint32_t)sl);   /* a load moves every stage off its snapshots */
     uint32_t mtp_end = 0u;
     rc = q4pool_load_disk(Q, s, rows, key, tok, fp, rec, &logits, &mtp_end, err, errlen);
     if (rc != 0) {
@@ -1675,11 +1860,11 @@ int p36_pool_rewind(p36_session *s, int keep) {
     if (Q->snap_off || q4p_is_broken(Q) || !Q->used[slot] || Q->cont_sess[slot] || !s->checkpoint_valid || Q->remote_len[slot] != len)
         goto out;
     if (Q->snap_open && !q4p_quiesce(Q)) goto out;   /* an ordered snapshot's status is still on the wire: take it first */
-    for (int tries = 0; tries < 2 && got < 0; tries++) {
+    for (uint32_t tries = 0; tries < Q->snap_slots && got < 0; tries++) {
         int best = -1;
-        for (int k = 0; k < 2; k++) {
+        for (uint32_t k = 0; k < Q->snap_slots; k++) {
             const uint32_t p = Q->snap_pos[slot][k];
-            if (p != UINT32_MAX && p > 0u && p <= (uint32_t)keep && p <= len && (best < 0 || p > Q->snap_pos[slot][best])) best = k;
+            if (p != UINT32_MAX && p > 0u && p <= (uint32_t)keep && p <= len && (best < 0 || p > Q->snap_pos[slot][best])) best = (int)k;
         }
         if (best < 0) break;
         const uint32_t at = Q->snap_pos[slot][best];
@@ -1691,6 +1876,62 @@ int p36_pool_rewind(p36_session *s, int keep) {
 out:
     pthread_mutex_unlock(&Q->op_mu);
     return got;
+}
+
+int p36_pool_mark_prompt(p36_session *s, bool pinned) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!s || !s->engine) return -EINVAL;
+    if (!Q) return 0;
+    int rc = 0;
+    pthread_mutex_lock(&Q->op_mu);
+    if (Q->snap_off || !Q->snap_on || s->vision_state) goto out;
+    if (q4p_is_broken(Q) || s->q4p_slot < 0 || !Q->used[s->q4p_slot] ||
+        Q->cont_sess[s->q4p_slot] || !s->checkpoint_valid) {
+        rc = -ESTALE;
+        goto out;
+    }
+    const uint32_t slot = (uint32_t)s->q4p_slot, pos = (uint32_t)s->checkpoint.len;
+    if (pos == 0u) goto out;
+    if (pos != Q->remote_len[slot]) { rc = -ESTALE; goto out; }
+    uint32_t existing = 0u;
+    if (q4p_slot_has_snap(Q, slot, pos, &existing)) {
+        if (pinned) Q->snap_pinned[slot][existing] = true;
+        goto out;
+    }
+    const bool ordered = Q->nw == 1 && Q->snap_ok && !Q->snap_legacy;
+    if (!ordered && !pinned && q4p_slot_has_snap_le(Q, slot, pos)) goto out;
+    uint32_t id = pinned ? 0u : q4p_pick_ring_snap_slot(Q, slot, pos);
+    rc = q4pool_snapshot_ex(Q, s, id, pinned);
+    if (rc == -EINVAL && !pinned && id >= 2u && Q->snap_slots <= 2u) {
+        id = q4p_pick_ring_snap_slot(Q, slot, pos);
+        rc = q4pool_snapshot_ex(Q, s, id, pinned);
+    }
+out:
+    pthread_mutex_unlock(&Q->op_mu);
+    return rc;
+}
+
+static int q4p_reusable_prefix(const p36_session *s, int common, int prompt_len) {
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || Q->snap_off || s->q4p_slot < 0 || s->vision_state || !s->checkpoint_valid) return 0;
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    const int max_pos = common < prompt_len ? common : prompt_len - 1;
+    if (max_pos <= 0 || !Q->used[slot] || Q->remote_len[slot] != (uint32_t)s->checkpoint.len) return 0;
+    uint32_t best = 0u;
+    pthread_mutex_lock(&Q->mu);
+    for (uint32_t k = 0; k < Q->snap_slots; k++) {
+        const uint32_t p = Q->snap_pos[slot][k];
+        if (p != UINT32_MAX && p > 0u && (int)p <= max_pos && p > best) best = p;
+    }
+    for (uint32_t i = Q->head; i != Q->tail; i++) {
+        const q4p_ent *en = &Q->ring[i % Q4P_RING];
+        if (en->st == Q4P_ST_LAST && en->rk == Q4P_R_SNAP && en->slot == slot &&
+            en->snap_ep == Q->snap_ep[slot][en->snap_id] && en->pos0 > 0u &&
+            (int)en->pos0 <= max_pos && en->pos0 > best)
+            best = en->pos0;
+    }
+    pthread_mutex_unlock(&Q->mu);
+    return (int)best;
 }
 
 /* ---- the forward hook (core_15 p36_forward_tokens_vulkan / p36_forward_embeddings_vulkan):
@@ -1722,8 +1963,9 @@ static bool q4pool_forward_ex(p36_session *s, const int *tokens, const float *em
         goto out;
     }
     /* The end of a prompt (or of a server slice) on the prefill grid is a rollback target for a later request.
-     * Not while continuous steps are in flight: the snapshot quiesces the pool (interleaved prefill keeps decoding). */
-    if (!Q->cont_n) q4p_maybe_snapshot(Q, s, n_tok, pos0, compute_logits);
+     * Allowed during continuous decode when single-worker ordered snapshots are active (no full pipeline quiesce). */
+    if (!Q->cont_n || (Q->nw == 1 && Q->snap_ok && !Q->snap_legacy))
+        q4p_maybe_snapshot(Q, s, n_tok, pos0, compute_logits);
     /* prefill chunks in flight besides this one; continuous steps in the ring do not count (interleaved prefill) */
     if (!q4p_drain(Q, Q->window + q4p_cont_inflight(Q))) goto out;
     const bool defer = compute_logits && s->q4p_more;
@@ -1796,7 +2038,7 @@ static int q4p_submit_one(q4p_pool *Q, p36_session *s, int token, char *err, siz
     s->q4p_pref_valid = false;
     if (!q4p_step(Q, s, &token, 1u, pos, true, true, true, NULL)) { if (err && errlen) snprintf(err, errlen, "continuous submit failed"); return 1; }
     q4p_cont_mark(Q, s, token, pos, q4p_now_ms());
-    Q->n_single++;
+    __atomic_fetch_add(&Q->n_single, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -1917,9 +2159,10 @@ static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, ui
     }
     pthread_mutex_unlock(&Q->mu);
     if (!q4p_push_send_batch(Q, &t, off + rb)) return -1;
+    __atomic_fetch_add(&Q->decode_steps, n, __ATOMIC_RELAXED);
     const double now = q4p_now_ms();
     for (uint32_t r = 0; r < n; r++) q4p_cont_mark(Q, ss[r], tokens[r], t.bpos[r], now);
-    Q->n_groups[n]++;
+    __atomic_fetch_add(&Q->n_groups[n], 1u, __ATOMIC_RELAXED);
     static long every = -1;   /* P36_QPOOL_BATCH_STATS_EVERY: a stats line every N groups (default 64) */
     if (every < 0) { const char *ev = getenv("P36_QPOOL_BATCH_STATS_EVERY"); every = ev && atol(ev) > 0 ? atol(ev) : 64L; }
     const uint64_t ng = Q->n_groups[2] + Q->n_groups[3] + Q->n_groups[4];
@@ -2165,6 +2408,11 @@ static int q4p_spec_finish(q4p_pool *Q, p36_session *s, char *err, size_t errlen
         }
         fill_verified = true;
         p36_mtp_stats_add((int)n, (int)commit, commit == n);
+        __atomic_fetch_add(&Q->spec_cycles, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->spec_draft_tokens, (uint64_t)(n - 1u), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->spec_accepted_tokens, (uint64_t)(commit - 1u), __ATOMIC_RELAXED);
+        if (commit == n) __atomic_fetch_add(&Q->spec_full_accepts, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->decode_steps, (uint64_t)commit, __ATOMIC_RELAXED);
     } else if ((res.flags & QS_SR_REPLAY) && commit >= 1u && commit <= n) {
         /* Replay path on the last stage: it is back at its snapshot and sampled nothing. S1 goes back too, then the accepted
          * rows go through every stage as plain rows (the single-node fallback, a core_19 re-forward) and that step samples and drafts. */
@@ -2184,6 +2432,11 @@ static int q4p_spec_finish(q4p_pool *Q, p36_session *s, char *err, size_t errlen
         for (uint32_t i = 0; i < commit; i++) p36_tokens_push(&s->checkpoint, v[i]);
         s->checkpoint_valid = true;
         p36_mtp_stats_add((int)n, (int)commit, false);
+        __atomic_fetch_add(&Q->spec_cycles, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->spec_draft_tokens, (uint64_t)(n - 1u), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->spec_accepted_tokens, (uint64_t)(commit - 1u), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->spec_replays, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&Q->decode_steps, (uint64_t)commit, __ATOMIC_RELAXED);
     } else {
         if (err && errlen) snprintf(err, errlen, "spec cycle failed on the last stage (status %d)", (int)res.status);
         return 1;
@@ -2629,6 +2882,60 @@ static bool q4pool_rewind_tail(p36_session *s, int pos) {
     return true;
 }
 
+bool p36_pool_get_status(p36_engine *e, p36_pool_status *out) {
+    q4p_pool *Q = q4p_of(e);
+    if (!Q || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->nw = Q->nw;
+    out->cuts[0] = Q->cut[0];
+    out->cuts[1] = Q->cut[1];
+    snprintf(out->addr[0], sizeof(out->addr[0]), "%s", Q->addr[0]);
+    snprintf(out->addr[1], sizeof(out->addr[1]), "%s", Q->addr[1]);
+    out->w_caps[0] = __atomic_load_n(&Q->w_caps[0], __ATOMIC_ACQUIRE);
+    out->w_caps[1] = __atomic_load_n(&Q->w_caps[1], __ATOMIC_ACQUIRE);
+    out->batch_on = q4p_batch_ok(Q);
+    out->batch_max = Q->batch_max;
+    pthread_mutex_lock(&Q->mu);
+    out->broken = Q->broken != 0;
+    snprintf(out->last_err, sizeof(out->last_err), "%s", Q->last_err);
+    out->inflight_ring = Q->tail - Q->head;
+    out->inflight_cont = Q->cont_n;
+    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) {
+        if (Q->used[i]) out->active_slots++;
+    }
+    out->reconnects = Q->reconnects;
+    out->errors = Q->errors;
+    pthread_mutex_unlock(&Q->mu);
+    out->n_single = __atomic_load_n(&Q->n_single, __ATOMIC_RELAXED);
+    for (uint32_t r = 2; r <= QS_MAX_BATCH && r < 5u; r++)
+        out->n_groups[r] = __atomic_load_n(&Q->n_groups[r], __ATOMIC_RELAXED);
+    out->prefill_chunks = __atomic_load_n(&Q->prefill_chunks, __ATOMIC_RELAXED);
+    out->prefill_tokens = __atomic_load_n(&Q->prefill_tokens, __ATOMIC_RELAXED);
+    out->decode_steps = __atomic_load_n(&Q->decode_steps, __ATOMIC_RELAXED);
+    out->spec_cycles = __atomic_load_n(&Q->spec_cycles, __ATOMIC_RELAXED);
+    out->spec_draft_tokens = __atomic_load_n(&Q->spec_draft_tokens, __ATOMIC_RELAXED);
+    out->spec_accepted_tokens = __atomic_load_n(&Q->spec_accepted_tokens, __ATOMIC_RELAXED);
+    out->spec_full_accepts = __atomic_load_n(&Q->spec_full_accepts, __ATOMIC_RELAXED);
+    out->spec_replays = __atomic_load_n(&Q->spec_replays, __ATOMIC_RELAXED);
+    out->bytes_tx = __atomic_load_n(&Q->bytes_tx, __ATOMIC_RELAXED);
+    out->bytes_rx = __atomic_load_n(&Q->bytes_rx, __ATOMIC_RELAXED);
+    return true;
+}
+
+void p36_pool_slot_info(p36_session *s, int *slot_out, uint32_t *remote_len_out, uint32_t *mtp_end_out) {
+    if (slot_out) *slot_out = -1;
+    if (remote_len_out) *remote_len_out = 0u;
+    if (mtp_end_out) *mtp_end_out = 0u;
+    q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    if (!Q || s->q4p_slot < 0 || (uint32_t)s->q4p_slot >= QS_MAX_SLOTS) return;
+    const uint32_t slot = (uint32_t)s->q4p_slot;
+    if (slot_out) *slot_out = (int)slot;
+    pthread_mutex_lock(&Q->mu);
+    if (remote_len_out) *remote_len_out = Q->remote_len[slot];
+    if (mtp_end_out) *mtp_end_out = Q->mtp_end[slot];
+    pthread_mutex_unlock(&Q->mu);
+}
+
 #else  /* P36_NO_GPU: no stage forward, no pool */
 
 static bool q4pool_open(p36_engine *e, const p36_engine_options *opt) {
@@ -2647,6 +2954,11 @@ static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *e
     (void)s; (void)fp; (void)bytes; if (err && errlen) snprintf(err, errlen, "no GPU"); return -ENOTSUP;
 }
 int p36_pool_rewind(p36_session *s, int keep) { (void)s; (void)keep; return -1; }
+int p36_pool_mark_prompt(p36_session *s, bool pinned) { (void)s; (void)pinned; return -ENOTSUP; }
+static int q4p_reusable_prefix(const p36_session *s, int common, int prompt_len) {
+    (void)s; (void)common; (void)prompt_len;
+    return 0;
+}
 bool p36_qpool_available(void) { return false; }
 bool p36_pool_decode_supported(p36_engine *e) { (void)e; return false; }
 int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen) {
@@ -2689,5 +3001,28 @@ int p36_pool_spec_redraft(p36_session *s, int token, const p36_remote_sample *rq
                           p36_pool_spec_result *out, char *err, size_t errlen) {
     (void)s; (void)token; (void)rq; (void)draft_cap; (void)out; if (err && errlen) snprintf(err, errlen, "no GPU"); return -1;
 }
+bool p36_pool_get_status(p36_engine *e, p36_pool_status *out) { (void)e; (void)out; return false; }
+void p36_pool_slot_info(p36_session *s, int *slot_out, uint32_t *remote_len_out, uint32_t *mtp_end_out) {
+    (void)s;
+    if (slot_out) *slot_out = -1;
+    if (remote_len_out) *remote_len_out = 0u;
+    if (mtp_end_out) *mtp_end_out = 0u;
+}
 
 #endif
+
+int p36_session_reusable_prefix(p36_session *s, int common, int prompt_len) {
+    if (!s || !s->engine || !s->checkpoint_valid || common <= 0 || prompt_len <= 0) return 0;
+    const int live = s->checkpoint.len;
+    if (common > live) common = live;
+    if (common > prompt_len) common = prompt_len;
+    if (common == live && prompt_len >= live) return live;
+    if (s->engine->qpool) return q4p_reusable_prefix(s, common, prompt_len);
+    if (s->engine->variant == P36_VARIANT_QWEN4EXP) return q4w_reusable_prefix(s, common, prompt_len);
+    if (s->engine->variant == P36_VARIANT_MUSE_GLIMMER && p36_engine_uses_vulkan_runtime(s->engine)) {
+        const int pos = common < prompt_len ? common : prompt_len - 1;
+        const int win = 2048, ring = (int)P36_MG_SWA_RING(2048u);
+        if (pos > 0 && pos < live && !(live > ring && live - pos > ring - win)) return pos;
+    }
+    return 0;
+}

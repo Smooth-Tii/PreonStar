@@ -589,15 +589,40 @@ int main(int argc, char **argv) {
         }
     }
     if (s.qpool) {
-        server_log(P36_LOG_DEFAULT, "p36-server: qpool workers=%s cuts=%s sessions=%d mtp default=%s fill=%s parity=%s",
-                   cfg.engine.qpool_addr, cfg.engine.qpool_cuts ? cfg.engine.qpool_cuts : "default", slot_count,
-                   s.qpool_mtp_default ? "on" : "off", s.qpool_mtp_fill_always ? "always" : "request",
-                   s.qpool_parity ? "on" : "off");
+        p36_pool_status ps;
         char lt[160];
         p36_mtp_load_format(&s.qpool_mtp_load, lt, sizeof(lt));
-        server_log(P36_LOG_DEFAULT, "p36-server: qpool mtp-load=%s worker draft=%d batched MTP-fill rows=%s force=%d entries",
-                   lt, p36_pool_mtp_draft_tokens(engine), p36_pool_batch_mtp(engine) ? "yes" : "no",
-                   s.qpool_mtp_force.n);
+        if (p36_pool_get_status(engine, &ps)) {
+            if (ps.nw == 1) {
+                server_log(P36_LOG_DEFAULT,
+                           "p36-server: qpool topology: S0(local,%s) [0,%u) -> W0(%s) [%u,40)+head | sessions=%d ctx=%d chunk=%u",
+                           p36_backend_name(cfg.engine.backend), ps.cuts[0], ps.addr[0], ps.cuts[0],
+                           slot_count, cfg.ctx_size, p36_engine_prefill_chunk(engine));
+            } else {
+                server_log(P36_LOG_DEFAULT,
+                           "p36-server: qpool topology: S0(local,%s) [0,%u) -> W0(%s) [%u,%u) -> W1(%s) [%u,40)+head | sessions=%d ctx=%d chunk=%u",
+                           p36_backend_name(cfg.engine.backend), ps.cuts[0], ps.addr[0], ps.cuts[0], ps.cuts[1],
+                           ps.addr[1], ps.cuts[1], slot_count, cfg.ctx_size, p36_engine_prefill_chunk(engine));
+            }
+            const uint32_t lc = ps.w_caps[ps.nw - 1];
+            server_log(P36_LOG_DEFAULT,
+                       "p36-server: qpool config: mtp=%s (draft=%d, load=%s, fill=%s%s) | batch=%s (max=%u, mtp-fill=%s) | caps=%s%s | parity=%s",
+                       s.qpool_mtp_default ? "on" : "off",
+                       p36_pool_mtp_draft_tokens(engine), lt,
+                       s.qpool_mtp_fill_always ? "always" : "request",
+                       s.qpool_mtp_force.n ? ", forced" : "",
+                       ps.batch_on ? "on" : "off", ps.batch_max,
+                       p36_pool_batch_mtp(engine) ? "yes" : "no",
+                       (lc & 8u) ? "json" : "no-json",
+                       (lc & 16u) ? ",pos3" : ",no-pos3",
+                       s.qpool_parity ? "on" : "off");
+        } else {
+            server_log(P36_LOG_DEFAULT, "p36-server: qpool workers=%s cuts=%s sessions=%d mtp=%s (load=%s, fill=%s) parity=%s",
+                       cfg.engine.qpool_addr, cfg.engine.qpool_cuts ? cfg.engine.qpool_cuts : "default", slot_count,
+                       s.qpool_mtp_default ? "on" : "off", lt,
+                       s.qpool_mtp_fill_always ? "always" : "request",
+                       s.qpool_parity ? "on" : "off");
+        }
     }
     if (cfg.trace_path) {
         s.trace = fopen(cfg.trace_path, "w");
@@ -775,6 +800,33 @@ int main(int argc, char **argv) {
                    "p36-server: persisting resident KV cache slot=%d tokens=%d",
                    i, tokens->len);
         server_kv_store_current(&s, slot, "shutdown");
+    }
+    if (s.qpool && s.engine) {
+        p36_pool_status ps;
+        if (p36_pool_get_status(s.engine, &ps)) {
+            const double mib = 1024.0 * 1024.0;
+            if (ps.spec_cycles > 0u) {
+                const double pct = ps.spec_draft_tokens > 0u
+                    ? 100.0 * (double)ps.spec_accepted_tokens / (double)ps.spec_draft_tokens : 0.0;
+                server_log(P36_LOG_DEFAULT,
+                           "p36-server: qpool summary: prefill %llu tok | decode %llu steps (1r=%llu 2r=%llu 3r=%llu 4r=%llu) | "
+                           "mtp %.1f%% (%llu/%llu, %llu cyc, full=%llu) | tx %.1f MiB rx %.1f MiB",
+                           (unsigned long long)ps.prefill_tokens, (unsigned long long)ps.decode_steps,
+                           (unsigned long long)ps.n_single, (unsigned long long)ps.n_groups[2],
+                           (unsigned long long)ps.n_groups[3], (unsigned long long)ps.n_groups[4],
+                           pct, (unsigned long long)ps.spec_accepted_tokens, (unsigned long long)ps.spec_draft_tokens,
+                           (unsigned long long)ps.spec_cycles, (unsigned long long)ps.spec_full_accepts,
+                           (double)ps.bytes_tx / mib, (double)ps.bytes_rx / mib);
+            } else {
+                server_log(P36_LOG_DEFAULT,
+                           "p36-server: qpool summary: prefill %llu tok | decode %llu steps (1r=%llu 2r=%llu 3r=%llu 4r=%llu) | "
+                           "tx %.1f MiB rx %.1f MiB",
+                           (unsigned long long)ps.prefill_tokens, (unsigned long long)ps.decode_steps,
+                           (unsigned long long)ps.n_single, (unsigned long long)ps.n_groups[2],
+                           (unsigned long long)ps.n_groups[3], (unsigned long long)ps.n_groups[4],
+                           (double)ps.bytes_tx / mib, (double)ps.bytes_rx / mib);
+            }
+        }
     }
     const int exit_code =
         (g_device_lost_exit || (cfg.exit_on_device_loss && server_gpu_device_lost())) ? 75 : 0;

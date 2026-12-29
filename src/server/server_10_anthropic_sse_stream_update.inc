@@ -229,6 +229,7 @@ static void server_log(p36_log_type type, const char *fmt, ...) {
     }
     va_end(ap);
     fputc('\n', stderr);
+    fflush(stderr);
     funlockfile(stderr);
 }
 

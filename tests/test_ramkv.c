@@ -168,29 +168,42 @@ static void test_pool_put_find(void) {
     free(pay);
     CHECK(pool.len == 1 && pool.used_bytes == 1024 + 4 * sizeof(int32_t), "duplicate changed nothing");
 
-    /* Second snapshot fits; a third is refused (immutable, pinned). */
+    /* Fill up to P36_RAMKV_MAX_SNAPSHOTS (8), then verify LRU eviction on the 9th store. */
     int32_t prefix2[2] = {200, 201};
     p36_ramkv_key key2;
     p36_ramkv_key_init(&key2, IDENT_A, 4, 2, 3, 1024, prefix2, 2);
     pay = make_payload(4096, 4);
     CHECK(p36_ramkv_pool_put(&pool, &key2, prefix2, pay, 4096) == P36_RAMKV_STORE_OK, "second store ok");
-    CHECK(pool.len == 2, "two snapshots pinned");
+    for (int extra = 3; extra <= P36_RAMKV_MAX_SNAPSHOTS; extra++) {
+        int32_t px[2] = {100 * extra, 100 * extra + 1};
+        p36_ramkv_key ek;
+        p36_ramkv_key_init(&ek, IDENT_A, 4, 2, 3, 1024, px, 2);
+        pay = make_payload(1024, (uint8_t)extra);
+        CHECK(p36_ramkv_pool_put(&pool, &ek, px, pay, 1024) == P36_RAMKV_STORE_OK, "snapshot within 8-slot cap ok");
+    }
+    CHECK(pool.len == P36_RAMKV_MAX_SNAPSHOTS, "eight snapshots stored");
 
-    int32_t prefix3[2] = {300, 301};
-    p36_ramkv_key key3;
-    p36_ramkv_key_init(&key3, IDENT_A, 4, 2, 3, 1024, prefix3, 2);
-    pay = make_payload(8192, 5);
-    CHECK(p36_ramkv_pool_put(&pool, &key3, prefix3, pay, 8192) == P36_RAMKV_STORE_FULL,
-          "third snapshot refused: pool full");
-    free(pay);
-    CHECK(pool.len == 2, "full pool keeps its snapshots");
+    /* Touch entry 0 so entry 1 (prefix2) is the least-recently-used victim when a 9th snapshot arrives. */
+    CHECK(p36_ramkv_pool_find(&pool, IDENT_A, 4, 2, 3, 1024, prompt, 6, NULL) == 0,
+          "touch first snapshot before LRU eviction");
+    int32_t prefix9[2] = {900, 901};
+    p36_ramkv_key key9;
+    p36_ramkv_key_init(&key9, IDENT_A, 4, 2, 3, 1024, prefix9, 2);
+    pay = make_payload(2048, 9);
+    CHECK(p36_ramkv_pool_put(&pool, &key9, prefix9, pay, 2048) == P36_RAMKV_STORE_OK,
+          "ninth snapshot evicts LRU");
+    CHECK(pool.len == P36_RAMKV_MAX_SNAPSHOTS, "pool remains at cap after LRU eviction");
 
-    /* Both snapshots are findable by their own prefixes. */
     int32_t prompt2[3] = {200, 201, 202};
-    CHECK(p36_ramkv_pool_find(&pool, IDENT_A, 4, 2, 3, 1024, prompt2, 3, NULL) == 1,
-          "second snapshot findable");
+    CHECK(p36_ramkv_pool_find(&pool, IDENT_A, 4, 2, 3, 1024, prompt2, 3, &why) == -1 &&
+          why == P36_RAMKV_MISMATCH_PREFIX, "LRU victim (prefix2) was evicted");
+    CHECK(p36_ramkv_pool_find(&pool, IDENT_A, 4, 2, 3, 1024, prompt, 6, NULL) >= 0,
+          "recently used first snapshot retained");
+    int32_t prompt9[3] = {900, 901, 902};
+    CHECK(p36_ramkv_pool_find(&pool, IDENT_A, 4, 2, 3, 1024, prompt9, 3, NULL) >= 0,
+          "newly inserted ninth snapshot findable");
 
-    /* Budget rejection on a fresh pool (budget 4096, prefix tokens cost 16). */
+    /* Budget rejection and budget-driven LRU eviction on a small pool (budget 4096, prefix tokens cost 16). */
     p36_ramkv_pool small;
     p36_ramkv_pool_init(&small, 4096);
     pay = make_payload(4096, 6);
@@ -206,11 +219,11 @@ static void test_pool_put_find(void) {
     CHECK(p36_ramkv_pool_put(&small, &key, prefix, pay, 4096 - 4 * sizeof(int32_t)) == P36_RAMKV_STORE_OK,
           "exact fit accepted");
     CHECK(small.used_bytes == 4096, "exact fit accounting");
-    /* The pool is now full to the byte: any further snapshot is over budget. */
-    pay = make_payload(1, 9);
-    CHECK(p36_ramkv_pool_put(&small, &key2, prefix2, pay, 1) == P36_RAMKV_STORE_BUDGET,
-          "no bytes left for a second snapshot");
-    free(pay);
+    /* A second snapshot that fits within total budget evicts the first to respect budget_bytes. */
+    pay = make_payload(64, 9);
+    CHECK(p36_ramkv_pool_put(&small, &key2, prefix2, pay, 64) == P36_RAMKV_STORE_OK,
+          "budget-bounded store evicts LRU snapshot");
+    CHECK(small.len == 1 && small.used_bytes == 64 + 2 * sizeof(int32_t), "evicted budget accounting");
     p36_ramkv_pool_free(&small);
     CHECK(small.budget_bytes == 0 && small.len == 0 && small.used_bytes == 0, "free resets pool");
 

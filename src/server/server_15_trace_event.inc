@@ -70,7 +70,7 @@ typedef struct {
     req_kind kind;
     int prompt_tokens;
     int cached_tokens;
-    char tag[16];
+    char tag[24];
     double t0;
     double last_t;
     int last_current;
@@ -117,7 +117,8 @@ static void log_request_start(const char *tag, const request *r, int prompt_toke
 static void log_request_done(const char *tag, const char *finish, const char *err,
                              const tool_calls *calls, int new_tokens, double prefill_s,
                              int completion, int thinking_tokens, double decode_s,
-                             double total_s) {
+                             double total_s, uint32_t spec_cycles, uint32_t spec_drafted,
+                             uint32_t spec_accepted, bool spec_hole) {
     const bool failed = !strcmp(finish, "error");
     buf what = {0};
     buf_puts(&what, finish);
@@ -131,12 +132,23 @@ static void log_request_done(const char *tag, const char *finish, const char *er
     if (failed && err && err[0]) buf_printf(&what, " \"%s\"", err);
     char think[48] = "";
     if (thinking_tokens > 0) snprintf(think, sizeof(think), ", %d thinking", thinking_tokens);
+    char mtp[64] = "";
+    if (spec_cycles > 0) {
+        const double pct = spec_drafted > 0
+            ? 100.0 * (double)spec_accepted / (double)spec_drafted
+            : 0.0;
+        snprintf(mtp, sizeof(mtp), " | mtp %.1f%% (%u/%u, %u cyc%s)",
+                 pct, spec_accepted, spec_drafted, spec_cycles,
+                 spec_hole ? ", hole" : "");
+    } else if (spec_hole) {
+        snprintf(mtp, sizeof(mtp), " | mtp off (hole)");
+    }
     server_log(failed ? P36_LOG_ERROR : P36_LOG_OK,
-               "%s %s %s | prefill %d tok %.2fs (%.0f t/s) | gen %d tok %.2fs (%.1f t/s%s) | %.2fs",
+               "%s %s %s | prefill %d tok %.2fs (%.0f t/s) | gen %d tok %.2fs (%.1f t/s%s)%s | %.2fs",
                tag, failed ? "✗" : "→", what.ptr ? what.ptr : finish,
                new_tokens, prefill_s, prefill_s > 0.0 ? new_tokens / prefill_s : 0.0,
                completion, decode_s, decode_s > 0.0 ? completion / decode_s : 0.0, think,
-               total_s);
+               mtp, total_s);
     buf_free(&what);
 }
 
@@ -478,6 +490,15 @@ static int text_mark_limit(const request *r, bool qpool, int live, int common) {
     return common > 0 && common < live && text_marks_enabled(r, qpool) ? common : 0;
 }
 
+static void server_mark_session(server *s, server_slot *slot, bool pinned, const char *ctx_tag) {
+    if (!s || !slot || !slot->session) return;
+    if (!server_prefill_enter(s, slot)) return;
+    const int mrc = p36_session_mark_pinned(slot->session, pinned);
+    server_prefill_leave(s);
+    if (mrc && g_log_level >= 2)
+        server_log(P36_LOG_KVCACHE, "%s: mark skipped (rc=%d)", ctx_tag, mrc);
+}
+
 static int server_text_rollback(server *s, server_slot *slot, const request *r, int live, int common) {
     int limit = text_mark_limit(r, s->qpool, live, common);
     if (!limit) return 0;
@@ -494,22 +515,78 @@ static int server_text_rollback(server *s, server_slot *slot, const request *r, 
     return pos;
 }
 
-/* Keep the normal scheduler and cancellation checks on both sides of the mark. */
-static int server_session_sync_marked(server *s, server_slot *slot, const p36_tokens *prompt,
-                                      int mark, char *err, size_t errlen) {
-    if (mark > 0 && mark <= prompt->len) {
-        p36_tokens prefix = *prompt;
-        prefix.len = mark;
-        int rc = server_session_sync(s, slot, &prefix, err, errlen);
-        if (rc) return rc;
-        char merr[160] = {0};
-        pthread_mutex_lock(&s->inference_mu);
-        const int mrc = p36_session_mark(slot->session, merr, sizeof(merr));
-        pthread_mutex_unlock(&s->inference_mu);
-        if (mrc && g_log_level >= 2) server_log(P36_LOG_KVCACHE, "text: mark skipped (%s)", merr);
-        if (mark == prompt->len) return 0;
+static int server_checkpoint_rollback(server *s, server_slot *slot, const request *r,
+                                      int live, int common, int prompt_len) {
+    if (!s || !slot || !r) return 0;
+    if (!s->qpool) return server_text_rollback(s, slot, r, live, common);
+    if (!r->qwen4 || r->image_count || r->cache_prompt_off || common <= 0 || common >= live || prompt_len <= 1)
+        return 0;
+    const int keep = common < prompt_len ? common : prompt_len - 1;
+    if (keep <= 0 || !server_prefill_enter(s, slot)) return 0;
+    const int pos = p36_pool_rewind(slot->session, keep);
+    server_prefill_leave(s);
+    if (pos <= 0) return 0;
+    if (slot->continued_last_store_tokens > pos) slot->continued_last_store_tokens = pos;
+    server_log(P36_LOG_KVCACHE, "qpool: rolled back to snapshot at %d (live=%d common=%d)",
+               pos, live, common);
+    return pos;
+}
+
+static int server_sync_span_with_periodic_marks(server *s, server_slot *slot, const p36_tokens *prompt,
+                                                int start_pos, int end_pos, bool allow_marks,
+                                                char *err, size_t errlen) {
+    if (allow_marks && end_pos - start_pos > 8192) {
+        int cur = start_pos;
+        while (end_pos - cur > 8192) {
+            int next_pos = ((cur / 8192) + 1) * 8192;
+            if (next_pos - cur < 4096) next_pos += 8192;
+            if (next_pos >= end_pos - 1024) break;
+            p36_tokens mid = *prompt;
+            mid.len = next_pos;
+            int rc = server_session_sync(s, slot, &mid, err, errlen);
+            if (rc) return rc;
+            server_mark_session(s, slot, false, "prefill");
+            cur = next_pos;
+        }
     }
-    return server_session_sync(s, slot, prompt, err, errlen);
+    p36_tokens target = *prompt;
+    target.len = end_pos;
+    return server_session_sync(s, slot, &target, err, errlen);
+}
+
+/* Keep the normal scheduler and cancellation checks on both sides of the pinned system+tools mark,
+ * periodic long-prefill marks, and the prompt-end mark. */
+static int server_session_sync_marked_ex(server *s, server_slot *slot, const p36_tokens *prompt,
+                                         int sys_mark, int mark, bool allow_marks,
+                                         char *err, size_t errlen) {
+    pthread_mutex_lock(&s->inference_mu);
+    int cur_pos = p36_session_pos(slot->session);
+    int common = p36_session_common_prefix(slot->session, prompt);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (common < cur_pos) cur_pos = 0;
+
+    if (allow_marks && sys_mark >= 256 && sys_mark < prompt->len) {
+        if (sys_mark > cur_pos) {
+            p36_tokens sys_prefix = *prompt;
+            sys_prefix.len = sys_mark;
+            int rc = server_session_sync(s, slot, &sys_prefix, err, errlen);
+            if (rc) return rc;
+            cur_pos = sys_mark;
+        }
+        if (cur_pos == sys_mark)
+            server_mark_session(s, slot, true, "system");
+    }
+
+    if (mark > 0 && mark <= prompt->len) {
+        int rc = server_sync_span_with_periodic_marks(s, slot, prompt, cur_pos, mark,
+                                                      allow_marks, err, errlen);
+        if (rc) return rc;
+        server_mark_session(s, slot, false, "text");
+        if (mark == prompt->len) return 0;
+        cur_pos = mark;
+    }
+    return server_sync_span_with_periodic_marks(s, slot, prompt, cur_pos, prompt->len,
+                                                allow_marks, err, errlen);
 }
 
 /* Yield between text chunks, but never cut a visual token block in half. */
@@ -1116,10 +1193,12 @@ static void *decode_worker_main(void *arg) {
     if (s->qpool) {
         /* --qpool: continuous decode is the only path (the batched eval call never reaches a pool session).
          * The switches were set by server_qpool_init_globals before any thread started. */
-        server_log(P36_LOG_DEFAULT, "p36-server: continuous decode on (qpool, no batch boundary)%s",
-                   g_cont_interleave ? ", prefill interleaved in slices" : "");
-        if (g_cont_interleave) server_log(P36_LOG_DEFAULT, "p36-server: interleaved prefill slice %d tokens, final slice %d tokens",
-                                          g_cont_chunk, server_cont_final_tokens());
+        server_log(P36_LOG_DEFAULT, "p36-server: continuous decode on (qpool, %s)",
+                   g_cont_interleave ? "interleaved prefill" : "no batch boundary");
+        if (g_cont_interleave && g_log_level >= 1) {
+            server_log(P36_LOG_DEFAULT, "p36-server: interleaved prefill slice=%d tok final=%d tok",
+                       g_cont_chunk, server_cont_final_tokens());
+        }
         if (g_cont_interleave) decode_worker_continuous_il(s); else decode_worker_continuous(s);
         pthread_mutex_unlock(&s->model_mu);
         free(members); free(items);
@@ -1352,7 +1431,12 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
     const int live_len = p36_session_pos(slot->session);
     const int common = p36_session_common_prefix(slot->session, &canonical);
     pthread_mutex_unlock(&s->inference_mu);
-    if (common == live_len && canonical.len == live_len) goto done;
+    const bool mark_canonical_end = j->req.qwen4 && !j->req.image_count && !j->req.cache_prompt_off &&
+                                    canonical.len < p36_session_ctx(slot->session);
+    if (common == live_len && canonical.len == live_len) {
+        if (mark_canonical_end) server_mark_session(s, slot, false, "tool");
+        goto done;
+    }
 
     if (common < stable.len) {
         trace_event(s, trace_id,
@@ -1362,7 +1446,8 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
     }
 
     char err[160] = {0};
-    if (j->req.image_count) {
+    if (j->req.image_count ||
+        server_checkpoint_rollback(s, slot, &j->req, live_len, common, canonical.len)) {
         if (server_session_sync_multimodal(s, slot, &canonical, j->req.images,
                                             j->req.image_count, err, sizeof(err)) != 0)
             trace_event(s, trace_id, "vision checkpoint rebuild failed: %s", err);
@@ -1388,11 +1473,6 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
         p36_tokens effective = {0};
         int loaded = server_kv_try_load_text(s, slot, rendered.ptr ? rendered.ptr : "",
                                             false, &effective, &path);
-        if (loaded == 0) {
-            pthread_mutex_lock(&s->inference_mu);
-            p36_session_invalidate(slot->session);
-            pthread_mutex_unlock(&s->inference_mu);
-        }
 
         char sync_err[160] = {0};
         const p36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
@@ -1413,6 +1493,11 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
                             common, live_len, canonical.len, err);
             }
         } else {
+            if (loaded == 0) {
+                pthread_mutex_lock(&s->inference_mu);
+                p36_session_invalidate(slot->session);
+                pthread_mutex_unlock(&s->inference_mu);
+            }
             server_log(P36_LOG_WARNING,
                        "%s WARN thinking checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                        ctx, common, live_len, canonical.len, sync_err);
@@ -1572,7 +1657,12 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     pthread_mutex_lock(&s->inference_mu);
     const int common = p36_session_common_prefix(slot->session, &canonical);
     pthread_mutex_unlock(&s->inference_mu);
-    if (common == live_len && canonical.len == live_len) goto done;
+    const bool mark_canonical_end = j->req.qwen4 && !j->req.image_count && !j->req.cache_prompt_off &&
+                                    canonical.len < p36_session_ctx(slot->session);
+    if (common == live_len && canonical.len == live_len) {
+        if (mark_canonical_end) server_mark_session(s, slot, false, "tool");
+        goto done;
+    }
 
     int stable_len = j->req.prompt.len;
     if (strip_empty) {
@@ -1592,10 +1682,13 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
 
     char err[160] = {0};
     /* A re-tokenized tool call would otherwise force a rebuild and lose the pre-reminder mark. */
-    if (j->req.image_count || server_text_rollback(s, slot, &j->req, live_len, common)) {
+    if (j->req.image_count ||
+        server_checkpoint_rollback(s, slot, &j->req, live_len, common, canonical.len)) {
         if (server_session_sync_multimodal(s, slot, &canonical, j->req.images,
                                             j->req.image_count, err, sizeof(err)) != 0)
             trace_event(s, trace_id, "tool checkpoint rebuild failed: %s", err);
+        else if (mark_canonical_end)
+            server_mark_session(s, slot, false, "tool");
         goto done;
     }
     pthread_mutex_lock(&s->inference_mu);
@@ -1610,6 +1703,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         trace_event(s, trace_id,
                     "tool checkpoint canonicalized: common=%d live=%d canonical=%d",
                     common, live_len, canonical.len);
+        if (mark_canonical_end) server_mark_session(s, slot, false, "tool");
     } else if (rr == P36_SESSION_REWRITE_REBUILD_NEEDED) {
         /* The generated QWEN_TOOL suffix and the canonical prompt share a prefix,
          * but the generated tail is too large to overwrite safely inside the
@@ -1622,11 +1716,6 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         p36_tokens effective = {0};
         int loaded = server_kv_try_load_text(s, slot, rendered.ptr ? rendered.ptr : "",
                                             false, &effective, &path);
-        if (loaded == 0) {
-            pthread_mutex_lock(&s->inference_mu);
-            p36_session_invalidate(slot->session);
-            pthread_mutex_unlock(&s->inference_mu);
-        }
 
         char sync_err[160] = {0};
         const p36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
@@ -1646,7 +1735,14 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                             "tool checkpoint canonicalized via rebuild: common=%d live=%d canonical=%d reason=%s",
                             common, live_len, canonical.len, err);
             }
+            if (mark_canonical_end && sync_prompt->len < p36_session_ctx(slot->session))
+                server_mark_session(s, slot, false, "tool");
         } else {
+            if (loaded == 0) {
+                pthread_mutex_lock(&s->inference_mu);
+                p36_session_invalidate(slot->session);
+                pthread_mutex_unlock(&s->inference_mu);
+            }
             server_log(P36_LOG_WARNING,
                        "%s WARN tool checkpoint canonicalization failed common=%d live=%d canonical=%d error=\"%s\"",
                        ctx, common, live_len, canonical.len, sync_err);
@@ -1797,15 +1893,19 @@ static int text_mark_boundary(const p36_tokens *t, int start, int user, int nl, 
 }
 
 static int request_text_mark(server *s, const p36_tokens *t) {
-    p36_tokens ids = {0};
-    p36_tokenize_rendered_chat(s->engine, "<|im_start|>user\n<|im_end|>", &ids);
-    p36_tokenize_text(s->engine, "tool", &ids);
-    p36_tokenize_text(s->engine, "system", &ids);
-    p36_tokenize_text(s->engine, "assistant", &ids);
-    const int *v = ids.v;
-    int mark = ids.len == 7 ? text_mark_boundary(t, v[0], v[1], v[2], v[3], v[4], v[5], v[6]) : 0;
-    p36_tokens_free(&ids);
-    return mark;
+    if (!t || t->len <= 0) return 0;
+    int mark = 0;
+    if (s && s->engine) {
+        p36_tokens ids = {0};
+        p36_tokenize_rendered_chat(s->engine, "<|im_start|>user\n<|im_end|>", &ids);
+        p36_tokenize_text(s->engine, "tool", &ids);
+        p36_tokenize_text(s->engine, "system", &ids);
+        p36_tokenize_text(s->engine, "assistant", &ids);
+        const int *v = ids.v;
+        mark = ids.len == 7 ? text_mark_boundary(t, v[0], v[1], v[2], v[3], v[4], v[5], v[6]) : 0;
+        p36_tokens_free(&ids);
+    }
+    return mark > 0 ? mark : t->len;
 }
 
 static int inkling2_system_boundary_tokens(const p36_tokens *t, int sys_start, int msg_end) {

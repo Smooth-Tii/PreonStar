@@ -417,6 +417,7 @@ variables in launchers).
 | `P36_QPOOL_HOP_F16` | unset | Controls `f16` vs `f32` hop boundary transport check on `--qpool` server startup | `server_18_*:582` |
 | `P36_QPOOL_MTP_LOAD_FORCE` | unset | Process-wide forced `POS:K[,...]` MTP-by-load schedule | `server_19_*:82` |
 | `P36_QPOOL_MTP_LOAD_FORCE_FILE` | unset | Path to file re-read per request for forced MTP-by-load schedule | `server_15_*:654` |
+| `P36_QPOOL_MTP_LOAD_LOG` | off | `=1` enables per-transition `mtp-load` console lines at default server verbosity | `server_16_*:924` |
 | `P36_QPOOL_SECRET_FILE` | unset | Shared RPC auth secret file matching workers' `--auth-secret-file` | `core_qwen4_pool:467` |
 | `P36_QPOOL_SNAP` | on | `=0` disables stage snapshots/rollbacks; `=legacy` selects legacy snapshot mode | `core_qwen4_pool:444` |
 | `P36_QPOOL_WINDOW` | `2` | Qwen4 pool in-flight pipeline window (`0..8`) | `core_qwen4_pool:441` |
@@ -426,6 +427,7 @@ variables in launchers).
 | `P36_QSTAGE_DUMP_DIR` | unset | Directory for Qwen4 stage worker boundary/state dumps | `p36_stage_qwen4.inc:116` |
 | `P36_QSTAGE_NO_JSON` | off | `=1` omits `QS_CAP_JSON` capability (simulates older worker in gate tests) | `p36_stage_qwen4.inc:916` |
 | `P36_QSTAGE_NO_POS3` | off | `=1` omits `QS_CAP_POS3` capability (simulates older worker without vision M-RoPE in tests) | `p36_stage_qwen4.inc:919` |
+| `P36_QSTAGE_STATUS_EVERY_S` | `5` | Interval in seconds for periodic live activity summaries on Qwen4 stage worker (`0` disables) | `p36_stage_qwen4.inc` |
 | `P36_SNAP_PROF` | off | `=1`/`=2` prints snapshot/rollback quiesce and latency breakdown | `core_qwen4_pool:447,1233,1426,1481`, `core_qwen4_stage_snap:202,229` |
 | `P36_STAGE_TIMING` | off | `=1` synchronizes and prints per-stage forward wall time (`ms`) on each `q4s_forward` call | `core_qwen4_stage.inc:111` |
 | `P36_TEST_FAIL_PARTIAL` | off | `=1` forces partial-accept replay path on every pooled MTP verify | `core_qwen4_stage:437` |

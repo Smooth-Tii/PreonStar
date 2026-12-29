@@ -1107,17 +1107,18 @@ typedef struct {
     p36_gpu_tensor *state;
 } p36_vulkan_recurrent_cache;
 
-/* One Qwen4 stage snapshot slot (core_qwen4_stage_snap.inc).  buf is allocated at the first snapshot. */
-enum { P36_Q4_SNAP_SLOTS = 2 };
+/* One Qwen4 stage snapshot slot (core_qwen4_stage_snap.inc).  buf is allocated lazily at the first snapshot. */
+enum { P36_Q4_SNAP_SLOTS = 4 };
 typedef struct {
     p36_gpu_tensor *buf;
     uint64_t bytes;
     uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
     uint32_t pos, lo, hi, gen;
     uint32_t mtp_end;      /* card #280: the session's MTP KV watermark at the snapshot (<= pos) */
-    uint64_t mark_seq;     /* p36_session_mark: write order, so the oldest of the two marks is replaced */
+    uint64_t mark_seq;     /* p36_session_mark: write order, so the oldest of the ring marks is replaced */
     bool valid;
     bool logits_valid;
+    bool pinned;           /* slot 0 reserved anchor (e.g. system+tools prefix); never evicted by ring marks */
 } p36_q4_snap_slot;
 
 typedef struct {
