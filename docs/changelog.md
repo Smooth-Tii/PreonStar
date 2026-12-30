@@ -18,6 +18,9 @@
   refused every mark in an image session, and the server prefilled the whole prompt again (`WARN vision: live KV shares ...`).
 - `--qpool`, wrong answers after an image: a text prompt that loaded its prefix from the RAM or disk KV store kept the image
   position offset of the earlier session on the worker, so the worker layers ran at shifted positions. A load now clears it.
+- Images with `--cuda` and little free VRAM: the encoder now puts its work buffers in host memory instead of a refusal
+  (`insufficient free memory to encode image`). The result is identical, but the encode is slower: 1.9 s, not 0.5 s, for
+  2268 tokens with 229 MiB free, and 9.9 s with 160 MiB free. It refuses only when the FP16 scratch does not fit.
 - `--cuda`: a large upload from pageable memory could still be in flight when the next kernel started. It now runs on the engine stream.
 - Strict `json_schema` with MTP or prompt lookup: a control token in a draft, for example `<|im_start|>`, could get into a JSON
   string as text. The server now refuses it there, as it does for every other token.

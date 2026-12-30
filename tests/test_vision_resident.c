@@ -71,6 +71,15 @@ int main(void) {
     CHECK(p36_vision_staged_fits(UINT64_MAX, g1d, 1, 1024ull * mib, &need) == 0 && need == UINT64_MAX,
           "staged: overflow need -> refuse");
 
+    /* CUDA: 1400 tokens with 216 MiB free (needed 282 before) keeps two buffers in VRAM and moves the widest one to the host */
+    const uint64_t work[3] = { 25ull * mib, 25ull * mib, 92ull * mib }, scr = 87ull * mib;
+    CHECK(p36_vision_cuda_vram_mask(work, scr, 1, 216ull * mib, &need) == 3 && need == scr + P36_VISION_CUDA_MARGIN_BYTES,
+          "cuda: 216 MiB -> the wide buffer in host memory");
+    CHECK(p36_vision_cuda_vram_mask(work, scr, 1, need + 142ull * mib, NULL) == 7, "cuda: exact fit -> all in VRAM");
+    CHECK(p36_vision_cuda_vram_mask(work, scr, 1, need, NULL) == 0, "cuda: scratch only -> all in host memory");
+    CHECK(p36_vision_cuda_vram_mask(work, scr, 1, need - 1u, NULL) == -1, "cuda: scratch does not fit -> refuse");
+    CHECK(p36_vision_cuda_vram_mask(work, scr, 0, 0, NULL) == 7, "cuda: unknown avail -> all in VRAM");
+
     /* First work buffer: 1024 patches, 256 merged rows. The 27B text model is 5120 wide, more than 4 * 1152. */
     CHECK(p36_vision_qwen_gx_floats(1024u, 5120u) >= 256u * 5120u, "work buffer holds the merged rows of the 27B");
     CHECK(p36_vision_qwen_gx_floats(1024u, 2048u) == 1024u * 1152u, "work buffer holds the patch rows");

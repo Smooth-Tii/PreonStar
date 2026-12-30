@@ -1313,10 +1313,21 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                 layer_stream = vslot_bytes > 0u;
             }
         }
+        const uint64_t act_bytes[3] = { gx_values * sizeof(float), base_values * sizeof(float),
+                                        (uint64_t)rows * ff * sizeof(float) };   /* gx, gnorm, gwide */
+        int act_vram = 7;
         if (!resident) {
             uint64_t avail_bytes = 0, staged_need = 0;
             int have_avail = p36_vision_read_avail_bytes(&avail_bytes);
-            if (layer_stream) {
+            const bool cuda = p36_gpu_cuda_selected();
+            if (cuda) {
+                /* The weights and g1d are in host memory. VRAM holds the FP16 copies of the largest input and weight (mm.0). */
+                const uint64_t scratch = ((uint64_t)rows * (ff > 3456u ? ff : 3456u) + 4608ull * 4608ull) * 2ull;
+                act_vram = p36_vision_cuda_vram_mask(act_bytes, scratch, have_avail, avail_bytes, &staged_need);
+                if (act_vram >= 0 && act_vram != 7)
+                    fprintf(stderr, "p36: vision: %.0f MiB VRAM free, %s work buffers in host memory\n",
+                            (double)avail_bytes / (1024.0 * 1024.0), act_vram ? "some" : "all");
+            } else if (layer_stream) {
                 uint64_t dbl_extra = (vslot_bytes <= (UINT64_MAX - total_1d_bytes) / 2ull)
                     ? (total_1d_bytes + 2ull * vslot_bytes)
                     : UINT64_MAX;
@@ -1327,7 +1338,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                     layer_stream = false;
                 }
             }
-            if (!layer_stream &&
+            if (cuda ? act_vram < 0 : !layer_stream &&
                 !p36_vision_staged_fits(qwen_act_bytes, total_1d_bytes,
                                         have_avail, avail_bytes, &staged_need)) {
                 double av_mib = (double)avail_bytes / (1024.0 * 1024.0);
@@ -1344,9 +1355,11 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
                 goto done;
             }
         }
-        p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(gx_values * sizeof(float));
-        p36_gpu_tensor *gnorm = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
-        p36_gpu_tensor *gwide = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * ff * sizeof(float));
+        p36_gpu_tensor *act[3];
+        for (int i = 0; i < 3; i++)
+            act[i] = (act_vram >> i) & 1 ? p36_gpu_tensor_alloc_uninitialized(act_bytes[i])
+                                         : p36_gpu_tensor_alloc_staging(act_bytes[i]);
+        p36_gpu_tensor *gx = act[0], *gnorm = act[1], *gwide = act[2];
         p36_gpu_tensor *g1d = NULL;
         p36_gpu_tensor *vslot[2] = { NULL, NULL };
         p36_vision_prefetch vpf;

@@ -75,6 +75,24 @@ static inline int p36_vision_staged_fits(uint64_t act_bytes,
     return avail_bytes >= need ? 1 : 0;
 }
 
+/* VRAM that stays free during a CUDA encode: other programs on the GPU can grow. */
+#define P36_VISION_CUDA_MARGIN_BYTES (32ull << 20)
+
+/* CUDA: which of the 3 work buffers go to VRAM (bit i = act_bytes[i])? The others go to mapped host memory, which is
+ * slower but works. scratch_bytes always needs VRAM. Returns -1 to refuse: not even the scratch fits. */
+static inline int p36_vision_cuda_vram_mask(const uint64_t act_bytes[3], uint64_t scratch_bytes,
+                                            int have_avail, uint64_t avail_bytes, uint64_t *need_out) {
+    const uint64_t need = scratch_bytes + P36_VISION_CUDA_MARGIN_BYTES;
+    if (need_out) *need_out = need;
+    if (!have_avail) return 7;
+    if (avail_bytes < need) return -1;
+    uint64_t left = avail_bytes - need;
+    int mask = 0;
+    for (int i = 0; i < 3; i++)
+        if (act_bytes[i] <= left) { left -= act_bytes[i]; mask |= 1 << i; }
+    return mask;
+}
+
 /* Parse "MemAvailable: <n> kB" from /proc/meminfo text. Returns 1 on success. */
 static inline int p36_vision_resident_parse_meminfo_avail(const char *buf,
                                                           uint64_t *avail_bytes_out) {
