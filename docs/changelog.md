@@ -35,6 +35,8 @@
   which is not used and not loaded into GPU memory, and `ple_conv1d` as F16, which the loader now converts to BF16.
 - `make P36_EXPERIMENTAL_POOL=1` (off by default) builds the first part of an experimental pool over several boards: the wire protocol and the
   worker `p36-qstage`, with a stand-in model only. Without the flag the build is unchanged. See `docs/exp/README.md`.
+- The same flag builds the first part of Qwen3.8-Flash-Next Gyro-S: the formats TQK6 and TQK7 and fast Vulkan kernels for its routed
+  experts, one pair for steps up to 16 tokens and one for longer steps, with a test for one board. No model runs with it yet.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 

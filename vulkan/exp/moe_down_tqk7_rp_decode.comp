@@ -1,0 +1,116 @@
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* TQK7 down for 1 to 16 tokens, over the repacked bank (docs/exp/TQK_REPACK_LAYOUT.md). mid_dim must be 640.
+ *
+ * One lane owns two output rows, one in each of two tiles, so they share the load of the activations. The 9 uvec4 of a row are read
+ * one after the other, and each block of 7 dwords is taken apart into scalars at compile time: no array of weights.
+ * Grid: x = out_dim / 128, y = token * expert. The output is one row per token and expert, before the weight of the router. */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* bindings 0 and 4 are the same buffer */
+layout(set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer Mid { vec4 mid4[]; };
+layout(set = 0, binding = 2) readonly buffer Selected { uint selected[]; };
+layout(set = 0, binding = 3) writeonly buffer Output { float y[]; };
+layout(set = 0, binding = 4) readonly buffer W1 { uint w1[]; };
+
+layout(push_constant) uniform Push {
+    uint out_dim;
+    uint mid_dim;
+} pc;
+
+#include "trellis.glsl"
+
+#define SEL(d0, d1, d2, d3, d4, d5, d6, i) \
+    (((i) == 0u) ? (d0) : ((i) == 1u) ? (d1) : ((i) == 2u) ? (d2) : \
+     ((i) == 3u) ? (d3) : ((i) == 4u) ? (d4) : ((i) == 5u) ? (d5) : (d6))
+#define STATE(d0, d1, d2, d3, d4, d5, d6, t) \
+    TRELLIS_CUT(7u, t, SEL(d0, d1, d2, d3, d4, d5, d6, TRELLIS_DW(7u, t)), \
+                       SEL(d0, d1, d2, d3, d4, d5, d6, (TRELLIS_DW(7u, t) + 1u) % 7u))
+
+#define ST1(B, t, pa, pb) { \
+    const vec4 m = mid4[mb + (B) * 32u + (t)]; \
+    pa += dot(trellis_step(STATE(d0, d1, d2, d3, d4, d5, d6, t)), m); \
+    pb += dot(trellis_step(STATE(e0, e1, e2, e3, e4, e5, e6, t)), m); }
+#define QUAD(B, q) \
+    ST1(B, (q) + 0u, a0, b0) ST1(B, (q) + 1u, a1, b1) \
+    ST1(B, (q) + 2u, a2, b2) ST1(B, (q) + 3u, a3, b3)
+/* block B of both rows: 7 dwords and the dword with its scale, for row A and for row B */
+#define BLOCK2(B, wA0, wA1, wA2, wA3, wA4, wA5, wA6, sA, \
+                  wB0, wB1, wB2, wB3, wB4, wB5, wB6, sB) { \
+    const uint d0 = (wA0), d1 = (wA1), d2 = (wA2), d3 = (wA3), \
+               d4 = (wA4), d5 = (wA5), d6 = (wA6); \
+    const uint e0 = (wB0), e1 = (wB1), e2 = (wB2), e3 = (wB3), \
+               e4 = (wB4), e5 = (wB5), e6 = (wB6); \
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0; \
+    float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0; \
+    QUAD(B, 0u) QUAD(B, 4u) QUAD(B, 8u) QUAD(B, 12u) \
+    QUAD(B, 16u) QUAD(B, 20u) QUAD(B, 24u) QUAD(B, 28u) \
+    const vec2 dva = unpackHalf2x16(sA); \
+    const vec2 dvb = unpackHalf2x16(sB); \
+    accA += (((B) & 1u) == 0u ? dva.x : dva.y) * ((a0 + a1) + (a2 + a3)); \
+    accB += (((B) & 1u) == 0u ? dvb.x : dvb.y) * ((b0 + b1) + (b2 + b3)); }
+
+void main(void) {
+    trellis_init();
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tiles = pc.out_dim >> 6u;
+    const uint tlA = gl_WorkGroupID.x * 2u;
+    const uint tlB = tlA + 1u;
+    if (tlB >= tiles) return;
+
+    const uint slot = gl_WorkGroupID.y;
+    const uint mb = slot * (pc.mid_dim >> 2u);
+    const uint tbA = (selected[slot] * tiles + tlA) * 624u;
+    const uint tbB = tbA + 624u;
+
+    float accA = 0.0;
+    float accB = 0.0;
+
+    const uvec4 v0A = w4[tbA + 0u * 64u + lane];
+    const uvec4 v1A = w4[tbA + 1u * 64u + lane];
+    const uvec4 v0B = w4[tbB + 0u * 64u + lane];
+    const uvec4 v1B = w4[tbB + 1u * 64u + lane];
+    const uint ss0A = w1[(tbA << 2u) + 2304u + 0u * 64u + lane];
+    const uint ss0B = w1[(tbB << 2u) + 2304u + 0u * 64u + lane];
+    BLOCK2(0u, v0A.x, v0A.y, v0A.z, v0A.w, v1A.x, v1A.y, v1A.z, ss0A,
+               v0B.x, v0B.y, v0B.z, v0B.w, v1B.x, v1B.y, v1B.z, ss0B);
+
+    const uvec4 v2A = w4[tbA + 2u * 64u + lane];
+    const uvec4 v3A = w4[tbA + 3u * 64u + lane];
+    const uvec4 v2B = w4[tbB + 2u * 64u + lane];
+    const uvec4 v3B = w4[tbB + 3u * 64u + lane];
+    BLOCK2(1u, v1A.w, v2A.x, v2A.y, v2A.z, v2A.w, v3A.x, v3A.y, ss0A,
+               v1B.w, v2B.x, v2B.y, v2B.z, v2B.w, v3B.x, v3B.y, ss0B);
+
+    const uvec4 v4A = w4[tbA + 4u * 64u + lane];
+    const uvec4 v5A = w4[tbA + 5u * 64u + lane];
+    const uvec4 v4B = w4[tbB + 4u * 64u + lane];
+    const uvec4 v5B = w4[tbB + 5u * 64u + lane];
+    const uint ss1A = w1[(tbA << 2u) + 2304u + 1u * 64u + lane];
+    const uint ss1B = w1[(tbB << 2u) + 2304u + 1u * 64u + lane];
+    BLOCK2(2u, v3A.z, v3A.w, v4A.x, v4A.y, v4A.z, v4A.w, v5A.x, ss1A,
+               v3B.z, v3B.w, v4B.x, v4B.y, v4B.z, v4B.w, v5B.x, ss1B);
+
+    const uvec4 v6A = w4[tbA + 6u * 64u + lane];
+    const uvec4 v6B = w4[tbB + 6u * 64u + lane];
+    BLOCK2(3u, v5A.y, v5A.z, v5A.w, v6A.x, v6A.y, v6A.z, v6A.w, ss1A,
+               v5B.y, v5B.z, v5B.w, v6B.x, v6B.y, v6B.z, v6B.w, ss1B);
+
+    const uvec4 v7A = w4[tbA + 7u * 64u + lane];
+    const uvec4 v8A = w4[tbA + 8u * 64u + lane];
+    const uvec4 v7B = w4[tbB + 7u * 64u + lane];
+    const uvec4 v8B = w4[tbB + 8u * 64u + lane];
+    const uint ss2A = w1[(tbA << 2u) + 2304u + 2u * 64u + lane];
+    const uint ss2B = w1[(tbB << 2u) + 2304u + 2u * 64u + lane];
+    BLOCK2(4u, v7A.x, v7A.y, v7A.z, v7A.w, v8A.x, v8A.y, v8A.z, ss2A,
+               v7B.x, v7B.y, v7B.z, v7B.w, v8B.x, v8B.y, v8B.z, ss2B);
+
+    y[slot * pc.out_dim + tlA * 64u + lane] = accA;
+    y[slot * pc.out_dim + tlB * 64u + lane] = accB;
+}

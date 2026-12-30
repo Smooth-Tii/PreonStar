@@ -1,0 +1,223 @@
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* The expert matrices for steps of 17 and more tokens, over the repacked banks (docs/exp/TQK_REPACK_LAYOUT.md).
+ * This build: TQK6 gate, up and silu(gate) * up. -DP36_ROWS_DOWN: TQK7 down. Fixed sizes: 2560, 640, 2560.
+ *
+ * One lane owns one output row. It reads its bits with 16-byte loads, decodes 32 weights at a time into registers, and runs all rows of
+ * x of the tile (one expert, up to 32 tokens, moe_tiles_512.comp) on them. The weights never go through shared memory, there is no
+ * barrier in the loop, and x comes in as fp16 (pf_x16.comp) through scalar loads.
+ *
+ *   per block b, per slice ks of 32 weights:  s = sum over the 32 products,  acc += d[b] * s   (f32, two roundings)
+ *   gate and up:  y = silu(acc_gate) * acc_up       down:  y = acc
+ * No cross-lane operation: the result does not depend on the subgroup size.
+ *
+ * The schedule is made for the hardware. The x of two slots is loaded in one block, so there is one wait per pair. The independent sums
+ * of a pair (gate and up of two slots) advance in turns: a sum alone is a chain of 32 dependent FMAs and leaves the ALU idle. */
+
+#ifdef P36_ROWS_DOWN
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;   /* 4 tiles of 64 rows */
+#else
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;   /* 2 tiles of 64 rows, gate and up */
+#endif
+
+/* bindings 0 and 1 are the same buffer */
+layout(std430, set = 0, binding = 0) restrict readonly buffer W4 { uvec4 w4[]; };
+layout(std430, set = 0, binding = 1) restrict readonly buffer W1 { uint w1[]; };
+layout(std430, set = 0, binding = 2) restrict readonly buffer X { uvec4 xh[]; };   /* pairs of fp16 */
+layout(std430, set = 0, binding = 3) restrict readonly buffer Tiles { uint tiles[]; };
+layout(std430, set = 0, binding = 4) restrict writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push { uint n_used; } pc;
+
+#include "trellis.glsl"
+#include "qfn_pf_rows_index.glsl"
+
+const uint SLOTS = 32u;
+const uint TILE_WORDS = 1u + SLOTS;
+const uint INVALID = 0xffffffffu;
+#ifdef P36_ROWS_DOWN
+const uint KB = 7u, NB = 5u, N = 2560u, XSTRIDE = 80u;    /* uvec4 of x per token and expert */
+#else
+const uint KB = 6u, NB = 20u, N = 640u, XSTRIDE = 320u;   /* uvec4 of x per token */
+#endif
+
+/* 32 steps of every sum in DS, one step of each in turn. WM(c), XM(c) = weights and x of component c. The order of the steps is written
+ * out with fma(): vec4 1 as w z y x, vec4 0 as z w y x, vec4 2..7 as z w y x. */
+#define ROWS_DOT(DS, WM, XM) \
+    { const vec4 G = vec4(unpackHalf2x16(g0[1]), unpackHalf2x16(g1[1])); ROWS_U(1) ROWS_X(1) \
+      DS = WM(w) * XM(w); DS = fma(WM(z), XM(z), DS); DS = fma(WM(y), XM(y), DS); DS = fma(WM(x), XM(x), DS); } \
+    [[unroll]] for (uint i = 1u; i < 8u; i++) { \
+        const uint kk = i == 1u ? 0u : i; \
+        const vec4 G = vec4(unpackHalf2x16(g0[kk]), unpackHalf2x16(g1[kk])); ROWS_U(kk) ROWS_X(kk) \
+        DS = fma(WM(z), XM(z), DS); DS = fma(WM(w), XM(w), DS); DS = fma(WM(y), XM(y), DS); DS = fma(WM(x), XM(x), DS); \
+    }
+#define ROWS_X(k) const uvec4 xq = xa[(k) >> 1u], zq = za[(k) >> 1u]; \
+    const vec4 X = ((k) & 1u) == 0u ? vec4(unpackHalf2x16(xq.x), unpackHalf2x16(xq.y)) : vec4(unpackHalf2x16(xq.z), unpackHalf2x16(xq.w)); \
+    const vec4 Z = ((k) & 1u) == 0u ? vec4(unpackHalf2x16(zq.x), unpackHalf2x16(zq.y)) : vec4(unpackHalf2x16(zq.z), unpackHalf2x16(zq.w));
+#ifdef P36_ROWS_DOWN
+#define ROWS_U(k)
+#define ROWS_W2(c) vec2(G.c, G.c)
+#define ROWS_X2(c) vec2(X.c, Z.c)
+#define ROWS_W1(c) G.c
+#define ROWS_X1(c) X.c
+#else
+#define ROWS_U(k) const vec4 U = vec4(unpackHalf2x16(u0[k]), unpackHalf2x16(u1[k]));
+#define ROWS_W2(c) vec4(G.c, U.c, G.c, U.c)
+#define ROWS_X2(c) vec4(X.c, X.c, Z.c, Z.c)
+#define ROWS_W1(c) vec2(G.c, U.c)
+#define ROWS_X1(c) vec2(X.c, X.c)
+#endif
+
+/* The four 64-bit windows of a block, one per slice. */
+void windows(uint d[KB], out uvec4 lo, out uvec4 hi) {
+    [[unroll]] for (uint ks = 0u; ks < 4u; ks++) {
+        const uint sh = qr_win_sh(KB, ks);
+        const uint w0 = d[qr_win_dw(KB, ks, 0u)], wm = d[qr_win_dw(KB, ks, 1u)], w2 = d[qr_win_dw(KB, ks, 2u)];
+        lo[ks] = qr_fsh(w0, wm, sh);
+        hi[ks] = qr_fsh(wm, w2, sh);
+    }
+}
+
+void load(uint expert, uint tile, uint b, uint lane, out uvec4 c0, out uvec4 c1, out uvec4 c2, out uint cs) {
+#ifdef P36_ROWS_DOWN
+    c0 = w4[qr_dn_q(expert, tile, qr_dn_chunk(b, 0u), lane)];
+    c1 = w4[qr_dn_q(expert, tile, qr_dn_chunk(b, 1u), lane)];
+    c2 = w4[qr_dn_q(expert, tile, qr_dn_chunk(b, 2u), lane)];
+    cs = w1[qr_dn_sc(expert, tile, b, lane)];
+#else
+    c0 = w4[qr_gu_q(expert, tile, b, 0u, lane)];
+    c1 = w4[qr_gu_q(expert, tile, b, 1u, lane)];
+    c2 = w4[qr_gu_q(expert, tile, b, 2u, lane)];
+    cs = w1[qr_gu_sc(expert, tile, b, lane)];
+#endif
+}
+
+void decode(uint lo, uint hi, out uint a0[8], out uint a1[8]) {
+    [[unroll]] for (uint kk = 0u; kk < 8u; kk++) {
+        const uint h = qr_state(KB, lo, hi, kk) * TRELLIS_HASH;
+        a0[kk] = trellis_lut[h >> 21u];
+        a1[kk] = trellis_lut[(h >> 10u) & 2047u];
+    }
+}
+
+void main(void) {
+    const uint tb = gl_WorkGroupID.y * TILE_WORDS;
+    const uint expert = tiles[tb];
+    if (expert == INVALID) return;      /* before the copy of the codebook */
+
+    trellis_init();
+
+    /* The tile list fills the slots without holes. xs = row of x of each slot, two per word (a step has at most 16384). */
+    uint n = 0u;
+    uint xs[SLOTS / 2u];
+    [[unroll]] for (uint i = 0u; i < SLOTS / 2u; i++) {
+        uint t0 = tiles[tb + 1u + 2u * i], t1 = tiles[tb + 2u + 2u * i];
+        n += (t0 != INVALID ? 1u : 0u) + (t1 != INVALID ? 1u : 0u);
+#ifndef P36_ROWS_DOWN
+        t0 = t0 != INVALID ? t0 / pc.n_used : 0u;
+        t1 = t1 != INVALID ? t1 / pc.n_used : 0u;
+#endif
+        xs[i] = (t0 & 0xffffu) | (t1 << 16u);
+    }
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = lid & 63u;
+    const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.x + lid;
+    const uint tile = row >> 6u;
+
+    float acc[SLOTS];
+    [[unroll]] for (uint q = 0u; q < SLOTS; q++) acc[q] = 0.0;
+#ifndef P36_ROWS_DOWN
+    float acu[SLOTS];
+    [[unroll]] for (uint q = 0u; q < SLOTS; q++) acu[q] = 0.0;
+#endif
+
+    uvec4 c0, c1, c2;
+    uint cs;
+    [[dont_unroll]] for (uint b = 0u; b < NB; b++) {
+        load(expert, tile, b, lane, c0, c1, c2, cs);
+
+        uvec4 glo, ghi;
+#ifdef P36_ROWS_DOWN
+        const uint al = (7u * b) & 3u;
+        const float dg = unpackHalf2x16((b & 1u) == 0u ? cs : cs >> 16u).x;
+        uvec4 e0 = c0, e1 = c1;
+        if (al == 1u) { e0 = uvec4(c0.yzw, c1.x); e1 = uvec4(c1.yzw, c2.x); }
+        if (al == 2u) { e0 = uvec4(c0.zw, c1.xy); e1 = uvec4(c1.zw, c2.xy); }
+        if (al == 3u) { e0 = uvec4(c0.w, c1.xyz); e1 = uvec4(c1.w, c2.xyz); }
+        windows(uint[7](e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z), glo, ghi);
+#else
+        const float dg = unpackHalf2x16(cs).x, du = unpackHalf2x16(cs).y;
+        uvec4 ulo, uhi;
+        windows(uint[6](c0.x, c0.y, c0.z, c0.w, c1.x, c1.y), glo, ghi);
+        windows(uint[6](c1.z, c1.w, c2.x, c2.y, c2.z, c2.w), ulo, uhi);
+#endif
+        [[dont_unroll]] for (uint ks = 0u; ks < 4u; ks++) {
+            uint g0[8], g1[8];
+            decode(glo.x, ghi.x, g0, g1);
+#ifndef P36_ROWS_DOWN
+            uint u0[8], u1[8];
+            decode(ulo.x, uhi.x, u0, u1);
+#endif
+            const uint xo = b * 16u + ks * 4u;
+            [[unroll]] for (uint g = 0u; g < SLOTS; g += 8u) {
+                if (n > g) {
+                    [[unroll]] for (uint q = g; q < g + 8u; q += 2u) {
+                        if (n > q + 1u) {
+                            const uint p0 = (xs[q >> 1u] & 0xffffu) * XSTRIDE + xo, p1 = (xs[q >> 1u] >> 16u) * XSTRIDE + xo;
+                            const uvec4 xa[4] = uvec4[4](xh[p0], xh[p0 + 1u], xh[p0 + 2u], xh[p0 + 3u]);
+                            const uvec4 za[4] = uvec4[4](xh[p1], xh[p1 + 1u], xh[p1 + 2u], xh[p1 + 3u]);
+                            /* precise: round the product, then add. Without it the fp16 scale is folded into one instruction with one
+                             * rounding, and the last bit changes. */
+#ifdef P36_ROWS_DOWN
+                            precise vec2 ds;
+                            ROWS_DOT(ds, ROWS_W2, ROWS_X2)
+                            precise vec2 r = dg * ds;
+                            acc[q] = acc[q] + r.x; acc[q + 1u] = acc[q + 1u] + r.y;
+#else
+                            precise vec4 ds;
+                            ROWS_DOT(ds, ROWS_W2, ROWS_X2)
+                            precise vec4 r = vec4(dg, du, dg, du) * ds;
+                            acc[q] = acc[q] + r.x; acu[q] = acu[q] + r.y;
+                            acc[q + 1u] = acc[q + 1u] + r.z; acu[q + 1u] = acu[q + 1u] + r.w;
+#endif
+                        } else if (n > q) {
+                            const uint p0 = (xs[q >> 1u] & 0xffffu) * XSTRIDE + xo;
+                            const uvec4 xa[4] = uvec4[4](xh[p0], xh[p0 + 1u], xh[p0 + 2u], xh[p0 + 3u]), za[4] = xa;
+#ifdef P36_ROWS_DOWN
+                            precise float ds;
+                            ROWS_DOT(ds, ROWS_W1, ROWS_X1)
+                            precise float r = dg * ds;
+                            acc[q] = acc[q] + r;
+#else
+                            precise vec2 ds;
+                            ROWS_DOT(ds, ROWS_W1, ROWS_X1)
+                            precise vec2 r = vec2(dg, du) * ds;
+                            acc[q] = acc[q] + r.x; acu[q] = acu[q] + r.y;
+#endif
+                        }
+                    }
+                }
+            }
+            glo = glo.yzwx; ghi = ghi.yzwx;
+#ifndef P36_ROWS_DOWN
+            ulo = ulo.yzwx; uhi = uhi.yzwx;
+#endif
+        }
+    }
+
+    [[unroll]] for (uint q = 0u; q < SLOTS; q++) {
+        if (n > q) {
+            const uint slot = tiles[tb + 1u + q];
+#ifdef P36_ROWS_DOWN
+            y[slot * N + row] = acc[q];
+#else
+            const float sig = 1.0 / (1.0 + exp(-acc[q]));
+            y[slot * N + row] = (acc[q] * sig) * acu[q];
+#endif
+        }
+    }
+}

@@ -656,6 +656,7 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
      * 80..127 of every 128-token tile are written by nobody.  Match the
      * whole dense _mmq family, suffix variants included. */
     bool force_wave32 = strstr(k->path, "dense_") && strstr(k->path, "_mmq");
+    P36X(force_wave32 = force_wave32 || p36x_vk_wave32(k->path);)
     for (size_t i = 0; !force_wave32 && i < sizeof(p36_vk_force_wave32) / sizeof(*p36_vk_force_wave32); i++) {
         force_wave32 = strstr(k->path, p36_vk_force_wave32[i]) != NULL;
     }

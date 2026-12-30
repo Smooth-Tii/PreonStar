@@ -218,6 +218,7 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.logits_minp);
     p36_vk_kernel_destroy(&p36_gdn_front);
     p36_vk_inkling2_cleanup_unlocked();
+    P36X(p36x_vk_cleanup_unlocked();)
     p36_vk_qwen4_cleanup_unlocked();
     p36_vk_bcq_cleanup_unlocked();
     p36_vk_kernel_destroy(&p36_vk_recur_norm_gate_sig);

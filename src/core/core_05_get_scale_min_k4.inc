@@ -82,6 +82,7 @@ static void p36_dequantize_row_nvfp4(const p36_block_nvfp4 *x, float *y, uint64_
 }
 
 static bool p36_dequantize_row_from_ptr(uint32_t type, const uint8_t *src, float *dst, uint32_t n) {
+    P36X(if (p36x_tq_decode(type, p36x_tq_codebook, src, dst, n)) return true;)
     switch (type) {
     case P36_TENSOR_F32:
         memcpy(dst, src, (size_t)n * sizeof(*dst));

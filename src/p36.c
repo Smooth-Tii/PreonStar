@@ -9,7 +9,9 @@
  *
  * Do not reorder these lines; the order is the program declaration order.
  */
+#include "exp/p36x_hook.h"
 #include "core_00_f16_to_f32.inc"
+#include "exp/p36x_core.h"
 #include "core_01_q8_0_row_bytes.inc"
 #include "core_02_j_skip_ws.inc"
 #include "core_03_j_eval_cmp.inc"
@@ -38,3 +40,6 @@
 #include "core_qwen4_stage.inc"
 #include "core_qwen4_stage_snap.inc"
 #include "core_qwen4_pool.inc"        /* Qwen4 BCQ pool coordinator (--qpool), the p36_pool_* calls of p36.h */
+#ifdef P36X_ON
+#include "exp/qfn/trellis_core.inc"
+#endif

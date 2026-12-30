@@ -24,6 +24,37 @@ small stand-in that computes checkable rows, and it refuses every other file. Th
 | `tests/exp/test_qstage_wire.c` | the frame checks |
 | `tests/exp/test_qstage_worker.c` | the real program over TCP on one host: one worker, and two in a chain |
 
+## Gyro experts
+
+The first part of Qwen3.8-Flash-Next Gyro-S: its weight formats TQK6 and TQK7, and the routed experts on Vulkan, 2560 to 640 to 2560, up to 512 experts.
+**No model runs with it yet, the layers around them come next.** Its file still ends with a message of main: `block_count=40, got 48`.
+The public file has TQ1_0 in its name, but holds TQK6 and TQK7. This is not the `ptq1_0` of main. Gyro-L has other formats and is not supported.
+
+| path | content |
+|---|---|
+| `src/exp/qfn/p36_qfn_experts.h`, `qfn_experts_vk.inc` | load a layer, run a step |
+| `src/exp/qfn/p36_trellis.h` | the formats: decoder for the CPU, and the move into the [layout of the kernels](TQK_REPACK_LAYOUT.md) |
+| `src/exp/qfn/trellis_core.inc` | the check of a file with these formats |
+| `vulkan/exp/` | the kernels, and the codebook for them and for C |
+| `tests/exp/test_qfn_experts.c`, `vectors/` | the test, and known numbers from the library of the authors of the formats |
+
+| tokens in a step | gate and up | down |
+|---|---|---|
+| 1 to 16 | `moe_gate_up_tqk6_rp_decode_h32` | `moe_down_tqk7_rp_decode` |
+| 17 and more | `qfn_pf_expert_rows` | the same file, built for down |
+
+Up to 16 tokens a row does not depend on the other rows of the step, and all sums are in fp32. From 17 tokens the rows that use the same expert share
+its weights, and x goes through fp16: the known numbers hold within 0.001 of the largest value, not 0.00001.
+
+There is no switch and no slow path: other sizes or types, or a GPU without fp16 or a subgroup size of 32, are refused with a message.
+
+The test needs no model. Without options it needs no GPU and is part of `check-exp`. On a board, about 1.2 GB:
+
+    make P36_EXPERIMENTAL_POOL=1 tests/test_qfn_experts
+    cd build-exp/on
+    ./tests/test_qfn_experts --gpu                  # every kernel against known numbers, and faults that must be found
+    ./tests/test_qfn_experts --speed --kernels      # one full layer: time of a call, and GPU time of each kernel
+
 ## Is OFF still main?
 
     scripts/exp/off_meter.py . COMMIT_OF_MAIN . --objects

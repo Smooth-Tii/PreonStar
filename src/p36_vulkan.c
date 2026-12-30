@@ -9,6 +9,7 @@
  *
  * Do not reorder these lines; the order is the program declaration order.
  */
+#include "exp/p36x_vk.h"
 #include "vk_00_now_ns.inc"
 #include "vk_01_prof_reset.inc"
 #include "vk_01b_cuda.inc"
@@ -28,3 +29,6 @@
 #include "vk_14_inkling2.inc"
 #include "vk_15_qwen4.inc"
 #include "vk_16_bcq.inc"
+#ifdef P36X_ON
+#include "exp/qfn/qfn_experts_vk.inc"
+#endif

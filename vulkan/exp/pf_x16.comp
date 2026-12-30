@@ -1,0 +1,22 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* fp16 copy of the input of qfn_pf_expert_rows.comp. Do not replace it by packHalf2x16: that one rounds toward zero on RADV.
+ * A workgroup converts 2048 floats. n4 = number of vec4. */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer Src { vec4 src[]; };
+layout(std430, set = 0, binding = 1) restrict writeonly buffer Dst { f16vec4 dst[]; };
+layout(push_constant) uniform Push { uint n4; } pc;
+
+void main(void) {
+    const uint base = gl_WorkGroupID.x * 512u + gl_LocalInvocationID.x;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        const uint j = base + 64u * i;
+        if (j < pc.n4) dst[j] = f16vec4(src[j]);
+    }
+}

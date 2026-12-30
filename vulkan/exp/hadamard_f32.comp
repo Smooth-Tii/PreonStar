@@ -1,0 +1,37 @@
+#version 460
+
+/* The rotation of the input of a weight matrix, block by block of 128:
+ *   dst = H * (signs * src) / sqrt(128)      signs first, H in the order of Sylvester
+ * dst may be src. Grid: x = width / 128, y = rows. */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) readonly buffer Signs { float signs[]; };
+layout(set = 0, binding = 2) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Push {
+    uint  width;
+    uint  sign_offset;
+    float scale;
+} pc;
+
+shared float sh[128];
+
+void main(void) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x * 128u + tid;
+    const uint at = gl_WorkGroupID.y * pc.width + col;
+
+    sh[tid] = src[at] * signs[pc.sign_offset + col] * pc.scale;
+    barrier();
+    for (uint h = 1u; h < 128u; h <<= 1u) {
+        const float a = sh[tid];
+        const float b = sh[tid ^ h];
+        const float v = ((tid & h) == 0u) ? (a + b) : (b - a);
+        barrier();
+        sh[tid] = v;
+        barrier();
+    }
+    dst[at] = sh[tid];
+}

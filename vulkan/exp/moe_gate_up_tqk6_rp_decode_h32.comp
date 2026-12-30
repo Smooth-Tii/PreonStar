@@ -1,0 +1,101 @@
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* TQK6 gate, up and silu(gate) * up for 1 to 16 tokens, over the repacked bank (docs/exp/TQK_REPACK_LAYOUT.md).
+ *
+ * A workgroup owns 32 of the 64 rows of a tile. Grid x = mid_dim / 32, y = token * expert. One token with 10 experts gives 200
+ * workgroups, 5 per CU on 40 CUs. The result of a row does not depend on the other rows of the step.
+ *
+ * 4 waves of 32: wave = group of blocks kg, lane = row. Needs subgroup size 32 (p36x_vk_wave32). x is read at an address that is
+ * uniform in the wave (scalar loads). A lane reads its gate and up bits of one block with three 16-byte loads. */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+/* bindings 0 and 1 are the same buffer */
+layout(set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer W1 { uint w1[]; };
+layout(set = 0, binding = 2) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 3) readonly buffer Selected { uint selected[]; };
+layout(set = 0, binding = 4) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint mid_dim;
+    uint nb;       /* blocks of 128 weights per row */
+    uint n_used;
+} pc;
+
+#include "trellis.glsl"
+#define STATE(w, t) TRELLIS_CUT(6u, t, (w)[TRELLIS_DW(6u, t)], (w)[(TRELLIS_DW(6u, t) + 1u) % 6u])
+
+shared float sh_r[2][4][32];   /* [gate, up][kg][row] */
+
+void main(void) {
+    trellis_init();
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint row = lid & 31u;
+    const uint tile = gl_WorkGroupID.x >> 1u;                      /* tile of 64 rows */
+    const uint trow = ((gl_WorkGroupID.x & 1u) << 5u) + row;       /* row in that tile */
+    const uint slot = gl_WorkGroupID.y;
+    const uint tok = slot / pc.n_used;
+    const uint tile_u4 = pc.nb * 208u;                             /* uvec4 per tile */
+    const uint ebase = (selected[slot] * (pc.mid_dim >> 6u) + tile) * tile_u4;
+    const uint xbase = tok * pc.nb * 32u;                          /* vec4 per token */
+
+    const uint kg = gl_SubgroupID;                  /* 0..3: uniform in the wave, lid >> 5 is not provably so */
+
+    float g_acc = 0.0;
+    float u_acc = 0.0;
+    uint b = kg;
+    uvec4 c0 = uvec4(0u), c1 = uvec4(0u), c2 = uvec4(0u);
+    uint sc = 0u;
+    if (b < pc.nb) {
+        const uint q = ebase + b * 208u + trow;
+        c0 = w4[q];
+        c1 = w4[q + 64u];
+        c2 = w4[q + 128u];
+        sc = w1[((ebase + b * 208u + 192u) << 2u) + trow];
+    }
+    while (b < pc.nb) {
+        /* fetch the next block before this one is decoded */
+        const uint bn = b + 4u;
+        uvec4 n0 = uvec4(0u), n1 = uvec4(0u), n2 = uvec4(0u);
+        uint ns = 0u;
+        if (bn < pc.nb) {
+            const uint qn = ebase + bn * 208u + trow;
+            n0 = w4[qn];
+            n1 = w4[qn + 64u];
+            n2 = w4[qn + 128u];
+            ns = w1[((ebase + bn * 208u + 192u) << 2u) + trow];
+        }
+        uint gw[6] = uint[6](c0.x, c0.y, c0.z, c0.w, c1.x, c1.y);
+        uint uw[6] = uint[6](c1.z, c1.w, c2.x, c2.y, c2.z, c2.w);
+        const uint xb = xbase + b * 32u;
+        float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+        float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+#define STEP(t, pg, pu) { \
+    vec4 a = xv[xb + (t)]; \
+    pg += dot(trellis_step(STATE(gw, t)), a); \
+    pu += dot(trellis_step(STATE(uw, t)), a); }
+#define STEP4(t) STEP((t), g0, u0) STEP((t) + 1u, g1, u1) STEP((t) + 2u, g2, u2) STEP((t) + 3u, g3, u3)
+        STEP4(0u) STEP4(4u) STEP4(8u) STEP4(12u) STEP4(16u) STEP4(20u) STEP4(24u) STEP4(28u)
+        const vec2 d = unpackHalf2x16(sc);
+        g_acc += d.x * ((g0 + g1) + (g2 + g3));
+        u_acc += d.y * ((u0 + u1) + (u2 + u3));
+        c0 = n0; c1 = n1; c2 = n2; sc = ns;
+        b = bn;
+    }
+    sh_r[0][kg][row] = g_acc;
+    sh_r[1][kg][row] = u_acc;
+    barrier();
+
+    if (lid < 32u) {
+        const float gv = ((sh_r[0][0][row] + sh_r[0][1][row]) + sh_r[0][2][row]) + sh_r[0][3][row];
+        const float uv = ((sh_r[1][0][row] + sh_r[1][1][row]) + sh_r[1][2][row]) + sh_r[1][3][row];
+        const float sig = 1.0 / (1.0 + exp(-gv));
+        y[slot * pc.mid_dim + tile * 64u + trow] = (gv * sig) * uv;
+    }
+}

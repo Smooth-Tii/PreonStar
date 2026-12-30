@@ -69,6 +69,11 @@ The Qwen pre-tokenizer is ported from HOT ROD by OVERLKD Studio under the MIT
 license; its notice is in the headers of src/core/core_unicode_classes.inc and
 of the ported block in src/core/core_16_next_pow2.inc.
 
+The codebook of the trellis formats (vulkan/exp/trellis_codebook.inc) is copied
+from ggml/src/ggml-common.h of https://github.com/agentionai/llama.cpp, commit
+dc255f2a4b6e4211b555b0c05260b2523281f314, under the MIT license above:
+Copyright (c) 2023-2026 The ggml authors.
+
 Other bundled components (linenoise, rax, iris image decoders, Vulkan headers,
 evaluation data) keep the licenses stated in their own files and in
 docs/EVAL_DATA.md.

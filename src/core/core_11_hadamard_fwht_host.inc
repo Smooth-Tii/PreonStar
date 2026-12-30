@@ -105,6 +105,7 @@ static void hadamard_parse(p36_model *m) {
     uint64_t total = 0;
     char tmp[256];
 
+    P36X(p36x_trellis_check(m);)
     if (!model_find_kv(m, "prism.hadamard.weight_names")) return;
 
     if (!model_get_u32(m, "prism.hadamard.block_size", &block_size) || block_size == 0 ||
