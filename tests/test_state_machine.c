@@ -203,6 +203,20 @@ static void test_jinja_state(void) {
                    "a=1;b=2;|{\"a\":1,\"b\":2}"));
 }
 
+/* A template that raises on medium (Qwen4) gets high; one that accepts medium keeps it; other errors still fail. */
+static void test_jinja_medium_effort(void) {
+    p36_jinja_render_params params = {.reasoning_effort = "medium"};
+    char err[128] = {0};
+    char *out = p36_jinja_render("{% if reasoning_effort not in ('xhigh', 'high', 'low') %}{{ raise_exception('bad effort') }}"
+                                 "{% endif %}{{ reasoning_effort }}", &params, err, sizeof(err));
+    CHECK(out && !strcmp(out, "high") && !err[0]);
+    free(out);
+    out = p36_jinja_render("{{ reasoning_effort }}", &params, err, sizeof(err));
+    CHECK(out && !strcmp(out, "medium"));
+    free(out);
+    CHECK(!p36_jinja_render("{{ raise_exception('always') }}", &params, err, sizeof(err)) && strstr(err, "always"));
+}
+
 static void test_bcq_chat_template_discovery(void) {
     char dir[] = "/tmp/p36_bcq_tpl_XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
@@ -343,6 +357,7 @@ int main(void) {
     test_payload_refuses_stale_logits();
     test_payload_cache_type_mismatch();
     test_jinja_state();
+    test_jinja_medium_effort();
     test_bcq_chat_template_discovery();
     test_hotlist_long_line();
     test_recur_state_precision();
