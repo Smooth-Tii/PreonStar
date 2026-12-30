@@ -1,29 +1,21 @@
 /* p36-qstage: the worker of the experimental pool. It runs layers [A,B) of every session for a coordinator on another board.
  *
- *   p36-qstage worker --model FILE --cut A [--end B] --listen IP:PORT [--ctx N]
+ *   p36-qstage worker --model FILE --cut A [--end B] --listen IP:PORT [--ctx N] [--ple-file FILE] [-ctk TYPE] [-ctv TYPE]
  *
  * One coordinator at a time. The protocol is in p36_qstage_proto_v3.h. There is no authentication: use it in a trusted network. */
-#include <arpa/inet.h>
-#include <errno.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include "p36.h"
 #include "p36x.h"
 #include "p36_rpc.h"
-#include "p36_qstage_pick.h"
-#include "p36_qstage_proto_v3.h"
+#include "p36_qstage_io.h"
 _Static_assert(QS_PICK_STEP == QS3_STEP && QS_PICK_F_PRIO == QS3_F_PRIO, "p36_qstage_pick.h follows the protocol");
 
-/* Frames that were read while a forward ran wait in one arena. A frame is read only if it fits, a full arena stops reading, and
- * TCP then holds the coordinator back. */
-#define QS_QUEUE_MAX 16
-#define QS_ARENA_BYTES ((size_t)72 << 20)   /* room for the largest frame */
+#define QS_ARENA_BYTES ((size_t)104 << 20)   /* the frames that wait: 4 prompt steps of 512 rows of 10240 floats, and decode steps */
 _Static_assert(QS_ARENA_BYTES >= sizeof(qs3_step) + (size_t)QS3_MAX_CHUNK * 4u * (QS3_EMBD_MAX + 1u), "the largest STEP fits");
 
 typedef struct {
@@ -39,19 +31,24 @@ typedef struct {
     qs_slot slot[QS3_MAX_SLOTS];
     int32_t *toks;                          /* QS3_MAX_CHUNK */
     float *in;                              /* QS3_MAX_CHUNK rows */
-    uint8_t *reply;                         /* qs3_step, then QS3_MAX_CHUNK rows */
+    uint8_t *reply, *sent;                  /* qs3_step, then QS3_MAX_CHUNK rows. sent: the sender may still read it */
     uint8_t *arena;
+    qs_io io;                               /* of this connection */
 } qs_worker;
 
-typedef struct { size_t off, len; uint32_t type; } qs_frame;
-
-static int send_code(int fd, uint32_t type, int32_t code) { return p36_rpc_send(fd, type, &code, sizeof(code), NULL) != 0; }
+static int send_code(qs_worker *w, uint32_t type, int32_t code) { return !qs_io_send(&w->io, type, &code, sizeof(code), false); }
 
 static void slot_close(qs_slot *q) {
     p36_session_free(q->sess);
     memset(q, 0, sizeof(*q));
 }
+/* A new chat of the same size takes the memory of the old one. */
 static bool slot_open(qs_worker *w, qs_slot *q, uint32_t ctx) {
+    if (q->sess && q->ctx == ctx) {
+        p36_session_invalidate(q->sess);
+        q->pos = q->snap_n = 0u;
+        return true;
+    }
     slot_close(q);
     q->ctx = ctx;
     if (p36_session_create(&q->sess, w->e, (int)ctx) != 0) q->sess = NULL;
@@ -60,19 +57,19 @@ static bool slot_open(qs_worker *w, qs_slot *q, uint32_t ctx) {
 static qs_slot *slot_of(qs_worker *w, uint32_t i) { return i < QS3_MAX_SLOTS && w->slot[i].sess ? &w->slot[i] : NULL; }
 
 /* The handlers return 0 = go on, 1 = close the connection (a send failed, or the layers failed). */
-static int on_step(qs_worker *w, int fd, const uint8_t *buf, size_t len) {
+static int on_step(qs_worker *w, const uint8_t *buf, size_t len) {
     qs3_step_view v;
     qs_slot *q = qs3_step_parse(buf, len, w->width, &v) == 0 ? slot_of(w, v.h.slot) : NULL;
-    if (!q) return send_code(fd, QS3_ERR, QS3_E_FRAME);
-    if (v.h.pos0 == 0u && q->pos != 0u && !slot_open(w, q, q->ctx)) return send_code(fd, QS3_ERR, QS3_E_SESSION);   /* the chat starts over */
+    if (!q) return send_code(w, QS3_ERR, QS3_E_FRAME);
+    if (v.h.pos0 == 0u && q->pos != 0u && !slot_open(w, q, q->ctx)) return send_code(w, QS3_ERR, QS3_E_SESSION);   /* the chat starts over */
     if (q->snap_n && v.h.pos0 > q->snap_pos && v.h.pos0 < q->snap_pos + q->snap_n && q->pos == q->snap_pos + q->snap_n) {
         /* the coordinator goes on inside the draft rows: the rows from pos0 on were wrong */
-        if (p36_session_spec_rollback(q->sess, v.h.pos0 - q->snap_pos) != 0) return send_code(fd, QS3_ERR, QS3_E_REWIND);
+        if (p36_session_spec_rollback(q->sess, v.h.pos0 - q->snap_pos) != 0) return send_code(w, QS3_ERR, QS3_E_REWIND);
         q->pos = v.h.pos0;
         q->snap_n = 0u;
     }
-    if (v.h.pos0 != q->pos) return send_code(fd, QS3_ERR, QS3_E_POS);
-    if (v.h.n_tok > q->ctx - q->pos) return send_code(fd, QS3_ERR, QS3_E_FRAME);
+    if (v.h.pos0 != q->pos) return send_code(w, QS3_ERR, QS3_E_POS);
+    if (v.h.n_tok > q->ctx - q->pos) return send_code(w, QS3_ERR, QS3_E_FRAME);
     q->snap_n = 0u;                         /* draft rows can be dropped only right after their step */
 
     const size_t values = (size_t)v.h.n_tok * w->width;
@@ -83,7 +80,7 @@ static int on_step(qs_worker *w, int fd, const uint8_t *buf, size_t len) {
     const bool draft = (v.h.flags & QS3_F_SPEC_SNAP) != 0u;
     int rc = draft ? p36_session_spec_snapshot(q->sess, v.h.n_tok) : 0;
     if (rc == 0) rc = p36_qwen_stage_forward(q->sess, w->toks, v.h.n_tok, v.h.pos0, w->cut, w->end, w->in, out, false);
-    if (rc != 0) { (void)send_code(fd, QS3_ERR, QS3_E_FORWARD); return 1; }
+    if (rc != 0) { (void)send_code(w, QS3_ERR, QS3_E_FORWARD); return 1; }
     if (draft) { p36_session_spec_capture_end(q->sess); q->snap_pos = v.h.pos0; q->snap_n = v.h.n_tok; }
     q->pos += v.h.n_tok;
 
@@ -92,9 +89,12 @@ static int on_step(qs_worker *w, int fd, const uint8_t *buf, size_t len) {
         body = values * qs3_hid_elem(v.h.flags);
         if (v.h.flags & QS3_F_HIDDEN_F16) qs3_pack_f16(out, out, values);
     } else memset(out, 0, body);
-    if (w->version < 2u) return p36_rpc_send(fd, QS3_RESULT, out, body, NULL) != 0;
+    if (w->version < 2u) return !qs_io_send(&w->io, QS3_RESULT, out, body, false);
     memcpy(w->reply, &v.h, sizeof(v.h));
-    return p36_rpc_send(fd, QS3_RESULT_T, w->reply, sizeof(v.h) + body, NULL) != 0;
+    const bool large = v.h.n_tok > 16u;     /* the next step runs while it is sent */
+    if (!qs_io_send(&w->io, QS3_RESULT_T, w->reply, sizeof(v.h) + body, large)) return 1;
+    if (large) { uint8_t *const b = w->reply; w->reply = w->sent; w->sent = b; }
+    return 0;
 }
 
 static int32_t on_create(qs_worker *w, const uint8_t *buf) {
@@ -129,79 +129,27 @@ static int32_t on_rewind(qs_worker *w, const uint8_t *buf) {
     return 0;
 }
 
-static int on_frame(qs_worker *w, int fd, uint32_t type, const uint8_t *buf, size_t len) {
-    if (type == QS3_STEP) return on_step(w, fd, buf, len);
-    if (type == QS3_CREATE && len == sizeof(qs3_create)) return send_code(fd, QS3_RESULT, on_create(w, buf));
-    if (type == QS3_FREE && len == sizeof(uint32_t)) return send_code(fd, QS3_RESULT, on_free(w, buf));
-    if (type == QS3_SNAPSHOT && len == sizeof(qs3_snap_req)) return send_code(fd, QS3_RESULT, on_snapshot(w, buf, false));
-    if (type == QS3_ROLLBACK && len == sizeof(qs3_snap_req)) return send_code(fd, QS3_RESULT, on_snapshot(w, buf, true));
-    if (type == QS3_SPEC_REWIND && len == sizeof(qs3_spec_ctl)) return send_code(fd, QS3_RESULT, on_rewind(w, buf));
+static int on_frame(qs_worker *w, uint32_t type, const uint8_t *buf, size_t len) {
+    if (type == QS3_STEP) return on_step(w, buf, len);
+    if (type == QS3_CREATE && len == sizeof(qs3_create)) return send_code(w, QS3_RESULT, on_create(w, buf));
+    if (type == QS3_FREE && len == sizeof(uint32_t)) return send_code(w, QS3_RESULT, on_free(w, buf));
+    if (type == QS3_SNAPSHOT && len == sizeof(qs3_snap_req)) return send_code(w, QS3_RESULT, on_snapshot(w, buf, false));
+    if (type == QS3_ROLLBACK && len == sizeof(qs3_snap_req)) return send_code(w, QS3_RESULT, on_snapshot(w, buf, true));
+    if (type == QS3_SPEC_REWIND && len == sizeof(qs3_spec_ctl)) return send_code(w, QS3_RESULT, on_rewind(w, buf));
     fprintf(stderr, "p36-qstage: frame type %u with %zu bytes refused\n", type, len);
-    return send_code(fd, QS3_ERR, QS3_E_FRAME);
+    return send_code(w, QS3_ERR, QS3_E_FRAME);
 }
 
-/* Payload length of the next frame, from the frame header, without taking it. 1 = there, 0 = not all of the header yet, -1 = closed
- * or broken. wait: as long as it takes for the first byte, then QS_HEADER_MS for the rest, and 0 becomes -1. */
-#define QS_HEADER_MS 120000                 /* the limit of p36_rpc_recv for one frame */
-static int next_frame_len(int fd, bool wait, size_t *len) {
-    struct pollfd p = { fd, POLLIN, 0 };
-    while (wait && poll(&p, 1, -1) < 0) if (errno != EINTR) return -1;
-    for (int ms = 0; ; ms++) {
-        uint32_t hdr[3];
-        struct pollfd gone = { fd, POLLRDHUP, 0 };
-        const bool end = poll(&gone, 1, 0) > 0;   /* closed. Asked first: what came before that is there now */
-        const ssize_t r = recv(fd, hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
-        if (r == (ssize_t)sizeof(hdr)) { *len = ntohl(hdr[2]); return 1; }
-        if (end || r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
-        if (!wait) return 0;
-        if (ms >= QS_HEADER_MS) return -1;
-        (void)poll(NULL, 0, 1);             /* the socket stays readable, so poll cannot wait for the other bytes */
-    }
-}
-
-/* Serve one connection until it closes. Frames that still wait are dropped then. Version 1 keeps one frame at a time, so the order
- * is strict. */
+/* Serve one connection until it closes. Frames that still wait are dropped then. */
 static void serve(qs_worker *w, int fd) {
-    qs_frame q[QS_QUEUE_MAX];
-    qs_qent pq[QS_QUEUE_MAX];
-    const int most = w->version >= 2u ? QS_QUEUE_MAX : 1;
-    int n = 0;
-    size_t tail = 0, queued = 0;            /* end of the last frame, and the bytes of all frames without the holes */
-    for (;;) {
-        /* wait for a frame when there is none, then take what has arrived, but never let a decode step wait for more of them */
-        while (n < most && !qs_has_runnable_prio(pq, n)) {
-            size_t need = 0, got = 0;
-            const int there = next_frame_len(fd, n == 0, &need);
-            if (there < 0) goto out;
-            if (there == 0) break;
-            if (!qs_ra_fits(tail, need, QS_ARENA_BYTES) && qs_ra_fits(queued, need, QS_ARENA_BYTES)) {   /* close the holes */
-                tail = 0;
-                for (int j = 0; j < n; j++) { memmove(w->arena + tail, w->arena + q[j].off, q[j].len); q[j].off = tail; tail += q[j].len; }
-            }
-            if (!qs_ra_fits(tail, need, QS_ARENA_BYTES)) {
-                if (n > 0) break;           /* full: run something first */
-                fprintf(stderr, "p36-qstage: a frame of %zu bytes is too large\n", need);
-                goto out;
-            }
-            uint32_t type = 0;
-            const int r = p36_rpc_recv(fd, &type, w->arena + tail, QS_ARENA_BYTES - tail, &got, NULL);
-            if (r != 0) { fprintf(stderr, "p36-qstage: receive failed: %s\n", p36_rpc_strerror(r)); goto out; }
-            qs3_step h; memset(&h, 0, sizeof(h));
-            if (type == QS3_STEP && got >= sizeof(h)) memcpy(&h, w->arena + tail, sizeof(h));
-            q[n] = (qs_frame){ tail, got, type };
-            pq[n] = (qs_qent){ .type = type, .slot = h.slot, .flags = h.flags };
-            tail += got; queued += got; n++;
-        }
-        const int k = qs_pick(pq, n);
-        const int stop = on_frame(w, fd, q[k].type, w->arena + q[k].off, q[k].len);
-        queued -= q[k].len;
-        n--;
-        memmove(q + k, q + k + 1, (size_t)(n - k) * sizeof(q[0]));
-        memmove(pq + k, pq + k + 1, (size_t)(n - k) * sizeof(pq[0]));
-        tail = n > 0 ? q[n - 1].off + q[n - 1].len : 0u;
+    if (!qs_io_start(&w->io, fd, w->arena, QS_ARENA_BYTES, w->version < 2u)) { fprintf(stderr, "p36-qstage: cannot start a thread\n"); return; }
+    for (int k; (k = qs_io_next(&w->io)) >= 0; ) {
+        const qs_frame f = w->io.q[k];      /* the reader only appends */
+        const int stop = on_frame(w, f.type, w->arena + f.off, f.len);
+        qs_io_done(&w->io, k);
         if (stop) break;
     }
-out:
+    qs_io_stop(&w->io, true, true);
     for (uint32_t i = 0; i < QS3_MAX_SLOTS; i++) slot_close(&w->slot[i]);
 }
 
@@ -241,12 +189,15 @@ static int run(qs_worker *w, const char *ip, int port, qs3_hello mine) {
 }
 
 static int usage(FILE *fp, int rc) {
-    fprintf(fp, "Usage: p36-qstage worker --model FILE --cut A [--end B] --listen IP:PORT [--ctx N]\n"
+    fprintf(fp, "Usage: p36-qstage worker --model FILE --cut A [--end B] --listen IP:PORT [--ctx N] [--ple-file FILE]\n"
+                "       [-ctk TYPE] [-ctv TYPE]\n"
                 "Worker of the experimental pool (docs/exp/README.md).\n"
                 "  --model FILE        the same file as on the coordinator\n"
                 "  --cut A, --end B    run layers [A,B). Default end: the last layer\n"
                 "  --listen IP:PORT    address for the coordinator, no authentication\n"
-                "  --ctx N             tokens per session. Default: 4096\n");
+                "  --ctx N             tokens per session. Default: 4096\n"
+                "  --ple-file FILE     the file with the n-gram table, only for the worker that runs layer 1\n"
+                "  -ctk TYPE, -ctv TYPE  type of the KV cache, the same as on the coordinator\n");
     return rc;
 }
 
@@ -260,6 +211,9 @@ static bool number(const char *s, uint32_t *out) {
 int main(int argc, char **argv) {
     const char *model = NULL, *addr = NULL;
     uint32_t cut = 0, end = 0, ctx = 4096, port = 0;
+    bool ctk_given = false, ctv_given = false;
+    p36_kv_cache_type ctk = p36_default_kv_cache_type_k(P36_BACKEND_VULKAN, false);
+    p36_kv_cache_type ctv = p36_default_kv_cache_type_v(P36_BACKEND_VULKAN, false);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(stdout, 0);
     if (argc < 2 || strcmp(argv[1], "worker")) return usage(stderr, 2);
     for (int i = 2; i < argc; i += 2) {
@@ -270,6 +224,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--cut")) ok = number(v, &cut);
         else if (!strcmp(k, "--end")) ok = number(v, &end) && end > 0u;
         else if (!strcmp(k, "--ctx")) ok = number(v, &ctx) && ctx > 0u;
+        else if (!strcmp(k, "-ctk")) ok = ctk_given = p36_parse_kv_cache_type(v, &ctk);
+        else if (!strcmp(k, "-ctv")) ok = ctv_given = p36_parse_kv_cache_type(v, &ctv);
+        else if (!strcmp(k, "--ple-file")) p36_engine_ple_file(v);
         else ok = false;
         if (!ok) { fprintf(stderr, "p36-qstage: unknown option or bad value: %s %s\n", k, v); return 2; }
     }
@@ -286,6 +243,10 @@ int main(int argc, char **argv) {
     opt.stage_il_start = cut;
     opt.stage_il_end = end ? end : UINT32_MAX;
     opt.stage_drop_head = true;
+    opt.warm_weights = true;                /* load the weights now, not in the first request */
+    opt.cache_type_k = ctk;
+    opt.cache_type_v = ctv;
+    p36_engine_kv_types_given(ctk_given, ctv_given);
     qs_worker w; memset(&w, 0, sizeof(w));
     if (p36_engine_open(&w.e, &opt) != 0) return 1;
     const uint32_t n_layer = (uint32_t)p36_engine_n_layer(w.e);
@@ -297,13 +258,14 @@ int main(int argc, char **argv) {
         w.toks = malloc(QS3_MAX_CHUNK * sizeof(int32_t));
         w.in = malloc(rows);
         w.reply = malloc(sizeof(qs3_step) + rows);
+        w.sent = malloc(sizeof(qs3_step) + rows);
         w.arena = malloc(QS_ARENA_BYTES);
         rc = 1;
-        if (w.toks && w.in && w.reply && w.arena)
+        if (w.toks && w.in && w.reply && w.sent && w.arena)
             rc = run(&w, ip, (int)port, qs3_make_hello(p36_rpc_model_fingerprint(model), n_layer, w.width, cut, w.end, ctx));
         else fprintf(stderr, "p36-qstage: out of memory\n");
     }
-    free(w.toks); free(w.in); free(w.reply); free(w.arena);
+    free(w.toks); free(w.in); free(w.reply); free(w.sent); free(w.arena);
     p36_engine_close(w.e);
     return rc;
 }

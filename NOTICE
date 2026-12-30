@@ -73,6 +73,9 @@ The codebook of the trellis formats (vulkan/exp/trellis_codebook.inc) is copied
 from ggml/src/ggml-common.h of https://github.com/agentionai/llama.cpp, commit
 dc255f2a4b6e4211b555b0c05260b2523281f314, under the MIT license above:
 Copyright (c) 2023-2026 The ggml authors.
+From the same commit and under the same license: the hash of the n-gram table in
+src/exp/qfn/qfn_table.inc and the order of the calculation of a layer in
+src/exp/qfn, and the context lines in tests/exp/qfn_reference.patch.
 
 Other bundled components (linenoise, rax, iris image decoders, Vulkan headers,
 evaluation data) keep the licenses stated in their own files and in

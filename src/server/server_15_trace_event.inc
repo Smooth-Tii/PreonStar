@@ -490,8 +490,10 @@ static int text_mark_limit(const request *r, bool qpool, int live, int common) {
     return common > 0 && common < live && text_marks_enabled(r, qpool) ? common : 0;
 }
 
+P36X(static bool p36x_no_mark(const server *s, const char *ctx_tag);)
 static void server_mark_session(server *s, server_slot *slot, bool pinned, const char *ctx_tag) {
     if (!s || !slot || !slot->session) return;
+    P36X(if (p36x_no_mark(s, ctx_tag)) return;)
     if (!server_prefill_enter(s, slot)) return;
     const int mrc = p36_session_mark_pinned(slot->session, pinned);
     server_prefill_leave(s);
@@ -515,9 +517,14 @@ static int server_text_rollback(server *s, server_slot *slot, const request *r, 
     return pos;
 }
 
+P36X(static bool p36x_pool_runs(const server *s);)
+P36X(static int p36x_sync_marked(server *s, server_slot *slot, const p36_tokens *prompt, int cur_pos, char *err, size_t errlen);)
+P36X(static int p36x_checkpoint_rollback(server *s, server_slot *slot, const request *r, int live, int common, int prompt_len);)
+
 static int server_checkpoint_rollback(server *s, server_slot *slot, const request *r,
                                       int live, int common, int prompt_len) {
     if (!s || !slot || !r) return 0;
+    P36X(if (p36x_pool_runs(s)) return p36x_checkpoint_rollback(s, slot, r, live, common, prompt_len);)
     if (!s->qpool) return server_text_rollback(s, slot, r, live, common);
     if (!r->qwen4 || r->image_count || r->cache_prompt_off || common <= 0 || common >= live || prompt_len <= 1)
         return 0;
@@ -577,6 +584,7 @@ static int server_session_sync_marked_ex(server *s, server_slot *slot, const p36
             server_mark_session(s, slot, true, "system");
     }
 
+    P36X(if (allow_marks && p36x_pool_runs(s)) return p36x_sync_marked(s, slot, prompt, cur_pos, err, errlen);)
     if (mark > 0 && mark <= prompt->len) {
         int rc = server_sync_span_with_periodic_marks(s, slot, prompt, cur_pos, mark,
                                                       allow_marks, err, errlen);
@@ -718,6 +726,7 @@ static int server_eval_token(server *s, server_slot *slot, int token,
     slot->decode_pending = true;
     s->decode_pending++;
     pthread_cond_broadcast(&s->model_cv);
+    P36X(p36_pool_decode_wake(s->engine);)
     while ((!slot->decode_done && !g_stop_requested) || slot->decode_in_flight) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }

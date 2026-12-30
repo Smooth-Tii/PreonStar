@@ -1,5 +1,6 @@
 /* TCP transport for stage-to-stage RPC.  See p36_rpc.h. */
 #include "p36_rpc.h"
+#include "exp/pool/pool_awake.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -69,6 +70,7 @@ static int wait_fd(int fd, short events, int64_t deadline, const p36_rpc_opts *o
         int64_t left = deadline - now_ms();
         if (left <= 0) return P36_RPC_E_TIMEOUT;
         struct pollfd p = { fd, events, 0 };
+        P36X(if (pool_poll_awake(&p, 1, left > TICK_MS ? TICK_MS : (int)left) > 0) return 0;)
         int r = poll(&p, 1, left > TICK_MS ? TICK_MS : (int)left);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -680,3 +682,6 @@ uint64_t p36_rpc_model_fingerprint(const char *path) {
     if (r.bad) return 0;
     return r.h ? r.h : 1;                                          /* 0 is reserved for "cannot fingerprint" */
 }
+#ifdef P36X_ON
+#include "exp/pool/pool_awake.inc"
+#endif

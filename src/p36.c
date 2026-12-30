@@ -40,6 +40,8 @@
 #include "core_qwen4_stage.inc"
 #include "core_qwen4_stage_snap.inc"
 #include "core_qwen4_pool.inc"        /* Qwen4 BCQ pool coordinator (--qpool), the p36_pool_* calls of p36.h */
-#ifdef P36X_ON
+#if defined(P36_EXPERIMENTAL_POOL) && !defined(P36_NO_GPU)
 #include "exp/qfn/trellis_core.inc"
+#include "exp/pool/pool_stage.inc"
+#include "exp/pool/pool_client.inc"
 #endif

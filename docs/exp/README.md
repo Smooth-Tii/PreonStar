@@ -11,23 +11,38 @@ default: without the flag nothing of it is compiled, and the programs are the on
 
 ## What this part has
 
-The build flag, the wire protocol and the worker. There is no coordinator in the server yet, and the worker has no real model yet: it runs a
-small stand-in that computes checkable rows, and it refuses every other file. The server hooks and the first model come in the next part.
+The build flag, the wire protocol, the worker, and the coordinator in `p36-server`, with one model: Qwen3.8-Flash-Next (QFN) as Gyro-S, on Vulkan,
+on two or more boards. The requests run through the scheduler of `--qpool`.
+Images, draft models, chats on disk and BCQ files do not run over this pool. The server refuses the options for them.
 
 | path | content |
 |---|---|
 | `src/exp/exp.mk` | build rules and tests, included once by the Makefile |
 | `src/exp/tree.mk`, `scripts/exp/tree.sh` | the separate build folder, a tree of links to the source |
 | `src/exp/pool/p36_qstage_proto_v3.h` | the wire protocol |
-| `src/exp/pool/p36_qstage.c` | the worker `p36-qstage` |
-| `src/exp/pool/qstage_stand_in.c` | the stand-in model, behind the engine calls in `src/exp/p36x.h` |
+| `src/exp/pool/p36_qstage.c`, `p36_qstage_io.h` | the worker `p36-qstage`, and its socket with two threads |
+| `src/exp/pool/pool_awake.h`, `pool_awake.inc` | waiting for the other boards without sleep, in `src/p36_rpc.c` |
+| `src/exp/pool/pool_chain.inc` | the coordinator: connections, steps under way, marks. It knows only the calls of `p36x.h` |
+| `src/exp/pool/pool_client.inc` | the sessions of `src/p36.c` on this coordinator |
+| `src/exp/pool/pool_server.inc` | the options and the start in `p36-server` |
+| `src/exp/p36x.h` | the engine calls of the pool |
+| `src/exp/pool/pool_stage.inc` | these calls for a QFN model |
+| `src/exp/qfn/qfn_model.inc` | the check of a QFN file, and the loader. It reads only the own layers |
+| `src/exp/qfn/qfn_table.inc` | the reader of the n-gram table |
+| `src/exp/qfn/qfn_runtime.inc` | the memory of a chat, the loop over the layers, the marks to go back to |
+| `src/exp/p36x_hook.h`, `p36x_core.h`, `p36x_server.h` | the hooks in `src/core` and `src/server`: `P36X(...)`, one call each, empty without the flag |
+| `src/exp/pool/qstage_stand_in.c` | a stand-in for the engine, for the test of the worker without a GPU |
+| `tests/exp/test_pool_awake.c` | a wait stays awake after a frame, and only then |
 | `tests/exp/test_qstage_wire.c` | the frame checks |
-| `tests/exp/test_qstage_worker.c` | the real program over TCP on one host: one worker, and two in a chain |
+| `tests/exp/test_qstage_worker.c` | the worker with the stand-in, over TCP on one host: one worker, and two in a chain |
+| `tests/exp/test_pool_chain.c` | the coordinator with one to four of these workers: two chats at once, going back, a worker that dies and comes back |
+| `tests/exp/test_qfn_model.c` | header, tensor list, table reader, own layers and refusals, on small made-up files. With `--gpu`, not in `check-exp`: the state of 12 layers is right after a way back |
+| `tests/exp/qfn_layers.c`, `qfn_reference.*` | every layer against the original program, on real weights |
+| `tests/exp/pool_text.c`, `pool_one_board.sh` | the text of a small real file over the pool against its text in one process |
 
 ## Gyro experts
 
 The first part of Qwen3.8-Flash-Next Gyro-S: its weight formats TQK6 and TQK7, and the routed experts on Vulkan, 2560 to 640 to 2560, up to 512 experts.
-**No model runs with it yet, the layers around them come next.** Its file still ends with a message of main: `block_count=40, got 48`.
 The public file has TQ1_0 in its name, but holds TQK6 and TQK7. This is not the `ptq1_0` of main. Gyro-L has other formats and is not supported.
 
 | path | content |
@@ -58,7 +73,7 @@ The test needs no model. Without options it needs no GPU and is part of `check-e
 ## The other parts of a QFN layer
 
 `src/exp/qfn/p36_qfn_kernels.h` has one call for each part of a Qwen3.8-Flash-Next layer, `qfn_kernels_vk.inc` runs them on Vulkan. Weight types are
-those of Gyro-S. **No model calls them yet.** One token, and steps of 2 to 512 tokens, have kernels of their own:
+those of Gyro-S. One token, and steps of 2 to 512 tokens, have kernels of their own:
 
 | part | one token | more tokens |
 |---|---|---|
@@ -92,6 +107,69 @@ shaders, tests, scripts and third-party files, and the commands of `make all che
 
 ## The worker
 
-    p36-qstage worker --model FILE --cut A [--end B] --listen IP:PORT [--ctx N]
+    p36-qstage worker --model FILE --cut A [--end B] --listen IP:PORT [--ctx N] [--ple-file TABLE]
 
-It runs layers [A,B) for one coordinator at a time. There is no authentication and no encryption: listen on a trusted network only.
+It loads and runs layers [A,B) for one coordinator at a time. Every board needs the model file. There is no authentication and no encryption: listen on a trusted network only.
+
+## Run QFN on two or more boards
+
+One model file and the file of the n-gram table, for example
+
+- `Qwen3.8-Flash-Next-Gyro-S-TQ1_0-noPLE.gguf` from [agentionai/Qwen3.8-Flash-Next-Gyro-GGUF](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF)
+- the table from the same repository, or `Qwen3.8-Flash-Next-PLE-IQ4_NL.gguf` from [Delgon/Qwen3.8-Flash-Next-PLE-GGUF](https://huggingface.co/Delgon/Qwen3.8-Flash-Next-PLE-GGUF)
+
+Every board needs the model file and the same build. Only the board with layer 1 needs the table: board 1, if the first cut is 2 or more. The
+model has 48 layers. Three boards:
+
+    ./p36-qstage worker --model FILE --cut 12 --end 30 --listen IP2:9000        # board 2
+    ./p36-qstage worker --model FILE --cut 30 --listen IP3:9000                 # board 3
+    ./p36-server --vulkan -m FILE --ple-file TABLE --ctx 131072 --batched-session 3 \
+        --pool-connect IP2:9000,IP3:9000 --pool-cut 12,30        # board 1
+
+With other numbers of boards start one worker for each, and give one address and one cut for each, in the order of the layers. The order of the starts does not matter: the server waits for the workers,
+120 seconds or `--pool-budget-s`. K and V are Q8_0 without an option, other types are refused. The context comes from the server, the workers need
+no `--ctx`. The cuts are the first layers of the workers. Choose them so that every board has room for its layers and for the KV cache of all
+sessions.
+
+- The table stays on the drive, and every token reads 16 rows from random places. Put it on an NVMe drive. On another drive without moving parts it
+  runs slower and prints a warning, on a rotating disk it is refused.
+- `--ple-file` goes before a table inside the model file. A model in several parts (`-00001-of-00002.gguf`) is not supported: one file, and the table.
+- A copy with holes, as an unfinished download leaves it, is refused if the holes are in the layers of this board or in the table.
+- The very first request after a new build is slow, because the driver compiles the shaders. It keeps them, later starts do not wait.
+- Up to 8 sessions. Each user gets the next token as soon as it is there, and a long prompt runs in slices between these steps.
+- The next prompt of a chat goes on from the last common mark. There are three: behind the system prompt, in front of the last question of the
+  user, and behind that question or the last result of a tool. So a chat may leave out old reasoning, or change its last question. The same
+  prompt again reads the few tokens that open the answer, or up to 127 more when an older mark is that close: then no new one is set.
+  A mark takes about 2.5 MB of memory per layer and session.
+- The steps of a prompt depend only on the prompt and on what is cached, never on other users, and so does the text.
+- A worker that stops: running requests fail, and `/health` says `"qpool":"broken"`. Start the worker again. The next prompt connects to
+  it and is computed from its start.
+- `P36_RPC_SPIN_US=N` (0 to 100000, default 50000): while a chat writes, a board waits for the next step without sleep. That costs up to two
+  busy CPU cores per board, on board 1 up to one for each worker. N microseconds after the last frame they rest. 0 = always sleep, then each token takes longer.
+- `P36_QPOOL3_WINDOW=N` (0 to 8, default 3): how many prompt steps are under way besides the one on board 1. 3 was chosen with
+  three boards, more boards may want more.
+- `P36_SERVER_CONT_PREFILL_CHUNK=N`: tokens of one slice. The default is one prefill step, 512 for this model.
+
+## Tests with real weights on one GPU
+
+The whole model does not fit one board. `qfn_cut.py` makes a file of 3.5 GB with the first 4 layers and the head, from paths or links. It reads
+only what it needs. The text of such a file makes no sense, but every kind of layer is in it.
+
+    scripts/exp/qfn_cut.py MODEL TABLE cut.gguf
+    make P36_EXPERIMENTAL_POOL=1 p36-qstage tests/pool_text tests/qfn_layers
+    cd build-exp/on
+
+**The original.** `qfn_reference.cpp` runs the same tokens through the original program on the CPU and writes the numbers behind every layer. How to
+build it is in its first lines. `qfn_layers` compares: rounding stays below its limits, a missing step of the calculation does not.
+
+    ./tests/qfn_layers cut.gguf short.ref long.ref
+
+**The pool.** Worker and test program run on the same GPU, each loads only its own layers. The text must be that of one process.
+
+    tests/exp/pool_one_board.sh cut.gguf                # all steps
+    tests/exp/pool_one_board.sh cut.gguf whole two      # or some: whole, repeat, two, drafts, three, four, five
+    CUTS="1 2 3" tests/exp/pool_one_board.sh cut.gguf whole four          # four processes. For five make a file with --layers 8
+
+`drafts` puts wrong rows into some steps and drops them again. A step of three rows uses other kernels than a step of one row, so its text can
+differ from the one without drafts by rounding. The step runs twice, with different wrong rows: if something of them stayed in the state, the two
+texts would differ.

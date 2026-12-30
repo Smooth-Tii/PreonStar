@@ -2651,6 +2651,7 @@ static void usage(FILE *fp) {
         "  --pool-cut-end N\n"
         "      42 = ring: this node also runs layers 42 to 47 and the head, the worker runs the loop core only (even weight split, needs --pool-cut 6 and\n"
         "      a worker started with --cut 6 --cut-end 42). 48 or unset = single cut. Default: single cut\n"
+        P36X(P36X_POOL_HELP)
         "  --qpool HOST:PORT[,HOST:PORT]\n"
         "      Qwen4 BCQ pool coordinator: run layers [0,cut) here and the rest on one or two stage workers\n"
         "      (p36-qstage). The last worker holds the head, the sampler and MTP. Vulkan only. Not combined with\n"

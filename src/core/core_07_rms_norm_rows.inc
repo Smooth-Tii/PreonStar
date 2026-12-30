@@ -578,7 +578,7 @@ static void parse_tensors(p36_model *m, p36_cursor *c) {
             fprintf(stderr, "p36: unsupported tensor type %u for %.*s\n", t->type, (int)t->name.len, t->name.ptr);
             exit(1);
         }
-        if (t->type == P36_TENSOR_F16 && tensor_is_qwen4_ple_conv(t->name)) {
+        if (t->type == P36_TENSOR_F16 && tensor_is_qwen4_ple_conv(t->name) P36X(&& !p36x_qfn_file(m))) {
             t->from_f16 = true;
             t->type = P36_TENSOR_BF16;
         }

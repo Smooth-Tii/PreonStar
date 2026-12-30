@@ -389,6 +389,7 @@ static void test_text_marks(void) {
         TEST_ASSERT(MARK(note, n) == (want ? want : n));
     }
 #undef MARK
+    P36X(TEST_ASSERT(p36x_last_turn_works());)
 
     request r = {.qwen4 = true};
     TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 17);

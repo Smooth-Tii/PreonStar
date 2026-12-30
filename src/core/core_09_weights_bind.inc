@@ -67,6 +67,7 @@ static void weights_bind_qwen4(const p36_model *m) {
 static void weights_bind(p36_weights *w, const p36_model *m) {
     memset(w, 0, sizeof(*w));
     const bool qwen4 = g_p36_shape.variant == P36_VARIANT_QWEN4EXP;
+    P36X(if (p36x_qfn_bind(w, m)) return;)
     if (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) {
         w->token_embd = required_tensor(m, "token_embd.weight");
         w->output_norm = required_tensor(m, "output_norm.weight");
@@ -1091,6 +1092,7 @@ static bool p36_vulkan_prewarm_skip_tensor(const p36_engine *e, const p36_tensor
     if (e->stage_il_end > e->stage_il_start &&
         e->variant == P36_VARIANT_INKLING2_LOOP &&
         !p36_inkling2_tensor_in_stage(e, t)) return true;
+    P36X(if (p36x_not_in_stage(e, t)) return true;)
     int il = p36_weights_tensor_routed_layer(&e->weights, t);
     return e->ssd_streaming && il >= 0 && (uint32_t)il >= e->ssd_streaming_full_layers;
 }

@@ -376,6 +376,7 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.model_path = need_arg(&i, argc, argv, arg);
             cli_set.has_model = true;
             c.model_explicit = true;
+        P36X(} else if (p36x_pool_option(&i, argc, argv, arg)) {)
         } else if (!strcmp(arg, "--pool-connect")) {
             c.engine.pool_connect = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--pool-spare")) {
@@ -808,7 +809,7 @@ static server_config parse_options(int argc, char **argv) {
                        "(they roll sessions back or save engine state that also lives on the worker)");
             exit(2);
         }
-        if (c.engine.pool_cut != 0 && c.engine.pool_cut != 6 && c.engine.pool_cut != 42) {
+        if (P36X(!p36x_cut_waits_for_model() &&) c.engine.pool_cut != 0 && c.engine.pool_cut != 6 && c.engine.pool_cut != 42) {
             server_log(P36_LOG_DEFAULT, "p36-server: --pool-cut must be 6 or 42");
             exit(2);
         }
@@ -887,6 +888,7 @@ static server_config parse_options(int argc, char **argv) {
         c.engine.cache_type_k = p36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
         c.engine.cache_type_v = p36_default_kv_cache_type_v(c.engine.backend, c.engine.ssd_streaming);
+    P36X(p36x_pool_options_done(&c);)
     return c;
 }
 

@@ -389,6 +389,7 @@ int p36_session_mark(p36_session *s, char *err, size_t errlen) {
 int p36_session_mark_pinned(p36_session *s, bool pinned) {
     if (!s || !s->engine) return -EINVAL;
     if (s->engine->qpool) return p36_pool_mark_prompt(s, pinned);
+    P36X(if (p36x_session_on(s)) return p36x_pool_mark(s, pinned);)
     char err[256];
     return q4w_session_mark_impl(s, pinned, err, sizeof(err));
 }

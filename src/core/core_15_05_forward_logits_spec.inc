@@ -52,6 +52,7 @@ static bool p36_forward_tokens_vulkan(p36_session *s, const int *tokens, uint32_
     if (!s) return false;
     /* --qpool: layers [0,c1) here, the rest and the head on the workers. This engine holds no logits. */
     if (s->engine->qpool) return q4pool_forward(s, tokens, n_tok, pos0, compute_logits);
+    P36X(if (p36x_session_on(s)) return p36x_chain_forward(s, tokens, n_tok, pos0, compute_logits);)
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!p36_forward_tokens_vulkan_into(s,
                                         tokens,

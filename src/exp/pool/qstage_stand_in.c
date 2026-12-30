@@ -1,6 +1,5 @@
-/* The only model p36-qstage has in this part: a small stand-in without weights and without a GPU (qstage_stand_in.h). It makes the
- * worker a real program that the test can run over TCP. A real model file is refused. The engine takes its place in the next
- * part: these are the engine's own function names, so only the link line changes. */
+/* A stand-in for the engine, without weights and without a GPU (qstage_stand_in.h). tests/p36-qstage-stand-in is the worker linked
+ * with it, so the test runs the real worker over TCP on every host. These are the engine's own function names. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,13 +26,18 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     const size_t n = fread(b, 1, sizeof(b), f);
     fclose(f);
     if (n != STAND_IN_FILE_BYTES || memcmp(b, stand_in_file, n) != 0) {
-        fprintf(stderr, "p36-qstage: this build has no model for the pool yet, only the stand-in of tests/exp/test_qstage_worker.c\n");
+        fprintf(stderr, "p36-qstage: this is the test build, it runs only the stand-in model of tests/exp/test_qstage_worker.c\n");
         return 1;
     }
     *out = calloc(1, sizeof(**out));
     return *out ? 0 : 1;
 }
 void p36_engine_close(p36_engine *e) { free(e); }
+p36_kv_cache_type p36_default_kv_cache_type_k(p36_backend b, bool ssd) { (void)b; (void)ssd; return P36_KV_CACHE_F16; }
+p36_kv_cache_type p36_default_kv_cache_type_v(p36_backend b, bool ssd) { (void)b; (void)ssd; return P36_KV_CACHE_F16; }
+bool p36_parse_kv_cache_type(const char *s, p36_kv_cache_type *out) { (void)s; (void)out; return false; }
+void p36_engine_ple_file(const char *path) { (void)path; }
+void p36_engine_kv_types_given(bool k, bool v) { (void)k; (void)v; }
 int p36_engine_stage_width(p36_engine *e) { (void)e; return (int)STAND_IN_WIDTH; }
 int p36_engine_n_layer(p36_engine *e) { (void)e; return (int)STAND_IN_LAYERS; }
 
@@ -50,6 +54,10 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     *out = s;
     return 0;
 }
+void p36_session_invalidate(p36_session *s) {
+    s->pos = 0u;
+    for (uint32_t i = 0; i < QS3_SNAP_SLOTS; i++) s->snap_pos[i] = -1;
+}
 void p36_session_free(p36_session *s) {
     if (s) free(s->state);
     free(s);
@@ -57,12 +65,13 @@ void p36_session_free(p36_session *s) {
 
 int p36_qwen_stage_forward(p36_session *s, const int *tokens, uint32_t n_tok, uint32_t pos0, uint32_t il0, uint32_t il1,
                            const float *in_hidden, float *out_hidden, bool want_logits) {
+    static const float none[STAND_IN_WIDTH];     /* the first stage has no input rows */
     (void)il1;
     if (want_logits || pos0 != s->pos || n_tok > s->ctx - s->pos) return -1;
     if (tokens[0] == STAND_IN_SLOW) nanosleep(&(struct timespec){ .tv_nsec = 300000000L }, NULL);
     if (pos0 == 0u) s->state[0] = stand_in_start(il0);
     for (uint32_t i = 0; i < n_tok; i++)
-        s->state[pos0 + i + 1u] = stand_in_row(s->state[pos0 + i], tokens[i], pos0 + i, in_hidden + (size_t)i * STAND_IN_WIDTH,
+        s->state[pos0 + i + 1u] = stand_in_row(s->state[pos0 + i], tokens[i], pos0 + i, in_hidden ? in_hidden + (size_t)i * STAND_IN_WIDTH : none,
                                                out_hidden + (size_t)i * STAND_IN_WIDTH);
     s->pos = pos0 + n_tok;
     return 0;

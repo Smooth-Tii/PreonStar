@@ -1894,6 +1894,7 @@ out:
  * position). Returns the new position (> 0), 0 when the session was invalidated (a worker failed after S1 moved: restart
  * at 0), -1 when nothing was usable (nothing changed). */
 int p36_pool_rewind(p36_session *s, int keep) {
+    P36X(if (p36x_session_on(s)) return p36x_pool_rewind(s, keep);)
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
     if (!Q || s->q4p_slot < 0 || keep <= 0) return -1;
     int got = -1;
@@ -1922,6 +1923,7 @@ out:
 }
 
 int p36_pool_mark_prompt(p36_session *s, bool pinned) {
+    P36X(if (p36x_session_on(s)) return 0;)   /* p36x_sync_marked has set the marks */
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
     if (!s || !s->engine) return -EINVAL;
     if (!Q) return 0;
@@ -2045,7 +2047,7 @@ static bool q4pool_forward(p36_session *s, const int *tokens, uint32_t n_tok, ui
 
 bool p36_qpool_available(void) { return true; }
 
-bool p36_pool_decode_supported(p36_engine *e) { return q4p_of(e) != NULL; }
+bool p36_pool_decode_supported(p36_engine *e) { return q4p_of(e) != NULL P36X(|| p36x_chain_on(e)); }
 
 bool p36_pool_head_remote(p36_engine *e) { return q4p_of(e) != NULL; }
 
@@ -2088,6 +2090,7 @@ static int q4p_submit_one(q4p_pool *Q, p36_session *s, int token, char *err, siz
 }
 
 int p36_pool_decode_submit(p36_session *s, int token, char *err, size_t errlen) {
+    P36X(if (p36x_session_on(s)) return p36x_pool_submit(s, token, err, errlen);)
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
     if (!Q) { if (err && errlen) snprintf(err, errlen, "continuous decode needs --qpool"); return 1; }
     pthread_mutex_lock(&Q->op_mu);
@@ -2222,6 +2225,7 @@ static int q4p_submit_group(q4p_pool *Q, p36_session **ss, const int *tokens, ui
 static uint32_t q4p_cont_rows(q4p_pool *Q) { return Q->cont_n - Q->park_n; }
 
 int p36_pool_decode_submit_many(p36_engine *e, p36_session **ss, const int *tokens, int n, int *rc, char *errs, size_t errlen) {
+    P36X(if (p36x_chain_on(e)) return p36x_pool_submit_many(ss, tokens, n, rc, errs, errlen);)
     q4p_pool *Q = q4p_of(e);
     int ok = 0;
     for (int i = 0; i < n; i++) { rc[i] = 1; if (errs && errlen) errs[(size_t)i * errlen] = 0; }
@@ -2308,6 +2312,7 @@ int p36_pool_batch_want(p36_engine *e, int pending) {
 /* 1 = *out is the session whose step came back (call p36_pool_decode_finish next), 0 = nothing within timeout_ms,
  * -1 = the pool broke: every in-flight step is lost (the caller fails them). */
 int p36_pool_decode_wait_next(p36_engine *e, int timeout_ms, p36_session **out) {
+    P36X(if (p36x_chain_on(e)) return p36x_pool_wait_next(timeout_ms, out);)
     q4p_pool *Q = q4p_of(e);
     *out = NULL;
     if (!Q) return -1;
@@ -2515,6 +2520,7 @@ static int q4p_spec_finish(q4p_pool *Q, p36_session *s, char *err, size_t errlen
 /* Finish the step wait_next handed out: the local commit (the token goes into the checkpoint; the forward hook finds
  * the step done). A spec cycle (p36_pool_spec_submit) is finished here too and read with p36_pool_spec_take. */
 int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen) {
+    P36X(if (p36x_session_on(s)) return p36x_pool_finish(s, err, errlen);)
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
     if (!Q || s->q4p_slot < 0) { if (err && errlen) snprintf(err, errlen, "no continuous step to finish"); return 1; }
     pthread_mutex_lock(&Q->op_mu);
@@ -2538,6 +2544,7 @@ int p36_pool_decode_finish(p36_session *s, char *err, size_t errlen) {
 /* Interleaved prefill, before the slice that needs logits: handle what has arrived (non-blocking) and return the
  * prefill chunks still in flight (0 = settled, -1 = broken). */
 int p36_pool_prefill_settle(p36_engine *e) {
+    P36X(if (p36x_chain_on(e)) return p36x_pool_settle();)
     q4p_pool *Q = q4p_of(e);
     if (!Q) return 0;
     if (q4p_is_broken(Q)) return -1;
@@ -2939,6 +2946,7 @@ static bool q4pool_rewind_tail(p36_session *s, int pos) {
 }
 
 bool p36_pool_get_status(p36_engine *e, p36_pool_status *out) {
+    P36X(if (p36x_pool_status(e, out)) return true;)
     q4p_pool *Q = q4p_of(e);
     if (!Q || !out) return false;
     memset(out, 0, sizeof(*out));
@@ -2984,6 +2992,7 @@ void p36_pool_slot_info(p36_session *s, int *slot_out, uint32_t *remote_len_out,
     if (remote_len_out) *remote_len_out = 0u;
     if (mtp_end_out) *mtp_end_out = 0u;
     q4p_pool *Q = s ? q4p_of(s->engine) : NULL;
+    P36X(if (p36x_slot_info(s, slot_out, remote_len_out)) return;)
     if (!Q || s->q4p_slot < 0 || (uint32_t)s->q4p_slot >= QS_MAX_SLOTS) return;
     const uint32_t slot = (uint32_t)s->q4p_slot;
     if (slot_out) *slot_out = (int)slot;
@@ -3079,6 +3088,7 @@ int p36_session_reusable_prefix(p36_session *s, int common, int prompt_len) {
     if (common > prompt_len) common = prompt_len;
     if (common == live && prompt_len >= live) return live;
     if (s->engine->qpool) return q4p_reusable_prefix(s, common, prompt_len);
+    P36X(if (p36x_session_on(s)) return p36x_reusable_prefix(s, common, prompt_len);)
     if (s->engine->variant == P36_VARIANT_QWEN4EXP) return q4w_reusable_prefix(s, common, prompt_len);
     if (s->engine->variant == P36_VARIANT_MUSE_GLIMMER && p36_engine_uses_vulkan_runtime(s->engine)) {
         const int pos = common < prompt_len ? common : prompt_len - 1;

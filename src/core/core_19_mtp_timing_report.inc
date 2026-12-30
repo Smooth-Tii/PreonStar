@@ -1602,6 +1602,7 @@ void p36_session_rewind(p36_session *s, int pos) {
     s->spec_tail_valid = false;
     if (getenv("P36_LOOKUP_TIME")) fprintf(stderr, "rewind: FULL resync to pos=%d (len=%d tail_start=%u tail_commit=%d)\n", pos, s->checkpoint.len, s->spec_tail_start, s->spec_tail_commit);
     for (int i = 0; i < pos; i++) p36_tokens_push(&prefix, s->checkpoint.v[i]);
+    P36X(if (p36x_rewound(s, &prefix)) return;)
     if (s->engine && s->engine->qpool && pos > 1 && p36_pool_rewind(s, pos - 1) > 0) {
         /* --qpool: every stage rolled back to a snapshot before pos; evaluate the rest (at least one token) */
         if (p36_session_sync(s, &prefix, NULL, 0) != 0) p36_session_invalidate(s);

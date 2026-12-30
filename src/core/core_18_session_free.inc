@@ -1,6 +1,7 @@
 void p36_session_free(p36_session *s) {
     if (!s) return;
     p36_ink_pool_unregister(s->engine, s);
+    P36X(p36x_session_gone(s);)
     q4pool_unregister(s->engine, s);
     free(s->q4p_extra);
     s->engine->session_bytes -= s->reserved_context_bytes;
@@ -104,6 +105,7 @@ void p36_session_set_display_progress(p36_session *s, p36_session_progress_fn fn
 void p36_session_set_prefill_more(p36_session *s, bool more) {
 #ifndef P36_NO_GPU
     if (s && s->engine && s->engine->qpool) { s->q4p_more = more; return; }   /* Qwen4 pool: lazy prefill acks */
+    P36X(if (p36x_prefill_more(s, more)) return;)
     if (!s || !s->runtime || !s->engine || s->engine->variant != P36_VARIANT_INKLING2_LOOP) return;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     p36_inkling2_runtime *ink = (p36_inkling2_runtime *)rt->ink;
@@ -315,6 +317,7 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
         if (err && errlen) snprintf(err, errlen, "prompt exceeds context");
         return 1;
     }
+    P36X(p36x_before_sync(s);)
     if (!s->vision_state && s->checkpoint_valid &&
         prompt->len >= s->checkpoint.len &&
         !(s->logits_stale && prompt->len == s->checkpoint.len) &&
@@ -337,6 +340,7 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
             return p36_session_prefill_range(s, prompt, at, err, errlen);
         }
     }
+    P36X(if (p36x_went_back(s, prompt)) return p36_session_sync_inner(s, prompt, err, errlen);)
     if (p36_session_refuse_image_pads(s, prompt, 0, err, errlen))
         return 1;
     p36_session_reset_runtime(s);

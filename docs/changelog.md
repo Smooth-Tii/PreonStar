@@ -33,13 +33,13 @@
 - `--auto` with SealKV: disk and RAM KV cache keys now use the live engine's resolved KV cache types and prefill chunk instead of the pre-`--auto` options copy, and KV store failure logs now report the engine error before any leftover `errno` (#77).
 - The current `unsloth/Qwen4-35B-A3B-GGUF` files load (`expected 881 tensors, got 911`). They have the draft head inside as block 40,
   which is not used and not loaded into GPU memory, and `ple_conv1d` as F16, which the loader now converts to BF16.
-- `make P36_EXPERIMENTAL_POOL=1` (off by default) builds the first part of an experimental pool over several boards: the wire protocol and the
-  worker `p36-qstage`, with a stand-in model only. Without the flag the build is unchanged. See `docs/exp/README.md`.
+- `make P36_EXPERIMENTAL_POOL=1` (off by default) builds an experimental pool: `p36-server` with `--pool-connect` and one or more
+  `p36-qstage` workers run Qwen3.8-Flash-Next Gyro-S on Vulkan on two or more boards, text only. Without the flag the build is unchanged. See `docs/exp/README.md`.
 - The same flag builds the first part of Qwen3.8-Flash-Next Gyro-S: the formats TQK6 and TQK7 and fast Vulkan kernels for its routed
-  experts, one pair for steps up to 16 tokens and one for longer steps, with a test for one board. No model runs with it yet.
+  experts, one pair for steps up to 16 tokens and one for longer steps, with a test for one board.
 - `make P36_EXPERIMENTAL_POOL=1` also builds the kernels of the other parts of a Qwen3.8-Flash-Next layer: the mixer of the four streams, the
   n-gram block, the delta net, the sparse attention, the router with the shared expert, and the head. `tests/exp/test_qfn_kernels.c` compares each
-  with plain f64 code on the CPU. No model runs with them yet.
+  with plain f64 code on the CPU.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 

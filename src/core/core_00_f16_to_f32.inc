@@ -1267,6 +1267,7 @@ typedef struct {
     p36_gpu_tensor *mflashkv_v_stage;
     p36_gpu_tensor *mflashkv_slot_blk;
     uint32_t mflashkv_n_layers;
+    P36X(void *x;)
 } p36_vulkan_runtime;
 #endif
 
@@ -1454,8 +1455,10 @@ static uint32_t p36_default_gpu_prefill_cap(void) {
  * secondary guard: the 35B hybrid is GQA 8 and still crashed at 4096, so
  * the absolute cap is what actually prevents the observed failure.
  * P36_VK_PREFILL_CHUNK_UNSAFE=1 restores the unclamped value. */
+P36X(static bool p36x_qfn_step(uint32_t *rows);)
 static uint32_t p36_engine_clamp_prefill_cap(uint32_t cap) {
     static int warned;
+    P36X(if (p36x_qfn_step(&cap)) return cap;)
     if (!p36_gpu_device_is_gfx1013()) return cap;
     if (getenv("P36_VK_PREFILL_CHUNK_UNSAFE")) return cap;
     uint32_t limit = (g_p36_shape.variant == P36_VARIANT_INKLING2_LOOP) ? 1024u :

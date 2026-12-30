@@ -9,6 +9,7 @@
  *
  * Do not reorder these lines; the order is the program declaration order.
  */
+#include "exp/p36x_server.h"
 #include "server_00_stop_signal_handler.inc"
 #include "p36_power_hint.h"
 #include "p36_expertprof.h"
@@ -31,4 +32,7 @@
 #include "server_15a_answer_loop.inc"
 #include "server_16_generate_job.inc"
 #include "server_17_read_http_request.inc"
+#ifdef P36X_ON
+#include "exp/pool/pool_server.inc"
+#endif
 #include "server_18_parse_options.inc"

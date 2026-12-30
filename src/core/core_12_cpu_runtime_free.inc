@@ -355,6 +355,7 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
     if (!rt) return false;
     if (rt->ink) return p36_inkling2_vulkan_runtime_reset(rt);
     if (rt->mg) return p36_mg_vulkan_runtime_reset(rt);
+    P36X(if (rt->x) return p36x_qfn_runtime_reset(rt);)
     rt->inp_q8_valid = false;
     rt->q4_snap_gen++;   /* a reset invalidates every stage snapshot slot */
     state_bytes = state_dim * (rt->recur_state_f16 ? sizeof(uint16_t) : sizeof(float));
@@ -387,6 +388,7 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
         p36_mg_vulkan_runtime_free(rt);
         return;
     }
+    P36X(if (rt->x) { p36x_qfn_runtime_free(rt); return; })
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         p36_gpu_tensor_free(rt->full[il].k);
         p36_gpu_tensor_free(rt->full[il].v);
@@ -614,6 +616,7 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
     if (g_p36_shape.variant == P36_VARIANT_MUSE_GLIMMER) {
         return p36_mg_vulkan_runtime_create(ctx_size, prefill_cap);
     }
+    P36X(if (p36x_qfn_on()) return p36x_qfn_runtime_create(ctx_size, layer_lo, layer_hi);)
     if (layer_hi > P36_N_LAYER || layer_lo >= layer_hi) {
         layer_lo = 0;
         layer_hi = P36_N_LAYER;
@@ -1128,6 +1131,7 @@ static bool p36_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
                                           uint32_t need, uint32_t limit,
                                           uint32_t rows) {
     if (!rt || need > limit || rows > need) return false;
+    P36X(if (rt->x) return p36x_qfn_runtime_reserve(rt, need, limit, rows);)
     for (uint32_t il = rt->layer_lo; il < rt->layer_hi; il++) {
         p36_vulkan_full_attn_cache *c;
         uint32_t cap;

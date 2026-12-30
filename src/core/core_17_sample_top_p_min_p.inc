@@ -1186,6 +1186,7 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     config_validate_model(&e->model);
     hadamard_parse(&e->model);
     e->variant = g_p36_shape.variant;
+    P36X(if (p36x_stage_refused(e, opt)) return 1;)
     if (!p36_load_directional_steering(e)) {
         p36_engine_close(e);
         return 1;
@@ -1201,7 +1202,8 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     }
     vocab_load(&e->vocab, &e->model);
     weights_bind(&e->weights, &e->model);
-    if (e->variant == P36_VARIANT_QWEN4EXP && !p36_qwen4_open_ple(&e->model, opt->model_path)) {
+    P36X(if (p36x_qfn_files_refused(e, opt)) return 1;)
+    if (e->variant == P36_VARIANT_QWEN4EXP P36X(&& !p36x_qfn_on()) && !p36_qwen4_open_ple(&e->model, opt->model_path)) {
         p36_engine_close(e);
         return 1;
     }
@@ -1409,7 +1411,8 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
         }
     }
 #endif
-    if (opt->pool_connect && !p36_ink_pool_open(e, opt)) {
+    P36X(if (p36x_chain_refused(e, opt)) return 1;)
+    if (opt->pool_connect P36X(&& !p36x_chain_on(e)) && !p36_ink_pool_open(e, opt)) {
         p36_engine_close(e);
         return 1;
     }
@@ -1432,6 +1435,7 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
 void p36_engine_close(p36_engine *e) {
     if (!e) return;
     p36_ink_pool_close(e);
+    P36X(p36x_chain_close(e);)
     q4pool_close(e);
 #ifndef P36_NO_GPU
     p36_gpu_tensor_free(e->vision_gpu_buf);
@@ -1580,6 +1584,7 @@ const char *p36_engine_model_name(p36_engine *e) {
     if (e && e->variant == P36_VARIANT_CLOVER_35B_A3B) return "clover-35b-a3b";
     if (e && e->variant == P36_VARIANT_INKLING2_LOOP) return "inkling-2-mini";
     if (e && e->variant == P36_VARIANT_MUSE_GLIMMER) return "muse-glimmer-1.5-30b";
+    P36X(if (e && p36x_qfn_on()) return "qwen3.8-flash-next";)
     if (e && e->variant == P36_VARIANT_QWEN4EXP) return "qwen4-35b-a3b";
     return "qwen3.6-35b-a3b";
 }
@@ -1922,6 +1927,7 @@ int p36_session_create(p36_session **out, p36_engine *e, int ctx_size) {
     e->session_bytes += reserved;
     e->live_sessions++;
     s->q4p_slot = -1;
+    P36X(if (p36x_session_refused(e, s)) return 1;)
     if (e->pool && !p36_ink_pool_register(e, s)) {
         fprintf(stderr, "p36: the pool supports at most 8 sessions\n");
         p36_session_free(s);

@@ -24,7 +24,7 @@
 #define QS3_EMBD_MAX 10240u     /* floats per token between two stages */
 #define QS3_MAX_CHUNK 1024u     /* rows of one STEP */
 #define QS3_MAX_SLOTS 8u
-#define QS3_SNAP_SLOTS 2u       /* snapshots per session */
+#define QS3_SNAP_SLOTS 3u       /* snapshots per session */
 
 /* frame types */
 #define QS3_HELLO 30u

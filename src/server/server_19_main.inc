@@ -469,6 +469,7 @@ int main(int argc, char **argv) {
     s.batched_mode = cfg.batched_sessions > 0;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.qpool = cfg.engine.qpool_addr != NULL;
+    P36X(s.qpool |= p36x_pool_starts(&cfg, engine);)
     s.qpool_mtp_default = cfg.engine.qpool_mtp == 2;
     s.qpool_mtp_fill_always = cfg.engine.qpool_mtp_fill == 2;
     if (p36_mtp_load_parse(cfg.qpool_mtp_load ? cfg.qpool_mtp_load : "fixed", &s.qpool_mtp_load, NULL, 0) != 0)
@@ -588,7 +589,7 @@ int main(int argc, char **argv) {
                        "p36-server: MTP is disabled while multi-session batching is active");
         }
     }
-    if (s.qpool) {
+    if (s.qpool P36X(&& !p36x_pool_runs(&s))) {
         p36_pool_status ps;
         char lt[160];
         p36_mtp_load_format(&s.qpool_mtp_load, lt, sizeof(lt));

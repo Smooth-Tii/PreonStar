@@ -20,12 +20,12 @@ variables in launchers).
 | [1. User-facing / Runtime Config](#1-user-facing--runtime-config) | 38 |
 | [2. Performance & Kernel Tuning](#2-performance--kernel-tuning) | 160 |
 | [3. Diagnostics / Profiling / Fault Injection](#3-diagnostics--profiling--fault-injection) | 60 |
-| [4. Distributed (`p36-stage` / `--pool-connect` / `--qpool`)](#4-distributed-p36-stage----pool-connect----qpool) | 34 |
+| [4. Distributed (`p36-stage` / `--pool-connect` / `--qpool`)](#4-distributed-p36-stage----pool-connect----qpool) | 36 |
 | [5. Test / Internal](#5-test--internal) | 12 |
 | [6. Apparently Dead / Unused / Shadowed](#6-apparently-dead--unused--shadowed) | 4 |
-| **Total unique `getenv()` names** | **309** |
+| **Total unique `getenv()` names** | **311** |
 
-*Counting note (reconciled Wave 7+): 309 = every distinct env name read in `src/`, including 4 OS vars (`HOME`, `PATH`, `TMPDIR`, `XDG_CACHE_HOME`). The CI guard `scripts/check_env_vars.py` tracks the **305** non-OS names — 291 via direct literal calls plus 14 that only appear as ternary/identifier/snprintf-constructed arguments (12× `P36_VK_ACC_*` from the `p36_vk_acc_tab[]` keys in `src/vulkan/p36_vk_acc.h`, and `P36_SERVER_PREFILL_QUANTUM` / `P36_SERVER_MIXED_PREFILL_QUANTUM` from the ternary in `src/server/server_15_trace_event.inc`) — and fails if any of the 305 is missing here.*
+*Counting note (reconciled Wave 7+): 311 = every distinct env name read in `src/`, including 4 OS vars (`HOME`, `PATH`, `TMPDIR`, `XDG_CACHE_HOME`). The CI guard `scripts/check_env_vars.py` tracks the **307** non-OS names — 293 via direct literal calls plus 14 that only appear as ternary/identifier/snprintf-constructed arguments (12× `P36_VK_ACC_*` from the `p36_vk_acc_tab[]` keys in `src/vulkan/p36_vk_acc.h`, and `P36_SERVER_PREFILL_QUANTUM` / `P36_SERVER_MIXED_PREFILL_QUANTUM` from the ternary in `src/server/server_15_trace_event.inc`) — and fails if any of the 307 is missing here.*
 
 ---
 
@@ -405,6 +405,8 @@ variables in launchers).
 
 | Variable | Default | Effect | Source |
 |---|---|---|---|
+| `P36_QPOOL3_WINDOW` | `3` | Prefill steps under way on the experimental pool besides the one computed on the coordinator (`0..8`). Only with `make P36_EXPERIMENTAL_POOL=1` | `src/exp/pool/pool_chain.inc` |
+| `P36_RPC_SPIN_US` | `50000` | Microseconds after the last frame in which a waiting board of the experimental pool does not sleep, up to two busy CPU cores (`0..100000`, `0` = always sleep). Only with `make P36_EXPERIMENTAL_POOL=1` | `src/exp/pool/pool_awake.inc` |
 | `P36_QPOOL_BATCH` | on | `=0` disables decode batching in Qwen4 pool coordinator | `core_qwen4_pool:453` |
 | `P36_QPOOL_BATCH_MAX` | `QS_MAX_BATCH` | Caps max rows per Qwen4 pool decode batch | `core_qwen4_pool:455` |
 | `P36_QPOOL_BATCH_SPLIT` | `nw + 1` | Pipeline batch split factor across Qwen4 pool stages (`1..8`) | `core_qwen4_pool:458` |

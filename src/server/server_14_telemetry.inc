@@ -1297,7 +1297,9 @@ static bool send_slots(server *s, int fd, bool fail_on_no_slot) {
     return ok;
 }
 
+P36X(static bool p36x_stages_json(buf *b, const server *s, const p36_pool_status *ps);)
 static void append_qpool_stages_json(buf *b, const server *s, const p36_pool_status *ps) {
+    P36X(if (p36x_stages_json(b, s, ps)) return;)
     const uint32_t nl = ps->n_layers ? ps->n_layers : 40u;
     const uint32_t c0 = ps->nw >= 1 ? ps->cuts[0] : nl;
     const char *be = p36_backend_name(s->engine_opt.backend);

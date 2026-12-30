@@ -233,6 +233,7 @@ static void config_validate_model(const p36_model *m) {
          * p36_qwen4_open_ple.  Its pre-tokenizer is the qwen35 regex. */
         uint32_t split_no = 0;
         g_p36_shape = P36_SHAPE_QWEN4EXP;
+        P36X(p36x_qfn_shape(m);)
         if (model_get_u16(m, "split.no", &split_no) && split_no != 0) {
             fprintf(stderr, "p36: qwen4exp: pass the -00001-of-00002 shard as the model\n");
             exit(1);
