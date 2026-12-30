@@ -1,0 +1,34 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+/* cur = mean over the streams of xn * sigmoid(gate), and once more in fp16 (from qwen4_hc_collapse.comp). A wave of 32 reads whole
+ * cache lines (p36x_vk_wave32), the values do not depend on it. */
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Xn { float xn[]; };
+layout(std430, binding = 1) readonly buffer Gate { float gate[]; };
+layout(std430, binding = 2) writeonly buffer Cur { float cur[]; };
+layout(std430, binding = 3) writeonly buffer Half { float16_t h[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint streams;
+    uint width;
+} pc;
+
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n_tok * pc.width) return;
+    const uint t = idx / pc.width, i = idx % pc.width, res_dim = pc.streams * pc.width;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.streams; s++) {
+        const uint off = t * res_dim + s * pc.width + i;
+        acc += xn[off] * sigmoidf(gate[off]);
+    }
+    const float v = acc / float(pc.streams);
+    cur[idx] = v;
+    h[idx] = float16_t(v);
+}

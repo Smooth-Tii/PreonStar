@@ -1,0 +1,122 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+
+/* The best groups for a few tokens, each on up to 128 workgroups (qwen4_qsa_sel_mwg.comp, same result as qfn_select.comp). Grid: n_wg x tokens.
+ * One dispatch per pass:
+ *   0  count bits 31..21 of the keys       1  find that digit, count bits 20..10 of the keys that have it
+ *   2  the same for bits 9..0              3  find the limit, count the better and the equal keys of each workgroup      4  write
+ * The first table must be zero in front of pass 0. Pass 2 makes it zero again for the next step. */
+#include "qfn_select.glsl"
+
+layout(std430, binding = 3) buffer Scratch { uint scr[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint pos0;
+    uint stride;        /* scores per token */
+    uint pass;
+    uint n_wg;
+    uint chunk;         /* groups per workgroup, a multiple of 256 */
+} pc;
+
+/* words of a token in scr: the three tables, prefix and need of two passes and the limit, then two counts per workgroup */
+const uint H0 = 0u, H1 = 2048u, H2 = 4096u, ST = 5120u, WC = 5128u, SCR = 5384u;
+
+void resolve(uint at, uint n, uint need) {
+    uint hv[8];
+    for (uint j = 0u; j < n; j++) hv[j] = scr[at + (255u - thread()) * n + j];
+    find_digit(hv, n, need);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, w = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint pos = pc.pos0 + t, n_groups = (pos + 1u) >> 2u, sel_base = t * (TOP * 4u + 3u), base = t * SCR, srow = t * pc.stride;
+    if (n_groups <= TOP) {
+        if (pc.pass == 4u && w == 0u) write_all(t, sel_base, pos);
+        return;
+    }
+    const uint lo = w * pc.chunk, hi = min(n_groups, lo + pc.chunk);
+    if (lo >= n_groups) {               /* the token has fewer groups than the last one of the step */
+        if (pc.pass == 3u && tid < 2u) scr[base + WC + 2u * w + tid] = 0u;
+        return;
+    }
+
+    if (pc.pass <= 2u) {
+        uint shift = 21u, bins = 2048u, mask = 0u, prefix = 0u, to = H0;
+        if (pc.pass == 0u) {
+            if (w == 0u) for (uint i = tid; i < 3072u; i += 256u) scr[base + H1 + i] = 0u;
+        } else if (pc.pass == 1u) {
+            resolve(base + H0, 8u, TOP);
+            prefix = s_digit << 21u;
+            if (w == 0u && tid == 0u) {
+                scr[base + ST] = prefix;
+                scr[base + ST + 1u] = s_need;
+            }
+            shift = 10u; mask = 0xFFE00000u; to = H1;
+        } else {
+            const uint first = scr[base + ST], need = scr[base + ST + 1u];
+            resolve(base + H1, 8u, need);
+            prefix = first | (s_digit << 10u);
+            if (w == 0u) {
+                if (tid == 0u) {
+                    scr[base + ST + 2u] = prefix;
+                    scr[base + ST + 3u] = s_need;
+                }
+                for (uint i = tid; i < 2048u; i += 256u) scr[base + H0 + i] = 0u;
+            }
+            shift = 0u; bins = 1024u; mask = 0xFFFFFC00u; to = H2;
+        }
+        for (uint i = tid; i < bins; i += 256u) s_hist[i] = 0u;
+        barrier();
+        for (uint p = lo + tid; p < hi; p += 256u) {
+            const uint k = key_of(srow + p);
+            if ((k & mask) == prefix) atomicAdd(s_hist[(k >> shift) & (bins - 1u)], 1u);
+        }
+        barrier();
+        for (uint i = tid; i < bins; i += 256u) {
+            const uint v = s_hist[i];
+            if (v != 0u) atomicAdd(scr[base + to + i], v);
+        }
+        return;
+    }
+
+    if (pc.pass == 3u) {
+        const uint first = scr[base + ST + 2u], need = scr[base + ST + 3u];
+        resolve(base + H2, 4u, need);
+        const uint thresh = first | s_digit;
+        if (w == 0u && tid == 0u) scr[base + ST + 4u] = thresh;
+        uint a = 0u, b = 0u;
+        for (uint p = lo + tid; p < hi; p += 256u) {
+            const uint k = key_of(srow + p);
+            a += k > thresh ? 1u : 0u;
+            b += k == thresh ? 1u : 0u;
+        }
+        a = wg_sum(a);
+        b = wg_sum(b);
+        if (tid == 0u) {
+            scr[base + WC + 2u * w] = a;
+            scr[base + WC + 2u * w + 1u] = b;
+        }
+        return;
+    }
+
+    const uint thresh = scr[base + ST + 4u];
+    const uint a = tid < pc.n_wg ? scr[base + WC + 2u * tid] : 0u, b = tid < pc.n_wg ? scr[base + WC + 2u * tid + 1u] : 0u;
+    const uint n_strict = wg_sum(a), before_a = wg_sum(tid < w ? a : 0u), before_b = wg_sum(tid < w ? b : 0u);
+    if (scr[base + WC + 2u * w] != 0u || (scr[base + WC + 2u * w + 1u] != 0u && before_b < TOP - n_strict)) {
+        if (tid == 0u) {
+            s_out_strict = before_a;
+            s_out_tie = before_b;
+        }
+        barrier();
+        for (uint c = lo; c < hi; c += 256u) {
+            const uint p = c + thread();
+            const bool valid = p < hi;
+            const uint k = valid ? key_of(srow + p) : 0u;
+            write_groups(sel_base, p, valid && k > thresh, valid && k == thresh, n_strict);
+        }
+    }
+    if (w == 0u) write_tail(t, sel_base, pos, n_groups);
+}

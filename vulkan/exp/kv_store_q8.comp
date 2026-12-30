@@ -1,0 +1,90 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+/* kv_store_quant.comp for Q8_0 only, 8 blocks of 32 values at a time, one wave of 32 each (p36x_vk_wave32). Same bytes: the scale is the
+ * largest magnitude of a block, and the rest (fp64 divides, rounding, fp16 scale) is the same code. One workgroup per token.
+ * Then 256 threads write the row as whole words: an even number of blocks, up to 32, and rows that start on a word. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Cache { uint cache[]; };
+layout(set = 0, binding = 1) readonly buffer Src { float src[]; };
+
+layout(push_constant) uniform Push {
+    uint row_elems;
+    uint cache_row_bytes;
+    uint pos0;
+    uint n_tok;
+    uint qtype;   /* 1 */
+} pc;
+
+const uint QK = 32u;
+const uint MAX_BLK = 32u;
+const uint BLK_BYTES = 34u;
+
+shared uint sh_scale[MAX_BLK];
+shared uint sh_q[MAX_BLK * QK];
+
+int nearest_int(float f) {
+    precise float g = f + 12582912.0;  /* keep the fma contractor away */
+    return int(floatBitsToUint(g) & 0x007fffffu) - 0x00400000;
+}
+
+/* f32 -> f16 round-to-nearest-even, bit-matching p36_quant_f32_to_f16(). */
+uint f16_rte(float f) {
+    uint w = floatBitsToUint(f);
+    uint shl1 = w + w;
+    uint sign = w & 0x80000000u;
+    uint bias = shl1 & 0xff000000u;
+    if (bias < 0x71000000u) bias = 0x71000000u;
+    precise float base = abs(f) * uintBitsToFloat(0x77800000u);  /* 0x1.0p+112 */
+    base *= uintBitsToFloat(0x08800000u);                        /* 0x1.0p-110 */
+    base += uintBitsToFloat((bias >> 1) + 0x07800000u);
+    uint bits = floatBitsToUint(base);
+    uint nonsign = ((bits >> 13) & 0x7c00u) + (bits & 0xfffu);
+    return (sign >> 16) | (shl1 > 0xff000000u ? 0x7e00u : nonsign);
+}
+
+/* byte b of the packed row: 34-byte blocks, 2 bytes scale and 32 values */
+uint row_byte(uint b) {
+    const uint blk = b / BLK_BYTES, r = b % BLK_BYTES;
+    if (r < 2u) return (sh_scale[blk] >> (8u * r)) & 0xffu;
+    return sh_q[blk * QK + r - 2u];
+}
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = lid & 31u;
+    const uint tok = gl_WorkGroupID.y;
+    const uint src_base = tok * pc.row_elems;
+    const uint n_blocks = pc.row_elems / QK;
+
+    for (uint blk = gl_SubgroupID; blk < n_blocks; blk += 8u) {
+        const float v = src[src_base + blk * QK + lane];
+        float extreme = max(0.0, subgroupMax(abs(v)));
+        /* a block of only NaN gets a NaN scale, as in kv_store_quant.comp. Tested on the bits, not with isnan() */
+        if (subgroupAll((floatBitsToUint(v) & 0x7fffffffu) > 0x7f800000u)) extreme = uintBitsToFloat(0x7fc00000u);
+        /* fp64 divides: f32 division is 2.5 ulp on RADV, the host is exact */
+        float d = float(double(extreme) / 127.0);
+        /* 1/d must be taken from the f32 value. Without this no-op (qtype is 1, unknown to the compiler) RADV drops the
+         * round trip double(float(x)) and divides by the unrounded fp64 value: about 1 byte in 10^6 is then off by one.
+         * It holds only as long as qtype is a runtime push constant: never make it a constant, a define or a
+         * specialization constant. */
+        d = uintBitsToFloat(floatBitsToUint(d) ^ (pc.qtype - 1u));
+        const float id = d != 0.0 ? float(double(1.0) / double(d)) : 0.0;
+        precise float p = v * id;
+        int q = id != 0.0 ? nearest_int(p) : 0;
+        q = clamp(q, -128, 127);
+        sh_q[blk * QK + lane] = uint(q) & 0xffu;
+        if (lane == 0u) sh_scale[blk] = f16_rte(d) & 0xffffu;
+    }
+    barrier();
+
+    const uint n_words = n_blocks * BLK_BYTES / 4u;
+    const uint cache_base = ((pc.pos0 + tok) * pc.cache_row_bytes) / 4u;
+    for (uint i = lid; i < n_words; i += 256u) {
+        const uint b = i * 4u;
+        cache[cache_base + i] = row_byte(b) | (row_byte(b + 1u) << 8u) | (row_byte(b + 2u) << 16u) | (row_byte(b + 3u) << 24u);
+    }
+}

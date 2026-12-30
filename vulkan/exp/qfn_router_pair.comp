@@ -1,0 +1,102 @@
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* One token: the router (BF16, out_dim rows) and the scalar gate of the shared expert (F32, one row) in one dispatch.
+ * Workgroup x < out_dim is a row of matmul_bf16.comp, workgroup out_dim is matmul_f32_fast.comp with one output row. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+layout(set = 0, binding = 1) readonly buffer Input {
+    float x[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer Output {
+    float y[];
+};
+
+layout(set = 0, binding = 3) readonly buffer WeightsF32 {
+    vec4 wf[];
+};
+
+layout(set = 0, binding = 4) writeonly buffer ScalarOut {
+    float ys[];
+};
+
+layout(set = 0, binding = 5) readonly buffer InputVec4 {
+    vec4 x4[];
+};
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+} pc;
+
+shared float partial[256];
+shared float sh_sum[16];
+
+void main(void) {
+    uint row = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (row < pc.out_dim) {
+        uint wbase = row * pc.in_dim;
+        uint pair_count = (pc.in_dim + 1u) >> 1u;
+        float acc = 0.0;
+        for (uint pair = lid; pair < pair_count; pair += 256u) {
+            uint i = pair << 1u;
+            uint packed = w[(wbase + i) >> 1u];
+            float w0 = uintBitsToFloat((packed & 0xffffu) << 16u);
+            float w1 = uintBitsToFloat(packed & 0xffff0000u);
+            acc = fma(w0, x[i], acc);
+            if (i + 1u < pc.in_dim)
+                acc = fma(w1, x[i + 1u], acc);
+        }
+        partial[lid] = acc;
+        barrier();
+        for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+            if (lid < stride) partial[lid] += partial[lid + stride];
+            barrier();
+        }
+        if (lid == 0u)
+            y[row] = partial[0];
+    } else if (row == pc.out_dim) {
+        float acc = 0.0;
+        if (lid < 64u) {
+            uint n4 = pc.in_dim >> 2u;
+            const uint step = 64u;
+            uint i = lid;
+            for (; i + 3u * step < n4; i += 4u * step) {
+                vec4 w0 = wf[i];
+                vec4 x0 = x4[i];
+                vec4 w1 = wf[i + step];
+                vec4 x1 = x4[i + step];
+                vec4 w2 = wf[i + 2u * step];
+                vec4 x2 = x4[i + 2u * step];
+                vec4 w3 = wf[i + 3u * step];
+                vec4 x3 = x4[i + 3u * step];
+                acc += dot(w0, x0);
+                acc += dot(w1, x1);
+                acc += dot(w2, x2);
+                acc += dot(w3, x3);
+            }
+            for (; i < n4; i += step) {
+                acc += dot(wf[i], x4[i]);
+            }
+            acc = subgroupAdd(acc);
+        }
+        uint nsub = (64u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        if (nsub > 1u) {
+            if (lid < 64u && subgroupElect()) sh_sum[gl_SubgroupID] = acc;
+            barrier();
+            if (lid == 0u) {
+                for (uint i = 1u; i < nsub; i++) acc += sh_sum[i];
+            }
+        }
+        if (lid == 0u) ys[0] = acc;
+    }
+}

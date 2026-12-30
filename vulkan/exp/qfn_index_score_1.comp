@@ -1,0 +1,29 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+/* The scores of the index for a few tokens (qwen4_qsa_score_dec.comp): sum over the 4 heads of max(dot(query, pooled key), 0) / sqrt(128).
+ * 8 groups of 4 tokens x 32 lanes, a lane has 4 of the 128 values. Grid: groups / 8 x tokens. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Query { vec4 query[]; };
+layout(std430, binding = 1) readonly buffer Pooled { vec4 pooled[]; };
+layout(std430, binding = 2) writeonly buffer Scores { float scores[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint pos0;
+    uint heads;
+    uint width;         /* 128 */
+    uint stride;        /* scores per token */
+} pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, j = tid & 31u, t = gl_WorkGroupID.y;
+    const uint p = gl_WorkGroupID.x * 8u + (tid >> 5u);
+    const bool live = p < ((pc.pos0 + t + 1u) >> 2u);
+    const vec4 k = live ? pooled[p * 32u + j] : vec4(0.0);
+    float sum = 0.0;
+    for (uint h = 0u; h < 4u; h++) sum += max(subgroupClusteredAdd(dot(query[(t * 4u + h) * 32u + j], k), 32u), 0.0);
+    if (live && j == 0u) scores[t * pc.stride + p] = sum * inversesqrt(float(pc.width));
+}

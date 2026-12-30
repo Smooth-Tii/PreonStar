@@ -1,0 +1,47 @@
+#version 450
+
+/* Puts the pieces of qfn_attn_split.comp together: sum_s e^(m_s - M) acc_s / sum_s e^(m_s - M) l_s, times sigmoid(gate).
+ * One workgroup per query head and token, a thread per value. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PartBuf { float part[]; };   /* [t][kvh][split][gsz][258] */
+layout(std430, binding = 1) readonly buffer QgBuf { float qg[]; };       /* [t][h][512] */
+layout(std430, binding = 2) writeonly buffer OutBuf { float o[]; };      /* [t][h][256] */
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint n_head;
+    uint n_head_kv;
+    uint n_split;
+} pc;
+
+const uint PSTRIDE = 258u;
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint gsz = pc.n_head / pc.n_head_kv;
+    uint kvh = h / gsz;
+    uint hl = h % gsz;
+    uint base = ((t * pc.n_head_kv + kvh) * pc.n_split) * gsz;
+    float M = -3.402823466e38;
+    for (uint s = 0u; s < pc.n_split; s++) {
+        M = max(M, part[((base + s * gsz) + hl) * PSTRIDE + 256u]);
+    }
+    float num = 0.0;
+    float den = 0.0;
+    for (uint s = 0u; s < pc.n_split; s++) {
+        uint pb = ((base + s * gsz) + hl) * PSTRIDE;
+        float ls = part[pb + 257u];
+        if (ls > 0.0) {
+            float w = exp(part[pb + 256u] - M);
+            num += w * part[pb + d];
+            den += w * ls;
+        }
+    }
+    float g = qg[(t * pc.n_head + h) * 512u + 256u + d];
+    float v = den > 0.0 ? num / den : 0.0;
+    o[(t * pc.n_head + h) * 256u + d] = v / (1.0 + exp(-g));
+}

@@ -1,0 +1,222 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+/* Many rows x times a small Q6_K matrix: x fp16, sums f32, 32 rows x 64 tokens per workgroup. Same operands and the same chain of sums
+ * as dense_q6k_mmq.comp, whose tile of 64 x 128 leaves a matrix of 320 rows with fewer workgroups than the GPU has CUs.
+ * 128 threads with 4 rows x 4 tokens each. The loads of the next slice run while this one is computed. */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wb16[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(set = 0, binding = 3) readonly buffer B16 { uvec4 b16[]; };
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint blocks;
+    uint row_bytes;
+    uint type;
+    float scale;
+} pc;
+
+const uint TT = 4u;                     /* tokens per thread */
+const uint TP = TT / 2u;                /* token pairs per thread */
+const uint BM = 32u;                    /* rows per workgroup */
+const uint LR = BM / 4u;                /* lane rows (4 rows each) */
+const uint NT = LR * (64u / TT);        /* threads */
+const uint IA = BM * 4u / NT;           /* A staging items per thread (BM rows x 4 quarters) */
+const uint IB = 128u / NT;              /* B staging items per thread (32 token pairs x 4 k-quarters) */
+const uint BN = 64u;
+const uint BK = 32u;
+const uint B_STRIDE = 32u;              /* token pairs per k row */
+const uint A_BUF = BM * 8u;             /* f16vec4 per buffer: 2048 B */
+const uint B_BUF = BK * B_STRIDE;       /* f16vec2 per buffer: 4096 B */
+
+shared f16vec4 buf_a[2u * A_BUF];       /* 4096 B */
+shared f16vec2 buf_b[2u * B_BUF];       /* 8192 B */
+
+void main(void) {
+    uint lid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * BM;
+    uint tok0 = gl_WorkGroupID.y * BN;
+    uint lane_row = lid % LR;           /* 0..LR-1 -> 4 rows */
+    uint lane_tok = lid / LR;           /* 0..7 -> TT toks (TP pairs) */
+
+    uint out_row0 = row0 + lane_row * 4u;
+    uint out_tok0 = tok0 + lane_tok * TT;
+    uint tp0 = lane_tok * TP;
+    uint a_row_base = lane_row * 4u * 8u;
+    bool live = out_tok0 < pc.n_tok;
+
+    vec2 sum[4u * TP];
+    [[unroll]] for (uint i = 0u; i < 4u * TP; i++) sum[i] = vec2(0.0);
+
+    /* staging: 4*BM A items (BM rows x 4 quarters) and 128 B items
+     * (32 token pairs x 4 k-quarters); item i = lid + NT * j */
+    uint qtr = lid & 3u;
+    uint st_kq = lid & 3u;
+    uint b_kbase = 8u * st_kq;
+    bool okA[IA];
+    uint baseA[IA];
+    uint dstA0[IA];
+    uint dstA1[IA];
+    uint st_tp[IB];
+    bool okBa[IB];
+    bool okBb[IB];
+    uint baseBa[IB];
+    uint baseBb[IB];
+    [[unroll]] for (uint j = 0u; j < IA; j++) {
+        uint lr = (lid >> 2u) + (NT / 4u) * j;      /* 0..BM-1 */
+        uint rowA = row0 + lr;
+        okA[j] = rowA < pc.out_dim;
+        baseA[j] = okA[j] ? ((rowA * pc.row_bytes) >> 1u) : 0u;
+        uint swz = (lr >> 2u) & 7u;
+        dstA0[j] = lr * 8u + ((qtr * 2u + 0u) ^ swz);
+        dstA1[j] = lr * 8u + ((qtr * 2u + 1u) ^ swz);
+    }
+    [[unroll]] for (uint j = 0u; j < IB; j++) {
+        st_tp[j] = (lid >> 2u) + (NT / 4u) * j;     /* 0..31 */
+        uint ta = tok0 + 2u * st_tp[j];
+        okBa[j] = ta < pc.n_tok;
+        okBb[j] = ta + 1u < pc.n_tok;
+        baseBa[j] = ta * pc.blocks * 32u + st_kq;
+        baseBb[j] = (ta + 1u) * pc.blocks * 32u + st_kq;
+    }
+
+    /* prefetch registers: the raw words of one slice */
+    uint rq0[IA], rq1[IA], rh0[IA], rh1[IA];   /* ql0, ql1, qh0, qh1 */
+    uint rsc[IA];                              /* u16 holding the scale byte */
+    uint rd[IA];                               /* u16 d */
+    uvec4 rba[IB];
+    uvec4 rbb[IB];
+    [[unroll]] for (uint j = 0u; j < IA; j++) {
+        rq0[j] = 0u; rq1[j] = 0u; rh0[j] = 0u; rh1[j] = 0u; rsc[j] = 0u; rd[j] = 0u;
+    }
+    [[unroll]] for (uint j = 0u; j < IB; j++) { rba[j] = uvec4(0u); rbb[j] = uvec4(0u); }
+
+    uint total = pc.blocks * 8u;
+
+    /* load slice IT = qb * 8 + slice into the prefetch registers */
+#define P36_Q6T_LOAD(IT) { \
+        uint qb_ = (IT) >> 3u; \
+        uint sl_ = (IT) & 7u; \
+        uint hb_ = sl_ >> 2u; \
+        uint se_ = sl_ & 3u; \
+        uint sidx_ = sl_ * 2u + (qtr >> 1u); \
+        uint k_off = qb_ * 32u + sl_ * 4u; \
+        [[unroll]] for (uint j = 0u; j < IA; j++) { \
+            if (okA[j]) { \
+                uint blk16 = baseA[j] + 105u * qb_; \
+                uint ql16 = blk16 + hb_ * 32u + ((se_ & 1u) != 0u ? 16u : 0u) + qtr * 4u; \
+                uint qh16 = blk16 + 64u + hb_ * 16u + qtr * 4u; \
+                rq0[j] = uint(wb16[ql16 + 0u]) | (uint(wb16[ql16 + 1u]) << 16u); \
+                rq1[j] = uint(wb16[ql16 + 2u]) | (uint(wb16[ql16 + 3u]) << 16u); \
+                rh0[j] = uint(wb16[qh16 + 0u]) | (uint(wb16[qh16 + 1u]) << 16u); \
+                rh1[j] = uint(wb16[qh16 + 2u]) | (uint(wb16[qh16 + 3u]) << 16u); \
+                rsc[j] = uint(wb16[blk16 + 96u + (sidx_ >> 1u)]); \
+                rd[j] = uint(wb16[blk16 + 104u]); \
+            } \
+        } \
+        [[unroll]] for (uint j = 0u; j < IB; j++) { \
+            rba[j] = okBa[j] ? b16[baseBa[j] + k_off] : uvec4(0u); \
+            rbb[j] = okBb[j] ? b16[baseBb[j] + k_off] : uvec4(0u); \
+        } \
+    }
+
+    if (total > 0u) P36_Q6T_LOAD(0u)
+
+    for (uint it = 0u; it < total; it++) {
+        uint ab = (it & 1u) * A_BUF;
+        uint bb = (it & 1u) * B_BUF;
+        uint sl = it & 7u;
+        uint se = sl & 3u;
+        uint sidx = sl * 2u + (qtr >> 1u);
+
+        /* dequantize the prefetched slice into LDS[it & 1] */
+        [[unroll]] for (uint j = 0u; j < IA; j++) {
+            if (okA[j]) {
+                float d = unpackHalf2x16(rd[j]).x * pc.scale;
+                float ds = d * float(bitfieldExtract(int(rsc[j]), int((sidx & 1u) * 8u), 8));
+                uint qh_sh = 2u * se;
+                uint lo0 = se < 2u ? (rq0[j] & 0x0f0f0f0fu) : ((rq0[j] >> 4u) & 0x0f0f0f0fu);
+                uint lo1 = se < 2u ? (rq1[j] & 0x0f0f0f0fu) : ((rq1[j] >> 4u) & 0x0f0f0f0fu);
+                uint p0 = lo0 | (((rh0[j] >> qh_sh) & 0x03030303u) << 4u);
+                uint p1 = lo1 | (((rh1[j] >> qh_sh) & 0x03030303u) << 4u);
+                vec4 v0 = (vec4(float(p0 & 255u), float((p0 >> 8u) & 255u),
+                                float((p0 >> 16u) & 255u), float(p0 >> 24u)) - 32.0) * ds;
+                vec4 v1 = (vec4(float(p1 & 255u), float((p1 >> 8u) & 255u),
+                                float((p1 >> 16u) & 255u), float(p1 >> 24u)) - 32.0) * ds;
+                buf_a[ab + dstA0[j]] = f16vec4(v0);
+                buf_a[ab + dstA1[j]] = f16vec4(v1);
+            } else {
+                buf_a[ab + dstA0[j]] = f16vec4(0.0hf);
+                buf_a[ab + dstA1[j]] = f16vec4(0.0hf);
+            }
+        }
+        [[unroll]] for (uint j = 0u; j < IB; j++) {
+            uint tp = st_tp[j];
+            uvec4 a0 = rba[j];
+            uvec4 b0 = rbb[j];
+            f16vec2 va, vb;
+            va = unpackFloat2x16(a0.x); vb = unpackFloat2x16(b0.x);
+            buf_b[bb + (b_kbase + 0u) * B_STRIDE + tp] = f16vec2(va.x, vb.x);
+            buf_b[bb + (b_kbase + 1u) * B_STRIDE + tp] = f16vec2(va.y, vb.y);
+            va = unpackFloat2x16(a0.y); vb = unpackFloat2x16(b0.y);
+            buf_b[bb + (b_kbase + 2u) * B_STRIDE + tp] = f16vec2(va.x, vb.x);
+            buf_b[bb + (b_kbase + 3u) * B_STRIDE + tp] = f16vec2(va.y, vb.y);
+            va = unpackFloat2x16(a0.z); vb = unpackFloat2x16(b0.z);
+            buf_b[bb + (b_kbase + 4u) * B_STRIDE + tp] = f16vec2(va.x, vb.x);
+            buf_b[bb + (b_kbase + 5u) * B_STRIDE + tp] = f16vec2(va.y, vb.y);
+            va = unpackFloat2x16(a0.w); vb = unpackFloat2x16(b0.w);
+            buf_b[bb + (b_kbase + 6u) * B_STRIDE + tp] = f16vec2(va.x, vb.x);
+            buf_b[bb + (b_kbase + 7u) * B_STRIDE + tp] = f16vec2(va.y, vb.y);
+        }
+        /* One barrier per slice. LDS[it & 1] is written again in iteration
+         * it + 2, after the barrier of iteration it + 1, which every thread
+         * reaches only after its compute of iteration it. */
+        barrier();
+
+        if (it + 1u < total) P36_Q6T_LOAD(it + 1u)
+
+        if (live) [[unroll]] for (uint kp = 0u; kp < 8u; kp++) {
+            f16vec4 av4[4];
+            uint ak = kp ^ lane_row;
+            [[unroll]] for (uint r = 0u; r < 4u; r++)
+                av4[r] = buf_a[ab + a_row_base + r * 8u + ak];
+            [[unroll]] for (uint subk = 0u; subk < 2u; subk++) {
+                uint k = 2u * kp + subk;
+                f16vec2 be[TP];
+                f16vec2 bo[TP];
+                uint b_even = bb + (2u * k) * B_STRIDE + tp0;
+                uint b_odd  = b_even + B_STRIDE;
+                [[unroll]] for (uint tp = 0u; tp < TP; tp++) {
+                    be[tp] = buf_b[b_even + tp];
+                    bo[tp] = buf_b[b_odd + tp];
+                }
+                [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                    f16vec2 a = subk == 0u ? av4[r].xy : av4[r].zw;
+                    vec2 af = vec2(a);
+                    [[unroll]] for (uint tp = 0u; tp < TP; tp++)
+                        sum[r * TP + tp] = fma(vec2(af.x), vec2(be[tp]),
+                            fma(vec2(af.y), vec2(bo[tp]), sum[r * TP + tp]));
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        uint out_row = out_row0 + r;
+        if (out_row >= pc.out_dim) continue;
+        [[unroll]] for (uint t = 0u; t < TT; t++) {
+            uint tok = out_tok0 + t;
+            if (tok < pc.n_tok)
+                y[tok * pc.out_dim + out_row] = float((t & 1u) == 0u ?
+                    sum[r * TP + (t >> 1u)].x :
+                    sum[r * TP + (t >> 1u)].y);
+        }
+    }
+}

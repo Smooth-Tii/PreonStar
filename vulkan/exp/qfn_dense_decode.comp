@@ -1,0 +1,129 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "../p36_wg_reduce.glsl"
+
+/* One row x times a Q5_K or Q6_K matrix. x is fp16, every sum is f32. From dense_kquant_decode.comp, only the part for fp16 inputs.
+ * 64 lanes: 4 blocks of 256 weights at a time, a lane takes 16 weights of a block. The output rows must be a multiple of P36_ROWS.
+ *
+ *   P36_Q6K        Q6_K instead of Q5_K
+ *   P36_ROWS       rows per workgroup, 4 or 1
+ *   P36_PAIR       two matrices of the same size, one behind the other in y
+ *   P36_SWIGLU     two matrices, y = silu(first) * second */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef P36_Q6K      /* blocks of 210 bytes are not aligned to words */
+layout(set = 0, binding = 0) readonly buffer Weights { uint16_t w16[]; };
+#else
+layout(set = 0, binding = 0) readonly buffer Weights { uint w32[]; };
+#endif
+layout(set = 0, binding = 1) readonly buffer X16 { uint x16[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
+#if defined(P36_PAIR) || defined(P36_SWIGLU)
+layout(set = 0, binding = 3) readonly buffer Second { uint w32b[]; };
+uint second = 0u;
+#define W(i) (second == 0u ? w32[i] : w32b[i])
+#else
+#define W(i) w32[i]
+#endif
+
+layout(push_constant) uniform Push {
+    uint out_dim;       /* rows of one matrix */
+    uint blocks;
+    uint row_bytes;
+    uint silu;          /* Q6_K: 1 = y is silu(result) */
+    float scale;
+} pc;
+
+#ifdef P36_SWIGLU
+const uint ROWS = 2u;
+#else
+const uint ROWS = uint(P36_ROWS);
+#endif
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x, itid = lid & 15u;
+    uint first_row = gl_WorkGroupID.x * ROWS;
+#ifdef P36_PAIR
+    second = gl_WorkGroupID.x >= pc.out_dim ? 1u : 0u;
+    first_row -= second * pc.out_dim;
+#elif defined(P36_SWIGLU)
+    first_row = gl_WorkGroupID.x;
+#endif
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; r++) acc[r] = 0.0;
+
+#ifdef P36_Q6K
+    const uint half_block = itid >> 3u, sel = (itid >> 1u) & 3u, l0 = (itid & 1u) * 16u;
+    const uint ql_at = (half_block * 64u + ((sel & 1u) != 0u ? 32u : 0u) + l0) >> 1u, qh_at = (128u + half_block * 32u + l0) >> 1u;
+    const uint ql_shift = sel >= 2u ? 4u : 0u, qh_shift = 2u * sel;
+#else
+    const uint group = itid >> 1u, nshift = (group & 1u) * 4u;
+    const uint qh_off = 4u + (itid & 1u) * 4u, ql_off = 12u + (group >> 1u) * 8u + (itid & 1u) * 4u;
+#endif
+    for (uint b = lid >> 4u; b < pc.blocks; b += 4u) {
+        const uint xbase = b * 128u + 8u * itid;
+        uvec2 xw[4];
+        float xsum = 0.0;
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            xw[i] = uvec2(x16[xbase + 2u * i], x16[xbase + 2u * i + 1u]);
+            const vec2 v0 = unpackHalf2x16(xw[i].x), v1 = unpackHalf2x16(xw[i].y);
+            xsum += v0.x + v0.y + v1.x + v1.y;
+        }
+        [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+            float d = 0.0;
+#ifdef P36_Q6K
+            const uint at = (first_row + r) * (pc.row_bytes >> 1u) + 105u * b;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                const uint ql = uint(w16[at + ql_at + 2u * i]) | uint(w16[at + ql_at + 2u * i + 1u]) << 16u;
+                const uint qh = uint(w16[at + qh_at + 2u * i]) | uint(w16[at + qh_at + 2u * i + 1u]) << 16u;
+                const uint q = ((ql >> ql_shift) & 0x0f0f0f0fu) | (((qh >> qh_shift) & 0x03030303u) << 4u);
+                d += dot(vec4(float(q & 255u), float((q >> 8u) & 255u), float((q >> 16u) & 255u), float(q >> 24u)),
+                         vec4(unpackHalf2x16(xw[i].x), unpackHalf2x16(xw[i].y)));
+            }
+            const int sc = bitfieldExtract(int(uint(w16[at + 96u + (itid >> 1u)])), int((itid & 1u) * 8u), 8);
+            const float part = unpackHalf2x16(uint(w16[at + 104u])).x * float(sc) * (d - 32.0 * xsum);
+#else
+#ifdef P36_SWIGLU
+            const uint row = first_row;
+            second = r;
+#else
+            const uint row = first_row + r;
+#endif
+            const uint at = (row * pc.row_bytes + 176u * b) >> 2u;
+            const vec2 dm = unpackHalf2x16(W(at));
+            const uint s0 = W(at + 1u), s1 = W(at + 2u);
+            uint sc, mn;
+            if (group < 4u) {
+                const uint sh = group * 8u;
+                sc = (s0 >> sh) & 63u;
+                mn = (s1 >> sh) & 63u;
+            } else {
+                const uint sh = (group - 4u) * 8u, s2 = W(at + 3u);
+                sc = ((s2 >> sh) & 15u) | (((s0 >> (sh + 6u)) & 3u) << 4u);
+                mn = ((s2 >> (sh + 4u)) & 15u) | (((s1 >> (sh + 6u)) & 3u) << 4u);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                const uint q = ((W(at + ql_off + i) >> nshift) & 0x0f0f0f0fu) | (((W(at + qh_off + i) >> group) & 0x01010101u) << 4u);
+                d += dot(vec4(float(q & 255u), float((q >> 8u) & 255u), float((q >> 16u) & 255u), float(q >> 24u)),
+                         vec4(unpackHalf2x16(xw[i].x), unpackHalf2x16(xw[i].y)));
+            }
+            const float part = dm.x * float(sc) * d - dm.y * float(mn) * xsum;
+#endif
+            acc[r] = fma(1.0, part, acc[r]);
+        }
+    }
+
+#ifdef P36_SWIGLU
+    const float g = p36_wg_add(acc[0]) * pc.scale, u = p36_wg_add(acc[1]) * pc.scale;
+    if (lid == 0u) y[first_row] = (g / (1.0f + exp(-g))) * u;
+#else
+    [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+        const float v = p36_wg_add(acc[r]) * pc.scale;
+        if (lid == 0u) y[gl_WorkGroupID.x * ROWS + r] = pc.silu != 0u ? v / (1.0 + exp(-v)) : v;
+    }
+#endif
+}

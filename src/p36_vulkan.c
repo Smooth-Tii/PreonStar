@@ -31,4 +31,5 @@
 #include "vk_16_bcq.inc"
 #ifdef P36X_ON
 #include "exp/qfn/qfn_experts_vk.inc"
+#include "exp/qfn/qfn_kernels_vk.inc"
 #endif

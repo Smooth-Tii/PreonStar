@@ -1,0 +1,103 @@
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+/* The sparse attention for a few tokens (qwen4_qsa_dec_split_gqa12.comp). Rows of K and V: 2 heads of 256 values in Q8_0.
+ * The cells a token reads are cut into n_split pieces. Workgroup = (piece, K/V head, token), 12 query heads x 32 lanes that read the same
+ * K and V at the same time. Result: maximum, sum and 256 values per query head and piece, qfn_attn_join.comp puts them together. */
+
+layout(local_size_x = 384, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { vec4 qv[]; };          /* [t][h][256] */
+layout(std430, binding = 1) readonly buffer KBuf8 { int8_t kq[]; };
+layout(std430, binding = 1) readonly buffer KBufD { float16_t kd[]; };
+layout(std430, binding = 2) readonly buffer VBuf8 { int8_t vq[]; };
+layout(std430, binding = 2) readonly buffer VBufD { float16_t vd[]; };
+layout(std430, binding = 3) readonly buffer SelBuf { uint idx_sel[]; };   /* [t][sel_stride] */
+layout(std430, binding = 4) readonly buffer SelCntBuf { uint idx_sel_count[]; };
+layout(std430, binding = 5) writeonly buffer PartBuf { float part[]; };  /* [t][kvh][split][12][258] */
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint n_head;
+    uint n_head_kv;
+    uint sel_stride;
+    uint n_split;
+    float scale;
+    uint k_row_bytes;   /* both heads */
+    uint v_row_bytes;
+} pc;
+
+const uint HD4 = 64u;     /* 256 / 4 */
+const uint PSTRIDE = 258u;
+
+vec4 k8(uint hb, uint v4) {
+    uint bb = hb + (v4 >> 3u) * 34u;
+    uint o = bb + 2u + 4u * (v4 & 7u);
+    float d = float(kd[bb >> 1u]);
+    return d * vec4(float(kq[o]), float(kq[o + 1u]), float(kq[o + 2u]), float(kq[o + 3u]));
+}
+vec4 v8(uint hb, uint v4) {
+    uint bb = hb + (v4 >> 3u) * 34u;
+    uint o = bb + 2u + 4u * (v4 & 7u);
+    float d = float(vd[bb >> 1u]);
+    return d * vec4(float(vq[o]), float(vq[o + 1u]), float(vq[o + 2u]), float(vq[o + 3u]));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint hl = tid >> 5u;          /* query head within the group, 0..11 */
+    uint j = tid & 31u;           /* lane, holds vec4 j and j+32 */
+    uint s = gl_WorkGroupID.x;
+    uint kvh = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    if (s >= pc.n_split) return;
+    uint h = kvh * 12u + hl;
+
+    uint qb = (t * pc.n_head + h) * HD4;
+    vec4 q0 = qv[qb + j] * pc.scale;
+    vec4 q1 = qv[qb + 32u + j] * pc.scale;
+
+    uint n_sel = idx_sel_count[t];
+    uint chunk = (n_sel + pc.n_split - 1u) / pc.n_split;
+    uint c0 = s * chunk;
+    uint c1 = min(c0 + chunk, n_sel);
+    uint sel_base = t * pc.sel_stride;
+
+    float m = -3.402823466e38;
+    float l = 0.0;
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    for (uint si = c0; si < c1; si++) {
+        uint c = idx_sel[sel_base + si];
+        uint khb = c * pc.k_row_bytes + kvh * 272u;
+        uint vhb = c * pc.v_row_bytes + kvh * 272u;
+        float part_dot = dot(q0, k8(khb, j)) + dot(q1, k8(khb, 32u + j));
+        float sc = subgroupClusteredAdd(part_dot, 32u);
+        float nm = max(m, sc);
+        float r = exp(m - nm);
+        float w = exp(sc - nm);
+        l = l * r + w;
+        a0 = a0 * r + w * v8(vhb, j);
+        a1 = a1 * r + w * v8(vhb, 32u + j);
+        m = nm;
+    }
+    uint pb = (((t * pc.n_head_kv + kvh) * pc.n_split + s) * 12u + hl) * PSTRIDE;
+    part[pb + 4u * j + 0u] = a0.x;
+    part[pb + 4u * j + 1u] = a0.y;
+    part[pb + 4u * j + 2u] = a0.z;
+    part[pb + 4u * j + 3u] = a0.w;
+    part[pb + 128u + 4u * j + 0u] = a1.x;
+    part[pb + 128u + 4u * j + 1u] = a1.y;
+    part[pb + 128u + 4u * j + 2u] = a1.z;
+    part[pb + 128u + 4u * j + 3u] = a1.w;
+    if (j == 0u) {
+        part[pb + 256u] = m;
+        part[pb + 257u] = l;
+    }
+}

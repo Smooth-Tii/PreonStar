@@ -1,0 +1,129 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+/* Many f32 rows x times a Q8_0 matrix, all in f32: the same operands and the same chain of sums as matmul_q8_0_mm.comp,
+ * acc = fma(w, x, acc) over k, then acc * scale. That one has 4 x 4 sums per thread and reads its shared memory twice as often.
+ * Here: 8 rows x 8 tokens per thread, slices of 16 k. With 32 lanes every access touches all 32 banks evenly (p36x_vk_wave32),
+ * the values do not depend on it. */
+
+const uint TT = 8u;                     /* tokens per thread */
+const uint BM = 64u;                    /* rows per workgroup */
+const uint BN = 8u * TT;                /* tokens per workgroup */
+const uint BK = 16u;                    /* k per slice */
+const uint NT = 64u;                    /* 8 lane rows x 8 lane tokens */
+const uint IA = 2u * BM / NT;           /* A items (row, half slice of 8) per thread */
+const uint IB = 4u * BN / NT;           /* B items (token, vec4) per thread */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wb16[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint out_dim;
+    uint n_tok;
+    uint blocks;
+    uint row_bytes;
+    float scale;
+} pc;
+
+/* One Q8_0 block is 17 uint16 words: [d_f16][16 x 2 qs bytes]. */
+const uint Q8_0_U16 = 17u;
+
+shared float As[BK * BM];               /* 4096 B */
+shared float Bs[BK * BN];               /* 4096 B */
+
+/* Place of element e = 8 * g + j (g = lane group 0..7, j = 0..7) inside its k
+ * line: the reader of group g finds j = 0..3 in 4 consecutive dwords at 4 * g and
+ * j = 4..7 at 32 + 4 * g, permuted by the k quarter. */
+uint lds_pos(uint g, uint j, uint k) {
+    return (j >> 2u) * 32u + g * 4u + ((j & 3u) ^ ((k >> 2u) & 3u));
+}
+
+void main(void) {
+    uint lid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * BM;
+    uint col0 = gl_WorkGroupID.y * BN;
+    uint gr = lid & 7u;                 /* lane rows  8 * gr .. +7 */
+    uint gt = lid >> 3u;                /* lane tokens TT * gt .. */
+
+    float acc[8u * TT];
+    [[unroll]] for (uint i = 0u; i < 8u * TT; i++) acc[i] = 0.0;
+
+    /* A staging: 64 rows x 2 halves. A wave32 holds 8 groups x 2 rows x 2 halves.
+     * Rows and tokens past the end are clamped to the last one: their results are
+     * never stored, and the loads need no branch. */
+    uint a_half = lid & 1u;
+    uint a_g = (lid >> 1u) & 7u;
+    uint a_base[IA], a_at[IA];
+    [[unroll]] for (uint n = 0u; n < IA; n++) {
+        uint j = (lid >> 4u) + 4u * n;
+        a_base[n] = min(row0 + a_g * 8u + j, pc.out_dim - 1u) * pc.blocks * Q8_0_U16;
+        a_at[n] = a_half * 8u * BM + lds_pos(a_g, j, a_half * 8u);
+    }
+    /* B staging: BN tokens x 4 vec4. A wave32 holds 8 groups x 1 token x 4 vec4. */
+    uint b_q = lid & 3u;
+    uint b_g = (lid >> 2u) & 7u;
+    uint b_base[IB], b_at[IB];
+    [[unroll]] for (uint n = 0u; n < IB; n++) {
+        uint j = (lid >> 5u) + 2u * n;
+        b_base[n] = min(col0 + b_g * TT + j, pc.n_tok - 1u) * pc.blocks * 8u + b_q;
+        b_at[n] = b_q * 4u * BN + lds_pos(b_g, j, b_q * 4u);
+    }
+
+    bool live = col0 + gt * TT < pc.n_tok && row0 + gr * 8u < pc.out_dim;
+    uint slices = pc.blocks * 2u;
+
+    for (uint s = 0u; s < slices; s++) {
+        uint a_d[IA], a_p0[IA], a_p1[IA];
+        vec4 b_x[IB];
+        uint a_step = (s >> 1u) * Q8_0_U16;
+        [[unroll]] for (uint n = 0u; n < IA; n++) {
+            uint q = a_base[n] + a_step + 1u + (s & 1u) * 8u + a_half * 4u;
+            a_d[n] = uint(wb16[a_base[n] + a_step]);
+            a_p0[n] = uint(wb16[q + 0u]) | (uint(wb16[q + 1u]) << 16u);
+            a_p1[n] = uint(wb16[q + 2u]) | (uint(wb16[q + 3u]) << 16u);
+        }
+        [[unroll]] for (uint n = 0u; n < IB; n++) b_x[n] = xv[b_base[n] + s * 4u];
+        [[unroll]] for (uint n = 0u; n < IA; n++) {
+            float d = unpackHalf2x16(a_d[n]).x;
+            vec4 w0 = vec4(unpack8(int(a_p0[n]))) * d;
+            vec4 w1 = vec4(unpack8(int(a_p1[n]))) * d;
+            /* second quarter: k + 4 flips bit 0 of the permutation */
+            uint at1 = (a_at[n] ^ 1u) + 4u * BM;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                As[a_at[n] + i * BM] = w0[i];
+                As[at1 + i * BM] = w1[i];
+            }
+        }
+        [[unroll]] for (uint n = 0u; n < IB; n++)
+            [[unroll]] for (uint i = 0u; i < 4u; i++) Bs[b_at[n] + i * BN] = b_x[n][i];
+        barrier();
+
+        if (live) [[unroll]] for (uint k = 0u; k < BK; k++) {
+            uint sw = (k >> 2u) & 3u;
+            float a[8], b[TT];
+            [[unroll]] for (uint i = 0u; i < 8u; i++)
+                a[(i & 4u) | ((i & 3u) ^ sw)] = As[k * BM + (i >> 2u) * 32u + gr * 4u + (i & 3u)];
+            [[unroll]] for (uint i = 0u; i < TT; i++)
+                b[(i & 4u) | ((i & 3u) ^ sw)] = Bs[k * BN + (i >> 2u) * 32u + gt * 4u + (i & 3u)];
+            [[unroll]] for (uint r = 0u; r < 8u; r++)
+                [[unroll]] for (uint t = 0u; t < TT; t++)
+                    acc[r * TT + t] = fma(a[r], b[t], acc[r * TT + t]);
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint t = 0u; t < TT; t++) {
+        uint tok = col0 + gt * TT + t;
+        if (tok >= pc.n_tok) continue;
+        [[unroll]] for (uint r = 0u; r < 8u; r++) {
+            uint row = row0 + gr * 8u + r;
+            if (row < pc.out_dim) y[tok * pc.out_dim + row] = acc[r * TT + t] * pc.scale;
+        }
+    }
+}

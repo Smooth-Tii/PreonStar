@@ -16,11 +16,12 @@ static struct {
 } p36x_qfn;
 
 /* main lets the driver choose the subgroup size. This kernel is wrong with any other than 32. */
-static bool p36x_vk_wave32(const char *path) { return strstr(path, "moe_gate_up_tqk6_rp_decode_h32.spv") != NULL; }
+static bool p36x_vk_wave32(const char *path) { return strstr(path, "moe_gate_up_tqk6_rp_decode_h32.spv") != NULL || p36x_layer_wave32(path); }
 
 static void p36x_vk_cleanup_unlocked(void) {
     p36_vk_kernel *k[] = { &p36x_qfn.hadamard, &p36x_qfn.tiles, &p36x_qfn.x16, &p36x_qfn.gate_up_h32, &p36x_qfn.gate_up_rows,
                            &p36x_qfn.down_dec, &p36x_qfn.down_rows };
+    p36x_layer_cleanup_unlocked();
     if (!p36x_qfn.ready) return;
     for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) p36_vk_kernel_destroy(k[i]);
     p36_vk_tensor_free_unlocked(p36x_qfn.mid);
@@ -139,8 +140,10 @@ static int p36x_matrix_unlocked(bool down, const p36_gpu_tensor *bank, const p36
                                b, &n_used, sizeof(n_used), down ? P36X_OUT / 256u : P36X_MID / 128u, count, 1u);
 }
 
-int p36x_experts_ffn(p36_gpu_tensor *out, const p36x_experts *e, const p36x_rotation *rot, const p36_gpu_tensor *selected,
-                     const p36_gpu_tensor *weights, const p36_gpu_tensor *x, uint32_t n_tok, uint32_t n_used) {
+/* shared, scalar: output of a shared expert that is added with the factor sigmoid(scalar), or NULL */
+static int p36x_experts_run(p36_gpu_tensor *out, const p36x_experts *e, const p36x_rotation *rot, const p36_gpu_tensor *selected,
+                            const p36_gpu_tensor *weights, const p36_gpu_tensor *x, uint32_t n_tok, uint32_t n_used,
+                            const p36_gpu_tensor *shared, const p36_gpu_tensor *scalar) {
     const uint64_t n_slot = (uint64_t)n_tok * n_used, io = (uint64_t)n_tok * P36X_IN * sizeof(float);
     if (!e || !e->gate_up || !e->down || !p36x_qfn.ready) return p36x_refused("no weights are loaded");
     if (!rot || !rot->signs || !p36_gpu_tensor_range_ok(rot->signs, (uint64_t)rot->in * 4u, P36X_IN * 4u) ||
@@ -177,15 +180,21 @@ int p36x_experts_ffn(p36_gpu_tensor *out, const p36x_experts *e, const p36x_rota
     ok = ok && p36x_matrix_unlocked(true, e->down, p36x_qfn.mid, n_slot * P36X_MID, mid16, sched, count, n_tok, n_used, p36x_qfn.part);
     if (ok) {      /* the kernels of main: 64 lanes for the small steps, 256 for the others */
         const uint32_t push[2] = { P36X_OUT, n_used };
-        const p36_gpu_tensor *b[3] = { p36x_qfn.part, weights, out };
-        ok = p36_vk_run_unlocked("moe_reduce", tiled ? &p36_vk.moe_reduce : &p36_vk.moe_down_route_reduce, b, push, sizeof(push),
-                                 P36X_OUT / (tiled ? 256u : 64u), n_tok, 1u);
+        const p36_gpu_tensor *b[5] = { p36x_qfn.part, weights, out, shared, scalar };
+        ok = p36_vk_run_unlocked("moe_reduce", tiled ? &p36_vk.moe_reduce : shared ? &p36_vk.moe_down_route_reduce_tail : &p36_vk.moe_down_route_reduce,
+                                 b, push, sizeof(push), P36X_OUT / (tiled ? 256u : 64u), n_tok, 1u);
     }
     pthread_mutex_unlock(&p36_vk_mu);
+    if (ok && tiled && shared) ok = p36_gpu_ffn_tail_tensor(out, shared, scalar, P36X_OUT, n_tok);
 done:
     p36_gpu_tensor_free(in16);
     p36_gpu_tensor_free(mid16);
     p36_gpu_tensor_free(tiles);
     p36_gpu_tensor_free(xr);
     return ok ? 1 : p36x_refused("a step failed");
+}
+
+int p36x_experts_ffn(p36_gpu_tensor *out, const p36x_experts *e, const p36x_rotation *rot, const p36_gpu_tensor *selected,
+                     const p36_gpu_tensor *weights, const p36_gpu_tensor *x, uint32_t n_tok, uint32_t n_used) {
+    return p36x_experts_run(out, e, rot, selected, weights, x, n_tok, n_used, NULL, NULL);
 }

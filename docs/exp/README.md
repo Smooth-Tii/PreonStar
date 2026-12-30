@@ -55,6 +55,34 @@ The test needs no model. Without options it needs no GPU and is part of `check-e
     ./tests/test_qfn_experts --gpu                  # every kernel against known numbers, and faults that must be found
     ./tests/test_qfn_experts --speed --kernels      # one full layer: time of a call, and GPU time of each kernel
 
+## The other parts of a QFN layer
+
+`src/exp/qfn/p36_qfn_kernels.h` has one call for each part of a Qwen3.8-Flash-Next layer, `qfn_kernels_vk.inc` runs them on Vulkan. Weight types are
+those of Gyro-S. **No model calls them yet.** One token, and steps of 2 to 512 tokens, have kernels of their own:
+
+| part | one token | more tokens |
+|---|---|---|
+| Q5_K and Q6_K products | `qfn_dense_decode` | `dense_q5k_mmq_t8`, `dense_q6k_mmq_t32`, large Q6_K: `dense_q6k_mmq_f32acc` of the main tree |
+| Q8_0 products | `matmul_q8_0_r4`, or main | from 32 tokens `matmul_q8_0_mm_t8` and `matmul_q8_0_mm_f16_f32acc`, below main |
+| mixer of the four streams | `qfn_hc`, `qfn_hc_collapse` | the same |
+| n-gram block | `qfn_ngram` | the same |
+| delta net | `qfn_delta_step`, `qfn_norm_gate` | main, `qfn_norm_gate` |
+| index of the attention | `qfn_index`, `qfn_index_score_1` | `qfn_index`, `qfn_index_score` from 4 tokens |
+| the 512 best groups | `qfn_select_wide`, up to 16 tokens | `qfn_select`, above 16384 tokens of text `qfn_select_radix` |
+| attention, sparse | `qfn_attn_split` and `qfn_attn_join`, up to 4 tokens | `qfn_attn_rows` |
+| attention, up to 2048 tokens of text | main | main |
+| router, shared expert | `qfn_router_pair`, `router_topk_512` | main, `router_topk_512` |
+
+All sums are in fp32, and the state of the delta net is fp32. The rows go through fp16 into the products with K-quants. From 2 tokens the
+K-quant weights do too, as in the main tree.
+
+    make P36_EXPERIMENTAL_POOL=1 tests/test_qfn_kernels
+    cd build-exp/on
+    ./tests/test_qfn_kernels --gpu                  # every part against f64 code on the CPU, texts of up to 60000 tokens, about 1 GB
+    ./tests/test_qfn_kernels --speed --kernels      # time of each part, and GPU time of each kernel, about 2 GB
+
+Like the test of the experts it needs no model, and without options no GPU.
+
 ## Is OFF still main?
 
     scripts/exp/off_meter.py . COMMIT_OF_MAIN . --objects

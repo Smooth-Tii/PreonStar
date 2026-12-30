@@ -37,6 +37,9 @@
   worker `p36-qstage`, with a stand-in model only. Without the flag the build is unchanged. See `docs/exp/README.md`.
 - The same flag builds the first part of Qwen3.8-Flash-Next Gyro-S: the formats TQK6 and TQK7 and fast Vulkan kernels for its routed
   experts, one pair for steps up to 16 tokens and one for longer steps, with a test for one board. No model runs with it yet.
+- `make P36_EXPERIMENTAL_POOL=1` also builds the kernels of the other parts of a Qwen3.8-Flash-Next layer: the mixer of the four streams, the
+  n-gram block, the delta net, the sparse attention, the router with the shared expert, and the head. `tests/exp/test_qfn_kernels.c` compares each
+  with plain f64 code on the CPU. No model runs with them yet.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 

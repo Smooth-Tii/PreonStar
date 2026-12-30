@@ -1,0 +1,77 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+
+/* The best groups for many tokens, one workgroup per token (qwen4_qsa_sel256.comp and qwen4_qsa_sel256_radix.comp, same result).
+ * Up to 4096 groups the scores stay in registers, and the limit is found bit by bit. With P36_RADIX, for more groups, it is found in
+ * 3 digits of 11, 11 and 10 bits, so the scores are read 4 times and not 32 times. */
+#include "qfn_select.glsl"
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint pos0;
+    uint stride;        /* scores per token */
+} pc;
+
+#ifdef P36_RADIX
+/* the digit at shift of the need-th largest key, among the keys that begin with prefix */
+void radix(uint srow, uint n_groups, uint shift, uint bits, uint mask, uint prefix, uint need) {
+    const uint tid = gl_LocalInvocationID.x, bins = 1u << bits;
+    for (uint i = tid; i < bins; i += 256u) s_hist[i] = 0u;
+    barrier();
+    for (uint p = tid; p < n_groups; p += 256u) {
+        const uint k = key_of(srow + p);
+        if ((k & mask) == prefix) atomicAdd(s_hist[(k >> shift) & (bins - 1u)], 1u);
+    }
+    barrier();
+    uint hv[8];
+    for (uint j = 0u; j < bins / 256u; j++) hv[j] = s_hist[(255u - thread()) * (bins / 256u) + j];
+    find_digit(hv, bins / 256u, need);
+}
+#endif
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.x;
+    const uint pos = pc.pos0 + t, n_groups = (pos + 1u) >> 2u, sel_base = t * (TOP * 4u + 3u), srow = t * pc.stride;
+    if (n_groups <= TOP) {
+        write_all(t, sel_base, pos);
+        return;
+    }
+    const uint n_chunks = (n_groups + 255u) >> 8u;
+    uint thresh = 0u, n_strict = 0u;
+#ifdef P36_RADIX
+    radix(srow, n_groups, 21u, 11u, 0u, 0u, TOP);
+    thresh = s_digit << 21u;
+    radix(srow, n_groups, 10u, 11u, 0xFFE00000u, thresh, s_need);
+    thresh |= s_digit << 10u;
+    radix(srow, n_groups, 0u, 10u, 0xFFFFFC00u, thresh, s_need);
+    thresh |= s_digit;
+    n_strict = TOP - s_need;
+#define KEY(c, p) key_of(srow + (p))
+#else
+    uint k_reg[16];
+    for (uint c = 0u; c < n_chunks; c++) k_reg[c] = c * 256u + tid < n_groups ? key_of(srow + c * 256u + tid) : 0u;
+    for (int b = 31; b >= 0; b--) {
+        const uint cand = thresh | (1u << uint(b));
+        uint n = 0u;
+        for (uint c = 0u; c < n_chunks; c++) if (c * 256u + tid < n_groups && k_reg[c] >= cand) n++;
+        if (wg_sum(n) >= TOP) thresh = cand;
+    }
+    for (uint c = 0u; c < n_chunks; c++) if (c * 256u + tid < n_groups && k_reg[c] > thresh) n_strict++;
+    n_strict = wg_sum(n_strict);
+#define KEY(c, p) k_reg[c]
+#endif
+    if (tid == 0u) {
+        s_out_strict = 0u;
+        s_out_tie = 0u;
+    }
+    barrier();
+    for (uint c = 0u; c < n_chunks; c++) {
+        const uint p = c * 256u + tid;
+        const bool valid = p < n_groups;
+        const uint k = valid ? KEY(c, p) : 0u;
+        write_groups(sel_base, p, valid && k > thresh, valid && k == thresh, n_strict);
+    }
+    write_tail(t, sel_base, pos, n_groups);
+}

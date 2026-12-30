@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+/* The four streams of a QFN layer (from qwen4_hc.comp). One workgroup per token and stream in modes 0 and 1, one thread per value in 2 and 3.
+ *   0  xn = norm(res) * w                          1  res += block * 2 sigmoid(inject), then as 0
+ *   2  res += block * 2 sigmoid(inject)            3  xn = silu(block / streams), low values each
+ * h is xn once more in fp16, for the products. Do not replace float16_t() by packHalf2x16: that one rounds toward zero on RADV. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Res { float res[]; };
+layout(std430, binding = 1) readonly buffer Block { float block[]; };
+layout(std430, binding = 2) readonly buffer Inject { float inject[]; };
+layout(std430, binding = 3) writeonly buffer Xn { float xn[]; };
+layout(std430, binding = 4) readonly buffer Norm { float w[]; };
+layout(std430, binding = 5) writeonly buffer Half { float16_t h[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint streams;
+    uint low;
+    uint width;
+    uint mode;
+} pc;
+
+shared float s_sum[256];
+
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 2u) {
+        const uint idx = gl_GlobalInvocationID.x, res_dim = pc.streams * pc.width;
+        if (idx >= pc.n_tok * res_dim) return;
+        const uint t = idx / res_dim, rem = idx % res_dim, s = rem / pc.width, i = rem % pc.width;
+        const float g = 2.0 * sigmoidf(inject[t * pc.streams + s]);
+        res[idx] += block[t * pc.width + i] * g;
+        return;
+    }
+    if (pc.mode == 3u) {
+        const uint idx = gl_GlobalInvocationID.x;
+        if (idx >= pc.n_tok * pc.low) return;
+        const float x = block[idx] / float(pc.streams);
+        xn[idx] = x / (1.0 + exp(-x));
+        return;
+    }
+    const uint ts = gl_WorkGroupID.x, base = ts * pc.width, wbase = ts % pc.streams * pc.width, tbase = ts / pc.streams * pc.width;
+    float sum2 = 0.0;
+    if (pc.mode == 1u) {
+        const float g = 2.0 * sigmoidf(inject[ts]);
+        for (uint i = tid; i < pc.width; i += 256u) {
+            const float v = res[base + i] + block[tbase + i] * g;
+            res[base + i] = v;
+            sum2 += v * v;
+        }
+    } else {
+        for (uint i = tid; i < pc.width; i += 256u) {
+            const float v = res[base + i];
+            sum2 += v * v;
+        }
+    }
+    s_sum[tid] = sum2;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        barrier();
+    }
+    const float scale = inversesqrt(s_sum[0] / float(pc.width) + 1.0e-6);
+    for (uint i = tid; i < pc.width; i += 256u) {
+        const float v = res[base + i] * scale * w[wbase + i];
+        xn[base + i] = v;
+        h[base + i] = float16_t(v);
+    }
+}

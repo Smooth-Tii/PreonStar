@@ -1,0 +1,91 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* One token through the delta net, f32 state: delta_net_decode_reg.comp with another mapping of threads to cells. 8 waves of 32,
+ * a wave holds 32 columns next to each other of every 8th row, so it reads whole cache lines. Grid: heads x 4.
+ * The sum over the 8 waves goes through shared memory in the order of subgroupClusteredAdd(x, 8): ((0+1)+(2+3))+((4+5)+(6+7)).
+ * ba: beta and alpha of a token, 48 each, straight from the products. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer State { float s[]; };
+layout(set = 0, binding = 1) readonly buffer Qbuf { float q[]; };
+layout(set = 0, binding = 2) readonly buffer Kbuf { float k[]; };
+layout(set = 0, binding = 3) readonly buffer Vbuf { float v[]; };
+layout(set = 0, binding = 4) readonly buffer BA { float ba[]; };
+layout(set = 0, binding = 5) writeonly buffer Output { float y[]; };
+layout(set = 0, binding = 6) readonly buffer Dt { float dt[]; };
+layout(set = 0, binding = 7) readonly buffer ACoef { float av[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint state_dim;
+} pc;
+
+const uint N = 128u;
+const uint LANES = 8u;
+const uint COLS = 32u;
+const uint ROWS = N / LANES;
+
+shared float sh_sk[LANES][COLS];
+shared float sh_out[LANES][COLS];
+
+#define SUM8(a, c) (((a[0][c] + a[1][c]) + (a[2][c] + a[3][c])) + ((a[4][c] + a[5][c]) + (a[6][c] + a[7][c])))
+
+float sigmoid_stable(float x) {
+    if (x >= 0.0f) {
+        float z = exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+    float z = exp(x);
+    return z / (1.0f + z);
+}
+
+float softplus(float x) {
+    if (x > 20.0f) return x;
+    return log(1.0f + exp(x));
+}
+
+void main(void) {
+    const uint h = gl_WorkGroupID.x;
+    const uint c = gl_LocalInvocationID.x & (COLS - 1u);
+    const uint lane = gl_SubgroupSize == 32u ? gl_SubgroupID : gl_LocalInvocationID.x >> 5u;   /* the first one is uniform in the wave */
+    const uint j = gl_WorkGroupID.y * COLS + c;
+    if (h >= pc.n_heads || pc.state_dim != N) return;
+
+    const uint mat = h * N * N;
+    float state[ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; r++)
+        state[r] = s[mat + (r * LANES + lane) * N + j];
+
+    const float norm = inversesqrt(float(N));
+    const uint vec = h * N;
+    const float alpha_raw = ba[pc.n_heads + h];
+    const float decay = exp(softplus(alpha_raw + dt[h]) * av[h]);
+    const float beta = sigmoid_stable(ba[h]);
+    float qr[ROWS];
+    float kr[ROWS];
+    float sk = 0.0;
+    [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+        const uint i = vec + r * LANES + lane;
+        kr[r] = k[i];
+        qr[r] = q[i];
+        state[r] *= decay;
+        sk = fma(state[r], kr[r], sk);
+    }
+    sh_sk[lane][c] = sk;
+    barrier();
+    sk = SUM8(sh_sk, c);
+    const float d = (v[vec + j] - sk) * beta;
+    float outj = 0.0;
+    [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+        state[r] = fma(kr[r], d, state[r]);
+        outj = fma(state[r], qr[r], outj);
+    }
+    sh_out[lane][c] = outj;
+    barrier();
+    if (lane == 0u) y[vec + j] = SUM8(sh_out, c) * norm;
+
+    [[unroll]] for (uint r = 0u; r < ROWS; r++)
+        s[mat + (r * LANES + lane) * N + j] = state[r];
+}

@@ -1,0 +1,136 @@
+#version 450
+
+/* The n-gram block of a QFN layer (qwen4_ple.comp). key and value: products of the table rows.
+ *   mode 0, one workgroup per token and stream: gated = value * sigmoid(s), s = sign(d) sqrt(max(|d|, 1e-6)), d = dot(norm(key), norm(res)) / sqrt(width),
+ *           normed = norm(gated)
+ *   mode 1, one thread per channel: res += gated + silu(conv(normed)), 4 taps, dil rows apart, hist = the (kern - 1) * dil rows before this step */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer ResHC { float res_hc[]; };
+layout(std430, binding = 1) readonly buffer KeyBuf { float key_buf[]; };
+layout(std430, binding = 2) readonly buffer ValBuf { float val_buf[]; };
+layout(std430, binding = 3) readonly buffer NormKey { float nk[]; };
+layout(std430, binding = 4) readonly buffer NormQuery { float nq[]; };
+layout(std430, binding = 5) readonly buffer NormConv { float nc[]; };
+layout(std430, binding = 6) buffer GatedBuf { float gated[]; };
+layout(std430, binding = 7) buffer NormedBuf { float normed[]; };
+layout(std430, binding = 8) readonly buffer ConvW { uint conv_w[]; };
+layout(std430, binding = 9) buffer ConvHist { float conv_hist[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint hc;
+    uint n_embd;
+    uint kern;
+    uint dil;
+    uint mode;
+} pc;
+
+shared float s_a[256];
+shared float s_b[256];
+shared float s_c[256];
+
+float sigmoidf(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float siluf(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float read_conv_w(uint idx) {
+    const vec2 p = unpackHalf2x16(conv_w[idx >> 1u]);
+    return (idx & 1u) != 0u ? p.y : p.x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint hc_dim = pc.hc * pc.n_embd;
+
+    if (pc.mode == 0u) {
+        /* 1 workgroup per (t, s) */
+        uint ts = gl_WorkGroupID.x;
+        uint t = ts / pc.hc;
+        uint s = ts % pc.hc;
+        uint base = ts * pc.n_embd;
+        uint wbase = s * pc.n_embd;
+        uint vbase = t * pc.n_embd;
+
+        float sk = 0.0;
+        float sq = 0.0;
+        for (uint i = tid; i < pc.n_embd; i += 256u) {
+            float kv = key_buf[base + i];
+            float qv = res_hc[base + i];
+            sk += kv * kv;
+            sq += qv * qv;
+        }
+        s_a[tid] = sk;
+        s_b[tid] = sq;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) {
+                s_a[tid] += s_a[tid + st];
+                s_b[tid] += s_b[tid + st];
+            }
+            barrier();
+        }
+        float inv_k = inversesqrt(s_a[0] / float(pc.n_embd) + 1.0e-6);
+        float inv_q = inversesqrt(s_b[0] / float(pc.n_embd) + 1.0e-6);
+
+        float dot_kq = 0.0;
+        for (uint i = tid; i < pc.n_embd; i += 256u) {
+            float kn = key_buf[base + i] * inv_k * nk[wbase + i];
+            float qn = res_hc[base + i] * inv_q * nq[wbase + i];
+            dot_kq += kn * qn;
+        }
+        s_c[tid] = dot_kq;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) s_c[tid] += s_c[tid + st];
+            barrier();
+        }
+        float sd = s_c[0] * inversesqrt(float(pc.n_embd));
+        float sg = (sd >= 0.0 ? 1.0 : -1.0) * sqrt(max(abs(sd), 1.0e-6));
+        float gate = sigmoidf(sg);
+
+        float sg_norm = 0.0;
+        for (uint i = tid; i < pc.n_embd; i += 256u) {
+            float gv = val_buf[vbase + i] * gate;
+            gated[base + i] = gv;
+            sg_norm += gv * gv;
+        }
+        s_a[tid] = sg_norm;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) s_a[tid] += s_a[tid + st];
+            barrier();
+        }
+        float inv_g = inversesqrt(s_a[0] / float(pc.n_embd) + 1.0e-6);
+        for (uint i = tid; i < pc.n_embd; i += 256u) {
+            normed[base + i] = gated[base + i] * inv_g * nc[wbase + i];
+        }
+    } else if (pc.mode == 1u) {
+        /* 1 thread per channel c in 0..hc_dim-1 */
+        uint c = gl_GlobalInvocationID.x;
+        if (c >= hc_dim) return;
+        uint hist = (pc.kern - 1u) * pc.dil;
+        float w0 = read_conv_w(c * pc.kern + 0u);
+        float w1 = read_conv_w(c * pc.kern + 1u);
+        float w2 = read_conv_w(c * pc.kern + 2u);
+        float w3 = read_conv_w(c * pc.kern + 3u);
+        for (uint t = 0u; t < pc.n_tok; t++) {
+            uint off = t * hc_dim + c;
+            float x_cur = normed[off];
+            float acc = w0 * conv_hist[0u * hc_dim + c]
+                      + w1 * conv_hist[pc.dil * hc_dim + c]
+                      + w2 * conv_hist[(2u * pc.dil) * hc_dim + c]
+                      + w3 * x_cur;
+            res_hc[off] += gated[off] + siluf(acc);
+            for (uint h = 0u; h + 1u < hist; h++) {
+                conv_hist[h * hc_dim + c] = conv_hist[(h + 1u) * hc_dim + c];
+            }
+            conv_hist[(hist - 1u) * hc_dim + c] = x_cur;
+        }
+    }
+}

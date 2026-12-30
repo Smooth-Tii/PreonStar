@@ -1,0 +1,95 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : enable
+
+/* The scores of the index for many tokens, 16 tokens x 32 groups per workgroup (qwen4_qsa_score_lin.comp), as qfn_index_score_1.comp.
+ * A row in shared memory is 33 vec4 long and 32 are used: neighbour rows are shifted by one bank group, without arithmetic per read. */
+#define NT 2        /* tokens per thread */
+
+layout(local_size_x = 256 / NT, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Query { vec4 query[]; };
+layout(std430, binding = 1) readonly buffer Pooled { vec4 pooled[]; };
+layout(std430, binding = 2) writeonly buffer Scores { float scores[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint pos0;
+    uint heads;
+    uint width;         /* 128 */
+    uint stride;        /* scores per token */
+} pc;
+
+const uint QT = 16u;
+const uint PT = 32u;
+const uint D4 = 32u;     /* width / 4 */
+const uint RS = 33u;     /* LDS row stride */
+const uint NTHR = 256u / uint(NT);
+
+shared vec4 sh_k[PT * RS]; /* 16896 B */
+shared vec4 sh_q[QT * RS]; /*  8448 B */
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t0 = gl_WorkGroupID.x * QT;
+    uint p0 = gl_WorkGroupID.y * PT;
+
+    uint max_t = min(t0 + QT - 1u, pc.n_tok - 1u);
+    uint max_pools_tile = (pc.pos0 + max_t + 1u) >> 2u;
+    if (p0 >= max_pools_tile) return;
+
+    for (uint i = tid; i < PT * D4; i += NTHR) {
+        uint lp = i >> 5u;
+        uint ld = i & 31u;
+        uint gp = p0 + lp;
+        sh_k[lp * RS + ld] = (gp < max_pools_tile) ? pooled[gp * D4 + ld] : vec4(0.0);
+    }
+    barrier();
+
+    const uint TPP = QT / uint(NT);     /* threads per pool pair */
+    uint lt = (tid % TPP) * uint(NT);   /* first token of the thread */
+    uint lp0 = (tid / TPP) * 2u;        /* its 2 pools */
+    uint qb = lt * RS;
+    uint kb = lp0 * RS;
+    float sum0[NT];
+    float sum1[NT];
+    [[unroll]] for (uint a = 0u; a < uint(NT); a++) { sum0[a] = 0.0; sum1[a] = 0.0; }
+
+    for (uint h = 0u; h < pc.heads; h++) {
+        for (uint i = tid; i < QT * D4; i += NTHR) {
+            uint qt = i >> 5u;
+            uint qd = i & 31u;
+            uint gqt = t0 + qt;
+            sh_q[qt * RS + qd] = (gqt < pc.n_tok) ? query[((gqt * pc.heads + h) * D4) + qd] : vec4(0.0);
+        }
+        barrier();
+
+        float d0[NT];
+        float d1[NT];
+        [[unroll]] for (uint a = 0u; a < uint(NT); a++) { d0[a] = 0.0; d1[a] = 0.0; }
+        [[unroll]] for (uint d4 = 0u; d4 < D4; d4++) {
+            vec4 k0 = sh_k[kb + d4];
+            vec4 k1 = sh_k[kb + RS + d4];
+            [[unroll]] for (uint a = 0u; a < uint(NT); a++) {
+                vec4 qv = sh_q[qb + a * RS + d4];
+                d0[a] += dot(qv, k0);
+                d1[a] += dot(qv, k1);
+            }
+        }
+        [[unroll]] for (uint a = 0u; a < uint(NT); a++) {
+            if (d0[a] > 0.0) sum0[a] += d0[a];
+            if (d1[a] > 0.0) sum1[a] += d1[a];
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint a = 0u; a < uint(NT); a++) {
+        uint gt = t0 + lt + a;
+        if (gt < pc.n_tok) {
+            uint n_pools = (pc.pos0 + gt + 1u) >> 2u;
+            float inv_sq = inversesqrt(float(pc.width));
+            if (p0 + lp0 < n_pools) scores[gt * pc.stride + p0 + lp0] = sum0[a] * inv_sq;
+            if (p0 + lp0 + 1u < n_pools) scores[gt * pc.stride + p0 + lp0 + 1u] = sum1[a] * inv_sq;
+        }
+    }
+}

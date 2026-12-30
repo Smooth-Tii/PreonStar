@@ -1,0 +1,206 @@
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+/* The sparse attention for many tokens, K and V in Q8_0 (qfn_qsa_attn_pair.comp). Workgroup = (K/V head, token), 8 keys per step.
+ * Must run with 32 lanes (p36x_vk_wave32): a wave owns two query heads.
+ *   scores: each half of a wave takes 4 of the 8 keys for both heads. The sum over 16 lanes is folded, a lane keeps one of 8 sums:
+ *           ((0+1)+(2+3)) + ((4+5)+(6+7)), then the same over lanes 8 to 15.
+ *   values: a lane keeps 2 heads x 2 vec4.
+ *   load:   one thread per (K or V, key, block of 32 values), the words of the next step while this one is computed.
+ * Shared memory: vec4 at 72 key + 9 block + g. The 9, not 8, spreads the blocks over the banks. */
+
+const uint GQA = 12u;       /* query heads per K/V head */
+layout(local_size_x = 192, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { vec4 qv[]; };
+layout(std430, binding = 1) readonly buffer KBufW { uint kw[]; };
+layout(std430, binding = 2) readonly buffer VBufW { uint vw[]; };
+layout(std430, binding = 3) readonly buffer SelBuf { uint idx_sel[]; };
+layout(std430, binding = 4) readonly buffer SelCntBuf { uint idx_sel_count[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf { vec4 ov[]; };
+layout(std430, binding = 6) readonly buffer QgBuf { vec4 qgv[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint sel_stride;
+    float scale;
+    uint k_row_bytes;   /* a multiple of 4 */
+    uint v_row_bytes;
+} pc;
+
+const uint HD4 = 64u;
+const uint BK = 8u;
+const float NEG_BIG = -3.402823466e38;
+
+const uint KEYV = 72u;          /* vec4 slots per key: 8 blocks x 9 */
+const uint VOFF = BK * KEYV;    /* V half */
+shared vec4 sh_kv[2u * BK * KEYV]; /* 18432 B */
+
+vec4 dq4(float d, uint x) {
+    int xi = int(x);
+    return d * vec4(float(bitfieldExtract(xi, 0, 8)), float(bitfieldExtract(xi, 8, 8)),
+                    float(bitfieldExtract(xi, 16, 8)), float(bitfieldExtract(xi, 24, 8)));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;      /* lane in the wave32 */
+    uint j = tid & 15u;         /* lane in the 16-lane row */
+    uint row = (tid >> 4u) & 1u;
+    uint hp = tid >> 5u;        /* head pair in the KV group */
+    uint kvh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (kvh >= pc.n_head_kv || t >= pc.n_tok) return;
+
+    uint q_base = (t * pc.n_head + kvh * GQA + 2u * hp) * HD4;   /* head 0 of the pair */
+    vec4 qr[2][4];
+    [[unroll]] for (uint hh = 0u; hh < 2u; hh++)
+        [[unroll]] for (uint i = 0u; i < 4u; i++)
+            qr[hh][i] = qv[q_base + hh * HD4 + 16u * i + j] * pc.scale;
+
+    float m = NEG_BIG;                 /* running max of head (j & 1) */
+    float l[2];
+    l[0] = 0.0; l[1] = 0.0;
+    vec4 acc[2][2];                    /* [head][vec4 lane, lane + 32] */
+    [[unroll]] for (uint hh = 0u; hh < 2u; hh++)
+        [[unroll]] for (uint i = 0u; i < 2u; i++) acc[hh][i] = vec4(0.0);
+
+    uint n_sel = idx_sel_count[t];
+    uint sel_base = t * pc.sel_stride;
+
+    /* loader role: {K, V} x 8 keys x 8 blocks of 34 bytes. K/V is uniform per wave32. */
+    bool ld = tid < 16u * BK;
+    uint lkind = (tid >> 6u) & 1u;     /* 0 = K, 1 = V */
+    uint lkey = (tid >> 3u) & 7u;
+    uint lpair = (tid >> 1u) & 3u;
+    bool lodd = (tid & 1u) != 0u;
+    uint row_bytes = lkind == 0u ? pc.k_row_bytes : pc.v_row_bytes;
+    /* even block: byte 0 of the pair, odd block: byte 34 = dword 8, upper half */
+    uint w_off = ((kvh * 272u) >> 2u) + lpair * 17u + (lodd ? 8u : 0u);
+    uint dst = lkind * VOFF + lkey * KEYV + (tid & 7u) * 9u;
+    uint jk = row * (4u * KEYV) + (j >> 3u) * 9u + (j & 7u);   /* K read base: first key of this row */
+    uint jv = VOFF + (lane >> 3u) * 9u + (lane & 7u);          /* V read base */
+
+    uint w[9];
+    uint cell_next = 0u;
+    if (ld) {
+        uint c0 = lkey < n_sel ? idx_sel[sel_base + lkey] : 0u;
+        uint wb = ((c0 * row_bytes) >> 2u) + w_off;
+        if (lkind == 0u) {
+            [[unroll]] for (uint i = 0u; i < 9u; i++) w[i] = kw[wb + i];
+        } else {
+            [[unroll]] for (uint i = 0u; i < 9u; i++) w[i] = vw[wb + i];
+        }
+        cell_next = (BK + lkey < n_sel) ? idx_sel[sel_base + BK + lkey] : 0u;
+    }
+
+    for (uint base = 0u; base < n_sel; base += BK) {
+        if (ld) {
+            vec2 dd = unpackHalf2x16(w[0]);
+            float d = lodd ? dd.y : dd.x;
+            [[unroll]] for (uint g = 0u; g < 8u; g++)
+                sh_kv[dst + g] = dq4(d, lodd ? w[g + 1u] : ((w[g] >> 16u) | (w[g + 1u] << 16u)));
+            if (base + lkey >= n_sel) {   /* masked tail keys (last step only): zero */
+                [[unroll]] for (uint g = 0u; g < 8u; g++) sh_kv[dst + g] = vec4(0.0);
+            }
+        }
+        barrier();
+
+        /* prefetch block base+BK into registers, cell index of base+2*BK */
+        uint nb = base + BK;
+        if (ld && nb < n_sel) {
+            uint wb = ((cell_next * row_bytes) >> 2u) + w_off;
+            if (lkind == 0u) {
+                [[unroll]] for (uint i = 0u; i < 9u; i++) w[i] = kw[wb + i];
+            } else {
+                [[unroll]] for (uint i = 0u; i < 9u; i++) w[i] = vw[wb + i];
+            }
+            cell_next = (nb + BK + lkey < n_sel) ? idx_sel[sel_base + nb + BK + lkey] : 0u;
+        }
+
+        /* QK: this row owns keys 4*row .. 4*row+3, sum index = 2*kk + hh.
+         * The two sums of a key fold at once (lanes 2i and 2i+1). */
+        bool b0 = (j & 1u) != 0u, b1 = (j & 2u) != 0u, b2 = (j & 4u) != 0u;
+        float f4[4];
+        [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+            vec4 k0 = sh_kv[jk + kk * KEYV];
+            vec4 k1 = sh_kv[jk + kk * KEYV + 18u];
+            vec4 k2 = sh_kv[jk + kk * KEYV + 36u];
+            vec4 k3 = sh_kv[jk + kk * KEYV + 54u];
+            float d0 = dot(qr[0][0], k0) + dot(qr[0][1], k1) + dot(qr[0][2], k2) + dot(qr[0][3], k3);
+            float d1 = dot(qr[1][0], k0) + dot(qr[1][1], k1) + dot(qr[1][2], k2) + dot(qr[1][3], k3);
+            f4[kk] = (b0 ? d1 : d0) + subgroupQuadSwapHorizontal(b0 ? d0 : d1);
+        }
+        /* levels 2..4: after the last one lane j holds sum j & 7 */
+        float f2[2];
+        [[unroll]] for (uint p = 0u; p < 2u; p++)
+            f2[p] = (b1 ? f4[2u * p + 1u] : f4[2u * p]) +
+                    subgroupQuadSwapVertical(b1 ? f4[2u * p] : f4[2u * p + 1u]);
+        float f1 = (b2 ? f2[1] : f2[0]) + subgroupShuffleXor(b2 ? f2[0] : f2[1], 4u);
+        float v = f1 + subgroupShuffleXor(f1, 8u);
+
+        /* lane owns score (head j & 1, key 4*row + ((j >> 1) & 3)) */
+        bool s_ok = base + 4u * row + ((j >> 1u) & 3u) < n_sel;
+        float s = s_ok ? v : NEG_BIG;
+        float tmax = max(s, subgroupQuadSwapVertical(s));
+        tmax = max(tmax, subgroupShuffleXor(tmax, 4u));
+        tmax = max(tmax, subgroupShuffleXor(tmax, 16u));
+        float n = max(m, tmax);
+        float r = exp(m - n);
+        m = n;
+        float pl = s_ok ? exp(s - n) : 0.0;
+
+        float p[2][8];
+        /* owner lane of (hh, kk) = 16*(kk>>2) + 2*(kk&3) + hh (broadcast ids must be literals) */
+        p[0][0] = subgroupBroadcast(pl, 0u);  p[1][0] = subgroupBroadcast(pl, 1u);
+        p[0][1] = subgroupBroadcast(pl, 2u);  p[1][1] = subgroupBroadcast(pl, 3u);
+        p[0][2] = subgroupBroadcast(pl, 4u);  p[1][2] = subgroupBroadcast(pl, 5u);
+        p[0][3] = subgroupBroadcast(pl, 6u);  p[1][3] = subgroupBroadcast(pl, 7u);
+        p[0][4] = subgroupBroadcast(pl, 16u); p[1][4] = subgroupBroadcast(pl, 17u);
+        p[0][5] = subgroupBroadcast(pl, 18u); p[1][5] = subgroupBroadcast(pl, 19u);
+        p[0][6] = subgroupBroadcast(pl, 20u); p[1][6] = subgroupBroadcast(pl, 21u);
+        p[0][7] = subgroupBroadcast(pl, 22u); p[1][7] = subgroupBroadcast(pl, 23u);
+        float rh[2];
+        rh[0] = subgroupBroadcast(r, 0u);
+        rh[1] = subgroupBroadcast(r, 1u);
+
+        [[unroll]] for (uint hh = 0u; hh < 2u; hh++) {
+            float ps = 0.0;
+            [[unroll]] for (uint kk = 0u; kk < 8u; kk++) ps += p[hh][kk];
+            l[hh] = l[hh] * rh[hh] + ps;
+        }
+        /* PV: one vec4 column of the lane at a time, both heads per V value */
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            vec4 pa0 = vec4(0.0), pa1 = vec4(0.0);
+            [[unroll]] for (uint kk = 0u; kk < 8u; kk++) {
+                vec4 vv = sh_kv[jv + kk * KEYV + 36u * i];
+                pa0 = fma(vec4(p[0][kk]), vv, pa0);
+                pa1 = fma(vec4(p[1][kk]), vv, pa1);
+            }
+            acc[0][i] *= rh[0];
+            acc[0][i] += pa0;
+            acc[1][i] *= rh[1];
+            acc[1][i] += pa1;
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint hh = 0u; hh < 2u; hh++) {
+        float inv_l = l[hh] > 0.0 ? (1.0 / l[hh]) : 0.0;
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            uint e = 32u * i + lane;
+            vec4 o = acc[hh][i] * inv_l;
+            o *= 1.0 / (1.0 + exp(-qgv[(q_base + hh * HD4) * 2u + HD4 + e]));
+            ov[q_base + hh * HD4 + e] = o;
+        }
+    }
+}

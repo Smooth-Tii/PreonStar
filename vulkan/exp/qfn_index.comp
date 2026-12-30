@@ -1,0 +1,127 @@
+#version 450
+
+/* The index of the sparse attention (qwen4_qsa.comp, modes 3 and 0): one workgroup per token, keys and queries of 128 values.
+ *   raw keys    q8_0 as in the original, in 36 words: 4 scales in f32, then 128 int8. -128 stands for -0.0, which q8_0 has not.
+ *   pooled keys mean over 4 tokens, norm, rope at the first of the 4, f32. Written by the last of the 4.
+ *   queries     norm and rope at the token, in place.
+ * Steps of more than one token: mode 0 rounds and stores all raw keys, then mode 1 makes the rest. One token: mode 2 does both. */
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Raw { uint raw[]; };
+layout(std430, binding = 1) writeonly buffer Pooled { float pooled[]; };
+layout(std430, binding = 2) buffer Query { float query[]; };
+layout(std430, binding = 3) buffer Key { float key[]; };
+layout(std430, binding = 4) readonly buffer QueryNorm { float query_norm[]; };
+layout(std430, binding = 5) readonly buffer KeyNorm { float key_norm[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint heads;
+    uint width;     /* 128 */
+    uint mode;
+} pc;
+
+const uint RAW_ROW = 36u;
+shared float s_vec[128];
+shared float s_red[128];
+shared int s_q[128];
+
+/* IMRoPE with 64 of 128 values, base 1e7, sections 11 11 10. Text has the same position on all axes. */
+void rope(uint d, uint pos) {
+    if (d < 32u) {
+        const float freq = float(pos) * pow(10000000.0, -float(2u * d) / 64.0);
+        const float c = cos(freq), s = sin(freq), x0 = s_vec[d], x1 = s_vec[d + 32u];
+        s_vec[d] = x0 * c - x1 * s;
+        s_vec[d + 32u] = x0 * s + x1 * c;
+    }
+    barrier();
+}
+
+/* x and x * x of a row must be in s_vec and s_red */
+float norm_scale(uint d) {
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (d < st) s_red[d] += s_red[d + st];
+        barrier();
+    }
+    return inversesqrt(s_red[0] / float(pc.width) + 1.0e-6);
+}
+
+/* q8_0 and back: d = max / 127, q = round(x / d), half away from zero, x = q * fp16(d) */
+void round_and_store(uint d, uint pos) {
+    barrier();
+    s_red[d] = abs(s_vec[d]);
+    barrier();
+    for (uint st = 16u; st > 0u; st >>= 1u) {
+        if ((d & 31u) < st) s_red[d] = max(s_red[d], s_red[d + st]);
+        barrier();
+    }
+    const float amax = s_red[d & ~31u];
+    const float dd = amax / 127.0;
+    const float id = dd != 0.0 ? 1.0 / dd : 0.0;
+    const float v = s_vec[d] * id;
+    const float q = sign(v) * floor(abs(v) + 0.5);
+    const float dh = unpackHalf2x16(packHalf2x16(vec2(dd, 0.0))).x;
+    barrier();
+    s_vec[d] = q * dh;
+    s_q[d] = floatBitsToUint(s_vec[d]) == 0x80000000u ? -128 : int(q);
+    s_red[d] = dh;
+    barrier();
+    if ((d & 31u) == 0u) raw[pos * RAW_ROW + (d >> 5u)] = floatBitsToUint(s_red[d]);
+    if (d < 32u) {
+        uint w = 0u;
+        for (uint i = 0u; i < 4u; i++) w |= (uint(s_q[d * 4u + i]) & 0xffu) << (8u * i);
+        raw[pos * RAW_ROW + 4u + d] = w;
+    }
+}
+
+float raw_load(uint pos, uint d) {
+    const int q = bitfieldExtract(int(raw[pos * RAW_ROW + 4u + (d >> 2u)]), int(8u * (d & 3u)), 8);
+    return q == -128 ? uintBitsToFloat(0x80000000u) : float(q) * uintBitsToFloat(raw[pos * RAW_ROW + (d >> 5u)]);
+}
+
+void main() {
+    const uint d = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, pos = pc.pos0 + t;
+    const bool one = pc.mode == 2u;
+    if (pc.mode != 1u) {
+        s_vec[d] = key[t * pc.width + d];
+        round_and_store(d, pos);
+        if (!one) {
+            key[t * pc.width + d] = s_vec[d];
+            return;
+        }
+    }
+    const float own = s_vec[d];         /* the words of the own row were written by other threads of this workgroup */
+    barrier();
+
+    if ((pos & 3u) == 3u) {
+        const uint p = pos >> 2u;
+        float mean = 0.0;
+        for (uint j = 0u; j < 4u; j++) {
+            const uint at = p * 4u + j;
+            mean += (!one && at >= pc.pos0) ? key[(at - pc.pos0) * pc.width + d] : (at == pos ? own : raw_load(at, d));
+        }
+        mean *= 0.25;
+        s_vec[d] = mean;
+        s_red[d] = mean * mean;
+        const float scale = norm_scale(d);
+        s_vec[d] = s_vec[d] * scale * key_norm[d];
+        barrier();
+        rope(d, p * 4u);
+        pooled[p * pc.width + d] = s_vec[d];
+    }
+    barrier();
+
+    for (uint h = 0u; h < pc.heads; h++) {
+        const uint at = (t * pc.heads + h) * pc.width;
+        const float v = query[at + d];
+        s_vec[d] = v;
+        s_red[d] = v * v;
+        const float scale = norm_scale(d);
+        s_vec[d] = s_vec[d] * scale * query_norm[d];
+        barrier();
+        rope(d, pos);
+        query[at + d] = s_vec[d];
+        barrier();
+    }
+}

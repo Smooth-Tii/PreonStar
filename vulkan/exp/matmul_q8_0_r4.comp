@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* One f32 row x times a Q8_0 matrix of up to 16 blocks per row: 4 rows per workgroup, 64 lanes each. The same sum as matmul_q8_0_f32b.comp
+ * with 128 lanes, where the second half of the lanes has nothing to do in such a narrow matrix. The rows must be a multiple of 4. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint16_t w16[]; };    /* a block: scale in fp16, then 32 bytes */
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint out_dim;
+    uint n_tok;
+    uint blocks;
+    uint row_bytes;
+    float scale;
+} pc;
+
+shared float part[64];
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x, lane = lid & 63u, row = gl_WorkGroupID.x * 4u + (lid >> 6u), b = lane >> 2u;
+    float acc = 0.0;
+    if (b < pc.blocks) {
+        const uint base = (row * pc.blocks + b) * 17u, q = base + 1u + (lane & 3u) * 4u, xi = b * 8u + (lane & 3u) * 2u;
+        const float d = unpackHalf2x16(uint(w16[base])).x;
+        const vec4 w0 = vec4(unpack8(int(uint(w16[q]) | uint(w16[q + 1u]) << 16u)));
+        const vec4 w1 = vec4(unpack8(int(uint(w16[q + 2u]) | uint(w16[q + 3u]) << 16u)));
+        acc += d * (dot(w0, x[xi]) + dot(w1, x[xi + 1u]));
+    }
+    acc = subgroupAdd(acc);
+    if (gl_NumSubgroups > 4u) {            /* a row is more than one subgroup */
+        if (subgroupElect()) part[gl_SubgroupID] = acc;
+        barrier();
+        const uint n = gl_NumSubgroups / 4u;
+        acc = 0.0;
+        for (uint i = 0u; i < n; i++) acc += part[(lid >> 6u) * n + i];
+    }
+    if (lane == 0u) y[row] = (acc + 0.0) * pc.scale;
+}
