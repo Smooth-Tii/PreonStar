@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../src/exp/pool/p36_qstage_proto_v3.h"
@@ -266,6 +267,21 @@ static void test_half_header(const worker *w) {
     close(fd);
 }
 
+/* The coordinator goes away in the middle of a frame header: the worker takes the next one at once. */
+static void test_cut_header(const worker *w) {
+    int fd = join(w);
+    const uint32_t hdr[3] = { htonl(P36_RPC_MAGIC), htonl(QS3_FREE), htonl(4u) };
+    CHECK(create(fd, 0u, 0u) == 0 && write(fd, hdr, 5) == 5, "5 bytes of a frame");
+    close(fd);
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    fd = join(w);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    CHECK(b.tv_sec - a.tv_sec < 5, "the worker is there again");
+    CHECK(create(fd, 0u, 0u) == 0, "and works");
+    close(fd);
+}
+
 /* While a long step runs, a prefill chunk and a decode step of another chat arrive: the decode step goes first. In version 1
  * the order is strict. */
 static void test_order(const worker *w, uint32_t version) {
@@ -341,6 +357,7 @@ int main(int argc, char **argv) {
     test_session(&workers[0]);
     test_going_back(&workers[0]);
     test_half_header(&workers[0]);
+    test_cut_header(&workers[0]);
     test_order(&workers[0], 2u);
     test_order(&workers[0], 1u);
     test_chain();

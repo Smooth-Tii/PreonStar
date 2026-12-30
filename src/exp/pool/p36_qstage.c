@@ -148,9 +148,11 @@ static int next_frame_len(int fd, bool wait, size_t *len) {
     while (wait && poll(&p, 1, -1) < 0) if (errno != EINTR) return -1;
     for (int ms = 0; ; ms++) {
         uint32_t hdr[3];
+        struct pollfd gone = { fd, POLLRDHUP, 0 };
+        const bool end = poll(&gone, 1, 0) > 0;   /* closed. Asked first: what came before that is there now */
         const ssize_t r = recv(fd, hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
         if (r == (ssize_t)sizeof(hdr)) { *len = ntohl(hdr[2]); return 1; }
-        if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
+        if (end || r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
         if (!wait) return 0;
         if (ms >= QS_HEADER_MS) return -1;
         (void)poll(NULL, 0, 1);             /* the socket stays readable, so poll cannot wait for the other bytes */
