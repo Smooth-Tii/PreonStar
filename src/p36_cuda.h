@@ -15,6 +15,9 @@ extern "C" {
 int  p36_cu_init(void);
 void p36_cu_close(void);
 int  p36_cu_sync(void);
+#define P36_CU_FENCES 16
+int  p36_cu_fence_record(uint32_t i);
+int  p36_cu_fence_wait(uint32_t i);
 int  p36_cu_memory_info(uint64_t *free_bytes, uint64_t *total_bytes);
 void *p36_cu_alloc_vram(uint64_t bytes, int zero);
 int  p36_cu_alloc_mapped(uint64_t bytes, int zero, void **host_ptr, void **dev_ptr);
@@ -62,6 +65,14 @@ int p36_cu_matmul_f32(float *out, const float *w_f32, const float *x,
                       uint32_t M, uint32_t N, uint32_t K, float scale);
 int p36_cu_matmul_bf16(float *out, const void *w_bf16, const float *x,
                        uint32_t M, uint32_t N, uint32_t K, float scale);
+/* Vision tower: weights F16 or GGUF Q8_0, VRAM or mapped host memory */
+int p36_cu_vision_matmul(float *out, const void *w, const float *x,
+                         uint32_t M, uint32_t N, uint32_t K, int q8_0);
+int p36_cu_vision_op(uint32_t op, float *a, const float *b, const float *c, const float *d,
+                     uint32_t rows, uint32_t width, uint32_t p0, uint32_t p1, float eps);
+int p36_cu_vision_attention(float *out, const float *qkv, uint32_t rows,
+                            uint32_t n_heads, uint32_t head_dim);
+void p36_cu_trim_scratch(void);
 int p36_cu_rms_norm(float *out, const float *x, const float *w,
                     uint32_t n, uint32_t rows, float eps);
 int p36_cu_swiglu(float *out, const float *gate, const float *up,
@@ -142,6 +153,27 @@ int p36_cu_attn_dense(float *attn_out, const float *attn_q, const float *attn_qg
                       uint32_t pos0, uint32_t n_tok, uint32_t n_head, uint32_t n_head_kv,
                       uint32_t head_dim, uint32_t k_type, uint32_t v_type,
                       uint32_t k_row_bytes, uint32_t v_row_bytes, int bidir);
+
+/* CUDA Graph capture & zero-patching replay for decode / MTP-verify (P36_CUDA_GRAPHS=0 disables). */
+typedef struct {
+    uint64_t key_hi;
+    uint64_t key_lo;
+} p36_cu_graph_key;
+
+typedef struct {
+    uint32_t pos0;
+    uint32_t rope_pos0;
+    uint32_t kv_max;          /* pos0 + n_tok */
+    uint32_t qsa_n_sel_tok;   /* ((min((pos0+n_tok)>>2, 512)) << 2) + ((pos0+n_tok) & 3) */
+    uint32_t dense_span_keys; /* (((kv_max + n_spans - 1) / n_spans) + 3) & ~3 */
+    uint32_t pad[3];
+} p36_cu_step_args;
+
+int  p36_cu_graphs_enabled(void);
+void p36_cu_graph_invalidate(void);
+int  p36_cu_graph_try_launch(const p36_cu_graph_key *key, const p36_cu_step_args *step);
+int  p36_cu_graph_begin_capture(const p36_cu_step_args *step, uint32_t n_tok);
+int  p36_cu_graph_end_capture(const p36_cu_graph_key *key, int abort_capture);
 
 #ifdef __cplusplus
 }

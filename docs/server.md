@@ -73,14 +73,16 @@ longest match. When disk KV caching is enabled, the server persists an
 unmatched idle slot before reuse. Thinking state, tool continuations, RNG,
 logits, recurrent state, and full-attention KV remain session-local.
 
-`--ram-kv-pool-mib N` (default 0 = off) adds a small RAM pool of up to 2
-immutable pinned system+tools prefix-KV snapshots shared across the slots: a
-slot whose prompt starts with a pinned prefix (matched on model + quant + KV
-type + prefix token-ID hash, then verified token-for-token) reuses the
+`--ram-kv-pool-mib N` (default 0 = off) adds a bounded RAM LRU pool of up to 8
+system+tools prefix-KV snapshots shared across the slots: a slot whose prompt
+starts with a cached prefix (matched on model + quant + KV type + prefix
+token-ID hash, verified token-for-token, picking the longest match) reuses the
 snapshot instead of re-prefilling it, so N concurrent agents no longer pay N
-times the shared prefix's KV RAM. The pool bytes are counted in `--plan` and
-the `--ctx auto` search. See [configuration.md](configuration.md#ram-kv-pool---ram-kv-pool-mib)
-for keying, invalidation, and failure modes.
+times the shared prefix's KV RAM. Under `--qpool`, it activates automatically
+when workers are also started with `--ram-kv-pool-mib N`. The pool bytes are
+counted in `--plan` and the `--ctx auto` search. See
+[configuration.md](configuration.md#ram-kv-pool---ram-kv-pool-mib) for keying,
+invalidation, and failure modes.
 
 One coordinator owns model execution. Decode-ready slots coalesce for up to
 2 ms and advance in one model step. Prefills run round-robin in bounded quanta:

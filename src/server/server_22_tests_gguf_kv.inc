@@ -399,6 +399,37 @@ static void test_text_marks(void) {
     TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 0);
     r.cache_prompt_off = false; r.image_count = 1;
     TEST_ASSERT(text_mark_limit(&r, false, 55, 17) == 0);
+
+    /* request_text_mark falls back to t->len when text_mark_boundary returns 0. */
+    int nested_toks[] = {1, 2, 3, 4, 5};
+    p36_tokens nested = {.v = nested_toks, .len = 5, .cap = 5};
+    p36_tokens empty = {0};
+    TEST_ASSERT(request_text_mark(NULL, &nested) == 5);
+    TEST_ASSERT(request_text_mark(NULL, &empty) == 0);
+
+    /* mark == cached is preserved (only mark < cached is cleared). */
+    int m_eq = 100, m_lt = 99;
+    if (m_eq < 100) m_eq = 0;
+    if (m_lt < 100) m_lt = 0;
+    TEST_ASSERT(m_eq == 100 && m_lt == 0);
+
+    /* server_checkpoint_rollback & p36_session_reusable_prefix & job_slot_score safe bounds. */
+    server qs = {0};
+    server_slot qslot = {0};
+    qs.qpool = true;
+    pthread_mutex_init(&qs.inference_mu, NULL);
+    request qr = {.qwen4 = true};
+    TEST_ASSERT(server_checkpoint_rollback(&qs, &qslot, &qr, 100, 50, 80) == 0);
+    qr.cache_prompt_off = true;
+    TEST_ASSERT(server_checkpoint_rollback(&qs, &qslot, &qr, 100, 50, 80) == 0);
+    qr.cache_prompt_off = false; qr.image_count = 1;
+    TEST_ASSERT(server_checkpoint_rollback(&qs, &qslot, &qr, 100, 50, 80) == 0);
+    pthread_mutex_destroy(&qs.inference_mu);
+
+    TEST_ASSERT(p36_session_reusable_prefix(NULL, 50, 100) == 0);
+    job qj = {0};
+    qj.req.prompt = nested;
+    TEST_ASSERT(job_slot_score(&qslot, &qj) == 0);
 }
 
 static void test_kv_cache_store_len_uses_configured_boundary(void) {

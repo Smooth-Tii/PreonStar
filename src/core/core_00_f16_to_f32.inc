@@ -37,6 +37,7 @@
 #include "p36_gpu.h"
 #include "p36_iq_tables.h"
 #include "p36_mmq_contract.h"
+#include "p36_mtp_load.h"
 #include "p36_quant.h"
 #include "p36_ssd.h"
 
@@ -464,6 +465,7 @@ typedef struct {
     bool hadamard_grouped;   /* GDN ssm_out: activation needs a tiled->grouped permute */
     bool from_q4_0;          /* file stores Q4_0; loader re-encodes it as Q8_0 in the arena */
     bool from_q4_1;          /* appended MTP block only: lossy Q4_1 -> Q8_0 for the draft head */
+    bool from_f16;           /* Qwen4 ple_conv1d: file stores F16; loader re-encodes it as BF16 in the arena */
     bool clover_ssm_a;       /* clover_moe stores raw A_log in ssm_a; loader converts to -exp(A_log) */
     int32_t bcq_id;          /* index into vk_16_bcq dense registry (-1 for non-BCQ) */
     bool in_head_map;        /* host-mmap'd tensor in model->bcq_head_map (embed_tokens) */
@@ -955,6 +957,7 @@ struct p36_session {
     int mtp_draft_token;
     bool mtp_draft_valid;
     float mtp_draft_margin;
+    p36_mtp_adapt_state mtp_adapt;
     int32_t clover_draft[32];
     uint32_t clover_draft_len;
     int32_t clover_last_tok;
@@ -993,8 +996,10 @@ static bool q4pool_register(p36_engine *e, p36_session *s);
 static void q4pool_unregister(p36_engine *e, p36_session *s);
 static uint64_t q4pool_payload_bytes(p36_session *s);                                          /* pool payload */
 static int q4pool_payload_save(p36_session *s, FILE *fp, char *err, size_t errlen);
+static int q4pool_payload_save_ram(p36_session *s, FILE *fp, char *err, size_t errlen);
 static int q4pool_payload_load(p36_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
 static bool q4pool_parse_cuts(const p36_engine_options *opt, uint32_t cuts[2], int *n_workers, char *err, size_t errlen);
+static bool p36_session_is_qwen4_stage(const p36_session *s);
 
 typedef struct {
     uint32_t magic;
@@ -1107,17 +1112,18 @@ typedef struct {
     p36_gpu_tensor *state;
 } p36_vulkan_recurrent_cache;
 
-/* One Qwen4 stage snapshot slot (core_qwen4_stage_snap.inc).  buf is allocated at the first snapshot. */
-enum { P36_Q4_SNAP_SLOTS = 2 };
+/* One Qwen4 stage snapshot slot (core_qwen4_stage_snap.inc).  buf is allocated lazily at the first snapshot. */
+enum { P36_Q4_SNAP_SLOTS = 4 };
 typedef struct {
     p36_gpu_tensor *buf;
     uint64_t bytes;
     uint64_t tok_hash;     /* FNV-1a of checkpoint[0..pos) */
     uint32_t pos, lo, hi, gen;
     uint32_t mtp_end;      /* card #280: the session's MTP KV watermark at the snapshot (<= pos) */
-    uint64_t mark_seq;     /* p36_session_mark: write order, so the oldest of the two marks is replaced */
+    uint64_t mark_seq;     /* p36_session_mark: write order, so the oldest of the ring marks is replaced */
     bool valid;
     bool logits_valid;
+    bool pinned;           /* slot 0 reserved anchor (e.g. system+tools prefix); never evicted by ring marks */
 } p36_q4_snap_slot;
 
 typedef struct {

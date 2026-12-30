@@ -10,7 +10,7 @@
  *        stage sets the same mode flags around its forward as the full path does.
  *  - MTP embed: the last stage embeds the tokens for the MTP KV fill itself (p36_qwen4_stage_rows).
  *  - FP32: the boundary is FP32 only.
- * Vision input (embeddings, M-RoPE positions) is out of scope here: the API takes token ids only.
+ * Images: the first stage takes the embeddings, every other stage gets the M-RoPE state through p36_qwen4_stage_set_pos3.
  * The qwen35 multi-session batched decode (p36_sessions_eval_batch_vulkan) is never used.  A multi-row
  * stage_run_f runs its rows through the Qwen4 batched rows driver on this range when
  * p36_qwen4_batch_rows_supported holds (pool batch), else each row as its own
@@ -26,10 +26,8 @@
 enum { Q4S_MODE_NORMAL = 0, Q4S_MODE_VERIFY = 1, Q4S_MODE_CLOVER = 2 };
 
 /* Common checks of every stage call.  Fills *rt_out. */
-/* allow_vision: only the whole-model mark/rollback (core_qwen4_stage_snap.inc) takes vision sessions; the stage
- * forward cannot carry image rows. */
-static int q4s_check_vis(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                         p36_vulkan_runtime **rt_out, char *err, size_t errlen, bool allow_vision) {
+static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
+                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
     if (!e || e->variant != P36_VARIANT_QWEN4EXP || !p36_engine_uses_vulkan_runtime(e)) {
         if (err && errlen) snprintf(err, errlen, "qwen4 stage: needs a Qwen4 engine on the Vulkan backend");
         return -EINVAL;
@@ -48,24 +46,16 @@ static int q4s_check_vis(p36_engine *e, p36_session *s, uint32_t il_start, uint3
                      il_start, il_end, elo, ehi, rt->layer_lo, rt->layer_hi);
         return -EINVAL;
     }
-    if (s->vision_state && !allow_vision) {
-        if (err && errlen) snprintf(err, errlen, "qwen4 stage: vision sessions are not supported in stage mode");
-        return -ENOTSUP;
-    }
     *rt_out = rt;
     return 0;
-}
-
-static int q4s_check(p36_engine *e, p36_session *s, uint32_t il_start, uint32_t il_end,
-                     p36_vulkan_runtime **rt_out, char *err, size_t errlen) {
-    return q4s_check_vis(e, s, il_start, il_end, rt_out, err, errlen, true);
 }
 
 void p36_qwen4_stage_set_pos3(p36_session *s, bool vision_on, int32_t rope_delta, const uint32_t pre[9]) {
     if (!s) return;
     s->vision_state = vision_on;
     s->rope_delta = vision_on ? rope_delta : 0;
-    if (vision_on && pre) {
+    /* all zero = no row of the block is below the step (or row 0 itself, which the fallback gives too) */
+    if (vision_on && pre && (pre[0] | pre[1] | pre[2])) {
         memcpy(s->q4s_pre, pre, sizeof(s->q4s_pre));
         s->q4s_pre_valid = true;
     } else {
@@ -234,7 +224,7 @@ int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tok
     int mode = Q4S_MODE_NORMAL;
     if (err && errlen) err[0] = '\0';
     if ((ret = q4s_check(e, s, il_start, il_end, &rt, err, errlen)) != 0) return ret;
-    const uint32_t known = P36_STAGE_TOP2 | P36_STAGE_VERIFY | P36_STAGE_CLOVER | P36_STAGE_LOGITS_DEV;
+    const uint32_t known = P36_STAGE_TOP2 | P36_STAGE_VERIFY | P36_STAGE_CLOVER | P36_STAGE_LOGITS_DEV | P36_STAGE_BOUNDARY_F16;
     if ((flags & ~known) != 0u || ((flags & P36_STAGE_VERIFY) && (flags & P36_STAGE_CLOVER)))
         Q4S_FAIL(-EINVAL, "qwen4 stage_prefill: flags 0x%x are not supported", flags);
     if ((flags & P36_STAGE_LOGITS_DEV) &&
@@ -270,8 +260,8 @@ int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tok
         if (p36_rpc_boundary_unpack_cap(in_boundary, in_bytes, &hdr, rd, 1u, rows_h, vec_floats, NULL, 0, 0,
                                         P36_QWEN4_BOUNDARY_DIM) != 0)
             Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary does not parse or does not fit");
-        if (hdr.dtype != P36_RPC_DTYPE_FP32 || hdr.n_blocks != 0u)
-            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary must be FP32 with no blocks");
+        if ((hdr.dtype != P36_RPC_DTYPE_FP32 && hdr.dtype != P36_RPC_DTYPE_FP16) || hdr.n_blocks != 0u)
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary must be FP32/FP16 with no blocks");
         if (!(hdr.flags & P36_RPC_F_PREFILL) || hdr.n_rows != 1u || hdr.n_tok != n_tok || hdr.il != il_start)
             Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: input boundary is not a %u-token message for layer %u", n_tok, il_start);
         if ((hdr.flags & (P36_RPC_F_VERIFY | P36_RPC_F_CLOVER)) != wire_mode)
@@ -280,10 +270,11 @@ int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tok
         if (rd[0].pos != pos0)
             Q4S_FAIL(-EBADMSG, "qwen4 stage_prefill: boundary position %u != session position %u", rd[0].pos, pos0);
     }
+    const uint8_t out_dtype = (flags & P36_STAGE_BOUNDARY_F16) ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
     if (!last) {
         p36_rpc_boundary_hdr eh;
         memset(&eh, 0, sizeof(eh));
-        eh.n_rows = 1u; eh.n_tok = (uint16_t)n_tok; eh.dtype = P36_RPC_DTYPE_FP32; eh.flags = P36_RPC_F_PREFILL;
+        eh.n_rows = 1u; eh.n_tok = (uint16_t)n_tok; eh.dtype = out_dtype; eh.flags = P36_RPC_F_PREFILL;
         const size_t need = p36_rpc_boundary_bytes_v2(&eh, P36_QWEN4_BOUNDARY_DIM);
         if (out_cap < need)
             Q4S_FAIL(-ENOSPC, "qwen4 stage_prefill: outgoing boundary needs %zu bytes, buffer is %zu", need, out_cap);
@@ -305,12 +296,16 @@ int p36_qwen4_stage_prefill_pos3_f(p36_engine *e, p36_session *s, const int *tok
         hdr.pass = -1;
         hdr.n_rows = 1u;
         hdr.n_tok = (uint16_t)n_tok;
-        hdr.dtype = P36_RPC_DTYPE_FP32;
+        hdr.dtype = out_dtype;
         hdr.flags = P36_RPC_F_PREFILL | wire_mode;
         rd[0].slot_id = 0; rd[0].pos = pos0;
         /* n_blocks is 0: the block pointer is never read (non-NULL only to satisfy -Wnonnull) */
-        if (p36_rpc_boundary_pack(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h, (uint32_t)vec_floats,
-                                  P36_QWEN4_BOUNDARY_DIM) != 0)
+        const int pack_rc = (out_dtype == P36_RPC_DTYPE_FP16)
+            ? p36_rpc_boundary_pack_clamped(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h,
+                                            (uint32_t)vec_floats, P36_QWEN4_BOUNDARY_DIM)
+            : p36_rpc_boundary_pack(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h,
+                                    (uint32_t)vec_floats, P36_QWEN4_BOUNDARY_DIM);
+        if (pack_rc != 0)
             Q4S_FAIL(-ENOSPC, "qwen4 stage_prefill: output boundary does not fit (cap %zu)", out_cap);
     } else if (mode == Q4S_MODE_NORMAL) {
         if (!q4s_read_logits(s, rt, logits_out, flags)) Q4S_FAIL(-EIO, "qwen4 stage_prefill: reading logits failed");
@@ -361,7 +356,7 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
     if (err && errlen) err[0] = '\0';
     if (!sessions || !tokens || n_rows == 0u || n_rows > P36_RPC_MAX_ROWS)
         Q4S_FAIL(-EINVAL, "qwen4 stage_run: n_rows=%u must be 1..%u", n_rows, P36_RPC_MAX_ROWS);
-    if ((flags & ~(P36_STAGE_TOP2 | P36_STAGE_LOGITS_DEV)) != 0u)
+    if ((flags & ~(P36_STAGE_TOP2 | P36_STAGE_LOGITS_DEV | P36_STAGE_BOUNDARY_F16)) != 0u)
         Q4S_FAIL(-EINVAL, "qwen4 stage_run: flags 0x%x are not supported (verify runs through stage_prefill_f)", flags);
     const bool first = il_start == 0u, last = il_end == P36_N_LAYER;
     if ((flags & P36_STAGE_LOGITS_DEV) && (!last || logits_out || (flags & P36_STAGE_TOP2)))
@@ -391,17 +386,19 @@ int p36_qwen4_stage_run_f(p36_engine *e, p36_session **sessions, uint32_t n_rows
         if (p36_rpc_boundary_unpack_cap(in_boundary, in_bytes, &hdr, in_rd, P36_RPC_MAX_ROWS, rows_h, vec_floats,
                                         NULL, 0, 0, P36_QWEN4_BOUNDARY_DIM) != 0)
             Q4S_FAIL(-EBADMSG, "qwen4 stage_run: input boundary does not parse or does not fit");
-        if (hdr.dtype != P36_RPC_DTYPE_FP32 || hdr.n_blocks != 0u || (hdr.flags & P36_RPC_F_PREFILL) ||
+        if ((hdr.dtype != P36_RPC_DTYPE_FP32 && hdr.dtype != P36_RPC_DTYPE_FP16) || hdr.n_blocks != 0u ||
+            (hdr.flags & P36_RPC_F_PREFILL) ||
             (hdr.flags & (P36_RPC_F_VERIFY | P36_RPC_F_CLOVER)) || hdr.n_rows != n_rows || hdr.il != il_start)
-            Q4S_FAIL(-EBADMSG, "qwen4 stage_run: input boundary is not a %u-row FP32 decode message for layer %u",
+            Q4S_FAIL(-EBADMSG, "qwen4 stage_run: input boundary is not a %u-row FP32/FP16 decode message for layer %u",
                      n_rows, il_start);
         for (uint32_t r = 0; r < n_rows; r++)
             if (in_rd[r].pos != rd[r].pos)
                 Q4S_FAIL(-EBADMSG, "qwen4 stage_run: row %u boundary position %u != session position %u",
                          r, in_rd[r].pos, rd[r].pos);
     }
+    const uint8_t out_dtype = (flags & P36_STAGE_BOUNDARY_F16) ? P36_RPC_DTYPE_FP16 : P36_RPC_DTYPE_FP32;
     if (!last) {
-        const size_t need = p36_rpc_boundary_bytes(n_rows, 0u, P36_QWEN4_BOUNDARY_DIM, P36_RPC_DTYPE_FP32);
+        const size_t need = p36_rpc_boundary_bytes(n_rows, 0u, P36_QWEN4_BOUNDARY_DIM, out_dtype);
         if (out_cap < need)
             Q4S_FAIL(-ENOSPC, "qwen4 stage_run: outgoing boundary needs %zu bytes, buffer is %zu", need, out_cap);
     }
@@ -464,10 +461,14 @@ boundary_out:
         hdr.pass = -1;
         hdr.n_rows = (uint8_t)n_rows;
         hdr.n_tok = (uint16_t)n_rows;
-        hdr.dtype = P36_RPC_DTYPE_FP32;
+        hdr.dtype = out_dtype;
         /* n_blocks is 0: the block pointer is never read (non-NULL only to satisfy -Wnonnull) */
-        if (p36_rpc_boundary_pack(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h, (uint32_t)vec_floats,
-                                  P36_QWEN4_BOUNDARY_DIM) != 0)
+        const int pack_rc = (out_dtype == P36_RPC_DTYPE_FP16)
+            ? p36_rpc_boundary_pack_clamped(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h,
+                                            (uint32_t)vec_floats, P36_QWEN4_BOUNDARY_DIM)
+            : p36_rpc_boundary_pack(out_boundary, out_cap, out_bytes, &hdr, rd, rows_h, rows_h,
+                                    (uint32_t)vec_floats, P36_QWEN4_BOUNDARY_DIM);
+        if (pack_rc != 0)
             Q4S_FAIL(-ENOSPC, "qwen4 stage_run: output boundary does not fit (cap %zu)", out_cap);
     }
 done:
@@ -524,7 +525,7 @@ int p36_qwen4_stage_commit(p36_engine *e, p36_session *s, uint32_t il_start, uin
             p36_gpu_tensor *h_slice = p36_gpu_tensor_view(
                 rt->q4_x, 0, (uint64_t)(commit_n - 1u) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
             bool ok = h_slice && p36_qwen4_mtp_forward_slice(
-                s, verify + 1, h_slice, start_pos + 1u, commit_n - 1u, false, true, NULL, 0u);
+                s, verify + 1, h_slice, start_pos + 1u, commit_n - 1u, false, true, NULL, 0u, NULL);
             p36_gpu_tensor_free(h_slice);
             (void)ok;
         }
@@ -782,7 +783,7 @@ int p36_test_qwen4_mtp_draft(p36_session *s, int token, int *draft, float *margi
     p36_vulkan_runtime *rt = s ? (p36_vulkan_runtime *)s->runtime : NULL;
     if (!rt || !draft || !rt->mtp_enabled || !g_p36_qwen4.mtp_bcq_ready) return -ENOTSUP;
     if (!p36_qwen4_mtp_forward_slice(s, &token, rt->q4_last_h, (uint32_t)s->checkpoint.len, 1u, true, false,
-                                     NULL, 0u)) return -EIO;
+                                     NULL, 0u, NULL)) return -EIO;
     float m = 0.0f;
     *draft = p36_mtp_pick(s, &m);
     if (margin) *margin = m;

@@ -86,7 +86,8 @@ int main(void) {
     /* ids and sizes */
     CHECK(QS_STEP_BATCH == 46u && qs_msg_id_known(QS_STEP_BATCH) && qs_msg_id_served(QS_STEP_BATCH), "frame 46 known and served");
     CHECK(QS_SNAPSHOT == 37u && QS_SPEC_ABORT == 45u && qs_msg_id_served(QS_SPEC_ABORT), "37..45 unchanged");
-    CHECK(!qs_msg_id_known(47u) && !qs_msg_id_served(QS_VENC), "47 unknown, vision still reserved");
+    CHECK(qs_msg_id_known(QS_SAVE_STAGE_RAM) && qs_msg_id_served(QS_SAVE_STAGE_RAM) &&
+          !qs_msg_id_known(48u) && !qs_msg_id_served(QS_VENC), "47 served (RAM save), 48 unknown, vision still reserved");
     for (uint32_t id = 1; id <= 11; id++) CHECK(!qs_msg_id_known(id), "KL frame types 1..11 stay KL's");
     CHECK(QS_MAX_BATCH == P36_RPC_MAX_ROWS && sizeof(qs_bstep) == 16 && sizeof(qs_brow) == 16, "batch sizes");
     CHECK(qs_bstep_echo_len(4) == 80u, "echo = header + 4 rows");
@@ -149,10 +150,34 @@ int main(void) {
           CHECK(qs_bstep_parse(buf, 4096, 1, 0, &v) == QS_PE_NTOK, "more than QS_MAX_BATCH rows are refused"); }
         b = base(2, QS_F_LOGITS); b.magic = 0x12345678u;
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_BATCH, "bad magic is refused");
-        static const uint32_t bad_flags[] = { QS_F_VERIFY, QS_F_DRAFT | QS_F_SAMPLE, QS_F_MTP_FILL, QS_F_HIDDEN_F16, QS_F_POS3, 1u << 20 };
+        static const uint32_t bad_flags[] = { QS_F_VERIFY, QS_F_DRAFT | QS_F_SAMPLE, QS_F_MTP_FILL, QS_F_POS3, 1u << 20 };
         for (size_t i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); i++) {
             b = base(2, QS_F_LOGITS | bad_flags[i]);
-            CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_FLAGS, "verify / draft / MTP fill / f16 / pos3 / unknown refused");
+            CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_FLAGS, "verify / draft / MTP fill / pos3 / unknown refused");
+        }
+        /* QS_F_HIDDEN_F16 batch: FP16 boundary accepted, FP32 boundary mismatch refused */
+        {
+            b = base(2, QS_F_LOGITS | QS_F_HIDDEN_F16);
+            CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_BOUNDARY, "batch QS_F_HIDDEN_F16 with FP32 boundary refused");
+            qs_bstep bh = { QS_BSTEP_MAGIC, 2u, QS_F_LOGITS | QS_F_HIDDEN_F16, 9u };
+            qs_brow br[2] = { { 0u, 10u, 0u, 0u }, { 1u, 20u, 0u, 0u } };
+            int32_t tk[2] = { 5, 6 };
+            size_t off = qs_bstep_build(buf, &bh, br, NULL, tk);
+            p36_rpc_boundary_hdr bd;
+            memset(&bd, 0, sizeof(bd));
+            bd.magic = P36_RPC_MAGIC; bd.il = 20u; bd.pass = -1; bd.n_rows = 2u; bd.n_tok = 2u;
+            bd.dtype = P36_RPC_DTYPE_FP16;
+            memcpy(buf + off, &bd, sizeof(bd));
+            p36_rpc_row_desc rd[2] = { { 0u, 10u }, { 1u, 20u } };
+            memcpy(buf + off + sizeof(bd), rd, sizeof(rd));
+            const size_t f16_bnd = p36_rpc_boundary_bytes(2u, 0u, QS_EMBD, P36_RPC_DTYPE_FP16);
+            memset(buf + off + sizeof(bd) + sizeof(rd), 0, (size_t)2u * QS_EMBD * sizeof(uint16_t));
+            CHECK(qs_bstep_parse(buf, off + f16_bnd, 1, 0, &v) == 0 && v.bnd_bytes == f16_bnd,
+                  "batch QS_F_HIDDEN_F16 with FP16 boundary parses");
+            bh.flags = QS_F_LOGITS;
+            memcpy(buf, &bh, sizeof(bh));
+            CHECK(qs_bstep_parse(buf, off + f16_bnd, 1, 0, &v) == QS_PE_BOUNDARY,
+                  "batch FP16 boundary without QS_F_HIDDEN_F16 refused");
         }
         b = base(2, QS_F_LOGITS | QS_F_TOP2);
         CHECK(qs_bstep_parse(buf, bframe(&b), 1, 0, &v) == QS_PE_FLAGS, "two head kinds are refused");

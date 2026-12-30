@@ -1566,6 +1566,103 @@ static void test_hud_routes_and_assets(void) {
     g_n_cors_origins = old_cors_n;
 }
 
+static void test_qpool_telemetry_and_routes(void) {
+    /* 1. send_qpool: 501 when !s->qpool, 503 when s->qpool && !s->engine */
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    s.slot_count = 2;
+    s.slots = xmalloc(2 * sizeof(*s.slots));
+    memset(s.slots, 0, 2 * sizeof(*s.slots));
+    s.slots[0].id = 0;
+    s.slots[1].id = 1;
+    s.slots[0].mtp_state = MTP_STATE_ON;
+    s.slots[1].mtp_state = MTP_STATE_OFF;
+
+    int sv[2];
+    char *out = NULL;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.qpool = false;
+    out = telemetry_socket_response(sv, send_qpool(&s, sv[0]));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 501") != NULL);
+    TEST_ASSERT(strstr(out, "\"type\":\"not_supported_error\"") != NULL);
+    free(out);
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.qpool = true;
+    s.engine = NULL;
+    out = telemetry_socket_response(sv, send_qpool(&s, sv[0]));
+    TEST_ASSERT(strstr(out, "HTTP/1.1 503") != NULL);
+    free(out);
+
+    /* 2. JSON formatters & Prometheus metrics with populated p36_pool_status */
+    s.qpool_mtp_default = true;
+    s.qpool_mtp_fill_always = false;
+    p36_mtp_load_parse("1:d,2:0", &s.qpool_mtp_load, NULL, 0);
+    s.engine_opt.backend = P36_BACKEND_VULKAN;
+
+    p36_pool_status ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.nw = 1;
+    ps.n_layers = 48u;
+    ps.cuts[0] = 20u;
+    snprintf(ps.addr[0], sizeof(ps.addr[0]), "192.168.3.50:9921");
+    ps.w_caps[0] = 1u | (5u << 8) | 2u | 4u | 8u | 16u;
+    ps.batch_on = true;
+    ps.batch_max = 4u;
+    ps.inflight_ring = 2u;
+    ps.reconnects = 1u;
+    ps.n_single = 42u;
+    ps.n_groups[2] = 10u;
+    ps.prefill_chunks = 5u;
+    ps.prefill_tokens = 2560u;
+    ps.decode_steps = 300u;
+    ps.spec_cycles = 50u;
+    ps.spec_draft_tokens = 200u;
+    ps.spec_accepted_tokens = 150u;
+    ps.spec_full_accepts = 20u;
+    ps.spec_replays = 1u;
+    ps.bytes_tx = 4096u;
+    ps.bytes_rx = 1024u;
+
+    buf jb = {0};
+    append_qpool_props_json(&jb, &s, &ps);
+    TEST_ASSERT(jb.ptr && strstr(jb.ptr, "\"enabled\":true") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"mtp_load\":\"1:d,2:0\"") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"addr\":\"192.168.3.50:9921\"") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"layers\":[20,48]") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"mtp_draft\":5") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"batch_mtp\":true") != NULL);
+    buf_free(&jb);
+
+    append_qpool_status_json(&jb, &s, &ps);
+    TEST_ASSERT(jb.ptr && strstr(jb.ptr, "\"connected\":true") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"singles\":42,\"batch_2\":10") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"cycles\":50,\"drafted\":200,\"accepted\":150") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "\"bytes_tx\":4096,\"bytes_rx\":1024") != NULL);
+    buf_free(&jb);
+
+    telemetry_snapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.qpool = true;
+    snap.qpool_live = true;
+    snap.qpool_status = ps;
+    snap.include_p36 = true;
+    telemetry_append_metrics(&jb, &snap);
+    TEST_ASSERT(jb.ptr && strstr(jb.ptr, "p36:qpool_workers 1") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "p36:qpool_connected 1") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "p36:qpool_decode_single_steps_total 42") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "p36:qpool_decode_batch_groups_total{rows=\"2\"} 10") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "p36:qpool_spec_cycles_total 50") != NULL);
+    TEST_ASSERT(strstr(jb.ptr, "p36:qpool_bytes_tx_total 4096") != NULL);
+    buf_free(&jb);
+
+    free(s.slots);
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
 static void test_telemetry_routes(void) {
     server s;
     memset(&s, 0, sizeof(s));
@@ -1639,6 +1736,7 @@ static void test_telemetry_routes(void) {
     test_telemetry_p36_metrics_suite();
     test_tokenize_detokenize_apply_template_endpoints();
     test_hud_routes_and_assets();
+    test_qpool_telemetry_and_routes();
 }
 
 static void test_telemetry_record_and_begin(void) {

@@ -3,8 +3,8 @@
  * Header-only with zero GPU or engine-link dependencies so both p36-server and
  * standalone CPU unit tests (tests/test_ramkv.c) share one copy.
  *
- * The pool holds up to P36_RAMKV_MAX_SNAPSHOTS immutable snapshots of a
- * session payload captured after prefilling a shared prefix (typically the
+ * The pool holds up to P36_RAMKV_MAX_SNAPSHOTS snapshots of a session
+ * payload captured after prefilling a shared prefix (typically the
  * system+tools turn).  A snapshot is keyed on
  *   model fingerprint + quant bits + KV cache types + prefill chunk
  *   + prefix token count + prefix token-ID hash,
@@ -13,8 +13,9 @@
  * exact prefix token IDs (the hash only picks the candidate), which makes a
  * hash collision harmless.
  *
- * Snapshots are immutable and pinned: a full pool refuses new captures instead
- * of evicting a live snapshot another slot may be loading.  The pool bytes are
+ * When a new store reaches P36_RAMKV_MAX_SNAPSHOTS or exceeds budget_bytes,
+ * the least-recently-used snapshot is evicted (while single entries larger than
+ * budget_bytes still return P36_RAMKV_STORE_BUDGET).  The pool bytes are
  * accounted in src/p36_memguard.h's plan (p36_mem_plan_input.ram_kv_pool_bytes)
  * so the memory guard and --ctx auto stay honest.
  *
@@ -29,7 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define P36_RAMKV_MAX_SNAPSHOTS 2
+#define P36_RAMKV_MAX_SNAPSHOTS 8
 #define P36_RAMKV_KEY_VERSION "p36-ramkv-v1"
 #define P36_RAMKV_IDENT_CAP 41
 
@@ -67,6 +68,7 @@ typedef struct {
     uint64_t payload_bytes;
     uint64_t total_bytes;   /* payload + token IDs, charged against the budget */
     uint64_t hits;
+    uint64_t last_used;
     bool pinned;
 } p36_ramkv_entry;
 
@@ -79,6 +81,7 @@ typedef struct {
     uint64_t hits;
     uint64_t stores;
     uint64_t rejects;
+    uint64_t lru_clock;
 } p36_ramkv_pool;
 
 /* FNV-1a 64 over the prefix token IDs (little-endian u32 each), seeded with
@@ -205,6 +208,8 @@ static inline int p36_ramkv_pool_find(p36_ramkv_pool *p, const char *model_ident
      * differed (that is the interesting case for the log). */
     p36_ramkv_match best = P36_RAMKV_NO_ENTRY;
     bool saw_prefix_mismatch = false;
+    int best_idx = -1;
+    uint32_t best_toks = 0u;
     for (int i = 0; i < p->len; i++) {
         p36_ramkv_entry *e = &p->entry[i];
         p36_ramkv_match cm = P36_RAMKV_MATCH;
@@ -231,19 +236,40 @@ static inline int p36_ramkv_pool_find(p36_ramkv_pool *p, const char *model_ident
             saw_prefix_mismatch = true;
             continue;
         }
+        if (best_idx < 0 || e->key.n_tokens > best_toks) {
+            best_idx = i;
+            best_toks = e->key.n_tokens;
+        }
+    }
+    if (best_idx >= 0) {
+        p36_ramkv_entry *e = &p->entry[best_idx];
         p->hits++;
         e->hits++;
+        e->last_used = ++p->lru_clock;
         if (mismatch_out) *mismatch_out = P36_RAMKV_MATCH;
-        return i;
+        return best_idx;
     }
     if (mismatch_out) *mismatch_out = saw_prefix_mismatch ? P36_RAMKV_MISMATCH_PREFIX : best;
     return -1;
 }
 
-/* Pin a snapshot.  On P36_RAMKV_STORE_OK the pool takes ownership of
+/* Remove entry `idx` from the pool (e.g. when a distributed worker evicted its paired RAM record). */
+static inline void p36_ramkv_pool_remove(p36_ramkv_pool *p, int idx) {
+    if (!p || idx < 0 || idx >= p->len) return;
+    p36_ramkv_entry *e = &p->entry[idx];
+    if (p->used_bytes >= e->total_bytes) p->used_bytes -= e->total_bytes;
+    else p->used_bytes = 0;
+    free(e->tokens);
+    free(e->payload);
+    for (int i = idx + 1; i < p->len; i++) p->entry[i - 1] = p->entry[i];
+    p->len--;
+    memset(&p->entry[p->len], 0, sizeof(p->entry[p->len]));
+}
+
+/* Store a snapshot.  On P36_RAMKV_STORE_OK the pool takes ownership of
  * `payload` (and copies the token IDs); on any rejection the caller keeps
- * ownership of `payload`.  Snapshots are immutable: a full pool refuses new
- * captures rather than evicting a snapshot another slot may be loading. */
+ * ownership of `payload`.  When the pool is at capacity or budget, existing
+ * entries are evicted least-recently-used first. */
 static inline p36_ramkv_store_result p36_ramkv_pool_put(p36_ramkv_pool *p,
                                                          const p36_ramkv_key *key,
                                                          const int32_t *tokens,
@@ -256,16 +282,13 @@ static inline p36_ramkv_store_result p36_ramkv_pool_put(p36_ramkv_pool *p,
     }
     for (int i = 0; i < p->len; i++) {
         if (p36_ramkv_key_equal(&p->entry[i].key, key)) {
+            p->entry[i].last_used = ++p->lru_clock;
             p->rejects++;
             return P36_RAMKV_STORE_DUPLICATE;
         }
     }
-    if (p->len >= P36_RAMKV_MAX_SNAPSHOTS) {
-        p->rejects++;
-        return P36_RAMKV_STORE_FULL;
-    }
     const uint64_t total = payload_bytes + (uint64_t)key->n_tokens * sizeof(int32_t);
-    if (total > p->budget_bytes || p->used_bytes + total > p->budget_bytes) {
+    if (total > p->budget_bytes) {
         p->rejects++;
         return P36_RAMKV_STORE_BUDGET;
     }
@@ -275,6 +298,26 @@ static inline p36_ramkv_store_result p36_ramkv_pool_put(p36_ramkv_pool *p,
         return P36_RAMKV_STORE_INVALID;
     }
     memcpy(tok_copy, tokens, (size_t)key->n_tokens * sizeof(int32_t));
+    while (p->len >= P36_RAMKV_MAX_SNAPSHOTS || p->used_bytes + total > p->budget_bytes) {
+        if (p->len <= 0) {
+            free(tok_copy);
+            p->rejects++;
+            return P36_RAMKV_STORE_BUDGET;
+        }
+        int victim = 0;
+        for (int i = 1; i < p->len; i++) {
+            if (p->entry[i].last_used < p->entry[victim].last_used) victim = i;
+        }
+        p->used_bytes -= p->entry[victim].total_bytes;
+        free(p->entry[victim].tokens);
+        free(p->entry[victim].payload);
+        if (victim < p->len - 1) {
+            memmove(&p->entry[victim], &p->entry[victim + 1],
+                    (size_t)(p->len - 1 - victim) * sizeof(p->entry[0]));
+        }
+        p->len--;
+        memset(&p->entry[p->len], 0, sizeof(p->entry[0]));
+    }
     p36_ramkv_entry *e = &p->entry[p->len++];
     memset(e, 0, sizeof(*e));
     e->key = *key;
@@ -282,6 +325,7 @@ static inline p36_ramkv_store_result p36_ramkv_pool_put(p36_ramkv_pool *p,
     e->payload = payload;   /* ownership transferred */
     e->payload_bytes = payload_bytes;
     e->total_bytes = total;
+    e->last_used = ++p->lru_clock;
     e->pinned = true;
     p->used_bytes += total;
     p->stores++;

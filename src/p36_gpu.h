@@ -34,6 +34,9 @@ p36_gpu_tensor *p36_gpu_tensor_alloc(uint64_t bytes);
 p36_gpu_tensor *p36_gpu_tensor_alloc_uninitialized(uint64_t bytes);
 /* Zeroed storage that the host reads back (logits, top-k ids, wire staging). Host-cached memory on every GPU. */
 p36_gpu_tensor *p36_gpu_tensor_alloc_readback(uint64_t bytes);
+/* Buffer that the host fills through p36_gpu_tensor_contents() and the GPU reads. CUDA VRAM has no host pointer, so
+ * there it is mapped host memory. */
+p36_gpu_tensor *p36_gpu_tensor_alloc_staging(uint64_t bytes);
 /* Output-only scratch. Contents are undefined until a GPU command writes it. */
 p36_gpu_tensor *p36_gpu_tensor_alloc_scratch(uint64_t bytes);
 p36_gpu_tensor *p36_gpu_tensor_view(const p36_gpu_tensor *base, uint64_t offset, uint64_t bytes);
@@ -1923,5 +1926,14 @@ int p36_gpu_bcq_flashhead_topk(const p36_gpu_tensor *h, uint32_t top_p,
                                int32_t *out_ids, float *out_vals, uint32_t max_k);
 int p36_gpu_qwen4_mtp_add_tensor(p36_gpu_tensor *res_hc, const p36_gpu_tensor *e_proj,
                                  uint32_t n_tok);
+
+/* CUDA Graph decode/verify helpers (no-op on Vulkan / CPU builds). */
+bool p36_gpu_cuda_graphs_active(void);
+int  p36_gpu_cuda_graph_try_launch(uint64_t key_hi, uint64_t key_lo,
+                                   uint32_t pos0, uint32_t rope_pos0, uint32_t n_tok,
+                                   p36_gpu_tensor *out_a, p36_gpu_tensor *out_b, p36_gpu_tensor *out_c);
+int  p36_gpu_cuda_graph_begin_capture(uint32_t pos0, uint32_t rope_pos0, uint32_t n_tok);
+int  p36_gpu_cuda_graph_end_capture(uint64_t key_hi, uint64_t key_lo, int abort_capture,
+                                    p36_gpu_tensor *out_a, p36_gpu_tensor *out_b, p36_gpu_tensor *out_c);
 
 #endif

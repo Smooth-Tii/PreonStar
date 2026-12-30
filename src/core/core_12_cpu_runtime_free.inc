@@ -688,8 +688,12 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         const char *env = getenv("P36_VK_RECURRENT_STATE_F16");
         rt->recur_state_f16 = p36_recur_state_f16_select(g_p36_shape.variant, quality, ssd_streaming,
                                                          getenv("P36_VK_STRICT_PARITY") != NULL, env);
-        fprintf(stderr, "p36: GDN recurrent state %s (%s)\n", rt->recur_state_f16 ? "f16" : "f32",
-                (env && env[0]) ? "env" : "default");
+        static int g_gdn_state_logged = -1;
+        const int mode_key = (rt->recur_state_f16 ? 1 : 0) | ((env && env[0]) ? 2 : 0);
+        if (__atomic_exchange_n(&g_gdn_state_logged, mode_key, __ATOMIC_RELAXED) != mode_key) {
+            fprintf(stderr, "p36: GDN recurrent state %s (%s)\n", rt->recur_state_f16 ? "f16" : "f32",
+                    (env && env[0]) ? "env" : "default");
+        }
     }
     state_dim = (uint64_t)P36_N_SSM_STATE * P36_N_SSM_STATE * P36_N_SSM_DT_RANK;
     hist_rows = P36_N_SSM_CONV - 1u;

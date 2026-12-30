@@ -802,8 +802,16 @@ static bool send_props(server *s, int fd) {
     json_escape(&b, id);
     buf_puts(&b, ",\"model_path\":");
     json_escape(&b, id);
-    buf_printf(&b, ",\"modalities\":{\"vision\":%s,\"audio\":false}}\n",
+    buf_printf(&b, ",\"modalities\":{\"vision\":%s,\"audio\":false}",
                vision ? "true" : "false");
+    if (s->qpool && s->engine) {
+        p36_pool_status ps;
+        if (p36_pool_get_status(s->engine, &ps)) {
+            buf_puts(&b, ",\"qpool\":");
+            append_qpool_props_json(&b, s, &ps);
+        }
+    }
+    buf_puts(&b, "}\n");
     bool ok = http_response(fd, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;
@@ -2094,6 +2102,13 @@ static void *client_main(void *arg) {
             if (server_gpu_device_lost()) {
                 http_response(fd, 503, "application/json",
                               "{\"status\":\"error\",\"error\":\"vulkan device lost\"}\n");
+            } else if (s->qpool && s->engine) {
+                p36_pool_status ps;
+                const bool qok = p36_pool_get_status(s->engine, &ps);
+                http_response(fd, 200, "application/json",
+                              (qok && ps.broken)
+                                  ? "{\"status\":\"ok\",\"qpool\":\"broken\"}\n"
+                                  : "{\"status\":\"ok\",\"qpool\":\"connected\"}\n");
             } else {
                 http_response(fd, 200, "application/json", "{\"status\":\"ok\"}\n");
             }
@@ -2202,7 +2217,7 @@ static void *client_main(void *arg) {
             const bool meta_route = !strcmp(hr.method, "GET") &&
                 (!strcmp(hr.path, "/props") || !strcmp(hr.path, "/v1/props") ||
                  !strcmp(hr.path, "/metrics") || !strcmp(hr.path, "/expert-profile") ||
-                 !strcmp(hr.path, "/slots"));
+                 !strcmp(hr.path, "/slots") || !strcmp(hr.path, "/qpool"));
             char *req_model = NULL;
             int want = -1;
             if (!strcmp(hr.method, "POST")) {
@@ -2271,6 +2286,11 @@ static void *client_main(void *arg) {
         }
         if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/slots")) {
             send_slots(s, fd, http_query_equals(&hr, "fail_on_no_slot", "1"));
+            http_request_free(&hr);
+            goto next_req;
+        }
+        if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/qpool")) {
+            send_qpool(s, fd);
             http_request_free(&hr);
             goto next_req;
         }

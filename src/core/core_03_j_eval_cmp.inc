@@ -306,9 +306,9 @@ static bool p36_jinja_validate(const char *template_src, char *err, size_t errle
     return ok;
 }
 
-char *p36_jinja_render(const char *template_src,
-                       const p36_jinja_render_params *params,
-                       char *err, size_t errlen) {
+static char *jinja_render_once(const char *template_src,
+                               const p36_jinja_render_params *params,
+                               char *err, size_t errlen) {
     if (!template_src || !params) {
         if (err && errlen) snprintf(err, errlen, "null template or params");
         return NULL;
@@ -471,6 +471,26 @@ char *p36_jinja_render(const char *template_src,
     }
     ja_free(&arena);
     return out.ptr;
+}
+
+char *p36_jinja_render(const char *template_src,
+                       const p36_jinja_render_params *params,
+                       char *err, size_t errlen) {
+    char msg[256] = {0};
+    char *out = jinja_render_once(template_src, params, msg, sizeof(msg));
+    if (!out && params && params->reasoning_effort && !strcmp(params->reasoning_effort, "medium")) {
+        /* Qwen4 templates raise on medium: use high, as qwen4_effort_name() does. */
+        p36_jinja_render_params high = *params;
+        high.reasoning_effort = "high";
+        msg[0] = '\0';
+        out = jinja_render_once(template_src, &high, msg, sizeof(msg));
+    }
+    if (!out) {
+        /* Most callers continue with the built-in prompt, so the failure must be visible here. */
+        p36_log(stderr, P36_LOG_WARNING, "p36: chat template failed: %s\n", msg[0] ? msg : "render failed");
+        if (err && errlen) snprintf(err, errlen, "%s", msg);
+    }
+    return out;
 }
 
 char *p36_jinja_render_system_block(const char *template_src,

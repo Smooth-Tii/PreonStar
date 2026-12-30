@@ -27,6 +27,7 @@
  * bit for bit, and retries the failed operation. Vision is refused (the stage API takes token ids only). */
 
 #include <dirent.h>
+#include <stdarg.h>
 #include <sys/socket.h>
 #include <utime.h>
 #include "p36_qstage_proto.h"
@@ -42,6 +43,8 @@ extern char **environ;
 /* --sessions N: engine session count; default 2 (the live session plus one during a re-sync), a --qpool worker
  * needs one per server slot. */
 static int g_sessions = 2;
+/* --ram-kv-pool-mib N (or P36_QSTAGE_RAM_KV_MIB): bounded in-RAM LRU store for QS_SAVE_STAGE_RAM / QS_LOAD_STAGE. */
+static uint64_t g_ckpt_ram_bytes = 0;
 
 /* The spec settings of the last stage (the p36-server --mtp-draft / --mtp-margin / --lookup-k / --lookup-order,
  * same meaning and defaults except the draft count, which stays 4 as before when not given) and the KV types (-ctk/-ctv;
@@ -54,6 +57,23 @@ typedef struct {
     p36_kv_cache_type ctk, ctv;
 } q4_eopt;
 static q4_eopt g_q4_eopt = { 0, -1.0f, 0, 3, false, false, P36_KV_CACHE_F16, P36_KV_CACHE_F16 };
+
+static void q4w_log(const char *fmt, ...) {
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char ts[16];
+    strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+    va_list ap;
+    va_start(ap, fmt);
+    flockfile(stderr);
+    fprintf(stderr, "%s p36-stage: ", ts);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    funlockfile(stderr);
+    va_end(ap);
+}
 
 static p36_engine *q4_open_engine(const char *model, uint32_t lo, uint32_t hi, int ctx, int chunk, bool mtp) {
     p36_engine_options opt;
@@ -78,9 +98,11 @@ static p36_engine *q4_open_engine(const char *model, uint32_t lo, uint32_t hi, i
     uint64_t a = 0, u = 0;
     uint32_t nb = 0;
     (void)p36_test_bcq_arena_stats(&a, &u, &nb);   /* returns 1 with a GPU, 0 without; compare with stage_arena_bytes.py --cut */
-    if (a > 0)
-        fprintf(stderr, "ARENA stage [%u,%u) alloc=%llu used=%llu blocks=%u\n", lo, hi, (unsigned long long)a,
-                (unsigned long long)u, nb);
+    if (a > 0) {
+        const double gib = 1024.0 * 1024.0 * 1024.0;
+        q4w_log("arena [%u,%u): %.2f GiB used / %.2f GiB alloc (%u block%s)",
+                lo, hi, (double)u / gib, (double)a / gib, nb, nb == 1u ? "" : "s");
+    }
     return e;
 }
 
@@ -109,6 +131,18 @@ typedef struct {
     bool nd_pending;                    /* the last draft was gated at nd_pos: the "no-draft" record is due when */
     uint32_t nd_pos;                    /*        the plain step for nd_pos arrives (P36_MTP_TIMING) */
     FILE *dump;                         /* pool batch gate: P36_QSTAGE_DUMP_DIR, this slot's request's logits rows */
+    /* Live worker observability counters for the current turn on this slot. */
+    uint32_t req_prefill_tok;
+    uint32_t req_prefill_logged;
+    double req_prefill_t0;
+    double req_prefill_ms;
+    bool in_prefill;
+    uint64_t req_decode_tok;
+    uint64_t req_decode_steps;
+    uint64_t req_spec_cycles;
+    uint64_t req_spec_drafted;
+    uint64_t req_spec_accepted;
+    double req_decode_t0;
 } q4w_slot;
 
 /* ---- pool batch gate: P36_QSTAGE_DUMP_DIR=DIR (last stage, debug only) ----
@@ -269,6 +303,14 @@ static int q4w_sample(p36_engine *e, q4w_slot *sl, const qs_sample_req *q, const
     return 0;
 }
 
+#define Q4W_RAM_CKPT_MAX 16
+typedef struct {
+    uint64_t key;
+    uint8_t *data;
+    uint64_t bytes;
+    uint64_t last_used;
+} q4w_ram_ckpt_entry;
+
 typedef struct {
     p36_engine *e;
     uint32_t lo, hi;
@@ -284,20 +326,133 @@ typedef struct {
     float *lg;             /* QS_MAX_VERIFY x n_vocab */
     uint32_t *mpos_buf;    /* reusable aligned scratch for QS_F_POS3 mpos (cap_rows * 3 u32) */
     uint32_t mpos_cap;
+    q4w_ram_ckpt_entry ram_ckpt[Q4W_RAM_CKPT_MAX];
+    int ram_ckpt_len;
+    uint64_t ram_ckpt_used;
+    uint64_t ram_ckpt_budget;
+    uint64_t ram_ckpt_clock;
     uint64_t n_dec1;       /* pool batch counters: single-slot decode STEPs, QS_STEP_BATCH frames by rows */
     uint64_t n_batch[QS_MAX_BATCH + 1u];
     uint64_t n_batch_fill;  /* MTP by load: batch rows that carried QS_BR_MTP_FILL (or --mtp-fill always) */
+    double start_ms;
+    double last_status_ms;
+    long status_every_s;
+    uint64_t tot_requests;
+    uint64_t tot_prefill_tok;
+    uint64_t tot_decode_tok;
+    uint64_t tot_spec_cycles;
+    uint64_t tot_spec_drafted;
+    uint64_t tot_spec_accepted;
 } q4w_t;
 
 /* "worker: batch stats ..." every P36_QSTAGE_BATCH_STATS_EVERY (64) batch frames and at FREE (the gate reads the last line). */
 static void q4w_batch_stats(const q4w_t *W, const char *when) {
     uint64_t fwd[P36_QWEN4_BATCH_HIST] = {0}, serial = 0;
     p36_qwen4_stage_batch_stats(fwd, P36_QWEN4_BATCH_HIST, &serial);
+    flockfile(stderr);
     fprintf(stderr, "worker: batch stats (%s): decode_steps=%llu batch_frames rows2=%llu rows3=%llu rows4=%llu "
                     "batched_forwards rows2=%llu rows3=%llu rows4=%llu serial_fallbacks=%llu mtp_fill_rows=%llu\n", when,
             (unsigned long long)W->n_dec1, (unsigned long long)W->n_batch[2], (unsigned long long)W->n_batch[3],
             (unsigned long long)W->n_batch[4], (unsigned long long)fwd[2], (unsigned long long)fwd[3],
             (unsigned long long)fwd[4], (unsigned long long)serial, (unsigned long long)W->n_batch_fill);
+    fflush(stderr);
+    funlockfile(stderr);
+}
+
+static void q4w_slot_log_summary(const q4w_slot *sl, uint32_t slot_id, const char *reason) {
+    if (!sl || (sl->req_prefill_tok == 0u && sl->req_decode_tok == 0u)) return;
+    char pf[96] = "", dec[160] = "", mtp[96] = "";
+    if (sl->req_prefill_tok > 0u) {
+        const double pf_s = sl->req_prefill_ms > 0.0 ? sl->req_prefill_ms / 1000.0 : 0.0;
+        snprintf(pf, sizeof(pf), "prefill %u tok (%.2fs, %.0f t/s)", sl->req_prefill_tok, pf_s,
+                 pf_s > 0.0 ? (double)sl->req_prefill_tok / pf_s : 0.0);
+    }
+    if (sl->req_decode_tok > 0u) {
+        const double dec_s = sl->req_decode_t0 > 0.0 ? (now_ms() - sl->req_decode_t0) / 1000.0 : 0.0;
+        snprintf(dec, sizeof(dec), "%sgen %llu tok in %.2fs (%.1f t/s, %llu step%s)",
+                 pf[0] ? " | " : "", (unsigned long long)sl->req_decode_tok, dec_s,
+                 dec_s > 0.0 ? (double)sl->req_decode_tok / dec_s : 0.0,
+                 (unsigned long long)sl->req_decode_steps, sl->req_decode_steps == 1u ? "" : "s");
+    }
+    if (sl->req_spec_cycles > 0u) {
+        const double pct = sl->req_spec_drafted > 0u
+            ? 100.0 * (double)sl->req_spec_accepted / (double)sl->req_spec_drafted : 0.0;
+        snprintf(mtp, sizeof(mtp), " | mtp %.1f%% (%llu/%llu, %llu cyc)", pct,
+                 (unsigned long long)sl->req_spec_accepted, (unsigned long long)sl->req_spec_drafted,
+                 (unsigned long long)sl->req_spec_cycles);
+    }
+    q4w_log("slot %u %s: %s%s%s", slot_id, reason, pf, dec, mtp);
+}
+
+static void q4w_slot_note_prefill_done(q4w_slot *sl, uint32_t slot_id) {
+    if (!sl || !sl->in_prefill) return;
+    sl->in_prefill = false;
+    const double pf_s = sl->req_prefill_ms > 0.0 ? sl->req_prefill_ms / 1000.0 : 0.0;
+    q4w_log("slot %u prefill done: %u tok in %.2fs (%.0f t/s)", slot_id, sl->req_prefill_tok,
+            pf_s, pf_s > 0.0 ? (double)sl->req_prefill_tok / pf_s : 0.0);
+}
+
+static void q4w_maybe_status(q4w_t *W) {
+    if (W->status_every_s <= 0) return;
+    const double now = now_ms();
+    if (now - W->last_status_ms < (double)W->status_every_s * 1000.0) return;
+    W->last_status_ms = now;
+    char msg[512];
+    size_t at = 0;
+    int active = 0;
+    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) {
+        const q4w_slot *sl = &W->slot[i];
+        if (!sl->s || (!sl->in_prefill && sl->req_decode_tok == 0u)) continue;
+        active++;
+        const int pos = p36_session_pos(sl->s);
+        char one[144];
+        if (sl->in_prefill) {
+            const double pf_s = sl->req_prefill_ms > 0.0 ? sl->req_prefill_ms / 1000.0 : 0.0;
+            snprintf(one, sizeof(one), "s%u prefill %u tok (%.0f t/s)", i, sl->req_prefill_tok,
+                     pf_s > 0.0 ? (double)sl->req_prefill_tok / pf_s : 0.0);
+        } else if (sl->req_spec_cycles > 0u) {
+            const double dec_s = sl->req_decode_t0 > 0.0 ? (now - sl->req_decode_t0) / 1000.0 : 0.0;
+            const double pct = sl->req_spec_drafted > 0u
+                ? 100.0 * (double)sl->req_spec_accepted / (double)sl->req_spec_drafted : 0.0;
+            snprintf(one, sizeof(one), "s%u pos=%d +%llu tok (%.1f t/s, mtp %.1f%%)", i, pos,
+                     (unsigned long long)sl->req_decode_tok,
+                     dec_s > 0.0 ? (double)sl->req_decode_tok / dec_s : 0.0, pct);
+        } else {
+            const double dec_s = sl->req_decode_t0 > 0.0 ? (now - sl->req_decode_t0) / 1000.0 : 0.0;
+            snprintf(one, sizeof(one), "s%u pos=%d +%llu tok (%.1f t/s)", i, pos,
+                     (unsigned long long)sl->req_decode_tok,
+                     dec_s > 0.0 ? (double)sl->req_decode_tok / dec_s : 0.0);
+        }
+        const int w = snprintf(msg + at, sizeof(msg) - at, "%s%s", at ? " | " : "", one);
+        if (w > 0 && (size_t)w < sizeof(msg) - at) at += (size_t)w;
+    }
+    if (!active) return;
+    if (W->n_batch[2] || W->n_batch[3] || W->n_batch[4]) {
+        snprintf(msg + at, sizeof(msg) - at, " | batch 2r=%llu 3r=%llu 4r=%llu",
+                 (unsigned long long)W->n_batch[2], (unsigned long long)W->n_batch[3],
+                 (unsigned long long)W->n_batch[4]);
+    }
+    q4w_log("activity: %s", msg);
+}
+
+static void q4w_log_shutdown(const q4w_t *W, const char *reason) {
+    for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) {
+        if (W->slot[i].s) q4w_slot_log_summary(&W->slot[i], i, "done");
+    }
+    const double up_s = W->start_ms > 0.0 ? (now_ms() - W->start_ms) / 1000.0 : 0.0;
+    if (W->tot_spec_cycles > 0u) {
+        const double pct = W->tot_spec_drafted > 0u
+            ? 100.0 * (double)W->tot_spec_accepted / (double)W->tot_spec_drafted : 0.0;
+        q4w_log("shutdown (%s): uptime %.1fs | reqs=%llu prefill=%llu tok decode=%llu tok | mtp %.1f%% (%llu/%llu, %llu cyc)",
+                reason, up_s, (unsigned long long)W->tot_requests, (unsigned long long)W->tot_prefill_tok,
+                (unsigned long long)W->tot_decode_tok, pct,
+                (unsigned long long)W->tot_spec_accepted, (unsigned long long)W->tot_spec_drafted,
+                (unsigned long long)W->tot_spec_cycles);
+    } else {
+        q4w_log("shutdown (%s): uptime %.1fs | reqs=%llu prefill=%llu tok decode=%llu tok",
+                reason, up_s, (unsigned long long)W->tot_requests, (unsigned long long)W->tot_prefill_tok,
+                (unsigned long long)W->tot_decode_tok);
+    }
 }
 
 static int q4w_reply_int(int fd, int32_t v) { return rpc_send(fd, P36_RPC_MSG_RESULT, &v, sizeof(v), NULL); }
@@ -425,6 +580,19 @@ static int q4w_spec_step(q4w_t *W, int fd, q4w_slot *sl, const qs_step_view *v, 
             worker_err(fd, "spec cycle", err);
             return 1;
         }
+        if (sl->req_decode_t0 == 0.0) sl->req_decode_t0 = now_ms();
+        sl->req_decode_tok += commit;
+        sl->req_decode_steps++;
+        sl->req_spec_cycles++;
+        const uint64_t drafted = h.n_tok > 1u ? (uint64_t)(h.n_tok - 1u) : 0u;
+        const uint64_t accepted = commit > 1u ? (uint64_t)(commit - 1u) : 0u;
+        sl->req_spec_drafted += drafted;
+        sl->req_spec_accepted += accepted;
+        W->tot_decode_tok += commit;
+        W->tot_spec_cycles++;
+        W->tot_spec_drafted += drafted;
+        W->tot_spec_accepted += accepted;
+        q4w_maybe_status(W);
     }
     uint8_t *body = W->out + sizeof(qs_step);
     memcpy(body, &sr, sizeof(sr));
@@ -443,6 +611,7 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     q4w_slot *sl = &W->slot[h.slot];
     if (h.n_tok && h.pos0 == 0u && p36_session_pos(sl->s) != 0) {   /* the slot starts over */
         const uint32_t ctx = sl->ctx;
+        q4w_slot_log_summary(sl, h.slot, "turn done");
         q4w_free_slot(sl);
         sl->ctx = ctx;
         if (p36_session_create(&sl->s, W->e, (int)ctx) != 0) { worker_err(fd, "STEP", "session re-create failed"); return 1; }
@@ -473,7 +642,7 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         return 1;
     }
     const bool has_mpos = v.has_pos3 && v.pos3.has_mpos != 0u;
-    const bool fill = !has_mpos && W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
+    const bool fill = W->last && W->mtp_cap && ((h.flags & QS_F_MTP_FILL) != 0u || W->fill_always);
     const bool verify = (h.flags & QS_F_VERIFY) != 0u;
     if (verify && (h.flags & QS_F_DRAFT)) {   /* a pooled MTP cycle (parse: SAMPLE set, 2..16 rows) */
         int32_t vt[QS_MAX_VERIFY];
@@ -509,7 +678,7 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
                 memcpy(W->mpos_buf, v.mpos, (size_t)h.n_tok * 3u * sizeof(uint32_t));
                 mpos_ptr = W->mpos_buf;
             }
-        } else if (h.pos0 == 0u) {
+        } else {
             p36_qwen4_stage_set_pos3(sl->s, false, 0, NULL);
         }
         /* LOGITS_OUT / TOP2 reply rows to the host. SAMPLE / LOGITS keep the logits on the GPU (P36_STAGE_LOGITS_DEV):
@@ -517,7 +686,8 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         void *lg = (h.flags & (QS_F_LOGITS_OUT | QS_F_TOP2)) ? (void *)W->lg : NULL;
         const bool dev = !verify && (h.flags & (QS_F_SAMPLE | QS_F_LOGITS)) != 0u;
         const uint32_t api = (verify ? P36_STAGE_VERIFY : 0u) | ((h.flags & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) |
-                             (dev ? P36_STAGE_LOGITS_DEV : 0u);
+                             (dev ? P36_STAGE_LOGITS_DEV : 0u) |
+                             ((h.flags & QS_F_HIDDEN_F16) ? P36_STAGE_BOUNDARY_F16 : 0u);
         size_t ob = 0;
         if (W->last && W->mtp_cap && p36_qwen4_stage_mtp_fill(sl->s, fill ? 1 : 0) < 0) {
             if (v.has_pos3) p36_qwen4_stage_set_pos3(sl->s, true, v.pos3.rope_delta, NULL);
@@ -533,6 +703,38 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
                                     (float *)lg, err, sizeof(err), api);
         if (v.has_pos3) p36_qwen4_stage_set_pos3(sl->s, true, v.pos3.rope_delta, NULL);
         if (rc != 0) { worker_err(fd, verify ? "stage verify failed" : "stage forward failed", err); return 1; }
+        if (v.prefill && !verify) {
+            if (h.pos0 == 0u) {
+                sl->req_prefill_t0 = now_ms();
+                sl->req_prefill_ms = 0.0;
+                sl->req_prefill_tok = 0u;
+                sl->req_prefill_logged = 0u;
+                sl->in_prefill = true;
+                sl->req_decode_tok = 0u;
+                sl->req_decode_steps = 0u;
+                sl->req_spec_cycles = 0u;
+                sl->req_spec_drafted = 0u;
+                sl->req_spec_accepted = 0u;
+                sl->req_decode_t0 = 0.0;
+                W->tot_requests++;
+                q4w_log("slot %u prefill started (chunk=%u)", h.slot, p36_engine_prefill_chunk(W->e));
+            }
+            sl->req_prefill_tok += h.n_tok;
+            sl->req_prefill_ms = now_ms() - sl->req_prefill_t0;
+            W->tot_prefill_tok += h.n_tok;
+            if (sl->req_prefill_tok - sl->req_prefill_logged >= 8192u) {
+                sl->req_prefill_logged = sl->req_prefill_tok;
+                const double pf_s = sl->req_prefill_ms > 0.0 ? sl->req_prefill_ms / 1000.0 : 0.0;
+                q4w_log("slot %u prefill %u tok (%.1fs, %.0f t/s)", h.slot, sl->req_prefill_tok, pf_s,
+                        pf_s > 0.0 ? (double)sl->req_prefill_tok / pf_s : 0.0);
+            }
+        } else if (!verify) {
+            q4w_slot_note_prefill_done(sl, h.slot);
+            if (sl->req_decode_t0 == 0.0) sl->req_decode_t0 = now_ms();
+            sl->req_decode_tok += h.n_tok;
+            sl->req_decode_steps++;
+            W->tot_decode_tok += h.n_tok;
+        }
         if (verify) {
             memcpy(sl->vtok, tk, (size_t)h.n_tok * 4u);
             sl->v_start = h.pos0; sl->v_n = h.n_tok; sl->v_pending = true; sl->v_fill = fill;
@@ -554,6 +756,8 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     } else if (sl->logits_pos != (uint32_t)p36_session_pos(sl->s)) {
         worker_err(fd, "STEP refused", "a sample-only step needs the logits of the current position");
         return 1;
+    } else {
+        q4w_slot_note_prefill_done(sl, h.slot);
     }
     if (h.flags & QS_F_DRAFT) {   /* sample, then draft for the sampled token (plain step, replay or sample-only) */
         qs_spec_res sr;
@@ -586,6 +790,7 @@ static int q4w_step(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         blen = sizeof(ack);
     }
     if (sl->dump && h.n_tok && !verify && (h.flags & (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT))) q4w_dump_row(sl);
+    q4w_maybe_status(W);
     memcpy(W->out, &h, sizeof(h));
     return rpc_send(fd, P36_RPC_MSG_RESULT, W->out, sizeof(h) + blen, NULL) != 0;
 }
@@ -644,7 +849,8 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     size_t ob = 0, blen = 0;
     void *lg = (f & (QS_F_LOGITS_OUT | QS_F_TOP2)) ? (void *)W->lg : NULL;
     const bool dev = (f & (QS_F_SAMPLE | QS_F_LOGITS)) != 0u;
-    const uint32_t api = ((f & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) | (dev ? P36_STAGE_LOGITS_DEV : 0u);
+    const uint32_t api = ((f & QS_F_TOP2) ? P36_STAGE_TOP2 : 0u) | (dev ? P36_STAGE_LOGITS_DEV : 0u) |
+                         ((f & QS_F_HIDDEN_F16) ? P36_STAGE_BOUNDARY_F16 : 0u);
     const int rc = p36_qwen4_stage_run_f(W->e, ss, n, tk, W->lo, W->hi, v.bnd, v.bnd_bytes,
                                          W->last ? NULL : body, W->last ? 0 : body_cap, W->last ? NULL : &ob,
                                          (float *)lg, err, sizeof(err), api);
@@ -656,6 +862,11 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         if (fillr[r]) W->n_batch_fill++;
         if (q4w_store_toks(sl[r], pos0, &tk[r], 1u) != 0) { worker_err(fd, "STEP_BATCH", "token history allocation failed"); return 1; }
         sl[r]->logits_pos = (f & (QS_F_SAMPLE | QS_F_LOGITS | QS_F_LOGITS_OUT)) ? pos0 + 1u : UINT32_MAX;
+        q4w_slot_note_prefill_done(sl[r], v.rows[r].slot);
+        if (sl[r]->req_decode_t0 == 0.0) sl[r]->req_decode_t0 = now_ms();
+        sl[r]->req_decode_tok++;
+        sl[r]->req_decode_steps++;
+        W->tot_decode_tok++;
     }
     if (f & QS_F_SAMPLE) {
         for (uint32_t r = 0; r < n; r++) {
@@ -685,6 +896,7 @@ static int q4w_step_batch(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     if (every < 0) { const char *ev = getenv("P36_QSTAGE_BATCH_STATS_EVERY"); every = ev && atol(ev) > 0 ? atol(ev) : 64L; }
     const uint64_t nb = W->n_batch[2] + W->n_batch[3] + W->n_batch[4];
     if (nb % (uint64_t)every == 0u) q4w_batch_stats(W, "running");
+    q4w_maybe_status(W);
     memcpy(W->out, &v.h, sizeof(v.h));
     memcpy(W->out + sizeof(v.h), v.rows, (size_t)n * sizeof(qs_brow));
     return rpc_send(fd, P36_RPC_MSG_RESULT, W->out, echo + blen, NULL) != 0;
@@ -760,6 +972,100 @@ static void q4w_ckpt_evict(const char *keep) {
     }
 }
 
+static void q4w_ram_ckpt_free(q4w_t *W) {
+    for (int i = 0; i < W->ram_ckpt_len; i++) free(W->ram_ckpt[i].data);
+    memset(W->ram_ckpt, 0, sizeof(W->ram_ckpt));
+    W->ram_ckpt_len = 0;
+    W->ram_ckpt_used = 0;
+}
+
+static q4w_ram_ckpt_entry *q4w_ram_ckpt_find(q4w_t *W, uint64_t key) {
+    for (int i = 0; i < W->ram_ckpt_len; i++) {
+        if (W->ram_ckpt[i].key == key) {
+            W->ram_ckpt[i].last_used = ++W->ram_ckpt_clock;
+            return &W->ram_ckpt[i];
+        }
+    }
+    return NULL;
+}
+
+static int q4w_ram_ckpt_put(q4w_t *W, uint64_t key, uint8_t *data, uint64_t bytes) {
+    if (!W->ram_ckpt_budget || bytes == 0 || bytes > W->ram_ckpt_budget) return -ENOSPC;
+    /* Replace existing key if present */
+    for (int i = 0; i < W->ram_ckpt_len; i++) {
+        if (W->ram_ckpt[i].key == key) {
+            W->ram_ckpt_used -= W->ram_ckpt[i].bytes;
+            free(W->ram_ckpt[i].data);
+            for (int j = i + 1; j < W->ram_ckpt_len; j++) W->ram_ckpt[j - 1] = W->ram_ckpt[j];
+            W->ram_ckpt_len--;
+            break;
+        }
+    }
+    while (W->ram_ckpt_len > 0 && (W->ram_ckpt_len >= Q4W_RAM_CKPT_MAX || W->ram_ckpt_used + bytes > W->ram_ckpt_budget)) {
+        int victim = 0;
+        for (int i = 1; i < W->ram_ckpt_len; i++) {
+            if (W->ram_ckpt[i].last_used < W->ram_ckpt[victim].last_used) victim = i;
+        }
+        W->ram_ckpt_used -= W->ram_ckpt[victim].bytes;
+        free(W->ram_ckpt[victim].data);
+        for (int j = victim + 1; j < W->ram_ckpt_len; j++) W->ram_ckpt[j - 1] = W->ram_ckpt[j];
+        W->ram_ckpt_len--;
+    }
+    if (W->ram_ckpt_len >= Q4W_RAM_CKPT_MAX || W->ram_ckpt_used + bytes > W->ram_ckpt_budget) return -ENOSPC;
+    q4w_ram_ckpt_entry *e = &W->ram_ckpt[W->ram_ckpt_len++];
+    e->key = key;
+    e->data = data;
+    e->bytes = bytes;
+    e->last_used = ++W->ram_ckpt_clock;
+    W->ram_ckpt_used += bytes;
+    return 0;
+}
+
+static int q4w_save_ram(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
+    char err[1024] = {0};
+    qs_save q;
+    if (len != sizeof(q)) { worker_err(fd, "SAVE_STAGE_RAM", "bad length"); return 1; }
+    memcpy(&q, buf, sizeof(q));
+    q4w_slot *sl = q4w_slot_of(W, q.slot);
+    qs_save_res r;
+    memset(&r, 0, sizeof(r));
+    if (!W->ram_ckpt_budget) { r.status = -ENOTSUP; snprintf(err, sizeof(err), "no --ram-kv-pool-mib on this worker"); }
+    else if (!sl) { r.status = -ENOENT; snprintf(err, sizeof(err), "slot does not exist"); }
+    else if (q.rows == 0u || p36_session_pos(sl->s) != (int)q.rows) {
+        r.status = -ESTALE;
+        snprintf(err, sizeof(err), "slot is at %d, the save is for %u", p36_session_pos(sl->s), q.rows);
+    } else if (sl->v_pending) { r.status = -EBUSY; snprintf(err, sizeof(err), "a verify is pending"); }
+    else {
+        char *mbuf = NULL;
+        size_t mlen = 0;
+        FILE *f = open_memstream(&mbuf, &mlen);
+        if (!f) { r.status = -ENOMEM; snprintf(err, sizeof(err), "open_memstream failed"); }
+        else {
+            p36_qwen4_stage_set_mtp_end(sl->s, sl->mtp_kv_end);
+            int rc = p36_qwen4_stage_save(sl->s, W->lo, W->hi, 0u, P36_CKPT_KV | P36_CKPT_TAIL, f, err, sizeof(err));
+            if (fclose(f) != 0 && rc == 0) { rc = -ENOMEM; snprintf(err, sizeof(err), "memstream close failed"); }
+            if (rc == 0) {
+                rc = q4w_ram_ckpt_put(W, q.key, (uint8_t *)mbuf, (uint64_t)mlen);
+                if (rc == 0) {
+                    r.bytes = (uint64_t)mlen;
+                    mbuf = NULL;
+                } else {
+                    snprintf(err, sizeof(err), "record %.1f MiB exceeds worker --ram-kv-pool-mib (%.1f MiB)",
+                             (double)mlen / 1048576.0, (double)W->ram_ckpt_budget / 1048576.0);
+                }
+            }
+            free(mbuf);
+            r.status = rc;
+        }
+    }
+    if (r.status != 0) q4w_log("ramkv save slot %u rows %u failed: %d %s", q.slot, q.rows, (int)r.status, err);
+    else q4w_log("ramkv saved slot %u rows %u (%.1f MiB, pool %.1f/%.1f MiB, mtp_end=%u)",
+                 q.slot, q.rows, (double)r.bytes / 1048576.0,
+                 (double)W->ram_ckpt_used / 1048576.0, (double)W->ram_ckpt_budget / 1048576.0,
+                 sl ? sl->mtp_kv_end : 0u);
+    return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
+}
+
 static int q4w_save(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     char err[1024] = {0};
     qs_save q;
@@ -809,21 +1115,39 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
     qs_load_res r;
     memset(&r, 0, sizeof(r));
     int32_t *toks = NULL;
-    if (!g_ckpt_dir) { r.status = -ENOTSUP; snprintf(err, sizeof(err), "no --ckpt-dir on this worker"); goto reply; }
+    if (!g_ckpt_dir && !W->ram_ckpt_budget) {
+        r.status = -ENOTSUP;
+        snprintf(err, sizeof(err), "no --ckpt-dir or --ram-kv-pool-mib on this worker");
+        goto reply;
+    }
     if (!sl) { r.status = -ENOENT; snprintf(err, sizeof(err), "slot does not exist"); goto reply; }
     if (q.n_tok == 0u || q.n_tok >= sl->ctx) { r.status = -EINVAL; snprintf(err, sizeof(err), "%u tokens for a ctx of %u", q.n_tok, sl->ctx); goto reply; }
     toks = (int32_t *)malloc((size_t)q.n_tok * 4u);
     if (!toks) { r.status = -ENOMEM; goto reply; }
     memcpy(toks, buf + sizeof(q), (size_t)q.n_tok * 4u);
     {
-        char path[640];
-        qs_ckpt_name(path, sizeof(path), g_ckpt_dir, q.key, W->lo, W->hi);
-        FILE *f = fopen(path, "rb");
-        struct stat st;
-        if (!f || fstat(fileno(f), &st) != 0) {
+        char path[640] = {0};
+        FILE *f = NULL;
+        uint64_t fsize = 0;
+        bool from_ram = false;
+        q4w_ram_ckpt_entry *re = W->ram_ckpt_budget ? q4w_ram_ckpt_find(W, q.key) : NULL;
+        if (re && re->data && re->bytes > 0) {
+            f = fmemopen(re->data, (size_t)re->bytes, "rb");
+            if (f) { fsize = re->bytes; from_ram = true; }
+        }
+        if (!f && g_ckpt_dir) {
+            qs_ckpt_name(path, sizeof(path), g_ckpt_dir, q.key, W->lo, W->hi);
+            struct stat st;
+            f = fopen(path, "rb");
+            if (f && fstat(fileno(f), &st) == 0) {
+                fsize = (uint64_t)st.st_size;
+            } else {
+                if (f) { fclose(f); f = NULL; }
+            }
+        }
+        if (!f) {
             r.status = -ENOENT;
-            snprintf(err, sizeof(err), "no record %s", path);
-            if (f) fclose(f);
+            snprintf(err, sizeof(err), "no record for key %016llx", (unsigned long long)q.key);
             goto reply;
         }
         uint32_t w[P36_Q4SC_HDR_WORDS];   /* the header first: the logits flag is not in the load's outputs */
@@ -833,7 +1157,7 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         rewind(f);
         uint32_t rows = 0, parts = 0;
         if (sl->v_pending) { r.status = -EBUSY; snprintf(err, sizeof(err), "a verify is pending"); fclose(f); goto reply; }
-        int rc = p36_qwen4_stage_load(sl->s, W->lo, W->hi, f, (uint64_t)st.st_size, &rows, &parts, err, sizeof(err));
+        int rc = p36_qwen4_stage_load(sl->s, W->lo, W->hi, f, fsize, &rows, &parts, err, sizeof(err));
         fclose(f);
         if (rc == 0 && (rows != q.n_tok || parts != (P36_CKPT_KV | P36_CKPT_TAIL) || h.rows != rows)) {
             rc = -EBADMSG;
@@ -844,7 +1168,7 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
         if (rc != 0) {   /* the session may hold part of the record: start the slot over */
             if (q4w_slot_restart(W, sl) != 0) { worker_err(fd, "LOAD_STAGE", "session re-create failed"); free(toks); return 1; }
         } else {
-            (void)utime(path, NULL);   /* recently used: last to be evicted */
+            if (!from_ram && path[0]) (void)utime(path, NULL);   /* recently used: last to be evicted */
             sl->v_pending = false;
             if (sl->spec) p36_qwen4_stage_spec_drop(sl->s, sl->spec);   /* a held cycle is not slot state */
             sl->nd_pending = false;
@@ -856,8 +1180,8 @@ static int q4w_load(q4w_t *W, int fd, const uint8_t *buf, size_t len) {
             r.logits = (W->last && (h.flags & P36_Q4SC_F_LOGITS)) ? 1u : 0u;
             r.mtp_end = sl->mtp_kv_end;   /* PROPOSED wire (was pad = 0): the coordinator's mirror */
             sl->logits_pos = r.logits ? rows : UINT32_MAX;
-            fprintf(stderr, "worker: loaded slot %u rows %u record v%u mtp_end %u%s\n", q.slot, rows, h.version, sl->mtp_kv_end,
-                    sl->mtp_kv_end == rows ? "" : " (MTP KV hole: no draft until refilled)");
+            q4w_log("loaded slot %u rows %u (%s, v%u, mtp_end=%u%s)", q.slot, rows, from_ram ? "ramkv" : "disk",
+                    h.version, sl->mtp_kv_end, sl->mtp_kv_end == rows ? "" : ", MTP hole");
         }
         r.status = rc;
     }
@@ -885,8 +1209,8 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
         memcpy(reply, &er, sizeof(er));
         const size_t nl = nd ? strlen(names) : 0u;
         const int src = rpc_send(fd, P36_RPC_MSG_RESULT, reply, sizeof(er) + nl, NULL);
-        if (nd) fprintf(stderr, "worker: HELLO_EXT refused, numerics env differs on %d name(s): %s\n", nd, names);
-        else W->env_ok = true;
+        if (nd) q4w_log("HELLO_EXT refused: numerics env differs on %d name(s): %s", nd, names);
+        else { W->env_ok = true; q4w_log("numerics env verified"); }
         return (src != 0 || nd != 0) ? 1 : 0;
     }
     if (type == QS_CREATE) {
@@ -899,8 +1223,10 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
         W->slot[c.slot].ctx = c.ctx ? c.ctx : (uint32_t)W->ctx_default;
         qs_create_res r;
         memset(&r, 0, sizeof(r));
-        if (p36_session_create(&W->slot[c.slot].s, W->e, (int)W->slot[c.slot].ctx) != 0) r.status = -2;
-        else {
+        if (p36_session_create(&W->slot[c.slot].s, W->e, (int)W->slot[c.slot].ctx) != 0) {
+            r.status = -2;
+            q4w_log("slot %u create failed (ctx=%u)", c.slot, W->slot[c.slot].ctx);
+        } else {
             r.config_hash = p36_qwen4_stage_config_hash(W->slot[c.slot].s);
             /* capability bits in the former pad (0 from an older worker = no MTP) */
             const int mtp_sessions = W->last && W->mtp_cap && p36_engine_has_mtp(W->e);
@@ -917,6 +1243,22 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
             /* vision M-RoPE: QS_F_POS3 on STEP (every stage, not just last). P36_QSTAGE_NO_POS3=1 plays an older worker */
             const char *np = getenv("P36_QSTAGE_NO_POS3");
             if (!(np && np[0] == '1')) r.pad |= QS_CAP_POS3;
+            /* FP16 hidden-state wire: QS_F_HIDDEN_F16 on STEP/STEP_BATCH. P36_QSTAGE_NO_HIDDEN_F16=1 plays an older worker */
+            const char *nf16 = getenv("P36_QSTAGE_NO_HIDDEN_F16");
+            if (!(nf16 && nf16[0] == '1')) r.pad |= QS_CAP_HIDDEN_F16;
+            /* In-RAM checkpoint store (--ram-kv-pool-mib / P36_QSTAGE_RAM_KV_MIB) */
+            if (W->ram_ckpt_budget > 0) r.pad |= QS_CAP_RAM_CKPT;
+            char caps_str[128];
+            snprintf(caps_str, sizeof(caps_str), "%s%s%s%s%s%s%s",
+                     qs_caps_mtp(r.pad) ? "mtp" : "",
+                     qs_caps_batch(r.pad) ? (qs_caps_mtp(r.pad) ? ",batch" : "batch") : "",
+                     qs_caps_batch_mtp(r.pad) ? ",batch-mtp" : "",
+                     qs_caps_json(r.pad) ? ",json" : "",
+                     qs_caps_pos3(r.pad) ? ",pos3" : "",
+                     qs_caps_hidden_f16(r.pad) ? ",f16" : "",
+                     qs_caps_ram_ckpt(r.pad) ? ",ramkv" : "");
+            q4w_log("slot %u created (ctx=%u, caps=%s)", c.slot, W->slot[c.slot].ctx,
+                    caps_str[0] ? caps_str : "none");
         }
         return rpc_send(fd, P36_RPC_MSG_RESULT, &r, sizeof(r), NULL) != 0;
     }
@@ -924,7 +1266,13 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
         uint32_t slot;
         if (len != sizeof(slot)) { worker_err(fd, "FREE", "bad length"); return 1; }
         memcpy(&slot, buf, sizeof(slot));
-        if (slot < QS_MAX_SLOTS) q4w_free_slot(&W->slot[slot]);
+        if (slot < QS_MAX_SLOTS) {
+            if (W->slot[slot].req_prefill_tok > 0u || W->slot[slot].req_decode_tok > 0u)
+                q4w_slot_log_summary(&W->slot[slot], slot, "freed");
+            else if (W->slot[slot].s)
+                q4w_log("slot %u freed", slot);
+            q4w_free_slot(&W->slot[slot]);
+        }
         return q4w_reply_int(fd, 0) != 0;
     }
     if (type == QS_SPEC_COMMIT || type == QS_SPEC_REWIND || type == QS_SPEC_ABORT) {
@@ -976,8 +1324,13 @@ static int q4w_handle(q4w_t *W, int fd, uint32_t type, const uint8_t *buf, size_
     }
     if (type == QS_SNAPSHOT || type == QS_ROLLBACK) return q4w_snap(W, fd, type, buf, len);
     if (type == QS_SAVE_STAGE) return q4w_save(W, fd, buf, len);
+    if (type == QS_SAVE_STAGE_RAM) return q4w_save_ram(W, fd, buf, len);
     if (type == QS_LOAD_STAGE) return q4w_load(W, fd, buf, len);
-    if (type == P36_RPC_MSG_FREE) { q4w_batch_stats(W, "end"); return 2; }
+    if (type == P36_RPC_MSG_FREE) {
+        q4w_log_shutdown(W, "coordinator FREE");
+        q4w_batch_stats(W, "end");
+        return 2;
+    }
     if (qs_msg_id_known(type)) {   /* reserved (vision, SPEC_ABORT): refused, nothing changed */
         snprintf(err, sizeof(err), "frame type %u is reserved and not served by this v%u worker", type, QS_PROTO_VERSION);
         worker_err(fd, "refused", err);
@@ -997,6 +1350,25 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     W.e = e; W.lo = lo; W.hi = hi; W.ctx_default = ctx; W.last = hi == QS_N_LAYER; W.parity = parity;
     W.mtp_cap = mtp; W.fill_always = fill_always;
     W.n_vocab = p36_engine_vocab_size(e);
+    W.start_ms = now_ms();
+    W.last_status_ms = W.start_ms;
+    W.ram_ckpt_budget = g_ckpt_ram_bytes;
+    if (!W.ram_ckpt_budget) {
+        const char *re = getenv("P36_QSTAGE_RAM_KV_MIB");
+        if (re && re[0]) {
+            long mib = atol(re);
+            if (mib > 0) W.ram_ckpt_budget = (uint64_t)mib * 1048576ull;
+        }
+    }
+    {
+        const char *se = getenv("P36_QSTAGE_STATUS_EVERY_S");
+        if (se && se[0]) {
+            long v = atol(se);
+            W.status_every_s = v >= 0 ? v : 5L;
+        } else {
+            W.status_every_s = 5L;
+        }
+    }
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) W.slot[i].logits_pos = UINT32_MAX;
     const uint32_t cap_rows = p36_engine_prefill_chunk(e);
     const size_t lg_bytes = (size_t)QS_MAX_VERIFY * (size_t)W.n_vocab * sizeof(float);
@@ -1020,9 +1392,25 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     if (!W.out || !W.lg || !W.mpos_buf || !R.buf[0] || !R.buf[1] || !R.buf[2]) { fprintf(stderr, "worker: out of memory\n"); return 1; }
 
     int lfd = p36_rpc_listen(ip, port, 4, NULL);
-    if (lfd < 0) { fprintf(stderr, "worker: listen %s:%d failed: %s\n", ip, port, p36_rpc_strerror(lfd)); return 1; }
-    fprintf(stderr, "p36-stage qwen4 worker: listening on %s:%d (stage [%u,%u) of %u, prefill cap %u, ctx %d%s)\n", ip, port,
-            lo, hi, QS_N_LAYER, cap_rows, ctx, parity ? ", parity" : "");
+    if (lfd < 0) { q4w_log("listen %s:%d failed: %s", ip, port, p36_rpc_strerror(lfd)); return 1; }
+    {
+        char head_desc[128] = "";
+        if (W.last) {
+            if (mtp && p36_engine_has_mtp(e)) {
+                snprintf(head_desc, sizeof(head_desc), " +head+mtp(draft=%d,margin=%.1f,fill=%s)",
+                         p36_engine_mtp_draft_tokens(e),
+                         (double)(g_q4_eopt.mtp_margin >= 0.0f ? g_q4_eopt.mtp_margin : 3.0f),
+                         fill_always ? "always" : "request");
+            } else {
+                snprintf(head_desc, sizeof(head_desc), " +head(no-mtp)");
+            }
+        }
+        q4w_log("listening on %s:%d | stage [%u,%u) of %u%s | ctx=%d chunk=%u sessions=%d kv=%s/%s%s",
+                ip, port, lo, hi, QS_N_LAYER, head_desc, ctx, cap_rows, g_sessions,
+                p36_kv_cache_type_name(p36_engine_cache_type_k(e)),
+                p36_kv_cache_type_name(p36_engine_cache_type_v(e)),
+                parity ? " parity" : "");
+    }
     p36_rpc_hello local = qs_make_hello(lo, hi, (uint32_t)W.n_vocab, (uint32_t)ctx, cap_rows, g_model_fp, stage_id, n_stages,
                                         g_secret_len > 0);
     p36_rpc_hello peer = {0};
@@ -1030,7 +1418,7 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     for (;;) {   /* a connection that fails the handshake is dropped, the worker keeps listening (KL) */
         p36_rpc_set_idle_timeout_ms(10000);
         fd = p36_rpc_accept(lfd, -1);
-        if (fd < 0) { fprintf(stderr, "worker: accept failed: %s\n", p36_rpc_strerror(fd)); return 1; }
+        if (fd < 0) { q4w_log("accept failed: %s", p36_rpc_strerror(fd)); return 1; }
         p36_rpc_opts ho = { .deadline_ms = 10000 };
         rc = p36_rpc_send_hello(fd, &local, &ho);
         if (rc == 0) rc = p36_rpc_recv_hello(fd, &peer, &ho);
@@ -1038,12 +1426,13 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
         if (rc == 0 && peer.il_end != lo) rc = P36_RPC_E_RANGE;   /* the coordinator delivers everything before this stage */
         if (rc == 0 && g_secret_len) rc = p36_rpc_auth_accept(fd, g_secret, g_secret_len, &local, &peer, &ho);
         if (rc == 0) break;
-        fprintf(stderr, "worker: handshake failed, connection dropped: %s\n", p36_rpc_strerror(rc));
+        q4w_log("handshake failed, connection dropped: %s", p36_rpc_strerror(rc));
         close(fd);
     }
     close(lfd);
     p36_rpc_set_idle_timeout_ms(0);   /* wait for the next frame as long as the coordinator is busy */
-    fprintf(stderr, "p36-stage qwen4 worker: coordinator attached\n");
+    q4w_log("coordinator attached | upstream [%u,%u) -> here [%u,%u) | fp=%016llx",
+            peer.il_start, peer.il_end, lo, hi, (unsigned long long)g_model_fp);
 
     R.fd = fd;
     pthread_mutex_init(&R.mu, NULL);
@@ -1086,9 +1475,11 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
         int hrc;
         if (frc == P36_RPC_E_CLOSED) {
             note_transport("worker: coordinator closed the connection without FREE (aborted run)", frc);
+            q4w_log_shutdown(&W, "coordinator disconnected");
             hrc = 1;
         } else if (frc != 0) {
             note_transport("worker: recv failed", frc);
+            q4w_log_shutdown(&W, "transport error");
             hrc = 1;
         } else {
             hrc = q4w_handle(&W, fd, ft, R.buf[k], fl);
@@ -1107,6 +1498,7 @@ static int q4_run_worker(const char *model, const char *ip, int port, uint32_t l
     pthread_join(th, NULL);
     close(fd);
     for (uint32_t i = 0; i < QS_MAX_SLOTS; i++) q4w_free_slot(&W.slot[i]);
+    q4w_ram_ckpt_free(&W);
     for (int i = 0; i < Q4W_RA; i++) free(R.buf[i]);
     free(W.out); free(W.lg); free(W.mpos_buf);
     p36_engine_close(e);
@@ -1547,6 +1939,10 @@ static int q4_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--auth-secret-file") && i + 1 < argc) auth_file = argv[++i];
         else if (!strcmp(argv[i], "--ckpt-dir") && i + 1 < argc) g_ckpt_dir = argv[++i];   /* SAVE/LOAD records */
         else if (!strcmp(argv[i], "--ckpt-max-gb") && i + 1 < argc) g_ckpt_cap_bytes = (uint64_t)(atof(argv[++i]) * 1073741824.0);
+        else if (!strcmp(argv[i], "--ram-kv-pool-mib") && i + 1 < argc) {
+            long mib = atol(argv[++i]);
+            g_ckpt_ram_bytes = mib > 0 ? (uint64_t)mib * 1048576ull : 0ull;
+        }
         else if ((!strcmp(argv[i], "-ctk") || !strcmp(argv[i], "--cache-type-k")) && i + 1 < argc) {
             if (!p36_parse_kv_cache_type(argv[++i], &g_q4_eopt.ctk)) { fprintf(stderr, "p36-stage --qwen4: invalid cache type for %s\n", argv[i - 1]); return 1; }
             g_q4_eopt.ctk_set = true;
@@ -1590,6 +1986,7 @@ static int q4_main(int argc, char **argv) {
                 "Usage: p36-stage --qwen4 --role worker --listen IP PORT -m BCQ_DIR --range LO HI [--ctx N] [--prefill-chunk N]\n"
                 "                 [--no-mtp] [--parity] [--mtp-fill request|always] [--n-stages N] [--stage-id K] [--auth-secret-file F]\n"
                 "                 [--ckpt-dir DIR [--ckpt-max-gb G]]   (SAVE/LOAD records of this stage, oldest removed over G)\n"
+                "                 [--ram-kv-pool-mib N]                (in-RAM LRU checkpoint store for cross-slot --qpool RAMKV)\n"
                 "                 [--sessions N] (default 2)\n"
                 "                 [--mtp-draft N (4)] [--mtp-margin M (3.0)] [--lookup-k K] [--lookup-order O] [-ctk T] [-ctv T] (KV cache type, as p36-server; default f16)\n"
                 "       p36-stage --qwen4 --role coordinator --connect IP PORT -m BCQ_DIR --cut C --corpus FILE [--depth 1500]\n"

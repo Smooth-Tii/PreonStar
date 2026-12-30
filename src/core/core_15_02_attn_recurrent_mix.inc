@@ -11,7 +11,8 @@
  * grid, a text row at row + the rope_delta of the images before it (the layout
  * p36_session_sync_vision feeds the forward).  vision_open counts the image being prefilled. */
 static void p36_session_row_mrope(const p36_session *s, uint32_t row, uint32_t out[3]) {
-    int32_t delta = 0;
+    /* a --qpool worker has no spans: every row it asks for here is text after the images */
+    int32_t delta = s->vision_spans ? 0 : s->rope_delta;
     const size_t n = s->vision_spans ? s->vision_count + (s->vision_open ? 1u : 0u) : 0u;
     for (size_t k = 0; k < n; k++) {
         const p36_vision_span *sp = &s->vision_spans[k];
@@ -28,6 +29,16 @@ static void p36_session_row_mrope(const p36_session *s, uint32_t row, uint32_t o
         delta = (int32_t)(base + (gw > gh ? gw : gh)) - (int32_t)end;
     }
     out[0] = out[1] = out[2] = (uint32_t)((int32_t)row + delta);
+}
+
+/* M-RoPE positions of the up to 3 rows of pos0's QSA block that are below pos0. */
+static void p36_session_qsa_pre(const p36_session *s, uint32_t pos0, uint32_t pre[9]) {
+    if (s->q4s_pre_valid) {
+        memcpy(pre, s->q4s_pre, sizeof(s->q4s_pre));
+        return;
+    }
+    for (uint32_t p = pos0 & ~3u; p < pos0; p++)
+        p36_session_row_mrope(s, p, pre + 3u * (p - (pos0 & ~3u)));
 }
 
 /* Norm + RoPE + KV store into explicit destination tensors (direct-to-pool or staging/cache). */
@@ -161,12 +172,7 @@ static bool p36_vulkan_qsa_index_pool(p36_vulkan_runtime *rt,
     if (vs && vs->vision_state) {
         qrope.rope_pos0 = rope_pos0;
         qrope.mpos = positions;
-        if (vs->q4s_pre_valid) {
-            memcpy(qrope.pre, vs->q4s_pre, sizeof(qrope.pre));
-        } else {
-            for (uint32_t p = pos0 & ~3u; p < pos0; p++)
-                p36_session_row_mrope(vs, p, qrope.pre + 3u * (p - (pos0 & ~3u)));
-        }
+        p36_session_qsa_pre(vs, pos0, qrope.pre);
         qrope_p = &qrope;
     }
     const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];

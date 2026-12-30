@@ -59,7 +59,123 @@ static void wht(float *v, uint32_t K, const uint32_t *sg) {
 template <class T> static T *up(const std::vector<T> &v) {
     T *d = NULL;
     if (cudaMalloc(&d, v.size() * sizeof(T)) != cudaSuccess || cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) exit(1);
+    cudaDeviceSynchronize();   /* the engine stream is non-blocking: it does not wait for the default stream */
     return d;
+}
+
+static std::vector<float> down(const float *d, size_t n) {
+    std::vector<float> v(n);
+    cudaDeviceSynchronize();
+    if (cudaMemcpy(v.data(), d, n * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) exit(1);
+    return v;
+}
+static bool near(const char *name, const std::vector<float> &a, const std::vector<float> &r, double tol) {
+    double err = 0, ref2 = 0;
+    for (size_t i = 0; i < r.size(); i++) { const double d = a[i] - r[i]; err += d * d; ref2 += (double)r[i] * r[i]; }
+    const double rel = sqrt(err / ref2);
+    printf("test_cuda: vision %s relative error %.2e\n", name, rel);
+    return rel < tol;
+}
+/* Vision tower operations against the CPU math of src/core/core_08_model_open.inc. */
+static bool test_vision(void) {
+    bool ok = true;
+    /* 156 rows: not a multiple of the 128 query / 64 key tiles. 16 x 72 = Tensor Core kernel, 4 x 64 = cuBLAS path. */
+    const uint32_t shapes[2][2] = { { 16u, 72u }, { 4u, 64u } };
+    for (int si = 0; si < 2; si++) {
+        const uint32_t R = 156u, H = shapes[si][0], hd = shapes[si][1], E = H * hd;
+        std::vector<float> qkv(R * 3u * E), ref(R * E);
+        for (auto &v : qkv) v = 2.0f * rndf();
+        for (uint32_t r = 0; r < R; r++) for (uint32_t h = 0; h < H; h++) {
+            std::vector<double> s(R);
+            double mx = -1e30, tot = 0;
+            for (uint32_t k = 0; k < R; k++) {
+                for (uint32_t d = 0; d < hd; d++) s[k] += (double)qkv[r * 3u * E + h * hd + d] * qkv[k * 3u * E + E + h * hd + d];
+                s[k] /= sqrt((double)hd); mx = fmax(mx, s[k]);
+            }
+            for (auto &v : s) { v = exp(v - mx); tot += v; }
+            for (uint32_t d = 0; d < hd; d++) {
+                double t = 0;
+                for (uint32_t k = 0; k < R; k++) t += s[k] * qkv[k * 3u * E + 2u * E + h * hd + d];
+                ref[r * E + h * hd + d] = (float)(t / tot);
+            }
+        }
+        float *out = up(ref);
+        cudaMemset(out, 0, ref.size() * 4u);
+        if (!p36_cu_vision_attention(out, up(qkv), R, H, hd) || !p36_cu_sync()) return false;
+        ok &= near(si ? "attention 4x64" : "attention 16x72", down(out, ref.size()), ref, 2e-3);
+    }
+    const uint32_t R = 48u, W = 1152u, GW = 6u, NP = 48u;   /* grid 6 wide x 8 high */
+    std::vector<float> x(R * W * 3u), c(3u * W), d(R * W), tab(NP * NP * W), ref(R * W);
+    for (auto &v : x) v = 3.0f * rndf();
+    for (auto &v : c) v = rndf();
+    for (auto &v : d) v = rndf();
+    for (auto &v : tab) v = rndf();
+    float *dx = up(x), *dc = up(c), *dd = up(d), *dt = up(tab), *y = up(ref);
+    for (uint32_t r = 0; r < R; r++) {
+        double m = 0, var = 0;
+        for (uint32_t i = 0; i < W; i++) m += x[r * W + i] / W;
+        for (uint32_t i = 0; i < W; i++) var += (x[r * W + i] - m) * (x[r * W + i] - m) / W;
+        for (uint32_t i = 0; i < W; i++) ref[r * W + i] = (float)((x[r * W + i] - m) / sqrt(var + 1e-6) * c[i] + d[i]);
+    }
+    if (!p36_cu_vision_op(0u, y, dx, dc, dd, R, W, 0u, 0u, 1e-6f)) return false;
+    ok &= near("layer norm", down(y, R * W), ref, 1e-5);
+    for (uint32_t i = 0; i < R * W; i++) ref[i] = x[i] + c[i % W] + d[i];
+    if (!p36_cu_vision_op(7u, y, dx, dc, dd, R, W, 3u, 0u, 0.0f)) return false;
+    ok &= near("bias + residual", down(y, R * W), ref, 1e-6);
+    for (int g_op = 0; g_op < 2; g_op++) {
+        float *a = up(x);
+        for (uint32_t i = 0; i < R * W; i++) {
+            const double v = x[i] + c[i % W];
+            ref[i] = (float)(0.5 * v * (1.0 + (g_op ? tanh(0.7978845608028654 * v * (1.0 + 0.044715 * v * v)) : erf(v * 0.7071067811865475))));
+        }
+        if (!p36_cu_vision_op(g_op ? 10u : 3u, a, a, dc, a, R, W, 1u, 0u, 0.0f)) return false;
+        ok &= near(g_op ? "gelu tanh" : "gelu erf", down(a, R * W), ref, 1e-5);
+    }
+    std::vector<float> rope(x);
+    for (uint32_t r = 0; r < R; r++) {
+        const uint32_t gy = r / 4u / (GW / 2u) * 2u + r % 4u / 2u, gx = r / 4u % (GW / 2u) * 2u + r % 2u;
+        for (uint32_t i = 0; i < 3u * W; i++) rope[r * 3u * W + i] += c[i];
+        for (uint32_t h = 0; h < 32u; h++) for (uint32_t p = 0; p < 36u; p++) {
+            float *v = &rope[r * 3u * W + h * 72u + p];
+            const double an = (p < 18u ? gy : gx) * pow(10000.0, -(double)(p % 18u) / 18.0), a = v[0], b = v[36];
+            v[0] = (float)(a * cos(an) - b * sin(an)); v[36] = (float)(b * cos(an) + a * sin(an));
+        }
+        const double sy = gy * 47.0 / (R / GW - 1u), sx = gx * 47.0 / (GW - 1u);
+        const uint32_t y0 = (uint32_t)sy, x0 = (uint32_t)sx, y1 = y0 < 47u ? y0 + 1u : y0, x1 = x0 < 47u ? x0 + 1u : x0;
+        for (uint32_t i = 0; i < W; i++) {
+            const double t0 = tab[(y0 * NP + x0) * W + i] * (1 - (sx - x0)) + tab[(y0 * NP + x1) * W + i] * (sx - x0);
+            const double t1 = tab[(y1 * NP + x0) * W + i] * (1 - (sx - x0)) + tab[(y1 * NP + x1) * W + i] * (sx - x0);
+            ref[r * W + i] = (float)(x[r * W + i] + t0 * (1 - (sy - y0)) + t1 * (sy - y0) + d[i]);
+        }
+    }
+    if (!p36_cu_vision_op(9u, y, dx, dt, dd, R, W, NP, GW, 0.0f)) return false;
+    ok &= near("position table", down(y, R * W), ref, 1e-4);
+    if (!p36_cu_vision_op(6u, dx, dx, dc, dx, R, W, 0u, GW, 0.0f)) return false;
+    ok &= near("qkv bias + rope", down(dx, R * W * 3u), rope, 1e-5);
+    /* GGUF Q8_0 weights (34-byte blocks) and the scratch release */
+    const uint32_t N = 96u, K = 64u;
+    std::vector<uint8_t> q(N * K / 32u * 34u);
+    std::vector<float> xq(R * K), yq(R * N);
+    for (auto &v : xq) v = rndf();
+    for (uint32_t b = 0; b < N * K / 32u; b++) {
+        const uint16_t s = h16(1e-2f * (1.5f + rndf()));
+        memcpy(&q[b * 34u], &s, 2);
+        for (uint32_t i = 0; i < 32u; i++) q[b * 34u + 2u + i] = (uint8_t)rnd();
+    }
+    for (uint32_t r = 0; r < R; r++) for (uint32_t o = 0; o < N; o++) {
+        double t = 0;
+        for (uint32_t k = 0; k < K; k++) {
+            const uint8_t *b = &q[(o * K + k) / 32u * 34u];
+            uint16_t s; memcpy(&s, b, 2);
+            t += (double)f16(s) * (int8_t)b[2u + k % 32u] * xq[r * K + k];
+        }
+        yq[r * N + o] = (float)t;
+    }
+    float *dy = up(yq);
+    if (!p36_cu_vision_matmul(dy, up(q), up(xq), R, N, K, 1)) return false;
+    ok &= near("q8_0 matmul", down(dy, R * N), yq, 2e-3);
+    p36_cu_trim_scratch();
+    return ok && !g.x16 && !g.w16 && !g.attn_part;
 }
 
 int main(int argc, char **argv) {
@@ -209,6 +325,7 @@ int main(int argc, char **argv) {
             if (!(rd < 5e-3)) { printf("test_cuda: FAILED\n"); return 1; }
         }
     }
+    if (!test_vision()) { printf("test_cuda: FAILED\n"); return 1; }
     p36_cu_close();
     printf("test_cuda: ok\n");
     return 0;

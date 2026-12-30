@@ -34,5 +34,25 @@ int main(void) {
         fputs("zero-row rewind kept the discarded MTP hidden state\n", stderr);
         return 1;
     }
+    /* --qpool worker: it has no image spans, a text row sits at row + rope_delta */
+    p36_engine e = {0};
+    p36_session s = {0};
+    uint32_t pre[9] = {0}, wire[9] = {7, 8, 9}, zero[9] = {0};
+    char err[128];
+    const int32_t toks[3] = {1, 2, 3};
+    s.engine = &e;
+    s.ctx_size = 16;
+    p36_qwen4_stage_set_pos3(&s, true, -5, zero);
+    p36_session_qsa_pre(&s, 102u, pre);
+    if (pre[0] != 95u || pre[3] != 96u || !p36_qwen4_block_is_text(&s, 102u)) { fputs("worker text rows lost the image offset\n", stderr); return 1; }
+    p36_qwen4_stage_set_pos3(&s, true, -5, wire);
+    p36_session_qsa_pre(&s, 102u, pre);
+    if (memcmp(pre, wire, sizeof(pre)) || p36_qwen4_block_is_text(&s, 102u)) { fputs("the image rows of a QSA block were lost\n", stderr); return 1; }
+    /* a loaded text record must drop the M-RoPE offset of an earlier image in the slot */
+    if (p36_qwen4_stage_load_finish(&s, toks, 3u, err, sizeof(err)) || s.vision_state || s.rope_delta || s.q4s_pre_valid) {
+        fputs("a loaded text record kept the image positions\n", stderr);
+        return 1;
+    }
+    p36_tokens_free(&s.checkpoint);
     return 0;
 }

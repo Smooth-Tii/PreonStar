@@ -1158,6 +1158,11 @@ static void *p36_prewarm_reader_main(void *arg) {
     return NULL;
 }
 
+/* Tensors behind the end of the file were converted at load and exist only in host memory (model_convert_q4_0). */
+static void p36_prewarm_drop_tensor(const p36_model *m, const p36_tensor *t) {
+    p36_prewarm_drop_host_pages(m->map, !m->is_bcq && t->abs_offset < m->file_size, t->abs_offset, t->bytes);
+}
+
 static void p36_vulkan_prewarm_weights(const p36_engine *e) {
     if (!e || !p36_vulkan_prewarm_enabled()) return;
     p36_prewarm_reader reader = { .e = e, .staged = 0 };
@@ -1169,7 +1174,7 @@ static void p36_vulkan_prewarm_weights(const p36_engine *e) {
         if (p36_vulkan_prewarm_skip_tensor(e, t)) continue;
         (void)p36_gpu_cache_model_range(e->model.map, e->model.size, t->abs_offset, t->bytes, NULL);
         __atomic_add_fetch(&reader.staged, t->bytes, __ATOMIC_RELAXED);
-        p36_prewarm_drop_host_pages(e->model.map, !e->model.is_bcq, t->abs_offset, t->bytes);
+        p36_prewarm_drop_tensor(&e->model, t);
 #ifdef POSIX_FADV_DONTNEED
         if (e->model.fd >= 0 && t->bytes >= (1u << 20)) {
             (void)posix_fadvise(e->model.fd, (off_t)t->abs_offset, (off_t)t->bytes, POSIX_FADV_DONTNEED);

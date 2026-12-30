@@ -322,9 +322,10 @@ static void config_validate_model(const p36_model *m) {
 #undef P36_EXPECT_F32
 #undef P36_EXPECT_U32
 #undef P36_META_KEY
+    /* The block of the draft head. A Qwen4 one also has hyper-connections and an indexer. */
+    const uint32_t nextn_tensors = P36_MODEL_DENSE ? 15u : g_p36_shape.variant == P36_VARIANT_QWEN4EXP ? 30u : 20u;
     if (m->n_tensors != P36_TENSOR_COUNT &&
-        !(embedded_nextn_block &&
-          m->n_tensors == P36_TENSOR_COUNT + (P36_MODEL_DENSE ? 15u : 20u))) {
+        !(embedded_nextn_block && m->n_tensors == P36_TENSOR_COUNT + nextn_tensors)) {
         fprintf(stderr, "p36: expected %u tensors, got %" PRIu64 "\n", P36_TENSOR_COUNT, m->n_tensors);
         exit(1);
     }

@@ -240,29 +240,37 @@ conversation with the same prefix restores it instead of recomputing it.
 
 With `--batched-session N`, every slot owns an isolated KV cache, so N
 concurrent agents that share the same system+tools prefix pay N times its KV
-RAM. `--ram-kv-pool-mib N` (default 0 = off) carves a small RAM pool that
-holds up to 2 **immutable pinned prefix-KV snapshots** shared across all
-slots: the first request that prefills a system+tools boundary (>= 512 tokens,
-chunk-aligned) pins a snapshot of it, and any later request on any slot whose
-prompt starts with those exact prefix tokens loads the snapshot instead of
-re-prefilling.
+RAM. `--ram-kv-pool-mib N` (default 0 = off) carves a bounded RAM LRU pool that
+holds up to 8 **prefix-KV snapshots** shared across all slots: the first
+request that prefills a system+tools boundary (>= 512 tokens, chunk-aligned)
+stores a snapshot of it, and any later request on any slot whose prompt starts
+with those exact prefix tokens loads the **longest matching** snapshot instead
+of re-prefilling.
 
 - **Keying.** A snapshot is keyed on model content fingerprint + routed quant
   bits + KV cache types (K/V) + prefill chunk + prefix token count + prefix
   token-ID hash. Lookup additionally verifies the exact prefix token IDs, so a
   snapshot can never load under a different model, quant, or KV configuration,
   or for different prefix tokens; every mismatch is a clean miss that falls
-  back to a normal prefill. A `--models-dir` swap clears the pool.
-- **Immutable.** Snapshots are pinned: a full or over-budget pool refuses new
-  captures (logged as `pool-full` / `over-budget`) instead of evicting a
-  snapshot another slot may be loading. There is no copy-on-write sharing of
-  the recurrent/SealKV state beyond the pinned prefix; the suffix after the
-  prefix is prefilled per slot as usual.
+  back to a normal prefill. A `--models-dir` swap or `--qpool` worker reconnect
+  clears the pool.
+- **LRU eviction.** When the pool reaches capacity (8 entries) or its MiB
+  budget, least-recently-used snapshots are evicted to make room for new
+  captures. A single snapshot larger than the total budget is rejected cleanly
+  (`over-budget`). There is no copy-on-write sharing of the recurrent/SealKV
+  state beyond the cached prefix; the suffix after the prefix is prefilled per
+  slot as usual.
+- **Distributed (`--qpool`).** Works with `--qpool` when workers are also
+  started with `--ram-kv-pool-mib N` (or `P36_QSTAGE_RAM_KV_MIB=N`): workers
+  advertise `QS_CAP_RAM_CKPT`, save stage records in RAM via `QS_SAVE_STAGE_RAM`
+  (without touching disk), and check their in-RAM LRU store before `--ckpt-dir`
+  on `QS_LOAD_STAGE`. Captured system+tools prefixes fill MTP KV so slots
+  loading them have no MTP holes.
 - **Accounting.** The pool budget is charged in the `--plan` estimate and in
   the `--ctx auto` max-safe-ctx search like weights or vision sidecars, so the
-  memory guard stays honest. Not combined with `--qpool`.
+  memory guard stays honest.
 - **TOML.** `ram_kv_pool_mib = 2048` in `[default]` or a profile; the CLI flag
-  wins. No environment variable.
+  wins.
 
 ## Server Configuration File (`--config` / `--profile`)
 

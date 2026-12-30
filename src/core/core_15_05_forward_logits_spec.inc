@@ -324,12 +324,7 @@ static bool p36_vulkan_spec_commit_partial_range(p36_session *s, uint32_t commit
                 if (s->vision_state) {
                     const uint32_t p0 = rt->qsa_spec_pos0;
                     qrope.rope_pos0 = (uint32_t)((int32_t)p0 + s->rope_delta);
-                    if (s->q4s_pre_valid) {
-                        memcpy(qrope.pre, s->q4s_pre, sizeof(qrope.pre));
-                    } else {
-                        for (uint32_t p = p0 & ~3u; p < p0; p++)
-                            p36_session_row_mrope(s, p, qrope.pre + 3u * (p - (p0 & ~3u)));
-                    }
+                    p36_session_qsa_pre(s, p0, qrope.pre);
                 }
                 if (!p36_gpu_qsa_pool_qrope_tensor(
                         rt->qsa_q, rt->qsa_kraw_tail[il], rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
@@ -407,7 +402,7 @@ static bool p36_vulkan_spec_rewind(p36_session *s, uint32_t keep_n) {
                     rt->q4_x, 0, (uint64_t)(keep_n - 1u) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
                 bool ok = h_slice && p36_qwen4_mtp_forward_slice(
                     s, s->checkpoint.v + s->spec_tail_start + 1u, h_slice,
-                    s->spec_tail_start + 1u, keep_n - 1u, false, true, NULL, 0u);
+                    s->spec_tail_start + 1u, keep_n - 1u, false, true, NULL, 0u, NULL);
                 p36_gpu_tensor_free(h_slice);
                 if (!ok) return false;
             }
@@ -492,7 +487,7 @@ static bool p36_mtp_forward_vulkan(p36_session *s,
     rt = (p36_vulkan_runtime *)s->runtime;
     if (!e || !e->mtp_ready || !rt || !rt->mtp_enabled || !s->mtp_logits) return false;
     if (e->variant == P36_VARIANT_QWEN4EXP && g_p36_qwen4.mtp_bcq_ready) {
-        return p36_qwen4_mtp_forward_slice(s, &token, h_in, pos, 1u, need_logits, false, NULL, 0u);
+        return p36_qwen4_mtp_forward_slice(s, &token, h_in, pos, 1u, need_logits, false, NULL, 0u, NULL);
     }
     mw = &e->mtp_weights;
     l = &mw->block;

@@ -433,7 +433,7 @@ int p36_gpu_vision_stream_init(uint64_t max_weight_bytes) {
     if (p36_vk_vision_weight && p36_vk_vision_weight->bytes >= max_weight_bytes)
         return 1;
     p36_gpu_tensor_free(p36_vk_vision_weight);
-    p36_vk_vision_weight = p36_gpu_tensor_alloc_uninitialized(max_weight_bytes);
+    p36_vk_vision_weight = p36_gpu_tensor_alloc_staging(max_weight_bytes);
     return p36_vk_vision_weight != NULL;
 }
 
@@ -442,7 +442,7 @@ static int p36_vk_vision_weight_ensure(uint64_t need_bytes) {
     if (p36_vk_vision_weight && p36_vk_vision_weight->bytes >= need_bytes)
         return 1;
     if (!p36_vk_vision_weight && need_bytes > 0 && p36_vk_vision_weight_cap >= need_bytes) {
-        p36_vk_vision_weight = p36_gpu_tensor_alloc_uninitialized(p36_vk_vision_weight_cap);
+        p36_vk_vision_weight = p36_gpu_tensor_alloc_staging(p36_vk_vision_weight_cap);
         return p36_vk_vision_weight != NULL;
     }
     return 0;
@@ -459,10 +459,19 @@ static unsigned char *p36_vk_vision_weight_begin(uint64_t in_dim,
         p36_vk_vision_weight, "submit_wait_vision_weight_reuse");
 }
 
-static int p36_vk_vision_matmul_dispatch(p36_gpu_tensor *out,
-                                         uint64_t in_dim, uint64_t out_dim,
-                                         const p36_gpu_tensor *x,
-                                         uint64_t n_tok);
+#ifdef P36_HAVE_CUDA
+static int p36_cu_vision_matmul_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *weights,
+                                       uint64_t in_dim, uint64_t out_dim,
+                                       const p36_gpu_tensor *x, uint64_t n_tok, int q8_0) {
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = p36_cu_vision_matmul((float *)p36_cu_ptr(out), p36_cu_ptr(weights), (const float *)p36_cu_ptr(x),
+                                  (uint32_t)n_tok, (uint32_t)out_dim, (uint32_t)in_dim, q8_0) &&
+             p36_cu_mark_used(weights);
+    if (ok) p36_cu_mark_written(out);
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+#endif
 
 /* F16 vision matmul straight from a resident weight tensor: no stream
  * buffer, no pread, no upload per call. */
@@ -474,6 +483,9 @@ int p36_gpu_vision_matmul_f16_tensor(p36_gpu_tensor *out,
     if (!out || !weights || !x || !in_dim || !out_dim || !n_tok ||
         weights->bytes < in_dim * out_dim * sizeof(uint16_t))
         return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) return p36_cu_vision_matmul_tensor(out, weights, in_dim, out_dim, x, n_tok, 0);
+#endif
     pthread_mutex_lock(&p36_vk_mu);
     struct {
         uint32_t in_dim;
@@ -499,7 +511,7 @@ int p36_gpu_vision_matmul_f16_fill(p36_gpu_tensor *out,
     unsigned char *dst = p36_vk_vision_weight_begin(in_dim, out_dim, n_tok);
     if (!dst) return 0;
     if (!fill(ctx, (uint16_t *)dst)) return 0;
-    return p36_vk_vision_matmul_dispatch(out, in_dim, out_dim, x, n_tok);
+    return p36_gpu_vision_matmul_f16_tensor(out, p36_vk_vision_weight, in_dim, out_dim, x, n_tok);
 }
 
 int p36_gpu_vision_matmul_f16_disk(p36_gpu_tensor *out, int fd,
@@ -518,27 +530,7 @@ int p36_gpu_vision_matmul_f16_disk(p36_gpu_tensor *out, int fd,
         if (n <= 0) return 0;
         done += (uint64_t)n;
     }
-    return p36_vk_vision_matmul_dispatch(out, in_dim, out_dim, x, n_tok);
-}
-
-static int p36_vk_vision_matmul_dispatch(p36_gpu_tensor *out,
-                                         uint64_t in_dim, uint64_t out_dim,
-                                         const p36_gpu_tensor *x,
-                                         uint64_t n_tok) {
-    pthread_mutex_lock(&p36_vk_mu);
-    struct {
-        uint32_t in_dim;
-        uint32_t out_dim;
-        uint32_t n_tok;
-        float scale;
-    } push = {(uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, 1.0f};
-    const p36_gpu_tensor *bindings[3] = {p36_vk_vision_weight, x, out};
-    int ok = p36_vk_run_unlocked("vision_f16", &p36_vk.vision_matmul_f16,
-                                 bindings, &push, sizeof(push),
-                                 ((uint32_t)out_dim + 15u) / 16u,
-                                 ((uint32_t)n_tok + 15u) / 16u, 1);
-    pthread_mutex_unlock(&p36_vk_mu);
-    return ok;
+    return p36_gpu_vision_matmul_f16_tensor(out, p36_vk_vision_weight, in_dim, out_dim, x, n_tok);
 }
 
 int p36_gpu_vision_matmul_q8_0_tensor(p36_gpu_tensor *out,
@@ -552,6 +544,9 @@ int p36_gpu_vision_matmul_q8_0_tensor(p36_gpu_tensor *out,
     uint64_t blocks = in_dim / 32u;
     uint64_t row_bytes = blocks * 34u;
     if (row_bytes * out_dim > weights->bytes) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) return p36_cu_vision_matmul_tensor(out, weights, in_dim, out_dim, x, n_tok, 1);
+#endif
 
     struct {
         uint32_t out_dim;
@@ -593,23 +588,7 @@ int p36_gpu_vision_matmul_q8_0_mem(p36_gpu_tensor *out,
         p36_vk_vision_weight, "submit_wait_vision_q8_weight_reuse");
     if (!dst) return 0;
     memcpy(dst, q8_weights, (size_t)weight_bytes);
-
-    struct {
-        uint32_t out_dim;
-        uint32_t n_tok;
-        uint32_t blocks;
-        uint32_t row_bytes;
-        float scale;
-    } push = {(uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)blocks, (uint32_t)row_bytes, 1.0f};
-    const p36_gpu_tensor *bindings[3] = {p36_vk_vision_weight, x, out};
-    int use_f16 = p36_vk.have_f16 && n_tok >= 32u && out_dim >= 64u;
-    p36_vk_kernel *kernel = use_f16 ? p36_vk_q8mm_f16_kernel() : &p36_vk.matmul_q8_0_mm;
-    uint32_t gx = use_f16 ? (uint32_t)((out_dim + 127u) / 128u) : (uint32_t)((out_dim + 63u) / 64u);
-    uint32_t gy = (uint32_t)((n_tok + 63u) / 64u);
-    pthread_mutex_lock(&p36_vk_mu);
-    int ok = p36_vk_run_unlocked("vision_q8_0", kernel, bindings, &push, sizeof(push), gx, gy, 1u);
-    pthread_mutex_unlock(&p36_vk_mu);
-    return ok;
+    return p36_gpu_vision_matmul_q8_0_tensor(out, p36_vk_vision_weight, in_dim, out_dim, x, n_tok);
 }
 
 int p36_gpu_vision_op(uint32_t op,
@@ -621,6 +600,17 @@ int p36_gpu_vision_op(uint32_t op,
                       uint32_t p0, uint32_t p1, uint32_t p2,
                       float fp0, uint32_t gx) {
     if (!a || !gx) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int cu_ok = p36_cu_vision_op(op, (float *)p36_cu_ptr(a), (const float *)p36_cu_ptr(b ? b : a),
+                                     (const float *)p36_cu_ptr(c ? c : a), (const float *)p36_cu_ptr(d ? d : a),
+                                     rows, width, p0, p1, fp0);
+        if (cu_ok) p36_cu_mark_written(a);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return cu_ok;
+    }
+#endif
     struct {
         uint32_t op;
         uint32_t rows;
@@ -645,6 +635,16 @@ int p36_gpu_vision_attention_ex(p36_gpu_tensor *out,
                                 uint32_t n_heads,
                                 uint32_t head_dim) {
     if (!out || !qkv || !rows || !n_heads || !head_dim || head_dim > 128u) return 0;
+#ifdef P36_HAVE_CUDA
+    if (p36_cu_on()) {
+        pthread_mutex_lock(&p36_vk_mu);
+        int cu_ok = p36_cu_vision_attention((float *)p36_cu_ptr(out), (const float *)p36_cu_ptr(qkv),
+                                            rows, n_heads, head_dim);
+        if (cu_ok) p36_cu_mark_written(out);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return cu_ok;
+    }
+#endif
     const p36_gpu_tensor *bindings[2] = {qkv, out};
     pthread_mutex_lock(&p36_vk_mu);
     int ok;

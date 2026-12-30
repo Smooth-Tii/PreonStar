@@ -251,6 +251,24 @@ static void test_fill_bookkeeping(void) {
     CHECK(qs_mtp_kv_rewind(1010u, 1005u, 0u) == 1005u, "rewind cuts the watermark");
 }
 
+static void test_adapt(void) {
+    p36_mtp_adapt_state a;
+    p36_mtp_adapt_init(&a, 1, 5);
+    CHECK(a.on == 1 && a.cur_k == 5, "adapt starts optimistic at max_k");
+    /* Repeated low acceptance steps cur_k down smoothly toward min/1 */
+    for (int i = 0; i < 6; i++) p36_mtp_adapt_update(&a, a.cur_k, 0);
+    CHECK(a.cur_k <= 2 && a.cur_k >= 1, "low acceptance reduces draft depth");
+    /* Full accepts ramp cur_k straight back up to max_k */
+    for (int i = 0; i < 6; i++) p36_mtp_adapt_update(&a, a.cur_k, a.cur_k);
+    CHECK(a.cur_k == 5, "full accepts ramp draft depth back to max_k");
+    /* Effective k never overrides load k == 0 and never raises above load_k */
+    CHECK(p36_mtp_adapt_effective_k(&a, 0) == 0, "load k=0 stays plain");
+    CHECK(p36_mtp_adapt_effective_k(&a, 3) == 3, "load k=3 caps adapt k=5");
+    CHECK(p36_mtp_adapt_effective_k(&a, P36_MTP_LOAD_D) == 5, "load k=d uses adapt k");
+    p36_mtp_adapt_init(&a, 0, 5);
+    CHECK(!a.on && p36_mtp_adapt_effective_k(&a, P36_MTP_LOAD_D) == P36_MTP_LOAD_D, "disabled adapt is a no-op");
+}
+
 int main(void) {
     buf = (uint8_t *)malloc((size_t)64 << 20);
     vec = (float *)malloc((size_t)QS_MAX_BATCH * QS_EMBD * sizeof(float));
@@ -260,6 +278,7 @@ int main(void) {
     test_force();
     test_caps();
     test_fill_bookkeeping();
+    test_adapt();
     free(buf);
     free(vec);
     if (fails) { fprintf(stderr, "test_mtp_load: %d failure(s)\n", fails); return 1; }

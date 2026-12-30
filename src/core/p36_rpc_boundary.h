@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(__F16C__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #define P36_RPC_MAGIC        0x50333652u /* "P36R" */
 #define P36_RPC_VERSION      2u
@@ -83,6 +86,51 @@ static inline float p36_rpc_f16_to_f32(uint16_t h) {
     float f;
     memcpy(&f, &u, 4);
     return f;
+}
+
+/* Fast buffer FP16 <-> FP32 conversion (AVX2+F16C when available, scalar fallback).
+ * p36_rpc_f32_to_f16_clamped_buf clamps finite values to [-65504, +65504] before FP16 conversion so
+ * large activations never overflow to +/-Inf and poison downstream RMSNorm. Safe for in-place use
+ * when dst_u16 == (uint8_t *)src (ascending order: write offset 2*i <= read offset 4*i). */
+static inline void p36_rpc_f32_to_f16_clamped_buf(uint8_t *dst_u16, const float *src, size_t n) {
+    size_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+    const __m256 vlo = _mm256_set1_ps(-65504.0f);
+    const __m256 vhi = _mm256_set1_ps(65504.0f);
+    for (; i + 8u <= n; i += 8u) {
+        __m256 v = _mm256_loadu_ps(src + i);
+        /* Put v as 2nd operand so NaN propagates instead of being masked, while finite out-of-range clamps. */
+        v = _mm256_max_ps(vlo, v);
+        v = _mm256_min_ps(vhi, v);
+        __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128((__m128i *)(void *)(dst_u16 + i * 2u), h);
+    }
+#endif
+    uint8_t *dp = dst_u16 + i * 2u;
+    for (; i < n; i++, dp += 2u) {
+        float x = src[i];
+        if (x > 65504.0f) x = 65504.0f;
+        else if (x < -65504.0f) x = -65504.0f;
+        uint16_t h = p36_rpc_f32_to_f16(x);
+        memcpy(dp, &h, 2u);
+    }
+}
+
+static inline void p36_rpc_f16_to_f32_buf(float *dst, const uint8_t *src_u16, size_t n) {
+    size_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+    for (; i + 8u <= n; i += 8u) {
+        __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(src_u16 + i * 2u));
+        __m256 v = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dst + i, v);
+    }
+#endif
+    const uint8_t *sp = src_u16 + i * 2u;
+    for (; i < n; i++, sp += 2u) {
+        uint16_t h;
+        memcpy(&h, sp, 2u);
+        dst[i] = p36_rpc_f16_to_f32(h);
+    }
 }
 
 /* Rows per activation vector: n_tok for a prefill chunk, n_rows for a decode step. */
@@ -177,6 +225,57 @@ static inline int p36_rpc_boundary_pack(
     return 0;
 }
 
+/* Same as p36_rpc_boundary_pack, but clamps finite FP32 values to [-65504, +65504] and uses F16C SIMD when FP16. */
+static inline int p36_rpc_boundary_pack_clamped(
+        void *dst, size_t dst_cap, size_t *out_bytes,
+        const p36_rpc_boundary_hdr *hdr_in,
+        const p36_rpc_row_desc *rows,
+        const float *cur,
+        const float *blocks_normed,
+        uint32_t state_stride,
+        uint32_t dim) {
+    if (!dst || !hdr_in || !rows || !cur || dim == 0u) return -1;
+    if (p36_rpc_boundary_hdr_check(hdr_in) != 0) return -1;
+    size_t vrows = p36_rpc_boundary_vec_rows(hdr_in);
+    if (hdr_in->n_blocks > 0u && (!blocks_normed || (size_t)state_stride < vrows * dim)) return -1;
+
+    size_t need = p36_rpc_boundary_bytes_v2(hdr_in, dim);
+    if (dst_cap < need) return -1;
+
+    p36_rpc_boundary_hdr hdr = *hdr_in;
+    hdr.magic = P36_RPC_MAGIC;
+    hdr.reserved = 0u;
+
+    uint8_t *p = (uint8_t *)dst;
+    memcpy(p, &hdr, sizeof(hdr));
+    p += sizeof(hdr);
+
+    size_t rbytes = (size_t)hdr.n_rows * sizeof(p36_rpc_row_desc);
+    memcpy(p, rows, rbytes);
+    p += rbytes;
+
+    size_t row_elems = vrows * dim;
+    if (hdr.dtype == P36_RPC_DTYPE_FP32) {
+        memcpy(p, cur, row_elems * sizeof(float));
+        p += row_elems * sizeof(float);
+        for (uint32_t b = 0u; b < hdr.n_blocks; b++) {
+            const float *src_b = blocks_normed + (size_t)b * state_stride;
+            memcpy(p, src_b, row_elems * sizeof(float));
+            p += row_elems * sizeof(float);
+        }
+    } else {
+        p36_rpc_f32_to_f16_clamped_buf(p, cur, row_elems);
+        p += row_elems * sizeof(uint16_t);
+        for (uint32_t b = 0u; b < hdr.n_blocks; b++) {
+            const float *src_b = blocks_normed + (size_t)b * state_stride;
+            p36_rpc_f32_to_f16_clamped_buf(p, src_b, row_elems);
+            p += row_elems * sizeof(uint16_t);
+        }
+    }
+    if (out_bytes) *out_bytes = need;
+    return 0;
+}
+
 /* Unpack wire buffer into hdr_out, rows_out [n_rows], cur [vec_rows, dim], and strided
  * blocks_normed [n_blocks, state_stride]. Returns 0 on success, -1 on invalid frame. */
 static inline int p36_rpc_boundary_unpack(
@@ -213,11 +312,12 @@ static inline int p36_rpc_boundary_unpack(
             p += row_elems * sizeof(float);
         }
     } else {
-        const uint16_t *h = (const uint16_t *)p;
-        for (size_t i = 0; i < row_elems; i++) cur_out[i] = p36_rpc_f16_to_f32(*h++);
+        p36_rpc_f16_to_f32_buf(cur_out, p, row_elems);
+        p += row_elems * sizeof(uint16_t);
         for (uint32_t b = 0u; b < hdr.n_blocks; b++) {
             float *dst_b = blocks_normed_out + (size_t)b * state_stride;
-            for (size_t i = 0; i < row_elems; i++) dst_b[i] = p36_rpc_f16_to_f32(*h++);
+            p36_rpc_f16_to_f32_buf(dst_b, p, row_elems);
+            p += row_elems * sizeof(uint16_t);
         }
     }
     *hdr_out = hdr;

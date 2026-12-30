@@ -41,6 +41,9 @@ typedef struct {
     bool speculative;
     char speculative_types[32];
     int mtp_state;   /* MTP_STATE_*, --qpool only: what the request on this slot does */
+    int qpool_slot;
+    uint32_t remote_len;
+    uint32_t mtp_kv_end;
     /* Scrape bookkeeping. */
     int counted_processed;
     int counted_generated;
@@ -134,6 +137,8 @@ typedef struct {
     uint64_t spec_draft_accepted_total;
     uint64_t spec_draft_verif_steps_total;
     bool qpool;   /* --qpool: /slots shows the per-request MTP state */
+    bool qpool_live;
+    p36_pool_status qpool_status;
     bool include_p36;
     p36_mem_info mem_info;
     telemetry_sysfs_info sysfs;
@@ -747,12 +752,23 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
 
     int *pos = xmalloc((size_t)n * sizeof(*pos));
     int *ctx = xmalloc((size_t)n * sizeof(*ctx));
+    int *qslot = xmalloc((size_t)n * sizeof(*qslot));
+    uint32_t *rlen = xmalloc((size_t)n * sizeof(*rlen));
+    uint32_t *mend = xmalloc((size_t)n * sizeof(*mend));
     pthread_mutex_lock(&s->inference_mu);
     for (int i = 0; i < n; i++) {
         pos[i] = p36_session_pos(s->slots[i].session);
         ctx[i] = p36_session_ctx(s->slots[i].session);
+        if (s->qpool && s->slots[i].session) {
+            p36_pool_slot_info(s->slots[i].session, &qslot[i], &rlen[i], &mend[i]);
+        } else {
+            qslot[i] = -1; rlen[i] = 0u; mend[i] = 0u;
+        }
     }
     pthread_mutex_unlock(&s->inference_mu);
+    if (s->qpool && s->engine) {
+        out->qpool_live = p36_pool_get_status(s->engine, &out->qpool_status);
+    }
 
     const double now = now_sec();
     pthread_mutex_lock(&t->mu);
@@ -763,6 +779,9 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
         *dst = t->slots[i];
         dst->id = i;
         dst->n_ctx = ctx[i];
+        dst->qpool_slot = qslot[i];
+        dst->remote_len = rlen[i];
+        dst->mtp_kv_end = mend[i];
         const bool request_active = dst->is_processing;
         dst->is_processing = request_active || slot_busy[i];
         if (!dst->has_snapshot) {
@@ -879,6 +898,9 @@ static bool telemetry_snapshot_build(server *s, telemetry_snapshot *out,
     telemetry_histogram_snapshot_read(&t->itl_hist, &out->itl);
     pthread_mutex_unlock(&t->mu);
 
+    free(mend);
+    free(rlen);
+    free(qslot);
     free(ctx);
     free(pos);
     free(slot_busy);
@@ -1010,6 +1032,49 @@ static void telemetry_append_p36_metrics(buf *b, const telemetry_snapshot *s) {
     telemetry_p36_histogram(b, "itl_seconds",
                             "Mean inter-token latency per request in seconds",
                             &s->itl);
+    if (s->qpool && s->qpool_live) {
+        const p36_pool_status *q = &s->qpool_status;
+        telemetry_p36_u64(b, "gauge", "qpool_workers",
+                          "Number of Qwen4 pool worker stages",
+                          (uint64_t)q->nw);
+        telemetry_p36_u64(b, "gauge", "qpool_connected",
+                          "1 if Qwen4 pool links are connected, 0 if broken",
+                          q->broken ? 0u : 1u);
+        telemetry_p36_u64(b, "gauge", "qpool_inflight_steps",
+                          "Number of in-flight entries in the Qwen4 pool ring",
+                          (uint64_t)q->inflight_ring);
+        telemetry_p36_u64(b, "counter", "qpool_reconnects_total",
+                          "Total Qwen4 pool reconnect attempts that succeeded",
+                          q->reconnects);
+        telemetry_p36_u64(b, "counter", "qpool_errors_total",
+                          "Total Qwen4 pool fatal link/protocol errors",
+                          q->errors);
+        telemetry_p36_u64(b, "counter", "qpool_decode_single_steps_total",
+                          "Total single-row continuous decode steps submitted to the Qwen4 pool",
+                          q->n_single);
+        buf_puts(b,
+                 "# HELP p36:qpool_decode_batch_groups_total Total batched decode groups submitted to the Qwen4 pool by row count\n"
+                 "# TYPE p36:qpool_decode_batch_groups_total counter\n");
+        for (int r = 2; r <= 4; r++) {
+            buf_printf(b, "p36:qpool_decode_batch_groups_total{rows=\"%d\"} %llu\n",
+                       r, (unsigned long long)q->n_groups[r]);
+        }
+        telemetry_p36_u64(b, "counter", "qpool_spec_cycles_total",
+                          "Total pooled speculative verify cycles completed",
+                          q->spec_cycles);
+        telemetry_p36_u64(b, "counter", "qpool_spec_full_accepts_total",
+                          "Total pooled speculative cycles with 100% draft acceptance",
+                          q->spec_full_accepts);
+        telemetry_p36_u64(b, "counter", "qpool_spec_replays_total",
+                          "Total pooled speculative cycles that fell back to replay",
+                          q->spec_replays);
+        telemetry_p36_u64(b, "counter", "qpool_bytes_tx_total",
+                          "Total RPC bytes transmitted from coordinator to Qwen4 pool workers",
+                          q->bytes_tx);
+        telemetry_p36_u64(b, "counter", "qpool_bytes_rx_total",
+                          "Total RPC bytes received by coordinator from Qwen4 pool workers",
+                          q->bytes_rx);
+    }
 }
 
 static void telemetry_append_metrics(buf *b, const telemetry_snapshot *s) {
@@ -1139,6 +1204,10 @@ static void telemetry_append_slots(buf *b, const telemetry_snapshot *s) {
             buf_printf(b, ",\"mtp\":\"%s\"",
                        slot->mtp_state == MTP_STATE_ON ? "on" :
                        slot->mtp_state == MTP_STATE_OFF_HOLE ? "off (prefix filled without MTP)" : "off");
+        if (s->qpool && s->qpool_live && slot->qpool_slot >= 0) {
+            buf_printf(b, ",\"qpool_slot\":%d,\"remote_len\":%u,\"mtp_kv_end\":%u",
+                       slot->qpool_slot, slot->remote_len, slot->mtp_kv_end);
+        }
         if (slot->has_snapshot) {
             buf_printf(b,
                        ",\"id_task\":%d,"
@@ -1223,6 +1292,144 @@ static bool send_slots(server *s, int fd, bool fail_on_no_slot) {
     telemetry_append_slots(&b, &snap);
     buf_putc(&b, '\n');
     telemetry_snapshot_free(&snap);
+    bool ok = http_response(fd, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
+static void append_qpool_stages_json(buf *b, const server *s, const p36_pool_status *ps) {
+    const uint32_t nl = ps->n_layers ? ps->n_layers : 40u;
+    const uint32_t c0 = ps->nw >= 1 ? ps->cuts[0] : nl;
+    const char *be = p36_backend_name(s->engine_opt.backend);
+    buf_puts(b, "[{\"id\":0,\"role\":\"coordinator\",\"addr\":\"local\",\"backend\":");
+    json_escape(b, be);
+    buf_printf(b, ",\"layers\":[0,%u],\"head\":false}", c0);
+    for (int k = 0; k < ps->nw && k < 2; k++) {
+        const uint32_t lo = ps->cuts[k];
+        const uint32_t hi = (k == ps->nw - 1) ? nl : ps->cuts[k + 1];
+        const uint32_t wc = ps->w_caps[k];
+        const bool head = (k == ps->nw - 1);
+        const bool cap_mtp = (wc & 1u) != 0u && ((wc >> 8) & 0xffu) > 1u;
+        const int cap_draft = cap_mtp ? (int)((wc >> 8) & 0xffu) : 0;
+        const bool cap_batch = (wc & 2u) != 0u;
+        const bool cap_batch_mtp = cap_batch && (wc & 4u) != 0u;
+        const bool cap_json = (wc & 8u) != 0u;
+        const bool cap_pos3 = (wc & 16u) != 0u;
+        const bool cap_f16 = (wc & 32u) != 0u;
+        const bool cap_ram = (wc & 64u) != 0u;
+        buf_printf(b, ",{\"id\":%d,\"role\":\"worker\",\"addr\":", k + 1);
+        json_escape(b, ps->addr[k]);
+        buf_printf(b,
+                   ",\"layers\":[%u,%u],\"head\":%s,"
+                   "\"caps\":{\"mtp\":%s,\"mtp_draft\":%d,\"batch\":%s,\"batch_mtp\":%s,\"json\":%s,\"pos3\":%s,\"hidden_f16\":%s,\"ram_ckpt\":%s}}",
+                   lo, hi, head ? "true" : "false",
+                   cap_mtp ? "true" : "false", cap_draft,
+                   cap_batch ? "true" : "false", cap_batch_mtp ? "true" : "false",
+                   cap_json ? "true" : "false", cap_pos3 ? "true" : "false", cap_f16 ? "true" : "false",
+                   cap_ram ? "true" : "false");
+    }
+    buf_putc(b, ']');
+}
+
+static void append_qpool_props_json(buf *b, const server *s, const p36_pool_status *ps) {
+    char lt[160];
+    p36_mtp_load_format(&s->qpool_mtp_load, lt, sizeof(lt));
+    buf_printf(b,
+               "{\"enabled\":true,\"workers\":%d,\"mtp_default\":%s,\"mtp_fill\":\"%s\",\"mtp_load\":",
+               ps->nw,
+               s->qpool_mtp_default ? "true" : "false",
+               s->qpool_mtp_fill_always ? "always" : "request");
+    json_escape(b, lt);
+    buf_printf(b, ",\"parity\":%s,\"batch_on\":%s,\"batch_max\":%u,\"cuts\":[",
+               s->qpool_parity ? "true" : "false",
+               ps->batch_on ? "true" : "false",
+               ps->batch_max);
+    for (int k = 0; k < ps->nw && k < 2; k++) {
+        if (k) buf_putc(b, ',');
+        buf_printf(b, "%u", ps->cuts[k]);
+    }
+    buf_puts(b, "],\"stages\":");
+    append_qpool_stages_json(b, s, ps);
+    buf_putc(b, '}');
+}
+
+static void append_qpool_status_json(buf *b, const server *s, const p36_pool_status *ps) {
+    char lt[160];
+    p36_mtp_load_format(&s->qpool_mtp_load, lt, sizeof(lt));
+    buf_printf(b,
+               "{\"enabled\":true,\"connected\":%s,\"broken\":%s,\"last_error\":",
+               ps->broken ? "false" : "true",
+               ps->broken ? "true" : "false");
+    json_escape(b, ps->last_err);
+    buf_printf(b,
+               ",\"workers\":%d,\"mtp_default\":%s,\"mtp_fill\":\"%s\",\"mtp_load\":",
+               ps->nw,
+               s->qpool_mtp_default ? "true" : "false",
+               s->qpool_mtp_fill_always ? "always" : "request");
+    json_escape(b, lt);
+    buf_printf(b,
+               ",\"parity\":%s,\"batch_on\":%s,\"batch_max\":%u,"
+               "\"inflight_ring\":%u,\"inflight_cont\":%u,\"active_slots\":%u,"
+               "\"reconnects\":%llu,\"errors\":%llu,"
+               "\"decode\":{\"singles\":%llu,\"batch_2\":%llu,\"batch_3\":%llu,\"batch_4\":%llu},"
+               "\"mtp\":{\"cycles\":%llu,\"drafted\":%llu,\"accepted\":%llu,\"full_accepts\":%llu,\"replays\":%llu},"
+               "\"io\":{\"prefill_chunks\":%llu,\"prefill_tokens\":%llu,\"decode_steps\":%llu,"
+               "\"bytes_tx\":%llu,\"bytes_rx\":%llu},\"cuts\":[",
+               s->qpool_parity ? "true" : "false",
+               ps->batch_on ? "true" : "false",
+               ps->batch_max,
+               ps->inflight_ring, ps->inflight_cont, ps->active_slots,
+               (unsigned long long)ps->reconnects, (unsigned long long)ps->errors,
+               (unsigned long long)ps->n_single,
+               (unsigned long long)ps->n_groups[2],
+               (unsigned long long)ps->n_groups[3],
+               (unsigned long long)ps->n_groups[4],
+               (unsigned long long)ps->spec_cycles,
+               (unsigned long long)ps->spec_draft_tokens,
+               (unsigned long long)ps->spec_accepted_tokens,
+               (unsigned long long)ps->spec_full_accepts,
+               (unsigned long long)ps->spec_replays,
+               (unsigned long long)ps->prefill_chunks,
+               (unsigned long long)ps->prefill_tokens,
+               (unsigned long long)ps->decode_steps,
+               (unsigned long long)ps->bytes_tx,
+               (unsigned long long)ps->bytes_rx);
+    for (int k = 0; k < ps->nw && k < 2; k++) {
+        if (k) buf_putc(b, ',');
+        buf_printf(b, "%u", ps->cuts[k]);
+    }
+    buf_puts(b, "],\"stages\":");
+    append_qpool_stages_json(b, s, ps);
+    buf_puts(b, ",\"slots\":[");
+    for (int i = 0; i < s->slot_count; i++) {
+        if (i) buf_putc(b, ',');
+        int qid = -1;
+        uint32_t rlen = 0u, mend = 0u;
+        if (s->slots && s->slots[i].session) {
+            p36_pool_slot_info(s->slots[i].session, &qid, &rlen, &mend);
+        }
+        const int ms = s->slots ? s->slots[i].mtp_state : MTP_STATE_NA;
+        const char *mstr = ms == MTP_STATE_ON ? "on" :
+                           ms == MTP_STATE_OFF_HOLE ? "off (hole)" :
+                           ms == MTP_STATE_OFF ? "off" : "n/a";
+        buf_printf(b, "{\"id\":%d,\"qpool_slot\":%d,\"remote_len\":%u,\"mtp_kv_end\":%u,\"mtp\":\"%s\"}",
+                   i, qid, rlen, mend, mstr);
+    }
+    buf_puts(b, "]}\n");
+}
+
+static bool send_qpool(server *s, int fd) {
+    if (!s || !s->qpool) {
+        return http_error_not_supported(
+            fd, "This server is not running in --qpool distributed mode.");
+    }
+    if (!s->engine) return http_error(fd, 503, "no model currently loaded");
+    p36_pool_status ps;
+    if (!p36_pool_get_status(s->engine, &ps)) {
+        return http_error(fd, 500, "qpool status unavailable");
+    }
+    buf b = {0};
+    append_qpool_status_json(&b, s, &ps);
     bool ok = http_response(fd, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;

@@ -411,7 +411,13 @@ bool p36_session_truncate(p36_session *s, int pos);   /* Muse-Glimmer only; see 
  * it is at or before max_pos and the session still holds its tokens: the restored position, or -errno (no mark,
  * stale, or another engine kind).  A session reset voids the mark. */
 int p36_session_mark(p36_session *s, char *err, size_t errlen);
+/* Pin slot 0 (pinned=true, e.g. system+tools anchor) or write the rolling ring 1..3 (pinned=false). Works for both
+ * local Qwen4 and --qpool; returns 0 on success or -errno. */
+int p36_session_mark_pinned(p36_session *s, bool pinned);
 int p36_session_rollback_to_mark(p36_session *s, int max_pos, char *err, size_t errlen);
+/* Best reusable prefix length (<= common) from live continuation, stage snapshots, or Muse-Glimmer truncation without
+ * rebuilding from token 0. Returns 0 when nothing shorter than the live session is rewindable. */
+int p36_session_reusable_prefix(p36_session *s, int common, int prompt_len);
 int p36_session_argmax(p36_session *s);
 int p36_session_argmax_excluding(p36_session *s, int excluded_id);
 int p36_session_sample(p36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
@@ -543,6 +549,7 @@ int p36_inkling2_stage_prefill_f(p36_engine *e, p36_session *s, const int *token
  * the verify acceptance then read the GPU tensor (the host row is fetched lazily only for penalties or bias).  Without it
  * a NULL logits_out computes no logits and a buffer forces a 993 KB readback per step. */
 #define P36_STAGE_LOGITS_DEV 32u
+#define P36_STAGE_BOUNDARY_F16 64u   /* pack outgoing boundary in IEEE FP16 (clamped to +-65504) */
 int p36_qwen4_stage_prefill_f(p36_engine *e, p36_session *s, const int *tokens, uint32_t n_tok,
                               uint32_t il_start, uint32_t il_end,
                               const void *in_boundary, size_t in_bytes,
@@ -670,6 +677,9 @@ int p36_pool_prefill_settle(p36_engine *e);
  * position (> 0, the caller prefills from there), 0 when the session was invalidated (restart at 0), -1 when no
  * snapshot was usable (nothing changed). p36_session_sync and p36_session_rewind call it on a pool session. */
 int p36_pool_rewind(p36_session *s, int keep);
+/* Capture a --qpool snapshot at the session's current position across all stages (slot 0 if pinned, else best ring
+ * slot in 1..N-1). Returns 0 on success/no-op or -errno. */
+int p36_pool_mark_prompt(p36_session *s, bool pinned);
 
 /* Head and sampling on the last stage (always, for a Qwen4 pool). The engine holds no LM head: the
  * p36_session_sample / argmax / rank / logprob calls fail on its sessions, the caller samples through the calls below.
@@ -721,6 +731,39 @@ void p36_pool_session_set_draft_cap(p36_session *s, uint32_t verify_rows);
 int p36_pool_mtp_draft_tokens(p36_engine *e);
 /* Plain steps of MTP-fill sessions run batched (the last stage reported QS_CAP_BATCH_MTP). For the startup log. */
 bool p36_pool_batch_mtp(p36_engine *e);
+/* True when every worker in the pool advertised QS_CAP_RAM_CKPT (in-RAM checkpoint LRU store). */
+bool p36_pool_ramkv_supported(p36_engine *e);
+/* Live Qwen4 pool status snapshot for telemetry, /qpool, /props, and startup/shutdown summaries. */
+typedef struct {
+    int nw;
+    uint32_t n_layers;
+    uint32_t cuts[2];
+    char addr[2][128];
+    uint32_t w_caps[2];
+    bool broken;
+    char last_err[128];
+    bool batch_on;
+    uint32_t batch_max;
+    uint32_t inflight_ring;
+    uint32_t inflight_cont;
+    uint32_t active_slots;
+    uint64_t reconnects;
+    uint64_t errors;
+    uint64_t n_single;
+    uint64_t n_groups[5];
+    uint64_t prefill_chunks;
+    uint64_t prefill_tokens;
+    uint64_t decode_steps;
+    uint64_t spec_cycles;
+    uint64_t spec_draft_tokens;
+    uint64_t spec_accepted_tokens;
+    uint64_t spec_full_accepts;
+    uint64_t spec_replays;
+    uint64_t bytes_tx;
+    uint64_t bytes_rx;
+} p36_pool_status;
+bool p36_pool_get_status(p36_engine *e, p36_pool_status *out);
+void p36_pool_slot_info(p36_session *s, int *slot_out, uint32_t *remote_len_out, uint32_t *mtp_end_out);
 #define P36_POOL_SPEC_MAX_DRAFT 16
 #define P36_POOL_SPEC_MAX_VERIFY (1 + P36_POOL_SPEC_MAX_DRAFT)
 /* Result of a sample-and-draft start or of a finished spec cycle. For a start, commit_n and accepted are unused and
@@ -857,6 +900,7 @@ int p36_session_write_staged_payload(const p36_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);
 void p36_session_payload_file_free(p36_session_payload_file *payload);
 int p36_session_save_payload(p36_session *s, FILE *fp, char *err, size_t errlen);
+int p36_session_save_payload_ram(p36_session *s, FILE *fp, char *err, size_t errlen);
 int p36_session_load_payload(p36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 /* Per-stage checkpoint of the layers [il_start, il_end) of an Inkling session (docs/distributed-inference.md).  kv_from > 0 writes a delta: full-attention KV rows from kv_from (rounded
  * down to 32) on, SWA rings and conv state whole.  Restore applies a base (kv_from 0) then the deltas in order, then restore_finish sets the token list. */
