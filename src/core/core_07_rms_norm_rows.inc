@@ -427,6 +427,15 @@ static bool tensor_is_clover_ssm_a(const p36_model *m, p36_str name) {
     return name.len >= 6 && memcmp(name.ptr + name.len - 6, ".ssm_a", 6) == 0;
 }
 
+/* The Qwen4 PLE convolution runs as BF16. Newer GGUFs store it as F16. */
+static bool tensor_is_qwen4_ple_conv(p36_str name) {
+    static const char suffix[] = ".ple_conv1d.weight";
+    const size_t n = sizeof(suffix) - 1u;
+    return name.len >= n && memcmp(name.ptr + name.len - n, suffix, n) == 0;
+}
+
+static uint16_t p36_f32_to_bf16_rne(float f);
+
 static void model_convert_q4_0(p36_model *m) {
     const uint64_t arena_off = align_up(m->file_size, 1u << 20);
     uint64_t used = 0;
@@ -442,9 +451,9 @@ static void model_convert_q4_0(p36_model *m) {
         }
         for (uint64_t i = 0; i < m->n_tensors; i++) {
             p36_tensor *t = &m->tensors[i];
-            if (!t->from_q4_0 && !t->from_q4_1 && !t->clover_ssm_a) continue;
+            if (!t->from_q4_0 && !t->from_q4_1 && !t->from_f16 && !t->clover_ssm_a) continue;
             uint64_t src = m->tensor_data_pos + t->rel_offset;
-            uint64_t src_bytes = t->clover_ssm_a ? t->bytes :
+            uint64_t src_bytes = t->clover_ssm_a || t->from_f16 ? t->bytes :
                 t->elements / P36_QK8_0 * (t->from_q4_1 ? P36_Q4_1_BYTES : P36_Q4_0_BYTES);
             if (src > m->file_size || src_bytes > m->file_size - src)
                 p36_die("tensor points outside GGUF file");
@@ -456,6 +465,22 @@ static void model_convert_q4_0(p36_model *m) {
                 float *a_out = (float *)(void *)((uint8_t *)m->map + arena_off + dst);
                 for (uint64_t j = 0; j < t->elements; j++) {
                     a_out[j] = -expf(a_log[j]);
+                }
+                t->abs_offset = arena_off + dst;
+                if (t->bytes > m->max_tensor_bytes) m->max_tensor_bytes = t->bytes;
+                continue;
+            }
+            if (t->from_f16) {
+                const uint8_t *f16 = m->map + src;
+                uint16_t *bf16 = (uint16_t *)(void *)((uint8_t *)m->map + arena_off + dst);
+                for (uint64_t j = 0; j < t->elements; j++) {
+                    uint16_t h;
+                    memcpy(&h, f16 + j * sizeof(h), sizeof(h));
+                    const float v = p36_f16_to_f32(h);
+                    uint32_t bits;
+                    memcpy(&bits, &v, sizeof(bits));
+                    if (bits & 0xFFFFu) p36_die("ple_conv1d is F16 with a value that BF16 cannot hold exactly");
+                    bf16[j] = p36_f32_to_bf16_rne(v);
                 }
                 t->abs_offset = arena_off + dst;
                 if (t->bytes > m->max_tensor_bytes) m->max_tensor_bytes = t->bytes;
@@ -553,6 +578,10 @@ static void parse_tensors(p36_model *m, p36_cursor *c) {
             fprintf(stderr, "p36: unsupported tensor type %u for %.*s\n", t->type, (int)t->name.len, t->name.ptr);
             exit(1);
         }
+        if (t->type == P36_TENSOR_F16 && tensor_is_qwen4_ple_conv(t->name)) {
+            t->from_f16 = true;
+            t->type = P36_TENSOR_BF16;
+        }
         if (t->type == P36_TENSOR_F32 && tensor_is_clover_ssm_a(m, t->name)) {
             t->clover_ssm_a = true;
         }
@@ -562,7 +591,7 @@ static void parse_tensors(p36_model *m, p36_cursor *c) {
         p36_tensor *t = &m->tensors[i];
         if (t->rel_offset > UINT64_MAX - m->tensor_data_pos) p36_die("tensor offset overflow");
         t->abs_offset = m->tensor_data_pos + t->rel_offset;
-        if (t->from_q4_0 || t->from_q4_1 || t->clover_ssm_a) continue;   /* placed by model_convert_q4_0 */
+        if (t->from_q4_0 || t->from_q4_1 || t->from_f16 || t->clover_ssm_a) continue;   /* placed by model_convert_q4_0 */
         if (t->bytes != 0 && (t->abs_offset > m->size || t->bytes > m->size - t->abs_offset)) {
             p36_die("tensor points outside GGUF file");
         }

@@ -31,6 +31,8 @@
   failure writes a `chat template failed` line to the log.
 - `--qpool`: a request with a strict `json_schema` gets HTTP 400 at once. Before, it failed only after the whole prefill.
 - `--auto` with SealKV: disk and RAM KV cache keys now use the live engine's resolved KV cache types and prefill chunk instead of the pre-`--auto` options copy, and KV store failure logs now report the engine error before any leftover `errno` (#77).
+- The current `unsloth/Qwen4-35B-A3B-GGUF` files load (`expected 881 tensors, got 911`). They have the draft head inside as block 40,
+  which is not used and not loaded into GPU memory, and `ple_conv1d` as F16, which the loader now converts to BF16.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 

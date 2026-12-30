@@ -465,6 +465,7 @@ typedef struct {
     bool hadamard_grouped;   /* GDN ssm_out: activation needs a tiled->grouped permute */
     bool from_q4_0;          /* file stores Q4_0; loader re-encodes it as Q8_0 in the arena */
     bool from_q4_1;          /* appended MTP block only: lossy Q4_1 -> Q8_0 for the draft head */
+    bool from_f16;           /* Qwen4 ple_conv1d: file stores F16; loader re-encodes it as BF16 in the arena */
     bool clover_ssm_a;       /* clover_moe stores raw A_log in ssm_a; loader converts to -exp(A_log) */
     int32_t bcq_id;          /* index into vk_16_bcq dense registry (-1 for non-BCQ) */
     bool in_head_map;        /* host-mmap'd tensor in model->bcq_head_map (embed_tokens) */
