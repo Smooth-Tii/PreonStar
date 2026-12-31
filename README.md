@@ -14,6 +14,8 @@
 
 PreonStar is a plain C99 inference engine for 35B-parameter MoE and looped models on Linux. Its main target is the AMD BC-250 through Vulkan. It also runs on other Vulkan GPUs, and an NVIDIA GPU can join a distributed setup through CUDA.
 
+Updates: [@Trecto34 on X](https://x.com/Trecto34) · Questions: [Discussions](https://github.com/Trecto34/PreonStar/discussions)
+
 ## Why PreonStar
 
 Large 35B-parameter MoE models usually need a datacenter card or a 24 GB GPU. PreonStar fits them into 10 to 16 GB of memory. It streams experts from SSD when weights exceed memory, or splits layers across two machines.
