@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- `scripts/download_model.sh qwen4-bcq` now downloads the BCQ v4 pack Qwen4-35B-A3B-BCQ-M into `gguf/Qwen4-35B-A3B-BCQ-M`. Before, it
+  downloaded Qwen4-35B-A3B-BCQ v3.0; that folder is not changed. The Qwen4 profiles in `preonstar.example.toml` use the new folder.
+- `scripts/download_model.sh qwen4-bcq*` no longer downloads the optional Q8_0 PLE table (`ple/ple_ngram_q8_0.gguf`, 20.27 GiB). The
+  default `bcq.json` does not use it. After the download, the script prints the command that gets it.
+- `p36-server --plan`, `--ctx auto` and `--auto` now count the shards in the `experts/` and `layers/` folders of a BCQ pack. Before,
+  they left out about 10 GiB of weights, so the maximum safe `--ctx` was too high. An explicit `--ctx` still starts as before.
+- The current `unsloth/Qwen4-35B-A3B-GGUF` files load (`expected 881 tensors, got 911`). They have the draft head inside as block 40,
+  which is not used and not loaded into GPU memory, and `ple_conv1d` as F16, which the loader now converts to BF16.
+
+## v2026.12.30 — BCQ v4 packs, CUDA vision, and `--qpool` images and caching (#76, #77)
+
+- **BCQ v4 packs (`format_version` 2) on Vulkan.** Each group of 128 weights in the `pv2`/`pv25`/`pv3` experts has a 2x2 matrix,
+  selected by the same scale byte as in v3, so the size does not change. Qwen4-35B-A3B BCQ-M: eval6 assistant KL 0.0477 on the
+  BC-250 (v3: 0.0539). Decode at 2K is 103.1 t/s (v3: 106.9 t/s) without MTP. v3 packs run as before: their shader files are
+  byte-identical and their prefill logits are equal. `--cuda` refuses a v4 pack, and `--qpool` with a v4 pack is not tested.
+- `--qpool` status: `GET /qpool` and the HUD show the pool topology and the workers. A tool turn now rolls back to a checkpoint and
+  does not prefill the prompt again, and the prefix cache keeps four snapshots with the system prompt and tools pinned.
 - Distributed FP16 hidden-state wire (`--qpool`, `QS_F_HIDDEN_F16` / `QS_CAP_HIDDEN_F16`): Qwen4 pool stages now negotiate FP16 boundary transfers automatically when `--parity` is off (halving boundary wire traffic on `QS_STEP` and `QS_STEP_BATCH`, using AVX2+F16C SIMD clamped to `±65504`; `P36_QPOOL_HOP_F16=0` forces FP32, older workers stay on FP32).
 - Standalone CUDA Graphs (`P36_CUDA_GRAPHS`, default on): `--cuda` decode (`n_tok=1`) and MTP verify (`n_tok=2..15`) hoist the CPU PLE gather and capture/replay the full stage in a single `cudaGraphLaunch` with an async 32-byte `d_step` update (bit-exact vs ungraphed across dense and QSA regimes; auto-invalidated on VRAM free).
 - Cross-slot `--qpool` RAMKV (`--ram-kv-pool-mib` / `P36_QSTAGE_RAM_KV_MIB`): `p36-stage` workers now support a bounded in-RAM LRU checkpoint store (`QS_CAP_RAM_CKPT`, `QS_SAVE_STAGE_RAM = 47`, RAM-first `QS_LOAD_STAGE`), enabling `--ram-kv-pool-mib` under `--qpool` with longest-prefix lookup, worker-reconnect invalidation, stale-key pruning, and MTP-filled prefix capture.
@@ -31,8 +48,6 @@
   failure writes a `chat template failed` line to the log.
 - `--qpool`: a request with a strict `json_schema` gets HTTP 400 at once. Before, it failed only after the whole prefill.
 - `--auto` with SealKV: disk and RAM KV cache keys now use the live engine's resolved KV cache types and prefill chunk instead of the pre-`--auto` options copy, and KV store failure logs now report the engine error before any leftover `errno` (#77).
-- The current `unsloth/Qwen4-35B-A3B-GGUF` files load (`expected 881 tensors, got 911`). They have the draft head inside as block 40,
-  which is not used and not loaded into GPU memory, and `ple_conv1d` as F16, which the loader now converts to BF16.
 
 ## v2026.12.28 — BCQ model folders and server fixes (#73-#75)
 

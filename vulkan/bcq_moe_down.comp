@@ -13,6 +13,9 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef SPINOR
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(local_size_x = 256) in;
 
@@ -55,10 +58,23 @@ float read_scale_sel(uint base_sc, uint row, uint g, uint ng, uint rows, bool u8
     return u8sc ? read_scale_u8(base_sc, row, g, ng, rows) : read_scale(base_sc, row, g, ng);
 }
 
+#ifdef SPINOR
+#include "bcq_pv.glsl"
+#else
+#define PV_S float
+#define PV_SCALE(row, g) read_scale_sel(base_sc, row, g, ng, srows, u8sc)
+#define PV_MUL(s, d) s * (d)
+#define PV_B
+#define PV_ACC(v, x) a[s] = fma(v, x, a[s]);
+#define PV_SUM float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y) \
+             + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y)
+#endif
+
 /* Pair index = 4-bit code | hi plane bit 4 (pv25, pv3) | second hi plane bit 5 (pv3).
  * pv3's 64 entries live in shared memory (1 ds_read_b32 vs 2 subgroupShuffles + select). */
-float dot_pv_lds(uvec4 w, uvec4 xv[8], uint hv, uint hv2) {
+PV_S dot_pv_lds(uvec4 w, uvec4 xv[8], uint hv, uint hv2) {
     f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+    PV_B
     [[unroll]] for (uint q = 0u; q < 4u; q++) {
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
@@ -68,16 +84,16 @@ float dot_pv_lds(uvec4 w, uvec4 xv[8], uint hv, uint hv2) {
                                | (((hv  >> bit) & 1u) << 4u)
                                | (((hv2 >> bit) & 1u) << 5u);
                 const f16vec2 v = unpackFloat2x16(sh_pv3[idx]);
-                a[s] = fma(v, unpackFloat2x16(xv[(q << 1u) + h][s]), a[s]);
+                PV_ACC(v, unpackFloat2x16(xv[(q << 1u) + h][s]))
             }
         }
     }
-    return float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
-         + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y);
+    return PV_SUM;
 }
 
-float dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool has_hi) {
+PV_S dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool has_hi) {
     f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+    PV_B
     [[unroll]] for (uint q = 0u; q < 4u; q++) {
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
@@ -86,12 +102,11 @@ float dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool has_hi) {
                 uint idx = (w[q] >> (4u * p)) & 15u;
                 if (has_hi) idx |= ((hv >> bit) & 1u) << 4u;
                 const f16vec2 v = unpackFloat2x16(subgroupShuffle(cbreg, idx));
-                a[s] = fma(v, unpackFloat2x16(xv[(q << 1u) + h][s]), a[s]);
+                PV_ACC(v, unpackFloat2x16(xv[(q << 1u) + h][s]))
             }
         }
     }
-    return float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
-         + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y);
+    return PV_SUM;
 }
 
 float dot_nf4(uvec4 w, uvec4 xv[4], uint cbreg) {
@@ -166,20 +181,20 @@ void main() {
             const uint nl = pc.K >> 6u; /* 8 */
             const uvec4 w = w4[bw4 + r_safe * nl + j];
             const uint hv = has_hi ? w1[base_w + hi_w + r_safe * nl + j] : 0u;
-            const float sc = read_scale_sel(base_sc, r_safe, j >> 1u, ng, srows, u8sc);
+            const PV_S sc = PV_SCALE(r_safe, j >> 1u);
             uvec4 xv[8];
             [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = a4[ab8 + e * 8u + j];
             if (is_pv3) {
                 /* pv3 bit-5 plane follows the bit-4 plane, N * nl words later */
                 const uint hv2 = w1[base_w + hi_w + pc.N * nl + r_safe * nl + j];
-                acc = sc * dot_pv_lds(w, xv, hv, hv2);
+                acc = PV_MUL(sc, dot_pv_lds(w, xv, hv, hv2));
             } else {
 #ifdef SLOT_SPLIT
                 const uint cbreg = has_hi ? cb[64u + lane] : cb[32u + (lane & 15u)];
 #else
                 const uint cbreg = has_hi ? cb_pv25 : cb_pv2;
 #endif
-                acc = sc * dot_pv(w, xv, hv, cbreg, has_hi);
+                acc = PV_MUL(sc, dot_pv(w, xv, hv, cbreg, has_hi));
             }
         } else {
             /* nf4b (cid == 6): WPL=32, XCOAL LPR=16, nl=16 -> 2 loads/lane (j and j+8) */

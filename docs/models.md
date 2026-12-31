@@ -117,6 +117,7 @@ are in [bcq-quant](https://github.com/Trecto34/bcq-quant).
 
 | BCQ quant | Base model | GPU-resident |
 |---|---|---:|
+| [Qwen4-35B-A3B-BCQ-M](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ-M) (v4; v3 on the `v3` branch) | Qwen4-35B-A3B | 12.43 GiB |
 | [Qwen4-35B-A3B-BCQ](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ) (v3.0) | Qwen4-35B-A3B | 11.80 GiB |
 | [Qwen4-35B-A3B-Unbound-BCQ](https://huggingface.co/Trecto/Qwen4-35B-A3B-Unbound-BCQ) (v3.0) | nokeepai/Qwen4-35B-A3B-Unbound | 11.80 GiB |
 | [Swift-Qwen4-35B-A3B-BCQ](https://huggingface.co/Trecto/Swift-Qwen4-35B-A3B-BCQ) (v3.0) | Swift-Qwen4-35B-A3B | 11.98 GiB |
@@ -129,7 +130,8 @@ The Qwen4 packs also need the 10.13 GiB q4 PLE n-gram table (`ple_ngram.bin`,
 mmap'd from disk) and optionally the MTP draft head. The Inkling-2 pack bundles
 the Adaptive-Harmonic Orbit-2 sidecar. Each model card states the minimum
 PreonStar commit. The bucketed-head v3.0 packs need `4882b3d` (tag `bcq-v3.0`),
-the Inkling-2 pack needs `022569d`, and the Muse-Glimmer pack needs `v2026.12.27`. Download one with
+the Inkling-2 pack needs `022569d`, the Muse-Glimmer pack needs `v2026.12.27`,
+and BCQ v4 packs need `v2026.12.30` and Vulkan. Download one with
 `hf download <repo> --local-dir <dir>` and pass the directory to `-m`.
 
 ## Muse-Glimmer-1.5-30B (`muse_glimmer`)

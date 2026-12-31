@@ -17,7 +17,7 @@ VISION_REMOTE="mmproj-F16.gguf"
 VISION_FILE="Qwen3.6-35B-A3B-mmproj-F16.gguf"
 DENSE_VISION_FILE="Qwen3.8-27B-mmproj-F16.gguf"
 
-QWEN4_BCQ_REPO="Trecto/Qwen4-35B-A3B-BCQ"
+QWEN4_BCQ_REPO="Trecto/Qwen4-35B-A3B-BCQ-M"
 QWEN4_BCQ_UNBOUND_REPO="Trecto/Qwen4-35B-A3B-Unbound-BCQ"
 QWEN4_BCQ_SWIFT_REPO="Trecto/Swift-Qwen4-35B-A3B-BCQ"
 QWEN4_BCQ_THINKINGCAP_REPO="Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ"
@@ -43,8 +43,9 @@ Usage:
 
 Flagship BCQ & Inkling-2 Targets (directory download via hf / huggingface-cli):
   qwen4-bcq
-       Qwen4-35B-A3B-BCQ (v3.0) from $QWEN4_BCQ_REPO,
-       about 11.80 GiB GPU weights + 10.13 GiB mmap'd ple_ngram.bin + optional MTP/vision.
+       Qwen4-35B-A3B-BCQ-M (BCQ v4) from $QWEN4_BCQ_REPO,
+       about 12.43 GiB GPU weights + 10.13 GiB mmap'd ple_ngram.bin + optional MTP/vision.
+       Needs PreonStar v2026.12.30 or newer and Vulkan (--cuda needs a v3 pack).
 
   qwen4-bcq-unbound
        Qwen4-35B-A3B-Unbound-BCQ (v3.0) from $QWEN4_BCQ_UNBOUND_REPO.
@@ -133,7 +134,7 @@ Flagship directory downloads use 'hf' (or 'huggingface-cli') from huggingface_hu
 
 Examples:
   ./scripts/download_model.sh qwen4-bcq
-  ./p36 -m $OUT_DIR/Qwen4-35B-A3B-BCQ --mtp-draft 5 --mtp-margin 1.0
+  ./p36 -m $OUT_DIR/Qwen4-35B-A3B-BCQ-M --mtp-draft 5 --mtp-margin 1.0
 
   ./scripts/download_model.sh q2-imatrix
   ./p36 -p "Hello"
@@ -162,14 +163,15 @@ MODEL_REPO=$REPO
 MODEL_REMOTE=
 MODEL_REV=
 MODEL_DIR=
+MODEL_EXCLUDE=
 
 case "$MODEL" in
     qwen4-bcq)
         HF_DIR_MODE=1
         LINK_MODEL=0
         MODEL_REPO=$QWEN4_BCQ_REPO
-        MODEL_REV="v3.0"
-        MODEL_DIR="Qwen4-35B-A3B-BCQ"
+        MODEL_REV="v4"
+        MODEL_DIR="Qwen4-35B-A3B-BCQ-M"
         ;;
     qwen4-bcq-unbound)
         HF_DIR_MODE=1
@@ -290,6 +292,8 @@ fi
 
 if [ "$HF_DIR_MODE" -eq 1 ]; then
     dest="$OUT_DIR/$MODEL_DIR"
+    # Optional 20.27 GiB table for bcq.q8_0.json; bcq.json uses the q4 ple_ngram.bin.
+    case "$MODEL" in qwen4-bcq*) MODEL_EXCLUDE="ple/ple_ngram_q8_0.gguf" ;; esac
     HF_CLI=
     if command -v hf >/dev/null 2>&1; then
         HF_CLI="hf"
@@ -304,6 +308,9 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
             printf ' --revision %s' "$MODEL_REV"
         fi
         printf ' --local-dir %s' "$dest"
+        if [ -n "$MODEL_EXCLUDE" ]; then
+            printf ' --exclude %s' "$MODEL_EXCLUDE"
+        fi
         if [ -n "$TOKEN" ]; then
             printf ' --token ***'
         fi
@@ -320,11 +327,7 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
         echo "Install the Hugging Face CLI with:" >&2
         echo "  pip install -U huggingface_hub" >&2
         echo "Or download manually:" >&2
-        if [ -n "$MODEL_REV" ]; then
-            echo "  hf download $MODEL_REPO --revision $MODEL_REV --local-dir \"$dest\"" >&2
-        else
-            echo "  hf download $MODEL_REPO --local-dir \"$dest\"" >&2
-        fi
+        echo "  hf download $MODEL_REPO${MODEL_REV:+ --revision $MODEL_REV}${MODEL_EXCLUDE:+ --exclude $MODEL_EXCLUDE} --local-dir \"$dest\"" >&2
         exit 1
     fi
 
@@ -333,6 +336,9 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
     set -- download "$MODEL_REPO" --local-dir "$dest"
     if [ -n "$MODEL_REV" ]; then
         set -- "$@" --revision "$MODEL_REV"
+    fi
+    if [ -n "$MODEL_EXCLUDE" ]; then
+        set -- "$@" --exclude "$MODEL_EXCLUDE"
     fi
     if [ -n "$TOKEN" ]; then
         set -- "$@" --token "$TOKEN"
@@ -345,6 +351,8 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
             echo "Note: Qwen4 BCQ packs use the 10.13 GiB q4 PLE n-gram table (ple_ngram.bin,"
             echo "mmap'd from disk) alongside the model directory, plus optional MTP and vision"
             echo "files (e.g. mmproj-Qwen4-35B-A3B-Q8_0.gguf) when present."
+            echo "The optional Q8_0 PLE table (20.27 GiB) was not downloaded. To get it:"
+            echo "  hf download $MODEL_REPO $MODEL_EXCLUDE${MODEL_REV:+ --revision $MODEL_REV} --local-dir \"$dest\""
             echo "Run with:"
             echo "  ./p36 -m $dest --mtp-draft 5 --mtp-margin 1.0"
             ;;

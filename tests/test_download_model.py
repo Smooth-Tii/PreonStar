@@ -117,6 +117,20 @@ with out.open('ab') as dst:
                 self.assertEqual(result.stdout.count('Verifying SHA-256:'), 1)
                 self.assertEqual(self.log.read_text(), calls)
 
+    def test_directory_targets_skip_q8_ple(self):
+        hf = self.bin / 'hf'
+        hf.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CURL_LOG"\n')
+        hf.chmod(0o755)
+        skip = '--exclude ple/ple_ngram_q8_0.gguf'
+        for target in re.findall(r'^    ([a-z0-9-]+)\)\n        HF_DIR_MODE=1$', SOURCE, re.M):
+            with self.subTest(target=target):
+                preview = self.run_model(target, '--dry-run')
+                self.log.unlink(missing_ok=True)
+                result = self.run_model(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for text in (preview.stdout, self.log.read_text()):
+                    self.assertEqual(skip in text, target.startswith('qwen4-bcq'), text)
+
     def test_unverified_targets_warn_and_download(self):
         for target, keys in UNVERIFIED.items():
             with self.subTest(target=target):
@@ -223,7 +237,7 @@ with out.open('ab') as dst:
 
     def test_flagship_dry_run_without_hf(self):
         cases = {
-            'qwen4-bcq': ('Trecto/Qwen4-35B-A3B-BCQ', 'v3.0', 'Qwen4-35B-A3B-BCQ'),
+            'qwen4-bcq': ('Trecto/Qwen4-35B-A3B-BCQ-M', 'v4', 'Qwen4-35B-A3B-BCQ-M'),
             'qwen4-bcq-unbound': ('Trecto/Qwen4-35B-A3B-Unbound-BCQ', 'v3.0', 'Qwen4-35B-A3B-Unbound-BCQ'),
             'qwen4-bcq-swift': ('Trecto/Swift-Qwen4-35B-A3B-BCQ', 'v3.0', 'Swift-Qwen4-35B-A3B-BCQ'),
             'qwen4-bcq-thinkingcap': ('Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ', 'v3.0', 'ThinkingCap-Qwen4-35B-A3B-BCQ'),
@@ -257,7 +271,7 @@ with out.open('ab') as dst:
         result = self.run_model('qwen4-bcq')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('pip install -U huggingface_hub', result.stderr)
-        self.assertIn('Trecto/Qwen4-35B-A3B-BCQ', result.stderr)
+        self.assertIn('Trecto/Qwen4-35B-A3B-BCQ-M', result.stderr)
 
     def test_flagship_hf_and_huggingface_cli_invocation(self):
         hf_log = self.root / 'hf.log'
@@ -278,10 +292,10 @@ with open(os.environ['HF_LOG'], 'a') as f:
                 self.assertIn('ple_ngram.bin', res.stdout)
                 self.assertFalse(self.link.is_symlink())
                 logged = hf_log.read_text().strip()
-                self.assertIn(f'{cli_name} download Trecto/Qwen4-35B-A3B-BCQ', logged)
-                self.assertIn('--revision v3.0', logged)
+                self.assertIn(f'{cli_name} download Trecto/Qwen4-35B-A3B-BCQ-M', logged)
+                self.assertIn('--revision v4', logged)
                 self.assertIn('--token tok123', logged)
-                self.assertIn(str(self.out / 'Qwen4-35B-A3B-BCQ'), logged)
+                self.assertIn(str(self.out / 'Qwen4-35B-A3B-BCQ-M'), logged)
                 cli.unlink()
 
 

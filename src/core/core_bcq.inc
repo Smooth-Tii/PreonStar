@@ -771,6 +771,13 @@ typedef struct {
     double cb_dn_pv3[64][2];
     bool has_cb;
 
+    /* format_version 2 (BCQ v4, "spinor_v4"): codebooks and 2x2 matrices per pair codec pv2, pv25, pv3.
+     * The v3 codebooks above still serve the MTP head. */
+    double v4_cb[3][64][2];
+    double v4_m[3][64][2][2];
+    double v4_grid[4];
+    uint32_t v4_have;   /* bits 0-2 codebooks, 3-5 matrices, 6 grid */
+
     bool has_ple;
     char ple_file[64];
     char ple_codec[16];
@@ -876,6 +883,31 @@ static bool bcq_parse_manifest(bcq_manifest *mf, const char *dir) {
                     }
                 }
                 mf->has_cb = ok;
+            } else if (strcmp(kbuf, "spinor_v4") == 0) {
+                static const char *const v4_names[3] = { "pv2", "pv25", "pv3" };
+                ok = bcq_j_eat(&c, '{');
+                while (ok) {
+                    if (!bcq_j_str_buf(&c, &fbuf, &fcap, &flen) || !bcq_j_eat(&c, ':')) { ok = false; break; }
+                    int cd = -1;
+                    const char *us = strchr(fbuf, '_');
+                    for (int i = 0; us && i < 3; i++) if (strcmp(us + 1, v4_names[i]) == 0) cd = i;
+                    if (cd >= 0 && strncmp(fbuf, "cb_", 3) == 0) {
+                        ok = bcq_parse_f64_2d(&c, mf->v4_cb[cd], 16u << cd);
+                        mf->v4_have |= 1u << cd;
+                    } else if (cd >= 0 && strncmp(fbuf, "m64_", 4) == 0) {
+                        ok = bcq_j_eat(&c, '[');
+                        for (int i = 0; ok && i < 64; i++)
+                            ok = (i == 0 || bcq_j_eat(&c, ',')) && bcq_parse_f64_2d(&c, mf->v4_m[cd][i], 2);
+                        ok = ok && bcq_j_eat(&c, ']');
+                        mf->v4_have |= 8u << cd;
+                    } else if (strcmp(fbuf, "sc2_grid") == 0) {
+                        ok = bcq_parse_f64_1d(&c, mf->v4_grid, 4);
+                        mf->v4_have |= 64u;
+                    } else ok = false;   /* an unknown v4 table can change the weights */
+                    if (!ok || bcq_j_eat(&c, ',')) continue;
+                    ok = bcq_j_eat(&c, '}');
+                    break;
+                }
             } else if (strcmp(kbuf, "chat_template") == 0) {
                 if (bcq_j_null(&c)) {
                     mf->chat_template_declared = false;
@@ -2515,8 +2547,10 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         lp.manifest_bytes = mf.json_bytes;
         lp_sub = p36_load_prof_now_ns();
     }
-    if (mf.format_version != 1) {
-        fprintf(stderr, "p36: BCQ: unsupported format_version %" PRId64 " (expected 1)\n", mf.format_version);
+    const bool v4 = mf.format_version == 2;   /* BCQ v4 experts; everything else is as in version 1 */
+    if ((mf.format_version != 1 && !v4) || v4 != (mf.v4_have != 0u) || (v4 && strcmp(mf.arch, "qwen4_moe") != 0)) {
+        fprintf(stderr, "p36: BCQ: unsupported format_version %" PRId64 " for arch '%s' (expected 1, or 2 = BCQ v4 with "
+                "its spinor_v4 tables on qwen4_moe)\n", mf.format_version, mf.arch);
         free(mf.tensors);
         return false;
     }
@@ -2954,11 +2988,12 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
 
         /* Plan BCQ Vulkan arena blocks (exact sizing, <= 2 GiB per BO) */
         /* Codebooks, signs, both sets of head tables and the optional draft row list. */
-        const size_t plan_cap = (size_t)mf.n_tensors + 2u * P36_N_LAYER + mtp_st.n_entries + 8u;
+        const size_t plan_cap = (size_t)mf.n_tensors + 2u * P36_N_LAYER + mtp_st.n_entries + 9u;
         uint64_t *plan = xmalloc(plan_cap * sizeof(*plan));
         uint32_t n_plan = 0;
         plan[n_plan++] = P36_BCQ_CB_WORDS * 4u; /* cb_gu */
         plan[n_plan++] = P36_BCQ_CB_WORDS * 4u; /* cb_dn */
+        if (v4) plan[n_plan++] = P36_BCQ_CB_V4_WORDS * 4u;
         plan[n_plan++] = total_sign_words ? (uint64_t)total_sign_words * 4u : 4u;
         for (uint32_t i = 0; i < mf.n_tensors; i++) {
             const bcq_tmeta *tm = &mf.tensors[i];
@@ -3047,7 +3082,25 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
             lp.host_bytes += P36_BCQ_CB_WORDS * 2u * sizeof(uint32_t);
             lp_sub = p36_load_prof_now_ns();
         }
-        if (!p36_gpu_bcq_set_codebooks(cb_gu, cb_dn) ||
+        uint32_t cb_v4[P36_BCQ_CB_V4_WORDS] = {0};
+        if (v4) {
+            static const uint32_t cb_off[3] = { 32u, 64u, 128u };
+            memcpy(cb_v4, cb_gu, 16u * sizeof(uint32_t));   /* nf4 */
+#define BCQ_F16X2(x, y) ((uint32_t)p36_f32_to_f16((float)(x)) | ((uint32_t)p36_f32_to_f16((float)(y)) << 16))
+            for (uint32_t cd = 0; cd < 3u; cd++) {
+                for (uint32_t i = 0; i < (16u << cd); i++)
+                    cb_v4[cb_off[cd] + i] = BCQ_F16X2(mf.v4_cb[cd][i][0], mf.v4_cb[cd][i][1]);
+                for (uint32_t b = 0; b < 256u; b++) {   /* bits 0-1 = scale step, 2-7 = matrix */
+                    const double g = mf.v4_grid[b & 3u];
+                    double (*m)[2] = mf.v4_m[cd][b >> 2];
+                    uint32_t *t = cb_v4 + P36_BCQ_CB_WORDS + cd * 512u + b * 2u;
+                    t[0] = BCQ_F16X2(g * m[0][0], g * m[1][0]);
+                    t[1] = BCQ_F16X2(g * m[0][1], g * m[1][1]);
+                }
+            }
+#undef BCQ_F16X2
+        }
+        if (!p36_gpu_bcq_set_codebooks(cb_gu, cb_dn) || (v4 && !p36_gpu_bcq_set_codebooks_v4(cb_v4)) ||
             !p36_gpu_bcq_set_signs(sign_words, total_sign_words)) {
             free(sign_tab); free(sign_words);
             bcq_st_close(&trunk_st, true);
@@ -3271,6 +3324,18 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                     ((c_dn < 2u || c_dn > 4u) && c_dn != 6u)) {
                     fprintf(stderr, "p36: BCQ: unknown expert codec in layer %u expert %u (gu=%u dn=%u)\n",
                             il, ex, c_gu, c_dn);
+                    bcq_st_close(&est, true); free(epath); free(sign_tab); free(mf.tensors);
+                    return false;
+                }
+                /* Version 2: u8 scales everywhere, the v4 flag on each pair expert, and its tables present. Version 1: no flag. */
+                for (uint32_t p = 0; p < 8u; p += 4u) {
+                    const uint32_t raw = eptr[ex * 8u + p], cd = raw & 0xffu;
+                    const bool pair = cd != 6u;
+                    if (((raw & P36_BCQ_ET_V4) != 0u) == (v4 && pair) &&
+                        (!v4 || ((raw & P36_BCQ_ET_U8) && (mf.v4_have & 64u) && (!pair || ((mf.v4_have >> (cd - 2u)) & 9u) == 9u))))
+                        continue;
+                    fprintf(stderr, "p36: BCQ: expert codec word 0x%x in layer %u expert %u does not fit format_version %" PRId64 "\n",
+                            raw, il, ex, mf.format_version);
                     bcq_st_close(&est, true); free(epath); free(sign_tab); free(mf.tensors);
                     return false;
                 }

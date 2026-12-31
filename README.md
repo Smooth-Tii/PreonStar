@@ -14,6 +14,8 @@
 
 PreonStar is a plain C99 inference engine for 35B-parameter MoE and looped models on Linux. Its main target is the AMD BC-250 through Vulkan. It also runs on other Vulkan GPUs, and an NVIDIA GPU can join a distributed setup through CUDA.
 
+Updates: [@Trecto34 on X](https://x.com/Trecto34) · Questions: [Discussions](https://github.com/Trecto34/PreonStar/discussions)
+
 ## Why PreonStar
 
 Large 35B-parameter MoE models usually need a datacenter card or a 24 GB GPU. PreonStar fits them into 10 to 16 GB of memory. It streams experts from SSD when weights exceed memory, or splits layers across two machines.
@@ -89,7 +91,7 @@ make -j"$(nproc)" && ./p36 --doctor
 Use these commands to run a prompt, plan memory, start the server, or start the agent:
 
 ```sh
-./p36 --vulkan -m gguf/Qwen4-35B-A3B-BCQ -p "Explain Redis streams in one paragraph."
+./p36 --vulkan -m gguf/Qwen4-35B-A3B-BCQ-M -p "Explain Redis streams in one paragraph."
 
 # Check memory fit before loading onto GPU:
 ./p36-server --config docs/preonstar.example.toml --profile qwen4-fast --plan
@@ -114,6 +116,9 @@ make -j"$(nproc)" WITH_CUDA=1
 Split **Qwen4-35B-A3B BCQ** layers between a server coordinator (`--qpool`) and a stage worker (`p36-stage --qwen4`):
 
 ```sh
+# 0. On both machines: get a v3 pack (--cuda cannot load BCQ v4)
+hf download Trecto/Qwen4-35B-A3B-BCQ --revision v3.0 --local-dir gguf/Qwen4-35B-A3B-BCQ
+
 # 1. Start the worker on machine B (layers 20..40 + LM head + MTP)
 ./p36-stage --qwen4 --role worker --listen 0.0.0.0 9921 \
   -m gguf/Qwen4-35B-A3B-BCQ --range 20 40 --ctx 65536 --sessions 4
@@ -195,7 +200,11 @@ Greedy output is bit-identical across Standalone CUDA and Generic Vulkan (`sha12
 |---|---:|---:|---:|
 | v1.0 (`short-v3`) | 11.97 GiB | 0.0685 | 93–103 / 135–143 t/s |
 | v2.0 (`v4a-cal4a-u8`) | 11.98 GiB | 0.0655 | 90.1 / 133.4 t/s |
-| **v3.0** (`…-u8-hb995ml995`, frequency-bucketed `lm_head`) | **11.80 GiB** | **0.0655** | **94.2 / 143.6 t/s** |
+| v3.0 (`…-u8-hb995ml995`, frequency-bucketed `lm_head`) | 11.80 GiB | 0.0655 | 94.2 / 143.6 t/s |
+| BCQ-M v3 (`v4b-step23r-u8-hb995ml995`) | 12.43 GiB | 0.0539 | 106.9 / 179.5 t/s |
+| **[BCQ-M v4](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ-M)** (`own_v4`, needs `v2026.12.30`) | **12.43 GiB** | **0.0477** | **103.1 / 192.3 t/s** |
+
+We measured the two BCQ-M rows on the same build (2026-12-30, mean of 2 runs, one prompt). The MTP speed depends on the text.
 
 On WikiText-2, BCQ v1.0 scores **6.9547** PPL vs 7.4121 for a 12.0 GiB GGUF (`-6.2%`), and **7/12** vs 5/12 on `p36-eval --suite hard-smoke`. Read [docs/models.md](docs/models.md#bcq-quants), [docs/roadmap/bcq-quant.md](docs/roadmap/bcq-quant.md), and [tests/bcq_bench/RESULTS.md](tests/bcq_bench/RESULTS.md) for full quality and kernel ledgers. Rebuild the bucketed head for CJK workloads with `tools/gguf-tools/bcq_pack_head_bucket.py`.
 
