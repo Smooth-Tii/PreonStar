@@ -117,6 +117,20 @@ with out.open('ab') as dst:
                 self.assertEqual(result.stdout.count('Verifying SHA-256:'), 1)
                 self.assertEqual(self.log.read_text(), calls)
 
+    def test_directory_targets_skip_q8_ple(self):
+        hf = self.bin / 'hf'
+        hf.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CURL_LOG"\n')
+        hf.chmod(0o755)
+        skip = '--exclude ple/ple_ngram_q8_0.gguf'
+        for target in re.findall(r'^    ([a-z0-9-]+)\)\n        HF_DIR_MODE=1$', SOURCE, re.M):
+            with self.subTest(target=target):
+                preview = self.run_model(target, '--dry-run')
+                self.log.unlink(missing_ok=True)
+                result = self.run_model(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for text in (preview.stdout, self.log.read_text()):
+                    self.assertEqual(skip in text, target.startswith('qwen4-bcq'), text)
+
     def test_unverified_targets_warn_and_download(self):
         for target, keys in UNVERIFIED.items():
             with self.subTest(target=target):

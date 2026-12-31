@@ -163,6 +163,7 @@ MODEL_REPO=$REPO
 MODEL_REMOTE=
 MODEL_REV=
 MODEL_DIR=
+MODEL_EXCLUDE=
 
 case "$MODEL" in
     qwen4-bcq)
@@ -291,6 +292,8 @@ fi
 
 if [ "$HF_DIR_MODE" -eq 1 ]; then
     dest="$OUT_DIR/$MODEL_DIR"
+    # Optional 20.27 GiB table for bcq.q8_0.json; bcq.json uses the q4 ple_ngram.bin.
+    case "$MODEL" in qwen4-bcq*) MODEL_EXCLUDE="ple/ple_ngram_q8_0.gguf" ;; esac
     HF_CLI=
     if command -v hf >/dev/null 2>&1; then
         HF_CLI="hf"
@@ -305,6 +308,9 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
             printf ' --revision %s' "$MODEL_REV"
         fi
         printf ' --local-dir %s' "$dest"
+        if [ -n "$MODEL_EXCLUDE" ]; then
+            printf ' --exclude %s' "$MODEL_EXCLUDE"
+        fi
         if [ -n "$TOKEN" ]; then
             printf ' --token ***'
         fi
@@ -321,11 +327,7 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
         echo "Install the Hugging Face CLI with:" >&2
         echo "  pip install -U huggingface_hub" >&2
         echo "Or download manually:" >&2
-        if [ -n "$MODEL_REV" ]; then
-            echo "  hf download $MODEL_REPO --revision $MODEL_REV --local-dir \"$dest\"" >&2
-        else
-            echo "  hf download $MODEL_REPO --local-dir \"$dest\"" >&2
-        fi
+        echo "  hf download $MODEL_REPO${MODEL_REV:+ --revision $MODEL_REV}${MODEL_EXCLUDE:+ --exclude $MODEL_EXCLUDE} --local-dir \"$dest\"" >&2
         exit 1
     fi
 
@@ -334,6 +336,9 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
     set -- download "$MODEL_REPO" --local-dir "$dest"
     if [ -n "$MODEL_REV" ]; then
         set -- "$@" --revision "$MODEL_REV"
+    fi
+    if [ -n "$MODEL_EXCLUDE" ]; then
+        set -- "$@" --exclude "$MODEL_EXCLUDE"
     fi
     if [ -n "$TOKEN" ]; then
         set -- "$@" --token "$TOKEN"
@@ -346,6 +351,8 @@ if [ "$HF_DIR_MODE" -eq 1 ]; then
             echo "Note: Qwen4 BCQ packs use the 10.13 GiB q4 PLE n-gram table (ple_ngram.bin,"
             echo "mmap'd from disk) alongside the model directory, plus optional MTP and vision"
             echo "files (e.g. mmproj-Qwen4-35B-A3B-Q8_0.gguf) when present."
+            echo "The optional Q8_0 PLE table (20.27 GiB) was not downloaded. To get it:"
+            echo "  hf download $MODEL_REPO $MODEL_EXCLUDE${MODEL_REV:+ --revision $MODEL_REV} --local-dir \"$dest\""
             echo "Run with:"
             echo "  ./p36 -m $dest --mtp-draft 5 --mtp-margin 1.0"
             ;;
