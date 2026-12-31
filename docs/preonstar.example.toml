@@ -43,7 +43,7 @@ warm_weights = true
 
 [profile.qwen4-fast]
 # Download with: ./scripts/download_model.sh qwen4-bcq
-model = "../gguf/Qwen4-35B-A3B-BCQ"
+model = "../gguf/Qwen4-35B-A3B-BCQ-M"
 ctx = 65536
 cache_type_k = "q8_0"
 cache_type_v = "q4_0"
@@ -55,7 +55,7 @@ mtp_margin = 1.0
 
 [profile.qwen4-longctx]
 # Uses SealKV compressed attention cache (K4/V2) for ~160K+ context on 16 GiB BC-250
-model = "../gguf/Qwen4-35B-A3B-BCQ"
+model = "../gguf/Qwen4-35B-A3B-BCQ-M"
 ctx = "auto"
 cache_type_k = "sealkv4"
 cache_type_v = "sealkv2"

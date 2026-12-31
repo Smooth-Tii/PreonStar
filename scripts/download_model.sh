@@ -17,7 +17,7 @@ VISION_REMOTE="mmproj-F16.gguf"
 VISION_FILE="Qwen3.6-35B-A3B-mmproj-F16.gguf"
 DENSE_VISION_FILE="Qwen3.8-27B-mmproj-F16.gguf"
 
-QWEN4_BCQ_REPO="Trecto/Qwen4-35B-A3B-BCQ"
+QWEN4_BCQ_REPO="Trecto/Qwen4-35B-A3B-BCQ-M"
 QWEN4_BCQ_UNBOUND_REPO="Trecto/Qwen4-35B-A3B-Unbound-BCQ"
 QWEN4_BCQ_SWIFT_REPO="Trecto/Swift-Qwen4-35B-A3B-BCQ"
 QWEN4_BCQ_THINKINGCAP_REPO="Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ"
@@ -43,8 +43,9 @@ Usage:
 
 Flagship BCQ & Inkling-2 Targets (directory download via hf / huggingface-cli):
   qwen4-bcq
-       Qwen4-35B-A3B-BCQ (v3.0) from $QWEN4_BCQ_REPO,
-       about 11.80 GiB GPU weights + 10.13 GiB mmap'd ple_ngram.bin + optional MTP/vision.
+       Qwen4-35B-A3B-BCQ-M (BCQ v4) from $QWEN4_BCQ_REPO,
+       about 12.43 GiB GPU weights + 10.13 GiB mmap'd ple_ngram.bin + optional MTP/vision.
+       Needs PreonStar v2026.12.30 or newer and Vulkan (--cuda needs a v3 pack).
 
   qwen4-bcq-unbound
        Qwen4-35B-A3B-Unbound-BCQ (v3.0) from $QWEN4_BCQ_UNBOUND_REPO.
@@ -133,7 +134,7 @@ Flagship directory downloads use 'hf' (or 'huggingface-cli') from huggingface_hu
 
 Examples:
   ./scripts/download_model.sh qwen4-bcq
-  ./p36 -m $OUT_DIR/Qwen4-35B-A3B-BCQ --mtp-draft 5 --mtp-margin 1.0
+  ./p36 -m $OUT_DIR/Qwen4-35B-A3B-BCQ-M --mtp-draft 5 --mtp-margin 1.0
 
   ./scripts/download_model.sh q2-imatrix
   ./p36 -p "Hello"
@@ -168,8 +169,8 @@ case "$MODEL" in
         HF_DIR_MODE=1
         LINK_MODEL=0
         MODEL_REPO=$QWEN4_BCQ_REPO
-        MODEL_REV="v3.0"
-        MODEL_DIR="Qwen4-35B-A3B-BCQ"
+        MODEL_REV="v4"
+        MODEL_DIR="Qwen4-35B-A3B-BCQ-M"
         ;;
     qwen4-bcq-unbound)
         HF_DIR_MODE=1

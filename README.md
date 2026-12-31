@@ -89,7 +89,7 @@ make -j"$(nproc)" && ./p36 --doctor
 Use these commands to run a prompt, plan memory, start the server, or start the agent:
 
 ```sh
-./p36 --vulkan -m gguf/Qwen4-35B-A3B-BCQ -p "Explain Redis streams in one paragraph."
+./p36 --vulkan -m gguf/Qwen4-35B-A3B-BCQ-M -p "Explain Redis streams in one paragraph."
 
 # Check memory fit before loading onto GPU:
 ./p36-server --config docs/preonstar.example.toml --profile qwen4-fast --plan
@@ -114,6 +114,9 @@ make -j"$(nproc)" WITH_CUDA=1
 Split **Qwen4-35B-A3B BCQ** layers between a server coordinator (`--qpool`) and a stage worker (`p36-stage --qwen4`):
 
 ```sh
+# 0. On both machines: get a v3 pack (--cuda cannot load BCQ v4)
+hf download Trecto/Qwen4-35B-A3B-BCQ --revision v3.0 --local-dir gguf/Qwen4-35B-A3B-BCQ
+
 # 1. Start the worker on machine B (layers 20..40 + LM head + MTP)
 ./p36-stage --qwen4 --role worker --listen 0.0.0.0 9921 \
   -m gguf/Qwen4-35B-A3B-BCQ --range 20 40 --ctx 65536 --sessions 4

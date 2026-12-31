@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `scripts/download_model.sh qwen4-bcq` now downloads the BCQ v4 pack Qwen4-35B-A3B-BCQ-M into `gguf/Qwen4-35B-A3B-BCQ-M`. Before, it
+  downloaded Qwen4-35B-A3B-BCQ v3.0; that folder is not changed. The Qwen4 profiles in `preonstar.example.toml` use the new folder.
+
 ## v2026.12.30 — BCQ v4 packs, CUDA vision, and `--qpool` images and caching (#76, #77)
 
 - **BCQ v4 packs (`format_version` 2) on Vulkan.** Each group of 128 weights in the `pv2`/`pv25`/`pv3` experts has a 2x2 matrix,
