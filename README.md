@@ -195,7 +195,11 @@ Greedy output is bit-identical across Standalone CUDA and Generic Vulkan (`sha12
 |---|---:|---:|---:|
 | v1.0 (`short-v3`) | 11.97 GiB | 0.0685 | 93–103 / 135–143 t/s |
 | v2.0 (`v4a-cal4a-u8`) | 11.98 GiB | 0.0655 | 90.1 / 133.4 t/s |
-| **v3.0** (`…-u8-hb995ml995`, frequency-bucketed `lm_head`) | **11.80 GiB** | **0.0655** | **94.2 / 143.6 t/s** |
+| v3.0 (`…-u8-hb995ml995`, frequency-bucketed `lm_head`) | 11.80 GiB | 0.0655 | 94.2 / 143.6 t/s |
+| BCQ-M v3 (`v4b-step23r-u8-hb995ml995`) | 12.43 GiB | 0.0539 | 106.9 / 179.5 t/s |
+| **[BCQ-M v4](https://huggingface.co/Trecto/Qwen4-35B-A3B-BCQ-M)** (`own_v4`, needs `v2026.12.30`) | **12.43 GiB** | **0.0477** | **103.1 / 192.3 t/s** |
+
+We measured the two BCQ-M rows on the same build (2026-12-30, mean of 2 runs, one prompt). The MTP speed depends on the text.
 
 On WikiText-2, BCQ v1.0 scores **6.9547** PPL vs 7.4121 for a 12.0 GiB GGUF (`-6.2%`), and **7/12** vs 5/12 on `p36-eval --suite hard-smoke`. Read [docs/models.md](docs/models.md#bcq-quants), [docs/roadmap/bcq-quant.md](docs/roadmap/bcq-quant.md), and [tests/bcq_bench/RESULTS.md](tests/bcq_bench/RESULTS.md) for full quality and kernel ledgers. Rebuild the bucketed head for CJK workloads with `tools/gguf-tools/bcq_pack_head_bucket.py`.
 

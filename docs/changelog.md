@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2026.12.30 — BCQ v4 packs, CUDA vision, and `--qpool` images and caching (#76, #77)
+
+- **BCQ v4 packs (`format_version` 2) on Vulkan.** Each group of 128 weights in the `pv2`/`pv25`/`pv3` experts has a 2x2 matrix,
+  selected by the same scale byte as in v3, so the size does not change. Qwen4-35B-A3B BCQ-M: eval6 assistant KL 0.0477 on the
+  BC-250 (v3: 0.0539). Decode at 2K is 103.1 t/s (v3: 106.9 t/s) without MTP. v3 packs run as before: their shader files are
+  byte-identical and their prefill logits are equal. `--cuda` refuses a v4 pack, and `--qpool` with a v4 pack is not tested.
+- `--qpool` status: `GET /qpool` and the HUD show the pool topology and the workers. A tool turn now rolls back to a checkpoint and
+  does not prefill the prompt again, and the prefix cache keeps four snapshots with the system prompt and tools pinned.
 - Distributed FP16 hidden-state wire (`--qpool`, `QS_F_HIDDEN_F16` / `QS_CAP_HIDDEN_F16`): Qwen4 pool stages now negotiate FP16 boundary transfers automatically when `--parity` is off (halving boundary wire traffic on `QS_STEP` and `QS_STEP_BATCH`, using AVX2+F16C SIMD clamped to `±65504`; `P36_QPOOL_HOP_F16=0` forces FP32, older workers stay on FP32).
 - Standalone CUDA Graphs (`P36_CUDA_GRAPHS`, default on): `--cuda` decode (`n_tok=1`) and MTP verify (`n_tok=2..15`) hoist the CPU PLE gather and capture/replay the full stage in a single `cudaGraphLaunch` with an async 32-byte `d_step` update (bit-exact vs ungraphed across dense and QSA regimes; auto-invalidated on VRAM free).
 - Cross-slot `--qpool` RAMKV (`--ram-kv-pool-mib` / `P36_QSTAGE_RAM_KV_MIB`): `p36-stage` workers now support a bounded in-RAM LRU checkpoint store (`QS_CAP_RAM_CKPT`, `QS_SAVE_STAGE_RAM = 47`, RAM-first `QS_LOAD_STAGE`), enabling `--ram-kv-pool-mib` under `--qpool` with longest-prefix lookup, worker-reconnect invalidation, stale-key pruning, and MTP-filled prefix capture.
