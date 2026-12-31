@@ -219,6 +219,19 @@ static void test_bcq_and_gguf_plan(void) {
     CHECK(plan.verdict == P36_MEM_VERDICT_OK, "14 MiB + 32K ctx fits in 15 GiB");
     CHECK(plan.max_safe_ctx > 32768u, "max safe ctx > 32768");
 
+    /* Released packs keep the shards in experts/ or layers/: same count. vision/ is not loaded with the weights. */
+    const char *subs[] = { "experts", "layers", "vision" };
+    for (int i = 0; i < 3; i++) {
+        char sub[320], shard[384];
+        snprintf(sub, sizeof(sub), "%s/%s", bcqdir, subs[i]);
+        snprintf(shard, sizeof(shard), "%s/s_00.safetensors", sub);
+        CHECK(mkdir(sub, 0755) == 0 && rename(p_exp, shard) == 0, "move the experts shard to a subfolder");
+        CHECK(p36_mem_build_plan(&in, &mem16, &plan, err, sizeof(err)), "build BCQ plan (subfolder)");
+        CHECK(plan.model.gpu_weight_bytes == (i < 2 ? 14ULL : 6ULL) * mib, "experts/ and layers/ counted, vision/ not");
+        CHECK(plan.model.shard_count == (i < 2 ? 4u : 3u), "subfolder shard count");
+        CHECK(rename(shard, p_exp) == 0 && rmdir(sub) == 0, "move the shard back");
+    }
+
     /* Enable MTP draft=4 -> mtp.safetensors (2 MiB) + MTP draft KV + scratch included */
     in.mtp_draft_tokens = 4;
     CHECK(p36_mem_build_plan(&in, &mem16, &plan, err, sizeof(err)), "build BCQ plan (MTP on)");

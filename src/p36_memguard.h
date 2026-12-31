@@ -785,6 +785,27 @@ static inline void p36_mg_peek_gguf_arch(const char *path, p36_mem_model_stats *
     fclose(f);
 }
 
+/* Sum the shards of a BCQ subfolder: experts/ (Qwen4, Inkling-2) or layers/ (Muse-Glimmer). A flat pack has neither. */
+static inline uint64_t p36_mg_shard_dir_bytes(const char *path, const char *sub, uint32_t *shard_count) {
+    uint64_t total = 0;
+    char *dir = p36_mem_join_path(path, sub);
+    DIR *d = dir ? opendir(dir) : NULL;
+    struct dirent *de;
+    while (d && (de = readdir(d)) != NULL) {
+        if (!p36_mem_ends_with(de->d_name, ".safetensors")) continue;
+        char *fpath = p36_mem_join_path(dir, de->d_name);
+        struct stat fst;
+        if (fpath && stat(fpath, &fst) == 0 && S_ISREG(fst.st_mode)) {
+            total += (uint64_t)fst.st_size;
+            (*shard_count)++;
+        }
+        free(fpath);
+    }
+    if (d) closedir(d);
+    free(dir);
+    return total;
+}
+
 static inline bool p36_mem_inspect_model(const char *path,
                                          p36_mem_model_stats *out,
                                          char *err, size_t errlen) {
@@ -851,6 +872,8 @@ static inline bool p36_mem_inspect_model(const char *path,
             free(fpath);
         }
         closedir(d);
+        other_st_bytes += p36_mg_shard_dir_bytes(path, "experts", &out->shard_count);
+        other_st_bytes += p36_mg_shard_dir_bytes(path, "layers", &out->shard_count);
 
         /* Host-mmap'd PLE n-gram table is NEVER counted as GPU VRAM. */
         const char *ple_name = out->ple_file[0] ? out->ple_file : "ple_ngram.bin";

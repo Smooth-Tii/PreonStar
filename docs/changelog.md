@@ -6,6 +6,8 @@
   downloaded Qwen4-35B-A3B-BCQ v3.0; that folder is not changed. The Qwen4 profiles in `preonstar.example.toml` use the new folder.
 - `scripts/download_model.sh qwen4-bcq*` no longer downloads the optional Q8_0 PLE table (`ple/ple_ngram_q8_0.gguf`, 20.27 GiB). The
   default `bcq.json` does not use it. After the download, the script prints the command that gets it.
+- `p36-server --plan`, `--ctx auto` and `--auto` now count the shards in the `experts/` and `layers/` folders of a BCQ pack. Before,
+  they left out about 10 GiB of weights, so the maximum safe `--ctx` was too high. An explicit `--ctx` still starts as before.
 
 ## v2026.12.30 — BCQ v4 packs, CUDA vision, and `--qpool` images and caching (#76, #77)
 
