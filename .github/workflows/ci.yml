@@ -45,6 +45,35 @@ jobs:
       - name: Model-free, GPU-free test gate
         run: make check
 
+  # Everything under P36_EXPERIMENTAL_POOL=1 (docs/exp/README.md). It is off by default, so the other jobs do not build it.
+  exp-pool:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential glslang-tools spirv-tools libvulkan-dev
+
+      # The shaders need the same newer glslang as in build-and-test.
+      - name: Newer glslang
+        run: |
+          curl -fsSL -o /tmp/glslang.tar.gz \
+            https://github.com/KhronosGroup/glslang/releases/download/16.5.0/glslang-16.5.0-linux-x86_64-release.tar.gz
+          echo "b9b1f96acb898a62251b171f7695efcecfc206a530299054071919b06820f657  /tmp/glslang.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/glslang"
+          tar xzf /tmp/glslang.tar.gz -C "$HOME/glslang"
+          echo "$HOME/glslang/bin" >> "$GITHUB_PATH"
+          "$HOME/glslang/bin/glslangValidator" --version | head -1
+
+      - name: Build the pool worker
+        run: make -j"$(nproc)" P36_EXPERIMENTAL_POOL=1 p36-qstage
+
+      - name: Model-free, GPU-free tests of the experimental code
+        run: make -j"$(nproc)" P36_EXPERIMENTAL_POOL=1 check-exp
+
   asan-ubsan:
     runs-on: ubuntu-24.04
     steps:
