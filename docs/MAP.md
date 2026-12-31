@@ -34,6 +34,7 @@ old paths need rewriting.
 | [`tests/test_cuda.cu`](../tests/test_cuda.cu) | Standalone CUDA parity and MoE benchmark test (`make WITH_CUDA=1 tests/test_cuda`). |
 | [`vulkan/bcq_dense_q6r_mm_cm.comp`](../vulkan/bcq_dense_q6r_mm_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for BCQ `q6r` dense weights. |
 | [`vulkan/bcq_dense_q8r_mm_cm.comp`](../vulkan/bcq_dense_q8r_mm_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for BCQ `q8r` dense weights. |
+| [`vulkan/bcq_pv.glsl`](../vulkan/bcq_pv.glsl) | BCQ v4 pair decode (2x2 matrix per scale group) for the `bcq_moe_*` shaders, used by the `-DSPINOR` builds `bcq_moe_*_v4.spv`. |
 | [`vulkan/bcq_moe_gate_up_grp_cm.comp`](../vulkan/bcq_moe_gate_up_grp_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for grouped BCQ MoE gate-up weights. |
 | [`vulkan/bcq_moe_down_grp_cm.comp`](../vulkan/bcq_moe_down_grp_cm.comp) | `VK_KHR_cooperative_matrix` 16x16x16 FP16-to-FP32 prefill shader for grouped BCQ MoE down weights. |
 

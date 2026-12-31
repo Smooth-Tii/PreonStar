@@ -543,6 +543,14 @@ VULKAN_SHADERS := \
 	vulkan/bcq_moe_down_grp_cm.spv \
 	vulkan/bcq_moe_reduce.spv \
 	vulkan/bcq_moe_reduce_tail.spv \
+	vulkan/bcq_moe_gate_up_v4.spv \
+	vulkan/bcq_moe_gate_up_dedup_v4.spv \
+	vulkan/bcq_moe_gate_up_grp_v4.spv \
+	vulkan/bcq_moe_gate_up_grp_cm_v4.spv \
+	vulkan/bcq_moe_down_slot_v4.spv \
+	vulkan/bcq_moe_down_dedup_v4.spv \
+	vulkan/bcq_moe_down_grp_v4.spv \
+	vulkan/bcq_moe_down_grp_cm_v4.spv \
 	vulkan/delta_qk_hf.spv \
 	vulkan/delta_qkv_hf.spv
 
@@ -558,6 +566,37 @@ vulkan/bcq_moe_gate_up_dedup_u8.spv: vulkan/bcq_moe_gate_up_dedup.comp
 
 vulkan/bcq_moe_down_dedup_u8.spv: vulkan/bcq_moe_down_dedup.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DU8_SC -o $@ $<
+
+# BCQ v4 (format_version 2) builds of the expert shaders. The v3 builds do not define SPINOR.
+vulkan/bcq_moe_gate_up_v4.spv: vulkan/bcq_moe_gate_up.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -o $@ $<
+
+vulkan/bcq_moe_gate_up_dedup_v4.spv: vulkan/bcq_moe_gate_up_dedup.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -DU8_SC -o $@ $<
+
+vulkan/bcq_moe_gate_up_grp_v4.spv: vulkan/bcq_moe_gate_up_grp.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -o $@ $<
+
+vulkan/bcq_moe_gate_up_grp_cm_v4.spv: vulkan/bcq_moe_gate_up_grp_cm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -o $@ $<
+
+vulkan/bcq_moe_down_slot_v4.spv: vulkan/bcq_moe_down.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -DSLOT_SPLIT -o $@ $<
+
+vulkan/bcq_moe_down_dedup_v4.spv: vulkan/bcq_moe_down_dedup.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -DU8_SC -o $@ $<
+
+vulkan/bcq_moe_down_grp_v4.spv: vulkan/bcq_moe_down_grp.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -o $@ $<
+
+vulkan/bcq_moe_down_grp_cm_v4.spv: vulkan/bcq_moe_down_grp_cm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DSPINOR -o $@ $<
+
+vulkan/bcq_moe_gate_up.spv vulkan/bcq_moe_down.spv vulkan/bcq_moe_down_tail.spv vulkan/bcq_moe_down_slot.spv \
+vulkan/bcq_moe_gate_up_dedup.spv vulkan/bcq_moe_gate_up_dedup_u8.spv vulkan/bcq_moe_down_dedup.spv vulkan/bcq_moe_down_dedup_u8.spv \
+vulkan/bcq_moe_gate_up_grp.spv vulkan/bcq_moe_gate_up_grp_cm.spv vulkan/bcq_moe_down_grp.spv vulkan/bcq_moe_down_grp_cm.spv \
+vulkan/bcq_moe_gate_up_v4.spv vulkan/bcq_moe_gate_up_dedup_v4.spv vulkan/bcq_moe_gate_up_grp_v4.spv vulkan/bcq_moe_gate_up_grp_cm_v4.spv \
+vulkan/bcq_moe_down_slot_v4.spv vulkan/bcq_moe_down_dedup_v4.spv vulkan/bcq_moe_down_grp_v4.spv vulkan/bcq_moe_down_grp_cm_v4.spv: vulkan/bcq_pv.glsl
 
 # Plain shaders "--target-env=vulkan1.3 -O", one static pattern rule (flag order kept).
 SPV_VK13 := \
@@ -1651,6 +1690,11 @@ tests/test_qwen4_kernels.o: tests/test_qwen4_kernels.c src/p36_gpu.h src/p36_cli
 tests/test_qwen4_kernels: tests/test_qwen4_kernels.o p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ $^ $(GPU_LDLIBS)
 
+# BCQ expert layer against the NumPy decoder (needs fixtures of a real pack, not part of check):
+# tests/bcq_moe_path_parity_gen.py PACK DIR && ./tests/test_bcq_moe_path_parity DIR
+tests/test_bcq_moe_path_parity: tests/test_bcq_moe_path_parity.c src/p36_gpu.h p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS)
+	$(CC) $(GPU_CFLAGS) -o $@ $< p36_ssd.o p36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+
 # Qwen4 batched decode gate (model-backed, not part of check):
 # P36_TEST_MODEL=<qwen4 dir> P36_TEST_KV=q8_0,q8_0 ./tests/test_qwen4_batched_decode --np 2,3,4
 tests/test_qwen4_batched_decode.o: tests/test_qwen4_batched_decode.c src/p36.h
@@ -2437,7 +2481,7 @@ dist: $(INSTALL_BINS) $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS)
 
 clean:
 	rm -f p36 p36-server compat/llama-server tests/test_llama_compat p36-perplexity p36-stage tests/test_rpc_boundary_codec tests/test_rpc_transport tests/test_ckpt_store tests/test_ckpt_rep tests/test_inkling2_stage_split tests/test_inkling2_stage_split.o tests/test_ckpt_stage tests/test_ckpt_stage.o tests/test_qwen4_stage_split tests/test_qwen4_stage_split.o tests/test_qs_pick tests/test_qs_sample tests/test_qs_batch tests/test_qwen4_stage_batch tests/test_qwen4_stage_batch.o tests/test_q4snap_fmt tests/test_qwen4_stage_snap tests/test_qwen4_stage_snap.o p36-bench p36-agent p36-eval p36_test p36_reference_test p36_llama_test p36_agent_test $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_json_mode tests/test_q8k_stage tests/test_vk_acc tests/test_image_cap tests/test_vision_resident tests/test_vision_stream tests/test_bcq_ple_check tests/test_ple_hint tests/test_inkling2_batch_kernels tests/test_inkling2_batch_kernels.o tools/gguf-tools/quality-testing/score_openrouter tools/gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS) $(VULKAN_W32_SHADERS) tests/test_qs_json tests/test_mtp_load tests/test_vk_pipeline_cache tests/test_config_toml tests/test_memguard tests/test_expertprof tests/test_autoplan tests/test_ramkv tests/test_mflashkv tests/test_kvstore_vision tests/test_payload_vision tests/test_kv_payload_padding tests/test_json_schema tests/test_qwen4_verify_snapshot tests/test_server_decode $(STATE_MACHINE_TEST)
-	rm -f tests/test_qwen4_scratch
+	rm -f tests/test_qwen4_scratch tests/test_bcq_moe_path_parity
 	rm -f tests/test_qwen4_kv_reclaim tests/test_spec_pack tests/test_cuda
 	rm -rf $(ASAN_DIR) $(TSAN_DIR) $(FUZZ_SMOKE_DIR)
 

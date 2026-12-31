@@ -6,6 +6,9 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef SPINOR
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(local_size_x = 256) in;
 
@@ -50,6 +53,18 @@ float read_scale_sel(uint base_sc, uint row, uint g, uint ng, uint rows, bool u8
 #endif
 }
 
+#ifdef SPINOR
+#include "bcq_pv.glsl"
+#else
+#define PV_S float
+#define PV_SCALE(row, g) read_scale_sel(base_sc, row, g, ng, srows, u8sc)
+#define PV_MUL(s, d) s * (d)
+#define PV_B
+#define PV_ACC(v, x) a[s] = fma(v, x, a[s]);
+#define PV_SUM float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y) \
+             + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y)
+#endif
+
 void write_act(float g, float u, uint p, uint r, uint j) {
     [[unroll]] for (uint o = 16u; o > 0u; o >>= 1u) {
         g += subgroupShuffleXor(g, o);
@@ -58,8 +73,9 @@ void write_act(float g, float u, uint p, uint r, uint j) {
     if (j == 0u) act[p * pc.I + r] = (g / (1.0 + exp(-g))) * u;
 }
 
-float dot_pv_lds(uvec4 w, uvec4 xv[8], uint hv, uint hv2) {
+PV_S dot_pv_lds(uvec4 w, uvec4 xv[8], uint hv, uint hv2) {
     f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+    PV_B
     [[unroll]] for (uint q = 0u; q < 4u; q++) {
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
@@ -68,16 +84,16 @@ float dot_pv_lds(uvec4 w, uvec4 xv[8], uint hv, uint hv2) {
                 const uint idx = ((w[q] >> (4u * p)) & 15u)
                                | (((hv  >> bit) & 1u) << 4u)
                                | (((hv2 >> bit) & 1u) << 5u);
-                a[s] = fma(unpackFloat2x16(sh_pv3[idx]), unpackFloat2x16(xv[(q << 1u) + h][s]), a[s]);
+                PV_ACC(unpackFloat2x16(sh_pv3[idx]), unpackFloat2x16(xv[(q << 1u) + h][s]))
             }
         }
     }
-    return float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
-         + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y);
+    return PV_SUM;
 }
 
-float dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool has_hi) {
+PV_S dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool has_hi) {
     f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+    PV_B
     [[unroll]] for (uint q = 0u; q < 4u; q++) {
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             [[unroll]] for (uint s = 0u; s < 4u; s++) {
@@ -85,12 +101,11 @@ float dot_pv(uvec4 w, uvec4 xv[8], uint hv, uint cbreg, bool has_hi) {
                 const uint bit = (q << 3u) + p;
                 uint idx = (w[q] >> (4u * p)) & 15u;
                 if (has_hi) idx |= ((hv >> bit) & 1u) << 4u;
-                a[s] = fma(unpackFloat2x16(subgroupShuffle(cbreg, idx)), unpackFloat2x16(xv[(q << 1u) + h][s]), a[s]);
+                PV_ACC(unpackFloat2x16(subgroupShuffle(cbreg, idx)), unpackFloat2x16(xv[(q << 1u) + h][s]))
             }
         }
     }
-    return float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
-         + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y);
+    return PV_SUM;
 }
 
 float dot_nf4(uvec4 w, uvec4 xv[4], uint cbreg) {
@@ -169,25 +184,25 @@ void main() {
             const uint hvu  = has_hi ? w1[base_w + hi_w + r_up * nl + li] : 0u;
             const uint hvg2 = is_pv3 ? w1[base_w + hi_w + hi2 + r    * nl + li] : 0u;
             const uint hvu2 = is_pv3 ? w1[base_w + hi_w + hi2 + r_up * nl + li] : 0u;
-            const float sg = read_scale_sel(base_sc, r,    li >> 1u, ng, srows, u8sc);
-            const float su = read_scale_sel(base_sc, r_up, li >> 1u, ng, srows, u8sc);
+            const PV_S sg = PV_SCALE(r,    li >> 1u);
+            const PV_S su = PV_SCALE(r_up, li >> 1u);
             const uint tb = (t << 3u);
             uvec4 xv[8];
             [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = x4[xb0 + (tb + e) * 32u + j];
-            g0 += sg * (is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
-            u0 += su * (is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
+            g0 += PV_MUL(sg, is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
+            u0 += PV_MUL(su, is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
             if (h1) {
                 [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = x4[xb1 + (tb + e) * 32u + j];
-                g1 += sg * (is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
-                u1 += su * (is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
+                g1 += PV_MUL(sg, is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
+                u1 += PV_MUL(su, is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
                 if (h2) {
                     [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = x4[xb2 + (tb + e) * 32u + j];
-                    g2 += sg * (is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
-                    u2 += su * (is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
+                    g2 += PV_MUL(sg, is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
+                    u2 += PV_MUL(su, is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
                     if (h3) {
                         [[unroll]] for (uint e = 0u; e < 8u; e++) xv[e] = x4[xb3 + (tb + e) * 32u + j];
-                        g3 += sg * (is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
-                        u3 += su * (is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
+                        g3 += PV_MUL(sg, is_pv3 ? dot_pv_lds(wg, xv, hvg, hvg2) : dot_pv(wg, xv, hvg, cbreg, has_hi));
+                        u3 += PV_MUL(su, is_pv3 ? dot_pv_lds(wu, xv, hvu, hvu2) : dot_pv(wu, xv, hvu, cbreg, has_hi));
                     }
                 }
             }

@@ -19,16 +19,6 @@ from safetensors import safe_open
 ID_TO_CODEC = {2: 'pv2', 3: 'pv25', 4: 'pv3', 6: 'nf4b', 7: 'q6r', 8: 'q8r'}
 
 
-def _hadamard32():
-    H = np.ones((1, 1), dtype=np.float32)
-    while H.shape[0] < 32:
-        H = np.block([[H, H], [H, -H]])
-    return H / math.sqrt(32.0)
-
-
-H32 = _hadamard32()
-
-
 def _import_bcq_quant():
     """Import bcq_codecs / bcq_quant from the bcq-quant checkout (its code/ subdir).
 
@@ -43,6 +33,16 @@ def _import_bcq_quant():
     import bcq_codecs as C
     import bcq_quant as Q
     return C, Q
+
+
+def _hadamard32():
+    H = np.ones((1, 1), dtype=np.float32)
+    while H.shape[0] < 32:
+        H = np.block([[H, H], [H, -H]])
+    return H / math.sqrt(32.0)
+
+
+H32 = _hadamard32()
 
 
 def unrot_wht32(Wr, signs):
@@ -69,11 +69,18 @@ def xcoal_k_map(K, codec):
     return k0, k0 + 1
 
 
-def decode_matrix_xcoal(blob_u32, N, K, codec, hi_off_w, sc_off_w, cb=None, levels=None, signs=None):
-    """Pure NumPy decode matching tests/bcq_bench/bcq_gemv.comp LAYOUT=1 (XCOAL) bit-for-bit."""
+def decode_matrix_xcoal(blob_u32, N, K, codec, hi_off_w, sc_off_w, cb=None, levels=None, signs=None, u8=False, spinor=None):
+    """Pure NumPy decode matching tests/bcq_bench/bcq_gemv.comp LAYOUT=1 (XCOAL) bit-for-bit.
+    u8: u8 group bytes + f16 row scales. spinor = (M64 [64, 2, 2], grid [4]): BCQ v4, the byte is matrix << 2 | step."""
     ng = max(1, (K + 127) // 128)
-    sc_u16 = blob_u32[sc_off_w:].view(np.uint16)[:N * ng]
-    scales = sc_u16.view(np.float16).astype(np.float32).reshape(N, ng)
+    if u8:
+        raw = blob_u32[sc_off_w:].view(np.uint8)
+        qb = raw[:N * ng].reshape(N, ng)
+        srow = raw[N * ng:N * ng + 2 * N].copy().view(np.float16).astype(np.float32)[:, None]
+        scales = (qb if spinor is None else spinor[1][qb & 3]).astype(np.float32) * srow
+    else:
+        sc_u16 = blob_u32[sc_off_w:].view(np.uint16)[:N * ng]
+        scales = sc_u16.view(np.float16).astype(np.float32).reshape(N, ng)
 
     if codec == 'q8r':
         c_i8 = blob_u32[:(N * K + 3) // 4].view(np.int8)[:N * K].reshape(N, K)
@@ -97,6 +104,8 @@ def decode_matrix_xcoal(blob_u32, N, K, codec, hi_off_w, sc_off_w, cb=None, leve
             hw = blob_u32[hi_off_w + b * N * nl:hi_off_w + (b + 1) * N * nl].reshape(N, nl)
             idx = idx | (((hw[:, :, None, None] >> (q_s + p_s)) & 1) << (4 + b))
         vals = cb[idx]                                       # [N, nl, 4, 8, 2]
+        if spinor is not None:
+            vals = np.einsum('nlij,nlqpj->nlqpi', spinor[0][qb[:, li_grp] >> 2], vals)
         sc = scales[:, li_grp][:, :, None, None]             # [N, nl, 1, 1]
         out[:, k0] = vals[..., 0] * sc
         out[:, k1] = vals[..., 1] * sc
@@ -134,7 +143,9 @@ class BCQContainer:
     def __init__(self, path):
         self.path = path
         self.meta = json.load(open(f'{path}/bcq.json'))
-        assert self.meta['format_version'] == 1
+        assert self.meta['format_version'] in (1, 2)
+        self.spinor = {k: np.array(v, dtype=np.float16).astype(np.float32) for k, v in self.meta.get('spinor_v4', {}).items()}
+        assert (self.meta['format_version'] == 2) == bool(self.spinor)
         self.cfg = self.meta['text_config']
         self.files = {}
         self.cbs = {k: np.array(v, dtype=np.float16).astype(np.float32)
@@ -178,19 +189,22 @@ class BCQContainer:
         et = f.get_tensor('expert_table')
         off = 0 if proj == 'gate_up' else 4
         cid, base_w, hi_w, sc_w = [int(x) for x in et[new_e, off:off + 4]]
-        codec = ID_TO_CODEC[cid]
+        codec, u8, v4 = ID_TO_CODEC[cid & 0xff], bool(cid & 0x100), bool(cid & 0x200)
         pm = lm[proj]
         N, K = pm['shape']
         signs = self.get_signs(pm.get('signs_key'), K) if pm.get('rotate') else None
         cb = None
-        if codec in ('pv2', 'pv25', 'pv3'):
+        spinor = None
+        if v4:
+            cb, spinor = self.spinor[f'cb_{codec}'], (self.spinor[f'm64_{codec}'], self.spinor['sc2_grid'])
+        elif codec in ('pv2', 'pv25', 'pv3'):
             ck = f'cb_{proj}_{codec}'
             ov = lm.get('codebook_overrides', {}).get(ck)
             cb = np.array(ov, dtype=np.float16).astype(np.float32) if ov is not None else self.cbs[ck]
         lv = self.cbs['nf4']
         if codec == 'nf4b' and f'{proj}.nf4b' in lm.get('nf4_levels', {}):
             lv = np.array(lm['nf4_levels'][f'{proj}.nf4b'], dtype=np.float16).astype(np.float32)
-        return decode_matrix_xcoal(blob[base_w:], N, K, codec, hi_w, sc_w, cb=cb, levels=lv, signs=signs)
+        return decode_matrix_xcoal(blob[base_w:], N, K, codec, hi_w, sc_w, cb=cb, levels=lv, signs=signs, u8=u8, spinor=spinor)
 
 
 # ======================================================================================
@@ -200,6 +214,7 @@ class BCQContainer:
 def cmd_verify_pack(a):
     import torch
     C, Q = _import_bcq_quant()
+    import bcq_spinor as S
     # BCQ stores NF4 codebook in f16 (matching bcq_gemv.comp cbreg); verify exact match to f16 NF4
     C.NF4 = C.NF4.half().float()
 
@@ -212,11 +227,13 @@ def cmd_verify_pack(a):
 
     # Check lm_head
     head_pk = torch.load(f'{a.qdir}/head.pt', map_location='cpu')['lm_head']
-    W_ref = Q.QT(head_pk, 'cpu', trainable=False)()[0].numpy()
-    W_dec = bcq.tensor('lm_head.weight')
-    herr = float(np.max(np.abs(W_ref - W_dec)))
-    print(f'lm_head.weight: max_abs_diff = {herr:.2e}')
-    assert herr < 1e-5, herr
+    info = bcq.meta['tensors']['lm_head.weight']   # stored bytes, not decoded weights: a decoded 248K x 2048 head needs > 12 GB
+    assert info['codec'] == head_pk['meta']['codec'] == 'q8r', 'verify the pack before bcq_pack_head_bucket.py'
+    raw, codes = bcq._open(info['file']).get_tensor(info['key']), head_pk['codes'][0].numpy()
+    sc = raw[4 * info['sc_off_words']:][:2 * head_pk['scales'][0].numel()].view(np.float16)
+    assert np.array_equal(raw[:codes.size].reshape(codes.shape) ^ 128, codes), 'lm_head codes'
+    assert np.array_equal(sc, head_pk['scales'][0].half().numpy().reshape(-1)), 'lm_head scales'
+    print('lm_head.weight: stored codes and scales are equal')
 
     for L in layers:
         t0 = time.time()
@@ -229,6 +246,7 @@ def cmd_verify_pack(a):
         for name, v in pk.items():
             if name.startswith(('cb_', 'experts.')) or name == 'norms':
                 continue
+            v = {**v, 'scales': v['scales'].half().float()}   # the pack stores f16 scales
             W_ref = Q.QT(v, 'cpu', trainable=False)()[0].numpy()
             if name == 'mlp.gate.weight':
                 W_ref = W_ref[perm]
@@ -254,7 +272,11 @@ def cmd_verify_pack(a):
             orig_e = int(perm[new_e])
             for proj in ('gate_up', 'down'):
                 v, r, cbp = orig_map[proj][orig_e]
-                W_ref = Q.QT(v, 'cpu', cbp, trainable=False)(r)[0].numpy()
+                if v['meta'].get('format') == S.FORMAT:
+                    one = {**v, **{f: v[f][r:r + 1] for f in ('codes', 'u8_bytes', 's_row')}}
+                    W_ref = S.dequant_spinor_v4_entry(one, 'cpu')[0].numpy()
+                else:
+                    W_ref = Q.QT(v, 'cpu', cbp, trainable=False)(r)[0].numpy()
                 W_dec = bcq.expert(L, new_e, proj)
                 err = float(np.max(np.abs(W_ref - W_dec)))
                 max_exp_err = max(max_exp_err, err)

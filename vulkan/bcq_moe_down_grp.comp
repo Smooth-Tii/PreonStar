@@ -10,6 +10,9 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef SPINOR
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -59,6 +62,15 @@ f16vec2 read_scale_u8(uint base_sc, uint row, uint g, uint ng, uint rows) {
 f16vec2 read_scale_sel(uint base_sc, uint row, uint g, uint ng, uint rows, bool u8sc) {
     return u8sc ? read_scale_u8(base_sc, row, g, ng, rows) : read_scale_f16(base_sc, row, g, ng);
 }
+
+#ifdef SPINOR
+#define PV_GRP
+#include "bcq_pv.glsl"
+#else
+#define PV_S f16vec2
+#define PV_SCALE(row, g) read_scale_sel(base_sc, row, g, ng, srows, u8sc)
+#define PV_MUL(v, s) v * s
+#endif
 
 /* Pair index = 4-bit code | bit 4 plane (pv25, pv3) | bit 5 plane (pv3). pv3's 64 entries span two
  * wave32 registers (cbreg: 0..31, cbreg2: 32..63): shuffle both, keep the one bit 5 names. */
@@ -170,8 +182,8 @@ void main(void) {
             const uint hvb = has_hi ? w1[hv_b] : 0u;
             const uint hva2 = is_pv3 ? w1[hv_a + hi2] : 0u;
             const uint hvb2 = is_pv3 ? w1[hv_b + hi2] : 0u;
-            const f16vec2 d16a = ok_ra ? read_scale_sel(base_sc, row_a_s, li >> 1u, ng, srows, u8sc) : f16vec2(0.0hf);
-            const f16vec2 d16b = ok_rb ? read_scale_sel(base_sc, row_b_s, li >> 1u, ng, srows, u8sc) : f16vec2(0.0hf);
+            const PV_S d16a = ok_ra ? PV_SCALE(row_a_s, li >> 1u) : PV_S(0.0hf);
+            const PV_S d16b = ok_rb ? PV_SCALE(row_b_s, li >> 1u) : PV_S(0.0hf);
             w4_a += 4u; w4_b += 4u;
             hv_a += 4u; hv_b += 4u;
 
@@ -192,8 +204,8 @@ void main(void) {
                 [[unroll]] for (uint s = 0u; s < 4u; s++) {
                     const uint ia = (w0s >> (4u * s)) & 15u;
                     const uint ib = (w1s >> (4u * s)) & 15u;
-                    va[s] = unpackFloat2x16(pv_entry(cbreg, cbreg2, ia, hva, hva2, hb + s, has_hi, is_pv3)) * d16a;
-                    vb[s] = unpackFloat2x16(pv_entry(cbreg, cbreg2, ib, hvb, hvb2, hb + s, has_hi, is_pv3)) * d16b;
+                    va[s] = PV_MUL(unpackFloat2x16(pv_entry(cbreg, cbreg2, ia, hva, hva2, hb + s, has_hi, is_pv3)), d16a);
+                    vb[s] = PV_MUL(unpackFloat2x16(pv_entry(cbreg, cbreg2, ib, hvb, hvb2, hb + s, has_hi, is_pv3)), d16b);
                 }
                 buf_a[a_dst_a0] = f16vec4(va[0], va[1]);
                 buf_a[a_dst_a1] = f16vec4(va[2], va[3]);

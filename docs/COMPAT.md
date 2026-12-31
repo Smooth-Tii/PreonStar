@@ -43,8 +43,10 @@ shader exists in `vulkan/` and is wired into dispatch (`vk_07_*`, `vk_08_*`,
 
 ### BCQ containers (`bcq.json` + safetensors)
 
-BCQ validates `format_version == 1` and `arch` (`"qwen4_moe"`, `"inkling2_loop"`, or `"muse_glimmer"`),
-and refuses unknown codec IDs (`src/core/core_bcq.inc`):
+BCQ validates `format_version` and `arch` (`"qwen4_moe"`, `"inkling2_loop"`, or `"muse_glimmer"`),
+and refuses unknown codec IDs (`src/core/core_bcq.inc`). `format_version` 1 is BCQ v3 and older. `format_version` 2 is
+BCQ v4: `qwen4_moe` on Vulkan only, where each `pv2`/`pv25`/`pv3` expert group has a 2x2 matrix (`spinor_v4` tables in
+`bcq.json`, bit 9 of the expert codec word, `vulkan/bcq_moe_*_v4.spv`). `--cuda` refuses it.
 
 | Tensor class | Supported BCQ codecs | Kernels |
 | --- | --- | --- |
